@@ -115,12 +115,15 @@ impl Kakehashi {
                 .await;
                 drop(reload);
                 self.warn_on_misconfigured_settings(&warnings).await;
-                // The client's configuration was read while the session sat in
-                // the old workspace, and even unscoped an editor may resolve it
-                // per workspace. The pull waits until the new root is in
-                // effect, so the answer anchors to it; a rejected reload keeps
-                // the old root, where an answer would anchor to a workspace the
-                // editor has left. It is awaited under the same timeout and
+                // The client's configuration was asked for the old root's
+                // scope, and does not describe the new one. The pull waits
+                // until the new root is in effect, so the answer names and
+                // anchors to it; a rejected reload keeps the old root, where an
+                // answer would anchor to a workspace the editor has left. Until
+                // it arrives, the old answer stays in effect: withdrawing it
+                // here would run this reload without the client's
+                // configuration, respawning every bridge server configured only
+                // through the editor. It is awaited under the same timeout and
                 // single-flight as the pull that a no-payload
                 // `didChangeConfiguration` triggers.
                 if root_changed {
