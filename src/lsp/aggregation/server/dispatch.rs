@@ -350,6 +350,7 @@ mod tests {
                 virtual_content: String::new(),
                 line_column_offsets: vec![],
                 contiguous: true,
+                gaps: Default::default(),
             },
             host_text: "".into(),
             region_end: None,
