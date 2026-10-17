@@ -126,7 +126,9 @@ impl Timer {
         lineage: (u64, u64, SurfaceGeneration),
         trigger: SyntheticDiagnosticTrigger,
     ) -> bool {
-        !self.handle.is_finished() && self.lineage == lineage && self.trigger > trigger
+        !self.handle.is_finished()
+            && self.lineage == lineage
+            && self.trigger.rank() > trigger.rank()
     }
 }
 
