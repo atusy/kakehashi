@@ -117,6 +117,13 @@ pub(crate) struct SentText<'a> {
     pub(crate) map: Option<&'a Arc<PreparedMap>>,
 }
 
+impl<'a> SentText<'a> {
+    /// The virtual text this is, or was prepared from.
+    pub(super) fn virtual_text(&self) -> &'a str {
+        self.map.map_or(self.text, |map| map.virtual_text())
+    }
+}
+
 impl<'a> From<&'a str> for SentText<'a> {
     fn from(text: &'a str) -> Self {
         Self { text, map: None }
@@ -249,9 +256,14 @@ impl SentContent {
         }
     }
 
-    /// [`Self::is_text`] for text whose fingerprint is known.
+    /// Whether a peer prepared the text sent.
+    pub(super) fn is_prepared(&self) -> bool {
+        self.map.is_some()
+    }
+
+    /// [`Self::is_text`] for a virtual text whose fingerprint is known.
     pub(super) fn is_request_text(&self, text: &RequestText) -> bool {
-        self.fingerprint == text.fingerprint()
+        !self.is_prepared() && self.fingerprint == text.fingerprint()
     }
 }
 
