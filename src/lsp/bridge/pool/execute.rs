@@ -300,6 +300,7 @@ impl LanguageServerPool {
                     host_uri,
                     &virtual_uri,
                     virtual_content,
+                    None,
                     connection_key,
                 )
                 .await
