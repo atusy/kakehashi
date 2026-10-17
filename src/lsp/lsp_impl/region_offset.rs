@@ -232,7 +232,11 @@ fn resolve_unprepared_region(
     region_id: &str,
 ) -> Option<LiveRegion> {
     let live = resolve_region(documents, language, bridge, host_url, region_id)?;
-    if bridge.region_is_prepared(host_url, &live.resolved.injection_language, region_id) {
+    if bridge.region_coordinates_may_be_prepared(
+        host_url,
+        &live.resolved.injection_language,
+        region_id,
+    ) {
         return None;
     }
     Some(live)
