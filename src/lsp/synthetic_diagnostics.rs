@@ -37,6 +37,23 @@ pub(crate) enum SyntheticDiagnosticTrigger {
     Open,
     Change,
     Save,
+    /// Regions held for their prepare answers reached their servers: any
+    /// earlier collection of this version left them out, so this one
+    /// supersedes all of them — and, ranking with a save, a later save
+    /// supersedes it in turn.
+    Prepared,
+}
+
+impl SyntheticDiagnosticTrigger {
+    /// Precedence among one version's collections; equal ranks supersede
+    /// each other in arrival order.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Change => 1,
+            Self::Save | Self::Prepared => 2,
+        }
+    }
 }
 
 /// Which settings and languages a pull was resolved with. Two parts, because
@@ -52,7 +69,8 @@ struct SyntheticDiagnosticTaskKey {
     incarnation: u64,
     content_version: u64,
     surface: SurfaceGeneration,
-    trigger: SyntheticDiagnosticTrigger,
+    /// [`SyntheticDiagnosticTrigger::rank`].
+    trigger_rank: u8,
 }
 
 impl ActiveTask {
@@ -122,7 +140,7 @@ impl SyntheticDiagnosticsManager {
             incarnation,
             content_version,
             surface,
-            trigger,
+            trigger_rank: trigger.rank(),
         };
         match self.active_tasks.entry(uri) {
             Entry::Vacant(entry) => {
@@ -281,7 +299,7 @@ mod tests {
                 incarnation: 0,
                 content_version: 0,
                 surface: SurfaceGeneration::default(),
-                trigger: SyntheticDiagnosticTrigger::Open,
+                trigger_rank: SyntheticDiagnosticTrigger::Open.rank(),
             },
             abort_handle: Some(abort_handle),
         }
@@ -390,6 +408,39 @@ mod tests {
         assert!(late_open_handle.is_finished());
         assert!(!saved_handle.is_finished());
         saved_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn prepared_and_save_collections_supersede_each_other() {
+        let manager = SyntheticDiagnosticsManager::new();
+        let uri = Url::parse("file:///prepared-same-version.md").unwrap();
+        let register = |trigger| {
+            let task = tokio::spawn(std::future::pending::<()>());
+            let handle = task.abort_handle();
+            let accepted = manager.register_task_for_lineage(
+                uri.clone(),
+                1,
+                2,
+                SurfaceGeneration::default(),
+                trigger,
+                handle.clone(),
+            );
+            (accepted, handle)
+        };
+        let (_, save) = register(SyntheticDiagnosticTrigger::Save);
+        let (accepted, prepared) = register(SyntheticDiagnosticTrigger::Prepared);
+        assert!(
+            accepted,
+            "a collection after held regions are sent supersedes the save's"
+        );
+        tokio::task::yield_now().await;
+        assert!(save.is_finished());
+        let (accepted, _) = register(SyntheticDiagnosticTrigger::Save);
+        assert!(accepted, "a later save still supersedes it");
+        tokio::task::yield_now().await;
+        assert!(prepared.is_finished());
+        let (accepted, _) = register(SyntheticDiagnosticTrigger::Change);
+        assert!(!accepted, "a change-level collection still yields");
     }
 
     #[tokio::test]
