@@ -44,6 +44,9 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use prepare::PreparedMap;
+#[cfg(test)]
+pub(crate) use prepare::{VirtualLayout, apply_prepare_result};
 pub(crate) use region_replacement::region_replacement;
 pub(crate) use request::*;
 pub(crate) use request_id::RequestId;
