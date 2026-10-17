@@ -393,6 +393,19 @@ impl DocumentTracker {
     }
 
     #[cfg(test)]
+    pub(super) async fn lock_host_to_virtual_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, HashMap<Url, Vec<OpenedVirtualDoc>>> {
+        self.host_to_virtual.lock().await
+    }
+
+    /// Whether what connections hold is being changed right now.
+    #[cfg(test)]
+    pub(super) fn held_texts_locked_for_test(&self) -> bool {
+        self.document_fingerprints.try_lock().is_err()
+    }
+
+    #[cfg(test)]
     pub(super) async fn lock_document_versions_for_test(
         &self,
     ) -> tokio::sync::MutexGuard<'_, HashMap<ConnectionKey, HashMap<String, i32>>> {
@@ -816,54 +829,6 @@ impl DocumentTracker {
             take_back_locked(&mut fingerprints, uri_string, connection_key, previous);
         }
         result
-    }
-
-    /// Record the content a `didOpen` hands this connection, before the
-    /// didOpen is queued: a server pushing diagnostics the moment it opens
-    /// the document finds its text on record. A didOpen goes through a
-    /// sender that may await, so it cannot be queued under the lock: the
-    /// record it replaced is returned for [`Self::take_back`], and its open
-    /// claim's rollback (`rollback_open_claim_if`) drops it too.
-    pub(super) fn record_opening(
-        &self,
-        virtual_uri: &VirtualDocumentUri,
-        connection_key: &ConnectionKey,
-        content: SentText<'_>,
-    ) -> Option<HeldText> {
-        let uri_string = virtual_uri.to_uri_string();
-        let fingerprint = content_fingerprint(content.text);
-        let mut fingerprints = self
-            .document_fingerprints
-            .lock()
-            .recover_poison("DocumentTracker::document_fingerprints");
-        self.record_locked(
-            &mut fingerprints,
-            &uri_string,
-            connection_key,
-            fingerprint,
-            content.map,
-            DID_OPEN_VERSION,
-        )
-    }
-
-    /// Put back `previous`, the record [`Self::record_opening`] replaced,
-    /// for a send that was not queued.
-    pub(super) fn take_back(
-        &self,
-        virtual_uri: &VirtualDocumentUri,
-        connection_key: &ConnectionKey,
-        previous: Option<HeldText>,
-    ) {
-        let mut fingerprints = self
-            .document_fingerprints
-            .lock()
-            .recover_poison("DocumentTracker::document_fingerprints");
-        take_back_locked(
-            &mut fingerprints,
-            virtual_uri.to_uri_string(),
-            connection_key,
-            previous,
-        );
     }
 
     /// Record the text of `fingerprint`, sent with `map`, in `fingerprints`,
@@ -1849,7 +1814,7 @@ mod tests {
         let uri_string = virtual_uri.to_uri_string();
 
         assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
-        tracker.record_opening(&virtual_uri, &conn, "local x = 1".into());
+        tracker.record_sent_for_test(&virtual_uri, &conn, "local x = 1".into(), DID_OPEN_VERSION);
         assert_eq!(
             tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
             None
@@ -1885,7 +1850,7 @@ mod tests {
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
-        tracker.record_opening(&virtual_uri, &conn, "local x = 1".into());
+        tracker.record_sent_for_test(&virtual_uri, &conn, "local x = 1".into(), DID_OPEN_VERSION);
         let still_opened = || {
             let sent = tracker
                 .last_sent(&uri_string, &conn, tracker.connection_generation(&conn))
@@ -1949,7 +1914,7 @@ mod tests {
         let current = tracker.connection_generation(&conn);
         assert_eq!(tracker.last_sent(&uri_string, &conn, current), None);
 
-        tracker.record_opening(&virtual_uri, &conn, "local x = 1".into());
+        tracker.record_sent_for_test(&virtual_uri, &conn, "local x = 1".into(), DID_OPEN_VERSION);
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
@@ -1971,7 +1936,7 @@ mod tests {
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
-        tracker.record_opening(&virtual_uri, &conn, "local x = 1".into());
+        tracker.record_sent_for_test(&virtual_uri, &conn, "local x = 1".into(), DID_OPEN_VERSION);
 
         tracker.remove_host_virtual_docs(&host_uri).await;
         assert_eq!(
