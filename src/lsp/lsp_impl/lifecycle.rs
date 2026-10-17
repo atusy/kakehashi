@@ -2117,6 +2117,7 @@ fn spawn_upstream_request(
                 params,
                 connection,
                 connection_generation,
+                held,
                 reply,
                 cancel,
             } => {
@@ -2131,7 +2132,7 @@ fn spawn_upstream_request(
                     Some(translators) => {
                         translators
                             .show_document
-                            .translate(params, &connection, connection_generation)
+                            .translate(params, &connection, connection_generation, held.as_ref())
                             .await
                     }
                     None => params,
@@ -2155,6 +2156,7 @@ fn spawn_upstream_request(
                 params,
                 connection,
                 connection_generation,
+                held,
                 reply,
                 cancel,
             } => {
@@ -2203,7 +2205,7 @@ fn spawn_upstream_request(
                     Some(translators) => {
                         translators
                             .apply_edit
-                            .translate(params, &connection, connection_generation)
+                            .translate(params, &connection, connection_generation, held.as_ref())
                             .await
                     }
                     None => Ok(params),
@@ -4935,6 +4937,7 @@ mod tests {
             .send(UpstreamRequest::ShowDocument {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                held: None,
                 params: serde_json::from_value(serde_json::json!({ "uri": "file:///x.rs" }))
                     .unwrap(),
                 reply: reply_tx,
@@ -4997,6 +5000,7 @@ mod tests {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(UpstreamRequest::ApplyEdit {
+                held: None,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "changes": { "file:///x.rs": [] } }
                 }))
@@ -5079,6 +5083,7 @@ mod tests {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(UpstreamRequest::ApplyEdit {
+                held: None,
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
                 params: serde_json::from_value(serde_json::json!({
@@ -5171,6 +5176,7 @@ mod tests {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(UpstreamRequest::ApplyEdit {
+                held: None,
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
                 params: serde_json::from_value(serde_json::json!({
@@ -5207,6 +5213,7 @@ mod tests {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(UpstreamRequest::ApplyEdit {
+                held: None,
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
                 params: serde_json::from_value(serde_json::json!({
@@ -5284,6 +5291,7 @@ mod tests {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         request_tx
             .send(UpstreamRequest::ApplyEdit {
+                held: None,
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
                 // A NON-empty edit against a virtual URI that resolves to no open

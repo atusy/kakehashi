@@ -211,6 +211,30 @@ fn resolve_unprepared_region(
     Some(resolved)
 }
 
+/// The geometry of a region just resolved (see [`resolve_region`]) for
+/// coordinates a connection sent: through the text it held when they were
+/// read (`held`; see `BridgeCoordinator::place_held`). `None` when they
+/// describe no current host position. Whether the region's text is the one
+/// the server was last sent is for the caller to check first.
+pub(super) fn held_region_geometry(
+    bridge: &BridgeCoordinator,
+    host_url: &Url,
+    region_id: &str,
+    resolved: ResolvedInjection,
+    held: Option<&crate::lsp::diagnostic_cache::HeldStamp>,
+) -> Option<(RegionOffset, Position, bool, String)> {
+    let presentation = bridge.place_held(
+        host_url,
+        &resolved.injection_language,
+        region_id,
+        &resolved.virtual_content,
+        held,
+    );
+    let (offset, region_end, contiguous, language) = resolved_region_geometry(resolved);
+    let offset = presentation.offset(&offset)?.into_owned();
+    Some((offset, region_end, contiguous, language))
+}
+
 /// Resolve geometry and content from the same current snapshot.
 pub(super) fn resolve_region(
     documents: &DocumentStore,
