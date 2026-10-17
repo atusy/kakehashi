@@ -21,6 +21,11 @@ positions. Withhold edits from joined documents with gaps
 between their regions, because an edit across a gap could overwrite host text
 that the server never saw.
 
+A peer may also rewrite a virtual document before servers see it
+([virtual-document-prepare-protocol](virtual-document-prepare-protocol.md)).
+No edit can be mapped back through the rewritten text, so withhold edits from
+such a document as well, joined or not.
+
 **Proposed:** joining could also be configured per pair of host and injection
 language, since Python is an example in Markdown but part of a program in Org
 mode. Grouping, conflicts, and block order remain open. Servers that require
@@ -42,3 +47,4 @@ documents, while files need cleanup and expose content.
 - [language-server-bridge](language-server-bridge.md)
 - [language-server-bridge-request-strategies](language-server-bridge-request-strategies.md)
 - [lazy-node-identity-tracking](lazy-node-identity-tracking.md)
+- [virtual-document-prepare-protocol](virtual-document-prepare-protocol.md)
