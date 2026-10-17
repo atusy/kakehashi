@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{
-    ENVELOPE_KEY, block_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
+    ENVELOPE_KEY, listed_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
 };
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,7 @@ pub(crate) struct DocumentLinkEnvelope {
     pub(crate) connection_key: Option<ConnectionKey>,
     pub(crate) offset: EnvelopeOffset,
     /// The block's text the link was made for
-    /// ([`block_text_stamp`]). `None` on the host layer, whose links are
+    /// ([`listed_text_stamp`]). `None` on the host layer, whose links are
     /// resolved against the document's current text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_stamp: Option<String>,
@@ -202,7 +202,7 @@ impl LanguageServerPool {
             upstream_request_id,
             build_document_link_request,
             |response, ctx| {
-                let text_stamp = block_text_stamp(virtual_content);
+                let text_stamp = listed_text_stamp(virtual_content, ctx.offset);
                 transform_document_link_response_to_host(
                     response,
                     ctx.offset,

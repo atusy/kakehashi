@@ -50,7 +50,7 @@ use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::{
-    ENVELOPE_KEY, block_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
+    ENVELOPE_KEY, listed_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
 };
 
 /// Envelope stored in `CodeLens.data` for routing `codeLens/resolve` (#355).
@@ -89,7 +89,7 @@ pub(crate) struct CodeLensEnvelope {
     /// Region offset snapshot for coordinate translation at resolve time.
     pub(crate) offset: EnvelopeOffset,
     /// The block's text the lens was made for
-    /// ([`block_text_stamp`]). `None` on the host layer, whose lenses are
+    /// ([`listed_text_stamp`]). `None` on the host layer, whose lenses are
     /// resolved against the document's current text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) text_stamp: Option<String>,
@@ -268,7 +268,7 @@ impl LanguageServerPool {
                 build_code_lens_request(virtual_uri, request_id, client_progress_token)
             },
             |response, ctx| {
-                let text_stamp = block_text_stamp(virtual_content);
+                let text_stamp = listed_text_stamp(virtual_content, ctx.offset);
                 let envelope_ctx = CodeLensEnvelopeContext {
                     server_name,
                     host_uri: &host_uri_string,

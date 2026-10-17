@@ -336,6 +336,7 @@ mod tests {
 
         DocumentRequestContext {
             superseded: crate::cancel::CancelToken::default(),
+            prepared: None,
             uri: url::Url::parse("file:///suppression.md").expect("valid URI"),
             resolved: ResolvedInjection {
                 region: CacheableInjectionRegion {
