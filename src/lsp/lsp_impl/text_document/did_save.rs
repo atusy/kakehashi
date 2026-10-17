@@ -174,6 +174,9 @@ impl Kakehashi {
         if is_current
             && let Some((_, Some(injections))) = self.injection_coordinator().bridge_injections(uri)
         {
+            // Held documents (waiting for their prepare answers, or answered
+            // unusably) are not sent, their save included.
+            let injections = crate::lsp::lsp_impl::coordinator::sendable_injections(injections);
             pool.sync_and_forward_did_save_to_virtual_docs(uri, saved_incarnation, &injections)
                 .await;
         }
