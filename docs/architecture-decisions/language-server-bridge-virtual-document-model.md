@@ -24,7 +24,8 @@ that the server never saw.
 A peer may also rewrite a virtual document before servers see it
 ([virtual-document-prepare-protocol](virtual-document-prepare-protocol.md)).
 No edit can be mapped back through the rewritten text, so withhold edits from
-such a document as well, joined or not.
+such a document as well, joined or not. Inlay hints may still be shown on a
+contiguous one, without their edits.
 
 **Proposed:** joining could also be configured per pair of host and injection
 language, since Python is an example in Markdown but part of a program in Org
