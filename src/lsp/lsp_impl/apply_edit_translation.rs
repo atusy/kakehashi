@@ -195,7 +195,7 @@ impl ApplyEditTranslator {
         // geometry belongs to this text, the edit is placed right even if
         // another one was sent and undone in between.
         let sent = match validated.get(virtual_uri.as_str()) {
-            Some(sent) => *sent,
+            Some(sent) => sent.clone(),
             None => self.last_sent(virtual_uri, connection, connection_generation)?,
         };
         let Some(resolved) = resolve_region(

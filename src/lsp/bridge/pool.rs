@@ -49,7 +49,7 @@ pub(crate) struct CrashedConnection {
 }
 pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
 pub(in crate::lsp::bridge) use document_tracker::{DocumentTracker, content_fingerprint};
-pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, VirtualUriObserver};
+pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, SentText, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
 pub(crate) use execute::{NavigationAnswer, SendReceipt};
 pub(crate) use message_sender::{ConnectionHandleSender, MessageSender};
@@ -330,12 +330,12 @@ pub(in crate::lsp::bridge) type HostDocuments =
 enum VirtualOpenContent<'a> {
     /// Open with the newest text a forward pass has seen, or with this one if
     /// there is none. Leave an open document alone.
-    LatestKnown(&'a str),
+    LatestKnown(SentText<'a>),
     /// See [`LanguageServerPool::ensure_document_holds_request_text`].
     Request(&'a RequestText),
     /// The caller keeps this text current: open with it, or bring an open
     /// document to it.
-    Snapshot(&'a str),
+    Snapshot(SentText<'a>),
 }
 
 /// The request's text is no longer current. The server is not known to hold it,
@@ -2614,13 +2614,8 @@ impl LanguageServerPool {
     ) {
         self.register_opened_document(host_uri, virtual_uri, connection_key)
             .await;
-        let generation = self.document_tracker.connection_generation(connection_key);
-        self.document_tracker.record_opened_content(
-            virtual_uri,
-            connection_key,
-            content,
-            generation,
-        );
+        self.document_tracker
+            .record_opening(virtual_uri, connection_key, content.into());
     }
 
     /// Forget the documents of `connection_key`, as replacing its process does.
@@ -2641,26 +2636,33 @@ impl LanguageServerPool {
         let version = self
             .increment_version_if_content_changed(virtual_uri, connection_key, content)
             .await?;
-        self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
-            .await;
+        self.document_tracker.record_sent_for_test(
+            virtual_uri,
+            connection_key,
+            content.into(),
+            version,
+        );
         Some(version)
     }
 
     /// Open or synchronize a virtual document from a revision-validated snapshot.
     /// The caller keeps that revision stable until enqueue completes.
-    pub(crate) async fn ensure_document_opened_from_snapshot<S: message_sender::MessageSender>(
+    pub(crate) async fn ensure_document_opened_from_snapshot<
+        'a,
+        S: message_sender::MessageSender,
+    >(
         &self,
         sender: &mut S,
         host_uri: &Url,
         virtual_uri: &VirtualDocumentUri,
-        virtual_content: &str,
+        virtual_content: impl Into<SentText<'a>>,
         connection_key: &ConnectionKey,
     ) -> io::Result<()> {
         self.ensure_document_opened_with_content(
             sender,
             host_uri,
             virtual_uri,
-            VirtualOpenContent::Snapshot(virtual_content),
+            VirtualOpenContent::Snapshot(virtual_content.into()),
             connection_key,
         )
         .await
@@ -2678,19 +2680,19 @@ impl LanguageServerPool {
     ///
     /// Generic over `MessageSender` (channel or `ConnectionHandleSender`) for
     /// the single-writer-loop architecture (ls-bridge-message-ordering).
-    pub(crate) async fn ensure_document_opened<S: message_sender::MessageSender>(
+    pub(crate) async fn ensure_document_opened<'a, S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
         host_uri: &Url,
         virtual_uri: &VirtualDocumentUri,
-        virtual_content: &str,
+        virtual_content: impl Into<SentText<'a>>,
         connection_key: &ConnectionKey,
     ) -> io::Result<()> {
         self.ensure_document_opened_with_content(
             sender,
             host_uri,
             virtual_uri,
-            VirtualOpenContent::LatestKnown(virtual_content),
+            VirtualOpenContent::LatestKnown(virtual_content.into()),
             connection_key,
         )
         .await
@@ -2702,9 +2704,10 @@ impl LanguageServerPool {
     /// - The server holds that text: nothing to do. This is asked first, so a
     ///   request made before an edit still goes out if the server already had
     ///   its text and the edit was in another block, or was undone.
-    /// - It holds other text, or a dropped send left it unknown: send the
-    ///   request's text while that is the document's current text. Later, it
-    ///   could take the server back to old text, so fail.
+    /// - It holds other text, because a newer one was not forwarded yet or its
+    ///   send was dropped: send the request's text while that is the document's
+    ///   current text. Later, it could take the server back to old text, so
+    ///   fail.
     /// - The document is not open: open it with the request's text. Fail if
     ///   the document has moved on and the text last forwarded for the block is
     ///   another one.
@@ -2760,7 +2763,12 @@ impl LanguageServerPool {
             return Err(superseded_request_text(virtual_uri, connection_key));
         }
         if !self
-            .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
+            .sync_open_document_from_snapshot(
+                sender,
+                virtual_uri,
+                SentText::from(&**text),
+                connection_key,
+            )
             .await?
         {
             // A close takes a document off the index before it waits for the
@@ -2778,7 +2786,7 @@ impl LanguageServerPool {
     }
 
     /// Called with the document transition lock held so the repair cannot race
-    /// another open or content update. Only confirmed sends advance the content
+    /// another open or content update. Only queued sends advance the content
     /// fingerprint, allowing a failed enqueue to be retried. Returns whether a
     /// `didChange` was sent; it is not when `content` is already recorded as
     /// sent, or when the document is not tracked for this connection.
@@ -2786,7 +2794,7 @@ impl LanguageServerPool {
         &self,
         sender: &mut S,
         virtual_uri: &VirtualDocumentUri,
-        content: &str,
+        content: SentText<'_>,
         connection_key: &ConnectionKey,
     ) -> io::Result<bool> {
         let uri = virtual_uri
@@ -2794,9 +2802,11 @@ impl LanguageServerPool {
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let Some(version) = self
-            .increment_version_if_content_changed(virtual_uri, connection_key, content)
+            .increment_version_if_content_changed(virtual_uri, connection_key, content.text)
             .await
         else {
+            self.document_tracker
+                .rehold_unchanged(virtual_uri, connection_key, content);
             return Ok(false);
         };
         let params = DidChangeTextDocumentParams {
@@ -2804,15 +2814,20 @@ impl LanguageServerPool {
             content_changes: vec![TextDocumentContentChangeEvent {
                 range: None,
                 range_length: None,
-                text: content.to_owned(),
+                text: content.text.to_owned(),
             }],
         };
-        sender
-            .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
-            .await?;
-        self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
-            .await;
-        Ok(true)
+        let notification = JsonRpcNotification::new("textDocument/didChange", params);
+        self.document_tracker
+            .record_and_queue(
+                virtual_uri,
+                connection_key,
+                content,
+                version,
+                || sender.send_now(notification),
+                io::Result::is_ok,
+            )
+            .map(|()| true)
     }
 
     /// The text of a block that a forward pass last resolved, whether or not
@@ -2956,15 +2971,28 @@ impl LanguageServerPool {
             VirtualOpenContent::LatestKnown(provided) => {
                 (provided, self.latest_virtual_content(host_uri, virtual_uri))
             }
-            VirtualOpenContent::Request(text) => (&**text, None),
+            VirtualOpenContent::Request(text) => (SentText::from(&**text), None),
             VirtualOpenContent::Snapshot(provided) => (provided, None),
         };
-        let virtual_content = current_content.as_deref().unwrap_or(provided);
+        let virtual_content = current_content.as_deref().map_or(provided, SentText::from);
         let sent = if refused {
             Err(superseded_request_text(virtual_uri, connection_key))
         } else {
+            // What the connection holds is recorded before the didOpen can reach
+            // it: a server pushing diagnostics the moment it opens the document
+            // finds its text on record. (The fingerprint also keeps the first
+            // position-only host edit, which leaves this region's content
+            // unchanged, from re-sending a didChange — and flickering a server
+            // that clears on didChange, #422.) A didOpen that never goes out
+            // takes the record back with its claim: the rollback below, or the
+            // claim guard's on cancellation.
+            self.document_tracker
+                .record_opening(virtual_uri, connection_key, virtual_content);
             sender
-                .send_notification(build_didopen_notification(virtual_uri, virtual_content))
+                .send_notification(build_didopen_notification(
+                    virtual_uri,
+                    virtual_content.text,
+                ))
                 .await
         };
         if let Err(e) = sent {
@@ -2989,7 +3017,6 @@ impl LanguageServerPool {
         let promotion_connection_key = connection_key.clone();
         let promotion_claim = Arc::clone(&claim);
         let transition_locks = Arc::clone(&self.open_transition_locks);
-        let opened_content = virtual_content.to_owned();
         let promotion = tokio::spawn(async move {
             let promoted = queued
                 && tracker
@@ -3000,26 +3027,7 @@ impl LanguageServerPool {
                         &promotion_claim,
                     )
                     .await;
-            if promoted {
-                // The didOpen was confirmed enqueued (the `MessageSender` maps
-                // `Queued` → `Ok`), so seed the content fingerprint with the
-                // opened content. Without this, the FIRST position-only host
-                // edit — which leaves this region's content unchanged — would
-                // still re-send a didChange (and, for a server that clears on
-                // didChange, flicker the diagnostics) because no fingerprint
-                // existed to compare against (#422). Recorded here, before the
-                // transition is released, so a didChange serialized behind it
-                // records its newer content afterwards, and a cancelled caller
-                // cannot skip it. A respawn purge clears the records before it
-                // waits for this transition, so the record is taken back if
-                // that came first.
-                tracker.record_opened_content(
-                    &promotion_virtual_uri,
-                    &promotion_connection_key,
-                    &opened_content,
-                    connection_generation,
-                );
-            } else {
+            if !promoted {
                 tracker
                     .rollback_open_claim_if(
                         &promotion_host_uri,
@@ -3285,19 +3293,57 @@ impl LanguageServerPool {
         )
     }
 
-    /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a
-    /// confirmed-enqueued didChange (#422). Delegates to
-    /// [`DocumentTracker::record_sent_content_fingerprint`].
-    pub(super) async fn record_sent_content_fingerprint(
+    /// Send a didChange of `content` and record it as what the connection
+    /// holds (see `DocumentTracker::record_and_queue`): recorded first, so a
+    /// push the server answers it with already finds it, and taken back
+    /// unless the send was queued.
+    pub(in crate::lsp::bridge) fn send_didchange_recorded(
+        &self,
+        handle: &Arc<ConnectionHandle>,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: SentText<'_>,
+        version: i32,
+    ) -> NotificationSendResult {
+        self.document_tracker.record_and_queue(
+            virtual_uri,
+            connection_key,
+            content,
+            version,
+            || {
+                Self::send_didchange_for_virtual_doc(
+                    handle,
+                    &virtual_uri.to_uri_string(),
+                    content.text,
+                    version,
+                )
+            },
+            |result| matches!(result, NotificationSendResult::Queued),
+        )
+    }
+
+    /// Hold `content` again under its map where it is unchanged (see
+    /// [`DocumentTracker::rehold_unchanged`]).
+    pub(super) fn rehold_unchanged_content(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
-        version: i32,
+        content: SentText<'_>,
     ) {
         self.document_tracker
-            .record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
-            .await
+            .rehold_unchanged(virtual_uri, connection_key, content);
+    }
+
+    /// Record `content` as sent to this connection, as a queued send would.
+    #[cfg(test)]
+    pub(super) fn record_sent_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: SentText<'_>,
+    ) {
+        self.document_tracker
+            .record_sent_for_test(virtual_uri, connection_key, content, 1);
     }
 
     /// Get or create a connection for the specified server, spawning the server
@@ -8975,9 +9021,9 @@ mod tests {
         assert_eq!(rule.request("B", Superseded).await, refused());
     }
 
-    /// A dropped `didChange` leaves the server's text unknown. The next
+    /// A dropped `didChange` leaves the server with the text it had. The next
     /// request for the current text sends it again, without waiting for an
-    /// edit; a late one cannot tell whether the server holds its text.
+    /// edit; a late one still goes out for the text the server kept.
     #[tokio::test]
     async fn a_dropped_did_change_is_repaired_by_the_next_current_request() {
         let mut rule = RequestTextRule::new(1).await;
@@ -8993,7 +9039,7 @@ mod tests {
             (Err(io::ErrorKind::WouldBlock), vec!["filler ".to_owned()]),
             "a request does not go out behind a didChange that was dropped"
         );
-        assert_eq!(rule.request("A", Superseded).await, refused());
+        assert_eq!(rule.request("A", Superseded).await, sent(&[]));
         assert_eq!(rule.request("B", Current).await, sent(&[CHANGE_B]));
     }
 
@@ -9770,6 +9816,13 @@ mod tests {
         }
 
         impl message_sender::MessageSender for BlockingSender {
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
+            }
+
             async fn send_notification<P: serde::Serialize + Send>(
                 &mut self,
                 _notification: JsonRpcNotification<P>,
@@ -9850,6 +9903,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_didopen_finds_its_text_on_record_as_it_goes_out_and_takes_it_back_if_not() {
+        struct BlockingSender {
+            entered: Arc<tokio::sync::Notify>,
+        }
+
+        impl message_sender::MessageSender for BlockingSender {
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
+            }
+
+            async fn send_notification<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let pool = Arc::new(LanguageServerPool::new());
+        let host_uri = Url::parse("file:///test/record-open.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let connection_key = ConnectionKey::for_server("lua");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let pool = Arc::clone(&pool);
+            let host_uri = host_uri.clone();
+            let virtual_uri = virtual_uri.clone();
+            let connection_key = connection_key.clone();
+            let entered = Arc::clone(&entered);
+            tokio::spawn(async move {
+                let mut sender = BlockingSender { entered };
+                pool.ensure_document_opened(
+                    &mut sender,
+                    &host_uri,
+                    &virtual_uri,
+                    "print('old')",
+                    &connection_key,
+                )
+                .await
+            })
+        };
+        entered.notified().await;
+        let held = pool
+            .document_tracker
+            .held_text(&uri, &connection_key)
+            .expect("a didOpen is on record before it can reach the server");
+        assert_eq!(held.version, crate::lsp::bridge::protocol::DID_OPEN_VERSION);
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool
+                .document_tracker
+                .held_text(&uri, &connection_key)
+                .is_some()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a didOpen that never went out leaves nothing on record");
+    }
+
+    #[tokio::test]
     async fn ensure_document_opened_finishes_promotion_after_enqueue_when_caller_is_aborted() {
         struct GatedSender {
             entered: Arc<tokio::sync::Notify>,
@@ -9858,6 +9979,13 @@ mod tests {
         }
 
         impl message_sender::MessageSender for GatedSender {
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
+            }
+
             async fn send_notification<P: serde::Serialize + Send>(
                 &mut self,
                 _notification: JsonRpcNotification<P>,
@@ -9976,6 +10104,13 @@ mod tests {
         }
 
         impl message_sender::MessageSender for GatedSender {
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
+            }
+
             async fn send_notification<P: serde::Serialize + Send>(
                 &mut self,
                 _notification: JsonRpcNotification<P>,
@@ -11986,6 +12121,13 @@ mod tests {
                 self.sent.notify_one();
                 Ok(())
             }
+
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
+            }
         }
 
         let pool = Arc::new(LanguageServerPool::new());
@@ -12073,6 +12215,13 @@ mod tests {
                 self.release.notified().await;
                 self.sent.notify_one();
                 Ok(())
+            }
+
+            fn send_now<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                unreachable!("only didOpen goes through this sender")
             }
         }
 

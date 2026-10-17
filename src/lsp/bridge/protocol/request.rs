@@ -136,8 +136,8 @@ pub(crate) fn build_whole_document_request_with_progress(
     JsonRpcRequest::new(request_id.as_i64(), method, params)
 }
 
-/// The version every virtual document is opened with; each content-changing
-/// `didChange` adds one.
+/// The version every virtual document is opened with; each connection's version
+/// counter for it starts there, and each content-changing `didChange` adds one.
 pub(crate) const DID_OPEN_VERSION: i32 = 1;
 
 /// Build a JSON-RPC didOpen notification carrying a virtual document's initial
