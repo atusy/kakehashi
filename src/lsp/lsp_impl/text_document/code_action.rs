@@ -422,7 +422,7 @@ impl Kakehashi {
         // per-line column offset (e.g. a blockquote-prefix edit that left the
         // start line intact) would translate the resolved edit to wrong host
         // columns. Fail soft on any divergence.
-        if live_offset != RegionOffset::from(&envelope.offset) {
+        if !envelope.offset.describes(&live_offset) {
             return None;
         }
         Some((text, live_offset, region_end))

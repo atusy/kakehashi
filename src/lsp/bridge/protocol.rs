@@ -24,10 +24,6 @@ mod lifecycle;
 mod line_prefixes;
 #[cfg(test)]
 mod nested_fence;
-#[allow(
-    dead_code,
-    reason = "the prepare layer that presents documents through it comes next"
-)]
 mod prepare;
 mod region_replacement;
 mod request;
@@ -47,7 +43,7 @@ pub(crate) use lifecycle::*;
 #[cfg(test)]
 pub(crate) use prepare::apply_prepare_result;
 pub(crate) use prepare::{
-    PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument, PrepareParams, PrepareResult,
+    Bias, PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument, PrepareParams, PrepareResult,
     PrepareTextDocument, PreparedDocument, PreparedMap, VirtualLayout, apply_prepare_result_at,
     next_presentation, parse_prepare_response,
 };

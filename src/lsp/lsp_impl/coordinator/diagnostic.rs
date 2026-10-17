@@ -579,6 +579,7 @@ impl DiagnosticSnapshotPreparer {
                         };
 
                         contexts.push(DocumentRequestContext {
+                            prepared: None,
                             uri: uri.clone(),
                             resolved: resolved.clone(),
                             host_text: snapshot.text_arc(),

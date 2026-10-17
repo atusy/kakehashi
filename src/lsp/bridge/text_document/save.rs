@@ -500,6 +500,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: self.virtual_uri.region_id().to_string(),
                     content: content.to_string(),
+                    gaps: Default::default(),
                 }],
             );
         }
