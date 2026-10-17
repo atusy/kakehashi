@@ -228,6 +228,15 @@ impl Kakehashi {
                 )
                 .pop()
                 .flatten()?;
+                // Its text as is describes nothing a prepared
+                // region's servers hold (see `resolve_unprepared_region`).
+                if self.bridge.region_coordinates_may_be_prepared(
+                    host_uri,
+                    &region.resolved.injection_language,
+                    &envelope.region_id,
+                ) {
+                    return None;
+                }
                 let text = std::sync::Arc::from(region.resolved.virtual_content.as_str());
                 let (offset, end, contiguous, language) = resolved_region_geometry(region);
                 if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
