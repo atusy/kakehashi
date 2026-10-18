@@ -53,7 +53,7 @@ use crate::lsp::bridge::{
     ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, RequestText,
     ResolvedServerConfig, UpstreamId, VirtualDocumentUri, region_replacement,
 };
-use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
+use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, Sourced};
 use crate::lsp::lsp_impl::text_document::{
     RequestErrorSink, count_no_winner_errors, count_request_errors,
 };
@@ -108,6 +108,8 @@ impl Kakehashi {
             return Err(crate::error::content_modified_error());
         }
 
+        // Before the text is read: see `Sourced::from_region`.
+        let revision = self.prepared_request_revision(&lsp_uri);
         let snapshot = match self.documents.get(&uri) {
             None => {
                 log::debug!("formatting: No document found for {}", uri);
@@ -159,16 +161,29 @@ impl Kakehashi {
                     &upstream_request_id,
                     &cancel_state,
                     work_done_token.clone(),
+                    revision,
                 );
-                let host = self.host_format_edits(&lsp_uri, &original, &options, &cancel_state);
-                crate::lsp::lsp_impl::bridge_context::race_layers_preferred(
+                let host = async {
+                    let edits = self
+                        .host_format_edits(&lsp_uri, &original, &options, &cancel_state)
+                        .await?;
+                    Ok(edits.map(|edits| (edits, Vec::new())))
+                };
+                let answer = crate::lsp::lsp_impl::bridge_context::race_layers_preferred(
                     &layer_cfg.priorities,
                     virt,
                     host,
                     std::future::ready(Ok(None)),
-                    |edits: &Vec<TextEdit>| !edits.is_empty(),
+                    |(edits, _): &(Vec<TextEdit>, Vec<Sourced<()>>)| !edits.is_empty(),
                 )
-                .await?
+                .await?;
+                // The final answer chosen: its prepared regions' edits checked
+                // once more against the host text, which may have moved while
+                // it was held.
+                answer.and_then(|(edits, sources)| {
+                    self.formatting_sources_current(&lsp_uri, &sources, &cancel_state)
+                        .then_some(edits)
+                })
             }
             AggregationStrategy::Concatenated => {
                 // Sequential cross-layer pipeline (cross-layer-aggregation
@@ -194,6 +209,9 @@ impl Kakehashi {
                                 );
                                 continue;
                             }
+                            // Used at once, as the text the next layer formats:
+                            // checked as the final answer is (see the
+                            // preferred arm).
                             self.virt_format_edits(
                                 &uri,
                                 &snapshot,
@@ -202,8 +220,13 @@ impl Kakehashi {
                                 &upstream_request_id,
                                 &cancel_state,
                                 work_done_token.clone(),
+                                revision,
                             )
                             .await?
+                            .and_then(|(edits, sources)| {
+                                self.formatting_sources_current(&lsp_uri, &sources, &cancel_state)
+                                    .then_some(edits)
+                            })
                         }
                         LayerSource::Host => {
                             self.host_format_edits(&lsp_uri, &current, &options, &cancel_state)
@@ -289,7 +312,8 @@ impl Kakehashi {
         upstream_request_id: &Option<UpstreamId>,
         cancel_state: &FormattingCancelState<'_>,
         client_progress_token: Option<NumberOrString>,
-    ) -> Result<Option<Vec<TextEdit>>> {
+        revision: Option<crate::lsp::bridge::HostRevision>,
+    ) -> Result<Option<(Vec<TextEdit>, Vec<Sourced<()>>)>> {
         let Some(injection_query) = self.language.injection_query(language_name) else {
             return Ok(None);
         };
@@ -321,6 +345,9 @@ impl Kakehashi {
         let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
         let mut spans = SpanReservations::default();
+        // The prepared regions edits are mapped through, for the final
+        // answer's check (see `formatting_sources_current`).
+        let mut sources = Vec::new();
         for resolved in all_regions.iter() {
             // Non-contiguous combined injections contain masked host-only gaps.
             // A formatter returns a contiguous whole-document replacement, which
@@ -401,8 +428,9 @@ impl Kakehashi {
             )
             .await
             .ok();
-            // A formatter's edits to a prepared document are not mapped back
-            // through its map: closed as a non-contiguous one is.
+            // Closed as a non-contiguous region is, the document's shape
+            // read again with the context in; a prepared one stays open, its
+            // edits mapped back through its map.
             let Some(region_ctx) = spans.admit(span, region_ctx, |ctx| {
                 !crate::lsp::lsp_impl::bridge_context::method_closed_to(
                     &ctx.resolved,
@@ -415,6 +443,14 @@ impl Kakehashi {
             // One unprepared before it counts unless this one answers for
             // the span (an empty answer, already formatted, included).
             let owed = spans.owes(span);
+            if region_ctx.prepared.is_some() {
+                sources.push(Sourced::from_region(
+                    &region_ctx,
+                    (),
+                    self.bridge.node_tracker(),
+                    revision,
+                ));
+            }
             // Decide how this region formats — concatenated pipeline, preferred
             // fan-out, or skip — from its resolved aggregation config. See
             // [`plan_region_format`] for the allowlist rule
@@ -513,7 +549,39 @@ impl Kakehashi {
         // wiping the registry on this arm's completion would drop the
         // sibling's live cancel registrations. `formatting_impl_with_error_sink`
         // sweeps once after the whole strategy dispatch.
-        finalize_formatting_edits(outer_join_set, cancel_state.token.clone()).await
+        Ok(
+            finalize_formatting_edits(outer_join_set, cancel_state.token.clone())
+                .await?
+                .map(|edits| (edits, sources)),
+        )
+    }
+
+    /// Whether every prepared region a formatting answer was mapped through
+    /// is still the host's text (see [`Sourced::still_current`]). One that
+    /// is not fails the request — counted, for the CLI to exit non-zero —
+    /// and the answer's virt edits are dropped, whichever region they came
+    /// from: the host moved under the answer, and an edit read for a region
+    /// no longer as it was would land elsewhere.
+    pub(super) fn formatting_sources_current(
+        &self,
+        lsp_uri: &tower_lsp_server::ls_types::Uri,
+        sources: &[Sourced<()>],
+        cancel_state: &FormattingCancelState<'_>,
+    ) -> bool {
+        let pool = self.bridge.pool();
+        let tracker = self.bridge.node_tracker();
+        if sources.iter().all(|source| {
+            source.still_current(pool, tracker, || self.host_content_version(lsp_uri))
+        }) {
+            return true;
+        }
+        log::warn!(
+            target: "kakehashi::formatting",
+            "formatting result for {} dropped: the host text moved under a prepared virtual document it was mapped through",
+            lsp_uri.as_str()
+        );
+        count_request_errors(&cancel_state.request_error_sink, 1);
+        false
     }
 
     /// Format the host document itself (the **host** layer,
@@ -1059,7 +1127,19 @@ async fn dispatch_concatenated_formatting(
     // answering.
     let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let owed_sink = request_error_sink.clone();
+    let offset = RegionOffset::with_per_line_offsets(
+        region_ctx.resolved.region.line_range.start,
+        region_ctx.resolved.line_column_offsets.clone(),
+    );
+    // A prepared document's servers format its prepared text (the context's
+    // virtual content): the result goes back through its map (see
+    // `prepared_pipeline_edits`).
+    let offset = match &region_ctx.prepared {
+        Some(map) => offset.with_prepared(Arc::clone(map)),
+        None => offset,
+    };
     let original_virtual = region_ctx.resolved.virtual_content.clone();
+    let prepared_failure_sink = request_error_sink.clone();
     let injection_language = region_ctx.resolved.injection_language.clone();
     let region_id = region_ctx.resolved.region.region_id.clone();
     let uri = region_ctx.uri.clone();
@@ -1472,7 +1552,36 @@ async fn dispatch_concatenated_formatting(
         count_request_errors(&owed_sink, 1);
     }
 
-    match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text?) {
+    let final_text = final_text?;
+    if offset.prepared().is_some() {
+        // The prefixes are per host line: counted over the virtual document,
+        // which a prepared one may have more lines of than its prepared text
+        // (edge blank lines deleted).
+        let virtual_line_count = lsp_line_count(
+            region_ctx
+                .prepared
+                .as_deref()
+                .map_or(&region_ctx.resolved.virtual_content, |map| {
+                    map.virtual_text()
+                }),
+        );
+        let host_line_prefixes = extract_host_line_prefixes(
+            &crate::text::PositionMapper::new(&region_ctx.host_text),
+            &region_ctx.host_text,
+            region_ctx.resolved.region.line_range.start,
+            &region_ctx.resolved.line_column_offsets,
+            virtual_line_count,
+        );
+        return prepared_pipeline_edits(
+            &region_ctx.resolved.virtual_content,
+            &final_text,
+            &offset,
+            &host_line_prefixes,
+            &region_ctx.uri,
+            &prepared_failure_sink,
+        );
+    }
+    match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text) {
         Ok(edit) => edit.map(|edit| vec![edit]),
         Err(_) => {
             log::warn!(
@@ -1701,6 +1810,146 @@ fn whole_text_range(text: &str) -> Option<Range> {
     })
 }
 
+/// Extract the host-text prefix of every line of an injection region.
+///
+/// `prefixes[i]` is the host text that precedes the region's content on
+/// virtual line `i` — the blockquote `> ` markers and/or indentation that the
+/// injection extraction stripped. `line_column_offsets` carries the UTF-16
+/// column where content starts on each line (`ResolvedInjection`
+/// semantics: a single-entry list means only line 0 is offset; missing
+/// entries default to column 0, i.e. no prefix).
+///
+/// An unresolvable position (stale offsets racing a host edit) degrades to an
+/// empty prefix for that line rather than failing the whole region — the same
+/// saturating posture the position translation code takes.
+///
+/// `mapper` must be built over the same `host_text`. Only a prepared region's
+/// pipeline result reads them (see [`prepared_pipeline_edits`]); every other
+/// one is placed by `region_replacement`.
+fn extract_host_line_prefixes(
+    mapper: &crate::text::PositionMapper,
+    host_text: &str,
+    region_start_line: u32,
+    line_column_offsets: &[u32],
+    virtual_line_count: usize,
+) -> Vec<String> {
+    (0..virtual_line_count)
+        .map(|i| {
+            let column = line_column_offsets.get(i).copied().unwrap_or(0);
+            if column == 0 {
+                return String::new();
+            }
+            let Some(line) = u32::try_from(i)
+                .ok()
+                .and_then(|i| region_start_line.checked_add(i))
+            else {
+                return String::new();
+            };
+            let start = mapper.position_to_byte(Position { line, character: 0 });
+            let end = mapper.position_to_byte(Position {
+                line,
+                character: column,
+            });
+            // `get` instead of indexing: the offsets come from the same
+            // snapshot so they always land on char boundaries, but if that
+            // invariant were ever violated, degrading to "no prefix" beats
+            // both a panic and a fabricated misaligned prefix.
+            match (start, end) {
+                (Some(start), Some(end)) if start <= end => host_text
+                    .get(start..end)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// The edits a concatenated pipeline's result over a prepared document makes
+/// to the host: the result keeps the prepared text's edge layout, then goes
+/// back through the prepared map as one formatting answer, which restores
+/// the indentation the peer removed and keeps the host text it hid. Host
+/// line prefixes are not re-applied on this path: a prefixed region fails
+/// closed, as does a result the map refuses; both count as request errors.
+/// `None` also when the result changes nothing.
+fn prepared_pipeline_edits(
+    prepared: &str,
+    final_text: &str,
+    offset: &RegionOffset,
+    host_line_prefixes: &[String],
+    uri: &url::Url,
+    failure_sink: &RequestErrorSink,
+) -> Option<Vec<TextEdit>> {
+    let opens_after_a_delimiter = opens_after_a_delimiter(offset, host_line_prefixes);
+    let restored = crate::text::edge_layout::restore_edge_layout(
+        prepared,
+        final_text,
+        opens_after_a_delimiter,
+    );
+    if restored == prepared {
+        return None;
+    }
+    let prefixed = host_line_prefixes
+        .iter()
+        .skip(usize::from(opens_after_a_delimiter))
+        .any(|prefix| !prefix.is_empty());
+    if prefixed {
+        log::warn!(
+            target: "kakehashi::formatting",
+            "concatenated formatting result for {} dropped: host line prefixes are not re-applied to a prepared virtual document",
+            uri
+        );
+        count_request_errors(failure_sink, 1);
+        return None;
+    }
+    let end = crate::text::PositionMapper::new(prepared).byte_to_position(prepared.len())?;
+    let mut edits = vec![TextEdit {
+        range: Range::new(Position::new(0, 0), end),
+        new_text: restored,
+    }];
+    if !crate::lsp::bridge::translate_virtual_text_edits_to_host(
+        &mut edits,
+        offset,
+        crate::lsp::bridge::EditMode::Formatting,
+    ) {
+        log::warn!(
+            target: "kakehashi::formatting",
+            "concatenated formatting result for {} dropped: it cannot be mapped back through the prepared virtual document",
+            uri
+        );
+        count_request_errors(failure_sink, 1);
+        return None;
+    }
+    Some(edits)
+}
+
+/// Whether a region opens mid-line, after a delimiter on its first line (a
+/// Nix `''`): its leading line break is then layout, and its first line has
+/// no line prefix (the host text before it is the delimiter's line). One
+/// column offset is also the shape of a blockquoted or list-item fence
+/// ending at EOF, which opens at a line start behind its prefix; a line
+/// prefix is made of container markers and indentation only, a delimiter's
+/// line is not.
+fn opens_after_a_delimiter(offset: &RegionOffset, host_line_prefixes: &[String]) -> bool {
+    offset.opens_mid_line()
+        && host_line_prefixes
+            .first()
+            .is_some_and(|text| text.chars().any(|c| !(c == '>' || c.is_whitespace())))
+}
+
+/// The number of LSP lines in `text` (1 for empty text): one more than its
+/// line ends (LF, CRLF, or a lone CR), counted without collecting.
+fn lsp_line_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    1 + bytes
+        .iter()
+        .enumerate()
+        .filter(|&(index, &byte)| {
+            byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+        })
+        .count()
+}
+
 /// Sort `edits` in place by `range.start` (line, then character).
 ///
 /// Formatting tasks for separate injection regions complete in arbitrary
@@ -1868,6 +2117,95 @@ mod tests {
             contiguous: true,
             gaps: Default::default(),
         }
+    }
+
+    /// `virtual_text` at host line 0, column 0, every line starting with
+    /// two spaces dedented by them: the offset, and the prepared text.
+    fn prepared_region(virtual_text: &str, removed: &[u32]) -> (RegionOffset, String) {
+        let changes: Vec<_> = removed
+            .iter()
+            .enumerate()
+            .filter(|&(_, &width)| width > 0)
+            .map(|(line, &width)| serde_json::json!({
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": width}},
+                "newText": ""
+            }))
+            .collect();
+        let result = serde_json::from_value(
+            serde_json::json!({"segments": [{"type": "content", "changes": changes}]}),
+        )
+        .unwrap();
+        let prepared = crate::lsp::bridge::apply_prepare_result(
+            virtual_text,
+            &crate::lsp::bridge::VirtualLayout::single(virtual_text),
+            Some(result),
+        )
+        .unwrap();
+        (
+            RegionOffset::new(0, 0).with_prepared(prepared.map),
+            prepared.text,
+        )
+    }
+
+    fn sink() -> RequestErrorSink {
+        Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+    }
+
+    fn failures(sink: &RequestErrorSink) -> usize {
+        sink.as_ref()
+            .unwrap()
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_prepared_pipeline_result_maps_back_reindented() {
+        let virtual_text = "  a; b\n";
+        let (offset, prepared) = prepared_region(virtual_text, &[2]);
+        assert_eq!(prepared, "a; b\n");
+        let uri = url::Url::parse("file:///doc.md").unwrap();
+        let failures_sink = sink();
+        let edits =
+            prepared_pipeline_edits(&prepared, "a\nb\n", &offset, &[], &uri, &failures_sink)
+                .unwrap();
+        assert_eq!(
+            crate::text::edit::apply_text_edits(virtual_text, &edits),
+            "  a\n  b\n"
+        );
+        assert_eq!(failures(&failures_sink), 0);
+        // A result changing nothing is no edit and no failure.
+        assert_eq!(
+            prepared_pipeline_edits(&prepared, &prepared, &offset, &[], &uri, &failures_sink),
+            None
+        );
+        assert_eq!(failures(&failures_sink), 0);
+    }
+
+    #[test]
+    fn a_prepared_pipeline_result_the_host_cannot_take_fails_the_request() {
+        let uri = url::Url::parse("file:///doc.md").unwrap();
+        // Prefixed lines: prefixes are not re-applied on this path.
+        let (offset, prepared) = prepared_region("  a\n  b\n", &[2, 2]);
+        let failures_sink = sink();
+        let prefixes = ["".to_string(), "> ".to_string()];
+        assert_eq!(
+            prepared_pipeline_edits(
+                &prepared,
+                "A\nB\n",
+                &offset,
+                &prefixes,
+                &uri,
+                &failures_sink
+            ),
+            None
+        );
+        assert_eq!(failures(&failures_sink), 1);
+        // A line created where the removed indents differ: refused.
+        let (offset, prepared) = prepared_region("  a\n    b\n", &[2, 4]);
+        assert_eq!(
+            prepared_pipeline_edits(&prepared, "a\nb\nc\n", &offset, &[], &uri, &failures_sink),
+            None
+        );
+        assert_eq!(failures(&failures_sink), 2);
     }
 
     #[test]
