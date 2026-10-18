@@ -77,6 +77,8 @@ impl Kakehashi {
             crate::lsp::current_writer_ticket(),
         );
         self.bridge.open_host_incarnation(&uri, incarnation).await;
+        // An edit can already have followed the opened text.
+        ingress.note_edit_for_prepared_answers(&uri);
 
         // Host-tier hoist (parse-decoupled-document-lifecycle ADR): attach the real
         // host document to any `_self` host-bridge server *before* the parser load,

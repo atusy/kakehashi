@@ -291,6 +291,23 @@ impl TextIngress {
         incarnation
     }
 
+    /// Tell the bridge which version `uri` was edited to. A prepared answer
+    /// arriving from now on is judged against a host text its regions' latest
+    /// texts may not describe yet.
+    ///
+    /// The bridge keeps this only for a lifetime it knows. An edit that took
+    /// effect before the bridge opened the lifetime has to be noted again
+    /// afterwards.
+    pub(crate) fn note_edit_for_prepared_answers(&self, uri: &Url) {
+        if let Some(document) = self.documents.get(uri) {
+            self.bridge.pool().note_host_edited(
+                uri,
+                document.incarnation(),
+                document.content_version(),
+            );
+        }
+    }
+
     pub(crate) fn current_text(&self, uri: &Url) -> Option<SavedText> {
         self.documents.get(uri).map(|document| SavedText {
             text: document.text_arc(),
@@ -361,6 +378,7 @@ impl TextIngress {
             self.bridge.cancel_eager_open(uri);
             self.bridge.apply_input_edits(uri, &node_edits)
         })?;
+        self.note_edit_for_prepared_answers(uri);
         self.reparse.schedule(uri.clone(), ticket);
         Some(AppliedEdit { invalidated })
     }
