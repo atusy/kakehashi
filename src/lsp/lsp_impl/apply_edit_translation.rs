@@ -222,9 +222,14 @@ impl ApplyEditTranslator {
         }
         // Through the text the connection held as the request was read, where a
         // prepared one is or was involved.
-        let Some((offset, region_end, contiguous, _)) =
-            held_region_geometry(&self.bridge, &host_url, &region_id, resolved, held)
-        else {
+        let Some((offset, region_end, contiguous, _)) = held_region_geometry(
+            &self.bridge,
+            &host_url,
+            &region_id,
+            virtual_uri,
+            resolved,
+            held,
+        ) else {
             return Err(
                 "kakehashi: the injected region changed before the edit could be applied"
                     .to_string(),

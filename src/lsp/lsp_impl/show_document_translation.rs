@@ -182,8 +182,15 @@ impl ShowDocumentTranslator {
             region_id,
         )
         .filter(|resolved| sent.is_text(&resolved.virtual_content))?;
-        held_region_geometry(&self.bridge, host_url, region_id, resolved, held)
-            .map(|(offset, _region_end, _contiguous, _language)| offset)
+        held_region_geometry(
+            &self.bridge,
+            host_url,
+            region_id,
+            virtual_uri,
+            resolved,
+            held,
+        )
+        .map(|(offset, _region_end, _contiguous, _language)| offset)
     }
 }
 
