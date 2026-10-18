@@ -297,9 +297,12 @@ impl TextIngress {
     ///
     /// The bridge keeps this only for a lifetime it knows. An edit that took
     /// effect before the bridge opened the lifetime has to be noted again
-    /// afterwards.
+    /// afterwards. Gated first: a pool preparing nothing keeps nothing, and
+    /// typing there pays no document lookup for it.
     pub(crate) fn note_edit_for_prepared_answers(&self, uri: &Url) {
-        if let Some(document) = self.documents.get(uri) {
+        if self.bridge.pool().prepares()
+            && let Some(document) = self.documents.get(uri)
+        {
             self.bridge.pool().note_host_edited(
                 uri,
                 document.incarnation(),
