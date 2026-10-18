@@ -323,7 +323,10 @@ pub(crate) struct ServerRequestDeps {
     pub(crate) connection_key: ConnectionKey,
     /// The document generation of `connection_key` when this process was
     /// spawned. A replacement reuses the key under a newer generation, so the
-    /// two together identify the process the requests above come from.
+    /// two together identify the process the requests above come from. It is
+    /// also stamped, as the process's incarnation, with what it sends.
+    /// Taken at spawn, not as messages are read: a purge that retires it
+    /// bumps the generation while this reader may still be draining.
     pub(crate) connection_generation: u64,
     /// Live downstream slots available to `kakehashi/bridge/peer*` handlers.
     pub(crate) peer_directory: Arc<peer::PeerDirectory>,
@@ -382,7 +385,7 @@ impl ServerRequestDeps {
             .as_ref()
             .map(|tracker| crate::lsp::diagnostic_cache::HeldStamp {
                 connection: self.connection_key.clone(),
-                observed: tracker.observe_through(),
+                observed: tracker.observe_through(self.connection_generation),
                 origin: None,
             })
     }
@@ -3718,6 +3721,7 @@ mod tests {
                 generation: Some(1),
                 prepared: true,
                 stale_version,
+                incarnation: 0,
             },
             origin: None,
         };
@@ -3782,7 +3786,13 @@ mod tests {
                 1,
             );
         }
-        assert_eq!(observed(), Some(Observed::Through(2)));
+        assert_eq!(
+            observed(),
+            Some(Observed::Through {
+                generation: 2,
+                incarnation: 0
+            })
+        );
     }
 
     /// A non-virtual (real host URI) push is now routed up too — the publisher
