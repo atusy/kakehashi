@@ -51,6 +51,14 @@ impl Kakehashi {
         if !self.host_incarnation_is_current(&host_uri, envelope.incarnation) {
             return Ok(params);
         }
+        // An item minted from a prepared document never resolves (see
+        // `completion_geometry_matches`): refused before a connection, a
+        // parse wait or the side effect lock, which a client resolving on every
+        // selection move would otherwise pay each time for the same item
+        // back, envelope kept, as every later refusal returns it.
+        if envelope.offset.prepared {
+            return Ok(params);
+        }
         let upstream_id = current_upstream_id();
         let (cancel_rx, _cancel_guard) = self.subscribe_cancel(upstream_id.as_ref());
         let _sweep = crate::lsp::lsp_impl::bridge_context::UpstreamRegistrySweepGuard::new(
