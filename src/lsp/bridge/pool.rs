@@ -3756,6 +3756,17 @@ impl LanguageServerPool {
         )
     }
 
+    /// Whether coordinates `connection_key` sent, read as `observed`, came
+    /// from a process retired since (see `DocumentTracker::sent_by_retired`).
+    pub(crate) fn sent_by_retired(
+        &self,
+        connection_key: &ConnectionKey,
+        observed: Observed,
+    ) -> bool {
+        self.document_tracker
+            .sent_by_retired(connection_key, observed)
+    }
+
     /// How coordinates of a connection whose text is not on record — read
     /// while the pool stamped nothing — translate, by the one rule (see
     /// `DocumentTracker::presentation`): as is, unless `region` is bridged
