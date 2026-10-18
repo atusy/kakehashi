@@ -66,7 +66,8 @@ impl Kakehashi {
         // The final answer chosen: its edits checked once more against the
         // host text, which may have moved while it was held.
         let pool = self.bridge.pool();
-        Ok(hints.map(|hints| hints.into_current(|source| source.still_current(pool))))
+        let tracker = self.bridge.node_tracker();
+        Ok(hints.map(|hints| hints.into_current(|source| source.still_current(pool, tracker))))
     }
 
     async fn inlay_hint_host_layer(
@@ -245,7 +246,7 @@ impl Kakehashi {
             .collect();
         let sources = regions
             .iter()
-            .map(|(ctx, _)| Sourced::from_region(&ctx.document, ()))
+            .map(|(ctx, _)| Sourced::from_region(&ctx.document, (), self.bridge.node_tracker()))
             .collect();
         let progress_guard = shared_progress.map(|(aggregator, registry)| {
             ClientProgressDeregisterGuard::new(registry, minted, aggregator, pool.upstream_tx())
