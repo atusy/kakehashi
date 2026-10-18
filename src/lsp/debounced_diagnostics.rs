@@ -374,7 +374,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
         documents,
         incarnation,
         content_version,
-        surface,
+        mut surface,
         trigger,
         resnapshot,
         #[cfg(test)]
@@ -409,6 +409,11 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
     // still leaving it out would replace that collection.
     if let Some(resnapshot) = resnapshot {
         snapshot_data = resnapshot(incarnation, content_version);
+        // Ranked under the settings and languages that snapshot was taken with:
+        // the timer knew none (scheduled without a snapshot), or older ones.
+        if let Some(snapshot) = &snapshot_data {
+            surface = snapshot.lineage.surface;
+        }
     }
     #[cfg(test)]
     if let Some(gate) = &execution_gate {
