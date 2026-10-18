@@ -41,10 +41,12 @@ pub(crate) use jsonrpc::{
 };
 pub(crate) use lifecycle::*;
 #[cfg(test)]
+pub(crate) use prepare::AnswerOrigin;
+#[cfg(test)]
 pub(crate) use prepare::apply_prepare_result;
 pub(crate) use prepare::{
-    AnswerOrigin, Bias, PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument, PrepareParams,
-    PrepareResult, PrepareTextDocument, PreparedDocument, PreparedMap, VirtualLayout,
+    Bias, PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument, PrepareParams, PrepareResult,
+    PrepareTextDocument, PreparedDocument, PreparedMap, Revocation, VirtualLayout,
     apply_prepare_result_at, next_presentation, parse_prepare_response,
 };
 pub(crate) use region_replacement::region_replacement;
