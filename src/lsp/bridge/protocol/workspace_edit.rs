@@ -186,14 +186,21 @@ impl EditTranslation for Ranges<'_> {
 /// line, apart from the others: [`EditMode::InLine`]); one whose edits add,
 /// remove or rewrite lines is refused, since no edit of a replayed diff is
 /// any one of them. Then held to the region as on any document.
-struct Replayed<'a>(Placement<'a>);
+struct Replayed<'a> {
+    placement: Placement<'a>,
+    /// The host ranges the `changes` form's mapped edits came out at.
+    mapped_changes: Vec<Range>,
+}
 
 impl EditTranslation for Replayed<'_> {
     fn edits(&mut self, edits: &mut Vec<TextEdit>) -> Result<(), RegionEditRefusal> {
-        if !translate_virtual_replayed_edits_to_host(edits, self.0.offset) {
+        if !translate_virtual_replayed_edits_to_host(edits, self.placement.offset) {
             return Err(RegionEditRefusal::Unmappable);
         }
-        self.0.hold(edits.iter_mut().collect())
+        self.placement.hold(edits.iter_mut().collect())?;
+        self.mapped_changes
+            .extend(edits.iter().map(|edit| edit.range));
+        Ok(())
     }
 
     fn entry(
@@ -208,13 +215,17 @@ impl EditTranslation for Replayed<'_> {
                     OneOf::Right(_) => None,
                 })
                 .collect();
-            let mapped = translate_virtual_replayed_edits_to_host(&mut plain, self.0.offset);
+            let mapped =
+                translate_virtual_replayed_edits_to_host(&mut plain, self.placement.offset);
             *edits = plain.into_iter().map(OneOf::Left).collect();
             mapped
         } else {
             let mut plain: Vec<TextEdit> = entry_text_edits(edits).map(|e| e.clone()).collect();
-            let mapped =
-                translate_virtual_text_edits_to_host(&mut plain, self.0.offset, EditMode::InLine);
+            let mapped = translate_virtual_text_edits_to_host(
+                &mut plain,
+                self.placement.offset,
+                EditMode::InLine,
+            );
             if mapped {
                 for (text_edit, mapped_edit) in entry_text_edits(edits).zip(plain) {
                     *text_edit = mapped_edit;
@@ -225,7 +236,7 @@ impl EditTranslation for Replayed<'_> {
         if !mapped {
             return Err(RegionEditRefusal::Unmappable);
         }
-        self.0.hold(entry_text_edits(edits).collect())
+        self.placement.hold(entry_text_edits(edits).collect())
     }
 }
 
@@ -302,7 +313,9 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
 ///
 /// The region's mapped edits and the host URI's direct ones never overlap:
 /// those reaching into the region are refused, and mapped ones stay inside
-/// it, so the two can at most meet at its edges.
+/// it, so the two can at most meet at its edges; meeting there, in
+/// `changes` (one set, applied in no order the edits state), the edit is
+/// refused too.
 fn transform_prepared_workspace_edit(
     edit: &mut WorkspaceEdit,
     request_virtual_uri: &str,
@@ -364,12 +377,32 @@ fn transform_prepared_workspace_edit(
         region_end,
         one_array: is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]),
     };
-    transform_edits(
-        edit,
-        request_virtual_uri,
-        host_uri,
-        &mut Replayed(placement),
-    )
+    let direct_changes: Vec<Range> = edit
+        .changes
+        .as_ref()
+        .and_then(|changes| changes.get(host_uri))
+        .into_iter()
+        .flatten()
+        .map(|edit| edit.range)
+        .collect();
+    let mut replayed = Replayed {
+        placement,
+        mapped_changes: Vec::new(),
+    };
+    transform_edits(edit, request_virtual_uri, host_uri, &mut replayed)?;
+    // In `changes` the host's own edits and the mapped ones are one set,
+    // the mapped ones after: a direct edit meeting a mapped one where the
+    // region starts or ends (an insertion there, one replaced up to there)
+    // would leave their order to the client, against what each meant.
+    if direct_changes.iter().any(|direct| {
+        replayed
+            .mapped_changes
+            .iter()
+            .any(|mapped| direct.end == mapped.start || mapped.end == direct.start)
+    }) {
+        return Err(RegionEditRefusal::Unmappable);
+    }
+    Ok(())
 }
 
 /// An edit's range, annotated or not.
@@ -2573,6 +2606,24 @@ mod tests {
                 "{edits:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_direct_host_edit_meeting_a_mapped_one_at_the_regions_edge_refuses_the_edit() {
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        // The region's last line deleted up to its end, and text inserted
+        // on the host right there: which goes first no edit states.
+        let mut edit = parse_workspace_edit(json!({"changes": {
+            virtual_uri.clone(): [{"range": range_json((1, 0), (2, 0)), "newText": ""}],
+            host_uri.as_str(): [{"range": range_json((12, 0), (12, 0)), "newText": "after\n"}]
+        }}));
+        assert!(!transform_prepared_edit(
+            &mut edit,
+            &virtual_uri,
+            &host_uri,
+            &prepared_offset()
+        ));
     }
 
     // ---------------------------------------------------------------------
