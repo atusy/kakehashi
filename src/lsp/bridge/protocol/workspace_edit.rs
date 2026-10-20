@@ -95,41 +95,164 @@ pub(crate) fn transform_workspace_edit_into_region(
 
     // Asked before the transform re-keys anything: afterwards the two kinds
     // share the host URI.
-    let one_array = is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]);
-    let mut refusal = None;
-    let mut place = |edits: &mut dyn Iterator<Item = &mut TextEdit>| {
-        let mut edits: Vec<&mut TextEdit> = edits.collect();
-        for text_edit in edits.iter_mut() {
-            translate_virtual_range_to_host(&mut text_edit.range, offset);
-        }
-        if refusal.is_some() {
-            return;
-        }
-        refusal = if one_array {
-            place_text_edits_in_region(edits, offset, region_end).err()
-        } else if !edits
-            .iter()
-            .all(|e| range_within_region(&e.range, offset, region_end))
-        {
-            Some(RegionEditRefusal::OutsideRegion)
-        } else if !edits
-            .iter()
-            .all(|e| stands_as_written(e, offset, region_end))
-        {
-            Some(RegionEditRefusal::BreaksLinePrefixes)
-        } else {
-            None
-        };
+    let placement = Placement {
+        offset,
+        region_end,
+        one_array: is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]),
     };
+    transform_edits(edit, request_virtual_uri, host_uri, &mut Ranges(placement))
+}
 
+/// How the request's virtual document's edits are held to the region once
+/// in host coordinates: placed ([`place_text_edits_in_region`]) where they
+/// are all the edit holds for the document, in one array; only checked
+/// otherwise.
+struct Placement<'a> {
+    offset: &'a RegionOffset,
+    region_end: Position,
+    one_array: bool,
+}
+
+impl Placement<'_> {
+    fn hold(&self, edits: Vec<&mut TextEdit>) -> Result<(), RegionEditRefusal> {
+        if self.one_array {
+            place_text_edits_in_region(edits, self.offset, self.region_end)
+        } else if !edits
+            .iter()
+            .all(|e| range_within_region(&e.range, self.offset, self.region_end))
+        {
+            Err(RegionEditRefusal::OutsideRegion)
+        } else if !edits
+            .iter()
+            .all(|e| stands_as_written(e, self.offset, self.region_end))
+        {
+            Err(RegionEditRefusal::BreaksLinePrefixes)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The text edits of a `documentChanges` entry, annotated or not.
+fn entry_text_edits(
+    edits: &mut [OneOf<TextEdit, AnnotatedTextEdit>],
+) -> impl Iterator<Item = &mut TextEdit> {
+    edits.iter_mut().map(|one_of| match one_of {
+        OneOf::Left(text_edit) => text_edit,
+        OneOf::Right(annotated_edit) => &mut annotated_edit.text_edit,
+    })
+}
+
+/// How the request's virtual document's edits translate to the host and are
+/// held to the region (see [`transform_edits`]); `Err` refuses the whole
+/// edit.
+trait EditTranslation {
+    /// A `changes` entry's edits.
+    fn edits(&mut self, edits: &mut Vec<TextEdit>) -> Result<(), RegionEditRefusal>;
+    /// A `documentChanges` entry's edits, annotated or not.
+    fn entry(
+        &mut self,
+        edits: &mut Vec<OneOf<TextEdit, AnnotatedTextEdit>>,
+    ) -> Result<(), RegionEditRefusal>;
+}
+
+/// An unprepared document's edits: each range translated on its own, in
+/// place, then held to the region.
+struct Ranges<'a>(Placement<'a>);
+
+impl EditTranslation for Ranges<'_> {
+    fn edits(&mut self, edits: &mut Vec<TextEdit>) -> Result<(), RegionEditRefusal> {
+        for edit in edits.iter_mut() {
+            translate_virtual_range_to_host(&mut edit.range, self.0.offset);
+        }
+        self.0.hold(edits.iter_mut().collect())
+    }
+
+    fn entry(
+        &mut self,
+        edits: &mut Vec<OneOf<TextEdit, AnnotatedTextEdit>>,
+    ) -> Result<(), RegionEditRefusal> {
+        for text_edit in entry_text_edits(edits) {
+            translate_virtual_range_to_host(&mut text_edit.range, self.0.offset);
+        }
+        self.0.hold(entry_text_edits(edits).collect())
+    }
+}
+
+/// A prepared document's edits: one set the client applies together,
+/// replayed through its map ([`translate_virtual_replayed_edits_to_host`]);
+/// annotated edits, which must keep their identity, keep their extents,
+/// one mapped for each. Then held to the region as on any document.
+struct Replayed<'a>(Placement<'a>);
+
+impl EditTranslation for Replayed<'_> {
+    fn edits(&mut self, edits: &mut Vec<TextEdit>) -> Result<(), RegionEditRefusal> {
+        if !translate_virtual_replayed_edits_to_host(edits, self.0.offset) {
+            return Err(RegionEditRefusal::Unmappable);
+        }
+        self.0.hold(edits.iter_mut().collect())
+    }
+
+    fn entry(
+        &mut self,
+        edits: &mut Vec<OneOf<TextEdit, AnnotatedTextEdit>>,
+    ) -> Result<(), RegionEditRefusal> {
+        let mapped = if edits.iter().all(|one_of| matches!(one_of, OneOf::Left(_))) {
+            let mut plain: Vec<TextEdit> = std::mem::take(edits)
+                .into_iter()
+                .filter_map(|one_of| match one_of {
+                    OneOf::Left(text_edit) => Some(text_edit),
+                    OneOf::Right(_) => None,
+                })
+                .collect();
+            let mapped = translate_virtual_replayed_edits_to_host(&mut plain, self.0.offset);
+            *edits = plain.into_iter().map(OneOf::Left).collect();
+            mapped
+        } else {
+            let mut plain: Vec<TextEdit> = entry_text_edits(edits).map(|e| e.clone()).collect();
+            let mapped =
+                translate_virtual_text_edits_to_host(&mut plain, self.0.offset, EditMode::Extent);
+            if mapped {
+                for (text_edit, mapped_edit) in entry_text_edits(edits).zip(plain) {
+                    *text_edit = mapped_edit;
+                }
+            }
+            mapped
+        };
+        if !mapped {
+            return Err(RegionEditRefusal::Unmappable);
+        }
+        self.0.hold(entry_text_edits(edits).collect())
+    }
+}
+
+/// Re-key the request's virtual document's edits to `host_uri`, `map`
+/// translating them and holding them to the region (its first refusal
+/// refuses the whole edit), keep real-file URIs' as they are, and drop
+/// other (cross-region) virtual URIs': in the `changes` map, and in
+/// `documentChanges`, where the virtual document's entries also lose their
+/// version, which counted the virtual document.
+fn transform_edits(
+    edit: &mut WorkspaceEdit,
+    request_virtual_uri: &str,
+    host_uri: &Uri,
+    map: &mut impl EditTranslation,
+) -> Result<(), RegionEditRefusal> {
+    let mut refusal = None;
     // Transform changes map: { [uri: string]: TextEdit[] }
     if let Some(changes) = &mut edit.changes {
-        transform_changes_map(changes, request_virtual_uri, host_uri, &mut place);
+        transform_changes_map(changes, request_virtual_uri, host_uri, map, &mut refusal);
     }
 
     // Transform documentChanges array
     if let Some(doc_changes) = &mut edit.document_changes {
-        transform_document_changes(doc_changes, request_virtual_uri, host_uri, &mut place);
+        transform_document_changes(
+            doc_changes,
+            request_virtual_uri,
+            host_uri,
+            map,
+            &mut refusal,
+        );
     }
 
     refusal.map_or(Ok(()), Err)
@@ -159,12 +282,8 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
 
 /// [`transform_workspace_edit_into_region`] for a prepared document: the
 /// request's virtual document's edits go back through the prepared map as
-/// one set the client applies together
-/// ([`translate_virtual_replayed_edits_to_host`]; annotated edits, which
-/// must keep their identity, keeping their extents), re-keyed to the host
-/// URI as on any document, then held to the region as there
-/// ([`place_text_edits_in_region`] where they are all the edit holds for the
-/// document, in one array; only checked otherwise).
+/// one set the client applies together ([`Replayed`]), re-keyed to the
+/// host URI and held to the region as on any document.
 /// [`RegionEditRefusal::Unmappable`] — the whole edit refused — when a set
 /// is refused, or when the edit cannot be read as one set of host edits:
 ///
@@ -176,9 +295,7 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
 /// - `documentChanges` holds more than one entry with edits for the virtual
 ///   document, or one besides another with edits for the host URI: entries
 ///   apply in order, each to the text the ones before it left, while every
-///   edit of the region maps through its map as the server's text was;
-/// - the region's edits and the host URI's direct ones, in `changes`, would
-///   overlap.
+///   edit of the region maps through its map as the server's text was.
 fn transform_prepared_workspace_edit(
     edit: &mut WorkspaceEdit,
     request_virtual_uri: &str,
@@ -235,127 +352,17 @@ fn transform_prepared_workspace_edit(
     }
 
     // Asked before anything is re-keyed, as on a document as is.
-    let one_array = is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]);
-    let mut placed = None;
-    let mut place = |edits: Vec<&mut TextEdit>| {
-        if placed.is_some() {
-            return;
-        }
-        placed = if one_array {
-            place_text_edits_in_region(edits, offset, region_end).err()
-        } else if !edits
-            .iter()
-            .all(|e| range_within_region(&e.range, offset, region_end))
-        {
-            Some(RegionEditRefusal::OutsideRegion)
-        } else if !edits
-            .iter()
-            .all(|e| stands_as_written(e, offset, region_end))
-        {
-            Some(RegionEditRefusal::BreaksLinePrefixes)
-        } else {
-            None
-        };
+    let placement = Placement {
+        offset,
+        region_end,
+        one_array: is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]),
     };
-
-    if let Some(changes) = &mut edit.changes {
-        let mut mapped = None;
-        let mut refused = false;
-        changes.retain(|key, edits| {
-            if !VirtualDocumentUri::is_virtual_uri(key.as_str()) {
-                return true;
-            }
-            if key.as_str() == request_virtual_uri {
-                refused = !translate_virtual_replayed_edits_to_host(edits, offset);
-                mapped = Some(std::mem::take(edits));
-            }
-            false
-        });
-        if refused {
-            return Err(RegionEditRefusal::Unmappable);
-        }
-        if let Some(mut mapped) = mapped {
-            place(mapped.iter_mut().collect());
-            let host_edits = changes.entry(host_uri.clone()).or_default();
-            host_edits.extend(mapped);
-            let mut ranges: Vec<&Range> = host_edits.iter().map(|edit| &edit.range).collect();
-            ranges.sort_by_key(|range| (range.start, range.end));
-            if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
-                return Err(RegionEditRefusal::Unmappable);
-            }
-        }
-    }
-
-    let mut refused = false;
-    let mut transform_entry = |entry: &mut TextDocumentEdit| {
-        let uri = entry.text_document.uri.as_str();
-        if !VirtualDocumentUri::is_virtual_uri(uri) {
-            return true;
-        }
-        if uri != request_virtual_uri {
-            return false;
-        }
-        entry.text_document.uri = host_uri.clone();
-        entry.text_document.version = None;
-        refused |= !if entry
-            .edits
-            .iter()
-            .all(|one_of| matches!(one_of, OneOf::Left(_)))
-        {
-            let mut edits: Vec<TextEdit> = std::mem::take(&mut entry.edits)
-                .into_iter()
-                .filter_map(|one_of| match one_of {
-                    OneOf::Left(text_edit) => Some(text_edit),
-                    OneOf::Right(_) => None,
-                })
-                .collect();
-            let mapped = translate_virtual_replayed_edits_to_host(&mut edits, offset);
-            entry.edits = edits.into_iter().map(OneOf::Left).collect();
-            mapped
-        } else {
-            let mut edits: Vec<TextEdit> = entry
-                .edits
-                .iter()
-                .map(|one_of| match one_of {
-                    OneOf::Left(text_edit) => text_edit.clone(),
-                    OneOf::Right(annotated) => annotated.text_edit.clone(),
-                })
-                .collect();
-            let mapped = translate_virtual_text_edits_to_host(&mut edits, offset, EditMode::Extent);
-            for (one_of, edit) in entry.edits.iter_mut().zip(edits) {
-                match one_of {
-                    OneOf::Left(text_edit) => *text_edit = edit,
-                    OneOf::Right(annotated) => annotated.text_edit = edit,
-                }
-            }
-            mapped
-        };
-        if !refused {
-            place(
-                entry
-                    .edits
-                    .iter_mut()
-                    .map(|one_of| match one_of {
-                        OneOf::Left(text_edit) => text_edit,
-                        OneOf::Right(annotated) => &mut annotated.text_edit,
-                    })
-                    .collect(),
-            );
-        }
-        true
-    };
-    match &mut edit.document_changes {
-        None => {}
-        Some(DocumentChanges::Edits(edits)) => edits.retain_mut(&mut transform_entry),
-        Some(DocumentChanges::Operations(ops)) => ops.retain_mut(|op| match op {
-            DocumentChangeOperation::Edit(entry) => transform_entry(entry),
-            DocumentChangeOperation::Op(_) => true,
-        }),
-    }
-    if refused {
-        return Err(RegionEditRefusal::Unmappable);
-    }
-    placed.map_or(Ok(()), Err)
+    transform_edits(
+        edit,
+        request_virtual_uri,
+        host_uri,
+        &mut Replayed(placement),
+    )
 }
 
 /// An edit's range, annotated or not.
@@ -387,10 +394,6 @@ pub(crate) fn workspace_edit_has_effect(edit: &WorkspaceEdit) -> bool {
     changes_has_edit || doc_changes_has_edit
 }
 
-/// Brings one array of the request's own edits to the host document:
-/// translates the ranges and holds the edits to the region.
-type PlaceEdits<'a> = dyn FnMut(&mut dyn Iterator<Item = &mut TextEdit>) + 'a;
-
 /// Transform the `changes` map in a WorkspaceEdit.
 ///
 /// Re-keys virtual URIs to host URI and transforms TextEdit ranges.
@@ -399,7 +402,8 @@ fn transform_changes_map(
     changes: &mut HashMap<Uri, Vec<TextEdit>>,
     request_virtual_uri: &str,
     host_uri: &Uri,
-    place: &mut PlaceEdits<'_>,
+    map: &mut impl EditTranslation,
+    refusal: &mut Option<RegionEditRefusal>,
 ) {
     // Filter and translate in one allocation-free pass, extracting the
     // request's own edits for re-keying afterwards (keys can't change in place).
@@ -414,7 +418,9 @@ fn transform_changes_map(
 
         // Case 2: Same virtual URI → transform ranges, re-key to host URI
         if uri_str == request_virtual_uri {
-            place(&mut edits.iter_mut());
+            if let Err(refused) = map.edits(edits) {
+                refusal.get_or_insert(refused);
+            }
             rekeyed_edits = Some(std::mem::take(edits));
             return false;
         }
@@ -444,18 +450,19 @@ fn transform_document_changes(
     doc_changes: &mut DocumentChanges,
     request_virtual_uri: &str,
     host_uri: &Uri,
-    place: &mut PlaceEdits<'_>,
+    map: &mut impl EditTranslation,
+    refusal: &mut Option<RegionEditRefusal>,
 ) {
     match doc_changes {
         DocumentChanges::Edits(edits) => {
             edits.retain_mut(|edit| {
-                transform_text_document_edit(edit, request_virtual_uri, host_uri, place)
+                transform_text_document_edit(edit, request_virtual_uri, host_uri, map, refusal)
             });
         }
         DocumentChanges::Operations(ops) => {
             ops.retain_mut(|op| match op {
                 DocumentChangeOperation::Edit(edit) => {
-                    transform_text_document_edit(edit, request_virtual_uri, host_uri, place)
+                    transform_text_document_edit(edit, request_virtual_uri, host_uri, map, refusal)
                 }
                 DocumentChangeOperation::Op(_) => true, // Pre-validated real-file ops
             });
@@ -478,11 +485,13 @@ fn resource_op_targets_real_files_only(op: &ResourceOp) -> bool {
 /// Transform a single TextDocumentEdit's URI and edit ranges.
 ///
 /// Returns `true` if the edit should be kept, `false` if it should be filtered out.
+/// `map` translates the edits (`refusal` taking its first refusal).
 fn transform_text_document_edit(
     edit: &mut TextDocumentEdit,
     request_virtual_uri: &str,
     host_uri: &Uri,
-    place: &mut PlaceEdits<'_>,
+    map: &mut impl EditTranslation,
+    refusal: &mut Option<RegionEditRefusal>,
 ) -> bool {
     let uri_str = edit.text_document.uri.as_str();
 
@@ -497,10 +506,9 @@ fn transform_text_document_edit(
         // The version counted the virtual document; against the host URI it
         // would make clients reject the edit as stale.
         edit.text_document.version = None;
-        place(&mut edit.edits.iter_mut().map(|one_of| match one_of {
-            OneOf::Left(text_edit) => text_edit,
-            OneOf::Right(annotated_edit) => &mut annotated_edit.text_edit,
-        }));
+        if let Err(refused) = map.entry(&mut edit.edits) {
+            refusal.get_or_insert(refused);
+        }
         return true;
     }
 
@@ -2471,6 +2479,47 @@ mod tests {
                 &prepared_offset()
             ));
         }
+    }
+
+    #[test]
+    fn a_prepared_document_drops_other_regions_edits_and_takes_insertions_at_its_edges() {
+        let virtual_uri = make_virtual_uri_string();
+        let other_region =
+            VirtualDocumentUri::new(&make_host_uri(), "lua", "region-1").to_uri_string();
+        let host_uri = make_host_uri();
+        let mut edit = parse_workspace_edit(json!({
+            "changes": {
+                virtual_uri.clone(): [{"range": range_json((0, 6), (0, 7)), "newText": "xy"}],
+                other_region.clone(): [{"range": range_json((0, 0), (0, 1)), "newText": "q"}],
+                // Insertions right where the region starts and ends.
+                host_uri.as_str(): [
+                    {"range": range_json((10, 0), (10, 0)), "newText": "<"},
+                    {"range": range_json((12, 0), (12, 0)), "newText": ">"}
+                ]
+            },
+            "documentChanges": [
+                {"textDocument": {"uri": other_region, "version": 1}, "edits": [
+                    {"range": range_json((0, 0), (0, 1)), "newText": "q"}
+                ]},
+                {"textDocument": {"uri": virtual_uri.clone(), "version": 1}, "edits": [
+                    {"range": range_json((0, 6), (0, 7)), "newText": "xy"}
+                ]}
+            ]
+        }));
+        assert!(transform_prepared_edit(
+            &mut edit,
+            &virtual_uri,
+            &host_uri,
+            &prepared_offset()
+        ));
+        let changes = edit.changes.unwrap();
+        assert_eq!(changes.keys().collect::<Vec<_>>(), vec![&host_uri]);
+        assert_eq!(changes[&host_uri].len(), 3);
+        let Some(DocumentChanges::Edits(entries)) = edit.document_changes else {
+            panic!("edits variant kept");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text_document.uri, host_uri);
     }
 
     // ---------------------------------------------------------------------
