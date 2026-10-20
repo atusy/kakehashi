@@ -21,7 +21,7 @@ use super::super::pool::{LanguageServerPool, UpstreamId};
 use tower_lsp_server::ls_types::RenameParams;
 
 use super::super::protocol::{
-    JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
+    JsonRpcRequest, RegionEditRefusal, RegionOffset, RequestId, VirtualDocumentUri,
     build_text_document_position_params, response_has_jsonrpc_error, strip_bridge_local_versions,
     transform_workspace_edit_into_region, workspace_edit_has_effect,
 };
@@ -161,14 +161,23 @@ fn transform_workspace_edit_response_to_host_bounded(
 
     // The region's own edits must stay inside it and keep its lines' host
     // prefixes; one that adds or joins lines is given them.
-    transform_workspace_edit_into_region(
+    if let Err(refusal) = transform_workspace_edit_into_region(
         &mut edit,
         request_virtual_uri,
         host_uri,
         offset,
         region_end,
-    )
-    .ok()?;
+    ) {
+        // Through a prepared document, an edit set the host cannot take:
+        // said once per rename, its server then counting as not answering.
+        if refusal == RegionEditRefusal::Unmappable {
+            log::warn!(
+                target: "kakehashi::bridge",
+                "rename edit for {request_virtual_uri} refused: it cannot be mapped back through the prepared virtual document"
+            );
+        }
+        return None;
+    }
     // A multi-file rename's OTHER real files can carry versioned entries;
     // those versions are bridge-local (the downstream's own counters) and
     // would read as stale to version-checking editors.
