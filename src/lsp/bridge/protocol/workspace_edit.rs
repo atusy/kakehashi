@@ -180,9 +180,12 @@ impl EditTranslation for Ranges<'_> {
 }
 
 /// A prepared document's edits: one set the client applies together,
-/// replayed through its map ([`translate_virtual_replayed_edits_to_host`]);
-/// annotated edits, which must keep their identity, keep their extents,
-/// one mapped for each. Then held to the region as on any document.
+/// replayed through its map ([`translate_virtual_replayed_edits_to_host`]).
+/// An entry holding annotated edits, which must keep their identity, is
+/// taken only where replaying maps one for each (every edit within one
+/// line, apart from the others: [`EditMode::InLine`]); one whose edits add,
+/// remove or rewrite lines is refused, since no edit of a replayed diff is
+/// any one of them. Then held to the region as on any document.
 struct Replayed<'a>(Placement<'a>);
 
 impl EditTranslation for Replayed<'_> {
@@ -211,7 +214,7 @@ impl EditTranslation for Replayed<'_> {
         } else {
             let mut plain: Vec<TextEdit> = entry_text_edits(edits).map(|e| e.clone()).collect();
             let mapped =
-                translate_virtual_text_edits_to_host(&mut plain, self.0.offset, EditMode::Extent);
+                translate_virtual_text_edits_to_host(&mut plain, self.0.offset, EditMode::InLine);
             if mapped {
                 for (text_edit, mapped_edit) in entry_text_edits(edits).zip(plain) {
                     *text_edit = mapped_edit;
@@ -2524,6 +2527,52 @@ mod tests {
         };
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text_document.uri, host_uri);
+    }
+
+    #[test]
+    fn annotated_prepared_edits_reaching_across_lines_refuse_the_edit() {
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        let text_edit =
+            |value: serde_json::Value| -> TextEdit { serde_json::from_value(value).unwrap() };
+        let annotated = |edits: Vec<serde_json::Value>| WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Edits(vec![TextDocumentEdit {
+                text_document:
+                    tower_lsp_server::ls_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: virtual_uri.parse().unwrap(),
+                        version: None,
+                    },
+                edits: edits
+                    .into_iter()
+                    .map(|edit| {
+                        OneOf::Right(AnnotatedTextEdit {
+                            text_edit: text_edit(edit),
+                            annotation_id: "fix".to_string(),
+                        })
+                    })
+                    .collect(),
+            }])),
+            ..Default::default()
+        };
+        for edits in [
+            // A whole-document fix-all.
+            vec![
+                json!({"range": range_json((0, 0), (2, 0)), "newText": "def g(a):\n  return a\n"}),
+            ],
+            // A line inserted.
+            vec![json!({"range": range_json((0, 0), (0, 0)), "newText": "import m\n"})],
+            // Two edits touching on one line.
+            vec![
+                json!({"range": range_json((0, 4), (0, 5)), "newText": "g"}),
+                json!({"range": range_json((0, 5), (0, 6)), "newText": "["}),
+            ],
+        ] {
+            let mut edit = annotated(edits.clone());
+            assert!(
+                !transform_prepared_edit(&mut edit, &virtual_uri, &host_uri, &prepared_offset()),
+                "{edits:?}"
+            );
+        }
     }
 
     // ---------------------------------------------------------------------
