@@ -493,6 +493,19 @@ impl LanguageServerPool {
             return Ok(None);
         };
 
+        // An action minted from a prepared document carries no envelope a
+        // resolve could map back through (the map is not carried): its lazy
+        // actions are resolved here, within the request whose map they were
+        // minted through, as for a client that cannot resolve them itself.
+        let upstream_caps = if offset.prepared().is_some() {
+            UpstreamCodeActionCaps {
+                data_support: false,
+                ..upstream_caps
+            }
+        } else {
+            upstream_caps
+        };
+
         // Phase 2: eager-resolve fallback. A client without resolve+data
         // support can never complete a lazy action and may strip our routing
         // envelope, so resolve those actions downstream now (bounded: only the
