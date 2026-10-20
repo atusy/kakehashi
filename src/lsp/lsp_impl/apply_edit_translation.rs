@@ -585,6 +585,10 @@ fn transform_params_to_host(
                      injected region (its line prefixes, e.g. a blockquote's, or the closing \
                      fence); it cannot be applied without corrupting the host document"
             }
+            RegionEditRefusal::Unmappable => {
+                "kakehashi: the edit cannot be mapped back through the prepared virtual \
+                     document it was computed on"
+            }
         }
         .to_string()
     })

@@ -374,9 +374,9 @@ fn translate_edit_host_ward_strict(
     }
     transform_workspace_edit_into_region(edit, request_virtual_uri, host_uri, offset, region_end)
         .map_err(|refusal| match refusal {
-        RegionEditRefusal::VirtualFileOperation | RegionEditRefusal::OutsideRegion => {
-            REASON_CROSS_REGION
-        }
+        RegionEditRefusal::VirtualFileOperation
+        | RegionEditRefusal::OutsideRegion
+        | RegionEditRefusal::Unmappable => REASON_CROSS_REGION,
         RegionEditRefusal::BreaksLinePrefixes => REASON_PREFIXED_REGION,
     })?;
     // Reached directly by the client-driven resolve path (which bypasses
