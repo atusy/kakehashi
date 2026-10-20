@@ -38,8 +38,9 @@
 //!   (#480) is therefore a liveness fix, not just a latency one; until then
 //!   the exposure is one-time, first open of an uninstalled parser.
 //! - **Readers** (the `semanticTokens` family, the `kakehashi/captures`
-//!   triple, the edit-producing formatting/rename/color-presentation requests,
-//!   code lens and document link, and pull diagnostics) snapshot the current
+//!   triple, the edit-producing formatting/rename/color-presentation requests
+//!   (on-type formatting among them only with experimental features on), code
+//!   lens and document link, and pull diagnostics) snapshot the current
 //!   tail ticket at `call` time and run only once that ticket is done, so a
 //!   request also observes the side effects of every edit that preceded it on
 //!   the wire, such as the closed documents of removed regions — without
@@ -529,6 +530,9 @@ pub struct IngressOrderGate<S: Service<Request>> {
     unfinished: Arc<()>,
     /// The messages that nobody has started, in the order they arrived.
     unstarted: Vec<Weak<Unstarted<S::Response, S::Error>>>,
+    /// Whether `textDocument/onTypeFormatting` is a reader too: so with
+    /// experimental features on (see [`Self::order_on_type_formatting`]).
+    order_on_type: bool,
 }
 
 type Handling<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
@@ -559,7 +563,19 @@ impl<S: Service<Request>> IngressOrderGate<S> {
             slots,
             unfinished: Arc::new(()),
             unstarted: Vec::new(),
+            order_on_type: crate::experimental::enabled(),
         }
+    }
+
+    /// Order `textDocument/onTypeFormatting` as a reader when `ordered`:
+    /// with experimental features on, an answer on a prepared document is
+    /// checked against the host's content version as it is chosen, and one
+    /// read before the trigger keystroke's own didChange applied would be
+    /// dropped as moved. That takes a `didOpen` in front of the edit that is
+    /// slow to finish; off, on-type waits for one only briefly, as hover does.
+    pub fn order_on_type_formatting(mut self, ordered: bool) -> Self {
+        self.order_on_type = ordered;
+        self
     }
 
     #[cfg(test)]
@@ -653,7 +669,13 @@ where
     /// The handling of `req` behind the messages it has to wait for.
     fn in_order(&mut self, req: Request) -> Handling<S::Response, S::Error> {
         let arrived = Instant::now();
-        let role = classify(&req);
+        // Decided before `classify`, whose class for on-type formatting does not
+        // wait for earlier handlers.
+        let role = if self.order_on_type && req.method() == "textDocument/onTypeFormatting" {
+            text_document_uri(&req).map(|uri| Role::Reader { uri })
+        } else {
+            classify(&req)
+        };
         // Everything up to the returned future runs in wire order, so this is
         // where the message takes effect on the stored text.
         let writer = match &role {
@@ -1357,6 +1379,48 @@ mod tests {
             *log.lock().recover_poison("ingress_order::tests"),
             vec!["change", "reader"]
         );
+    }
+
+    #[tokio::test]
+    async fn on_type_formatting_waits_for_a_preceding_change_only_when_ordered() {
+        for ordered in [true, false] {
+            let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let mut gate = IngressOrderGate::ordering_only(MockInner {
+                log: Arc::clone(&log),
+                stall_method: "textDocument/didChange",
+                release: Some(release_rx),
+            })
+            .order_on_type_formatting(ordered);
+
+            // Wire order: the trigger keystroke's didChange, then on-type.
+            let writer_fut = gate.call(notification("textDocument/didChange", URI));
+            let on_type_fut = gate.call(notification("textDocument/onTypeFormatting", URI));
+            let mut writer = tokio_test::task::spawn(writer_fut);
+            let mut on_type = tokio_test::task::spawn(on_type_fut);
+
+            assert!(
+                writer.poll().is_pending(),
+                "didChange stalls on the oneshot"
+            );
+            assert_eq!(
+                on_type.poll().is_pending(),
+                ordered,
+                "on-type waits behind the change only when ordered"
+            );
+            release_tx.send(()).expect("didChange is waiting");
+            assert!(writer.poll().is_ready());
+            if ordered {
+                assert!(on_type.is_woken(), "the change's completion wakes on-type");
+                assert!(on_type.poll().is_ready());
+            }
+            let expected = if ordered {
+                vec!["change", "reader"]
+            } else {
+                vec!["reader", "change"]
+            };
+            assert_eq!(*log.lock().recover_poison("ingress_order::tests"), expected);
+        }
     }
 
     #[tokio::test]
