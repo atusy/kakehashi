@@ -112,6 +112,8 @@ pub(crate) use request_text::RequestText;
 pub(crate) use text_document::completion_item::{CompletionResolveDocument, LifecycleBusy};
 pub(crate) use text_document::host::HostResolveSnapshot;
 pub(crate) use text_document::host::{HostDocument, HostTextReader, normalize_host_goto_result};
+#[cfg(test)]
+pub(crate) use text_document::prepared_map_refusal_for_test;
 pub(crate) use text_document::{
     CallHierarchyDocumentRevision, CallHierarchyEnvelope, CodeActionEnvelope, EnvelopeOffset,
     InlayHintDocumentRevision, InlayHintEnvelope, KakehashiEnvelope, TypeHierarchyDocumentRevision,
@@ -121,6 +123,7 @@ pub(crate) use text_document::{
     extract_call_hierarchy_envelope, extract_code_action_envelope, extract_code_lens_envelope,
     extract_document_link_envelope, extract_envelope, extract_inlay_hint_envelope,
     extract_type_hierarchy_envelope, parse_code_actions_leniently, parse_type_hierarchy_items,
+    refused_by_prepared_map,
 };
 pub(crate) use text_document::{OpenExpectation, OpenOutcome, OpenRevision};
 pub(crate) use workspace::{ClientWorkspace, ClientWorkspaceSnapshot, WorkspaceFolderSet};
