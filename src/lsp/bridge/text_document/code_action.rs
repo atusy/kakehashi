@@ -386,10 +386,13 @@ fn translate_edit_host_ward_strict(
     }
     transform_workspace_edit_into_region(edit, request_virtual_uri, host_uri, offset, region_end)
         .map_err(|refusal| match refusal {
-        RegionEditRefusal::VirtualFileOperation
-        | RegionEditRefusal::OutsideRegion
-        | RegionEditRefusal::Unmappable => REASON_CROSS_REGION,
+        RegionEditRefusal::VirtualFileOperation | RegionEditRefusal::OutsideRegion => {
+            REASON_CROSS_REGION
+        }
         RegionEditRefusal::BreaksLinePrefixes => REASON_PREFIXED_REGION,
+        RegionEditRefusal::DirectHostEditInRegion | RegionEditRefusal::Unmappable => {
+            REASON_PREPARED
+        }
     })?;
     // Reached directly by the client-driven resolve path (which bypasses
     // bridge_code_action's own strip): versions on OTHER real files are
@@ -1611,6 +1614,8 @@ pub(crate) fn bridge_code_actions(
 
 const REASON_RESOLVE: &str = "this action could not be resolved to an applicable edit";
 const REASON_CROSS_REGION: &str = "the edit cannot be represented in the host document";
+const REASON_PREPARED: &str =
+    "the edit cannot be mapped back through the prepared virtual document it was computed on";
 const REASON_PREFIXED_REGION: &str = "the edit would break the host document's structure \
      around the injected region (its line prefixes, e.g. a blockquote's, or the \
      closing fence)";

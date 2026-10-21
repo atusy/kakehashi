@@ -299,7 +299,8 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
 /// one set the client applies together ([`Replayed`]), re-keyed to the
 /// host URI and held to the region as on any document.
 /// [`RegionEditRefusal::Unmappable`] — the whole edit refused — when a set
-/// is refused, or when the edit cannot be read as one set of host edits:
+/// is refused, or when the edit cannot be read as one set of host edits
+/// ([`RegionEditRefusal::DirectHostEditInRegion`] for the first case below):
 ///
 /// - an edit made to the host URI directly reaches into the region's host
 ///   text (meeting it at an edge is not reaching in): it never went through
@@ -361,7 +362,7 @@ fn transform_prepared_workspace_edit(
                 .flat_map(|entry| entry.edits.iter().map(edit_range)),
         );
     if direct.into_iter().any(reaches_in) {
-        return Err(RegionEditRefusal::Unmappable);
+        return Err(RegionEditRefusal::DirectHostEditInRegion);
     }
     let with_edits = |uri: &str| {
         entries
@@ -757,6 +758,9 @@ pub(crate) enum RegionEditRefusal {
     /// overwrite text left out of it as well
     /// ([`region_replacement`](super::region_replacement)).
     BreaksLinePrefixes,
+    /// An edit made to the host URI directly reaches into a prepared
+    /// region (see [`transform_prepared_workspace_edit`]).
+    DirectHostEditInRegion,
     /// The edits to a prepared document cannot be mapped back through it,
     /// or read as one set of host edits (see
     /// [`transform_prepared_workspace_edit`]).
@@ -2661,6 +2665,42 @@ mod tests {
                 "{mapped} {direct}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_prepared_workspace_edit_says_why() {
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        let refusal = |value: serde_json::Value| {
+            transform_workspace_edit_into_region(
+                &mut parse_workspace_edit(value),
+                &virtual_uri,
+                &host_uri,
+                &prepared_offset(),
+                Position {
+                    line: u32::MAX,
+                    character: u32::MAX,
+                },
+            )
+        };
+        assert_eq!(
+            refusal(json!({"documentChanges": [
+                {"kind": "delete", "uri": virtual_uri.clone()}
+            ]})),
+            Err(RegionEditRefusal::VirtualFileOperation)
+        );
+        assert_eq!(
+            refusal(json!({"changes": {
+                host_uri.as_str(): [{"range": range_json((10, 3), (10, 4)), "newText": "z"}]
+            }})),
+            Err(RegionEditRefusal::DirectHostEditInRegion)
+        );
+        assert_eq!(
+            refusal(json!({"changes": {
+                virtual_uri.clone(): [{"range": range_json((7, 0), (7, 0)), "newText": "x"}]
+            }})),
+            Err(RegionEditRefusal::Unmappable)
+        );
     }
 
     // ---------------------------------------------------------------------

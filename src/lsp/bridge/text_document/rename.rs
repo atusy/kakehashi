@@ -170,10 +170,19 @@ fn transform_workspace_edit_response_to_host_bounded(
     ) {
         // Through a prepared document, an edit set the host cannot take:
         // said once per rename, its server then counting as not answering.
-        if refusal == RegionEditRefusal::Unmappable {
+        let reason = match refusal {
+            RegionEditRefusal::Unmappable => {
+                Some("it cannot be mapped back through the prepared virtual document")
+            }
+            RegionEditRefusal::DirectHostEditInRegion => Some(
+                "it edits the host document directly inside a prepared virtual document's region",
+            ),
+            _ => None,
+        };
+        if let Some(reason) = reason {
             log::warn!(
                 target: "kakehashi::bridge",
-                "rename edit for {request_virtual_uri} refused: it cannot be mapped back through the prepared virtual document"
+                "rename edit for {request_virtual_uri} refused: {reason}"
             );
         }
         return None;

@@ -17,12 +17,12 @@ use tower_lsp_server::ls_types::{LinkedEditingRanges, Position, TextDocumentPosi
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
+use super::super::protocol::range_safe_in_region;
 use super::super::protocol::translate_editable_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
     response_has_jsonrpc_error,
 };
-use super::super::protocol::range_safe_in_region;
 
 impl LanguageServerPool {
     /// Send a linkedEditingRange request and wait for the response.
@@ -137,13 +137,21 @@ fn transform_linked_editing_range_response_to_host(
     // than the server meant would desynchronize the others). Linked edits
     // must also update every occurrence together, never a subset: one range
     // unsafe in the region refuses them all.
-    linked
+    let alike = linked
         .ranges
         .iter_mut()
-        .all(|range| {
-            translate_editable_virtual_range_to_host(range, offset)
-                && range_safe_in_region(range, offset, region_end)
-        })
+        .all(|range| translate_editable_virtual_range_to_host(range, offset));
+    if !alike {
+        log::debug!(
+            target: "kakehashi::bridge",
+            "linkedEditingRange: a range covers other host text than it covers in the prepared virtual document; no answer"
+        );
+        return None;
+    }
+    linked
+        .ranges
+        .iter()
+        .all(|range| range_safe_in_region(range, offset, region_end))
         .then_some(linked)
 }
 

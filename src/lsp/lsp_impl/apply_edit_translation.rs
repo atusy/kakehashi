@@ -586,6 +586,10 @@ fn transform_params_to_host(
                      injected region (its line prefixes, e.g. a blockquote's, or the closing \
                      fence); it cannot be applied without corrupting the host document"
             }
+            RegionEditRefusal::DirectHostEditInRegion => {
+                "kakehashi: the edit edits the host document directly inside a prepared \
+                     virtual document's region"
+            }
             RegionEditRefusal::Unmappable => {
                 "kakehashi: the edit cannot be mapped back through the prepared virtual \
                      document it was computed on"

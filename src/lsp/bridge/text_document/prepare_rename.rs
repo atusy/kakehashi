@@ -155,19 +155,26 @@ fn transform_prepare_rename_response_to_host(
     // edit comes with its answer), so on a prepared document it must cover
     // the host text the server saw there, and it must be safe in the region;
     // otherwise no answer.
-    let mapped = match &mut prepare_rename {
+    match &mut prepare_rename {
         PrepareRenameResponse::Range(range)
         | PrepareRenameResponse::RangeWithPlaceholder { range, .. } => {
-            translate_editable_virtual_range_to_host(range, offset)
-                && range_safe_in_region(range, offset, region_end)
+            if !translate_editable_virtual_range_to_host(range, offset) {
+                log::debug!(
+                    target: "kakehashi::bridge",
+                    "prepareRename: the range covers other host text than it covers in the prepared virtual document; no answer"
+                );
+                return Ok(None);
+            }
+            if !range_safe_in_region(range, offset, region_end) {
+                return Ok(None);
+            }
         }
         PrepareRenameResponse::DefaultBehavior { .. } => {
             // No coordinates to transform
-            true
         }
-    };
+    }
 
-    Ok(mapped.then_some(prepare_rename))
+    Ok(Some(prepare_rename))
 }
 
 #[cfg(test)]
