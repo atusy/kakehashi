@@ -65,13 +65,8 @@ impl Kakehashi {
             .await?;
         // The final answer chosen: its edits checked once more against the
         // host text, which may have moved while it was held.
-        let pool = self.bridge.pool();
-        let tracker = self.bridge.node_tracker();
-        Ok(hints.map(|hints| {
-            hints.into_current(|source| {
-                source.still_current(pool, tracker, || self.host_content_version(&lsp_uri))
-            })
-        }))
+        Ok(hints
+            .map(|hints| hints.into_current(|source| self.sourced_still_current(source, &lsp_uri))))
     }
 
     async fn inlay_hint_host_layer(
