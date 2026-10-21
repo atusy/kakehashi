@@ -250,7 +250,7 @@ impl Kakehashi {
                     &ctx.document,
                     (),
                     self.bridge.node_tracker(),
-                    Some(revision.content_version),
+                    Some(revision),
                 )
             })
             .collect();
