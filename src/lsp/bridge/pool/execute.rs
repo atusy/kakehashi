@@ -18,8 +18,8 @@ use super::{
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::protocol::{
-    JsonRpcRequest, PREPARE_TIMEOUT, RegionOffset, RequestId, VirtualDocumentUri,
-    host_position_hidden_by_prepare, host_position_within_region_bounds,
+    JsonRpcRequest, PREPARE_TIMEOUT, PositionRefusal, RegionOffset, RequestId, VirtualDocumentUri,
+    host_position_admitted,
 };
 
 /// Which connection a bridge request went to, and the pool's sync sequence
@@ -616,7 +616,8 @@ impl LanguageServerPool {
     /// the region's end-of-content (a caret inside a trailing child the query
     /// excluded). The bound is that of the text the request was made for, which
     /// is also the text the server is asked about, and is checked by
-    /// [`host_position_within_region_bounds`].
+    /// [`host_position_admitted`], which also refuses a position the prepared
+    /// document has no place for.
     ///
     /// Translating an out-of-region position would silently mistranslate it
     /// (clamping line and/or character via `saturating_sub`) and forward
@@ -725,9 +726,8 @@ impl LanguageServerPool {
         // preamble's document snapshot, and the request is only enqueued behind
         // that same text (`ensure_document_holds_request_text`), so a position
         // found inside the region here is inside the document the server has.
-        let hidden = host_position_hidden_by_prepare(host_position, offset);
-        if hidden || !host_position_within_region_bounds(host_position, offset, region_end) {
-            if hidden {
+        if let Err(refusal) = host_position_admitted(host_position, offset, region_end) {
+            if refusal == PositionRefusal::HiddenByPrepare {
                 // Strictly inside a gap, or on a blank line the prepare peer
                 // deleted: the prepared document has no such position, and
                 // would answer for another.
