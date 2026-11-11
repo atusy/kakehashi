@@ -701,6 +701,7 @@ impl DiagnosticSnapshotPreparer {
 
                         let ctx = DocumentRequestContext {
                             prepared: None,
+                            host_revision: None,
                             uri: uri.clone(),
                             resolved: resolved.clone(),
                             superseded: snapshot.superseded(),
