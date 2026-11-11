@@ -245,14 +245,7 @@ impl Kakehashi {
             .collect();
         let sources = regions
             .iter()
-            .map(|(ctx, _)| {
-                Sourced::from_region(
-                    &ctx.document,
-                    (),
-                    self.bridge.node_tracker(),
-                    Some(revision),
-                )
-            })
+            .map(|(ctx, _)| Sourced::from_region(&ctx.document, (), Some(revision)))
             .collect();
         let progress_guard = shared_progress.map(|(aggregator, registry)| {
             ClientProgressDeregisterGuard::new(registry, minted, aggregator, pool.upstream_tx())
