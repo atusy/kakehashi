@@ -22,6 +22,13 @@ Inheritance must stop where a default would change meaning:
   `kakehashi/bridge/routing` inherited it, existing lists would silently exclude
   every provider. Ordering providers by that key is still only a proposal.
 
+While it is experimental, `kakehashi/virtualDocument/prepare` reads its own
+entry or nothing in the same way (virtual-document-prepare-protocol), for the
+opposite hazard: the shipped `aggregation."_"` entry says
+`priorities = ["*"]`, and inheriting it would make every server bridged for a
+language a prepare candidate, behind whose handshake the language's documents
+are held. Its `priorities` default to `[]` for the same reason.
+
 ## Consequences
 
 Users must follow inheritance both across layers and within a map to predict a value.
