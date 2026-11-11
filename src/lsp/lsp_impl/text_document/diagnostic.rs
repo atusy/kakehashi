@@ -344,6 +344,7 @@ impl Kakehashi {
                 let strategy = agg.strategy;
                 let region_ctx = DocumentRequestContext {
                     prepared: None,
+                    host_revision: None,
                     uri: uri.clone(),
                     resolved: resolved.clone(),
                     host_text: Arc::clone(&host_text),

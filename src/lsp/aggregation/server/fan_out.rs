@@ -159,7 +159,8 @@ where
                     &ctx.host_text,
                     ctx.resolved.region.byte_range.clone(),
                     Arc::clone(&region_text),
-                );
+                )
+                .read_at(ctx.host_revision);
                 match &ctx.prepared {
                     Some(map) => offset.with_prepared(std::sync::Arc::clone(map)),
                     None => offset,
@@ -266,6 +267,7 @@ mod tests {
         let ctx = DocumentRequestContext {
             superseded: crate::cancel::CancelToken::default(),
             prepared,
+            host_revision: None,
             uri: url::Url::parse("file:///test.md").unwrap(),
             resolved: crate::language::injection::ResolvedInjection {
                 region: crate::language::injection::CacheableInjectionRegion {
