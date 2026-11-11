@@ -82,7 +82,6 @@ pub(crate) use pool::{ConnectionHandle, ConnectionKey};
 pub(crate) use pool::{NavigationAnswer, SendReceipt};
 pub(crate) use pool::{RecoveryDecision, Reservation};
 pub(crate) use progress_registry::{ProgressConnectionId, ProgressRegistry};
-pub(crate) use protocol::PREPARE_TIMEOUT;
 #[cfg(test)]
 pub(crate) use protocol::PreparedDocument;
 pub(crate) use protocol::PreparedMap;
