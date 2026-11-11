@@ -767,6 +767,24 @@ pub(crate) enum RegionEditRefusal {
     Unmappable,
 }
 
+impl std::fmt::Display for RegionEditRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::VirtualFileOperation => "the edit performs file operations on a virtual document",
+            Self::OutsideRegion => "the edit extends outside the injected region",
+            Self::BreaksLinePrefixes => {
+                "the edit would break the host document's structure around the injected region"
+            }
+            Self::DirectHostEditInRegion => {
+                "the edit edits the host document directly inside a prepared virtual document's region"
+            }
+            Self::Unmappable => {
+                "the edit cannot be mapped back through the prepared virtual document it was computed on"
+            }
+        })
+    }
+}
+
 /// [`text_edit_safe_in_region`] for a set of edits whose text the editor
 /// applies verbatim — a formatting answer, an `additionalTextEdits` array,
 /// the edits a `WorkspaceEdit` holds for the document: an edit that is inside
