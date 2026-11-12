@@ -35,9 +35,10 @@ use super::super::pool::{
     SentText, UpstreamId,
 };
 use super::super::protocol::{
-    JsonRpcRequest, PreparedMap, RegionOffset, RequestId, response_has_jsonrpc_error,
-    rewritten_text_edits, text_edit_safe_in_region, text_edits_as_written,
-    translate_host_range_to_virtual, translate_virtual_edits_beside_host_mains,
+    JsonRpcRequest, PreparedMap, RegionOffset, RequestId, place_text_edits_in_region,
+    response_has_jsonrpc_error, rewritten_text_edits, text_edit_safe_in_region,
+    text_edits_as_written, translate_host_range_to_virtual,
+    translate_virtual_edits_beside_host_mains, translate_virtual_range_to_host,
 };
 use super::completion::{KakehashiEnvelope, strip_envelope, transform_completion_item};
 use super::did_open::LifecycleCleanup;
@@ -795,6 +796,10 @@ struct ListedText {
 /// - the map refuses them beside the main edit, or a member is unsafe for
 ///   the injection region.
 ///
+/// On a document the peer left as it is (see
+/// `PreparedMap::changes_nothing`) only the first and the region's checks
+/// hold: nothing there is mapped beside anything.
+///
 /// The item is kept either way: its main edit still applies, though
 /// possibly without its auto-import — availability over fidelity, never an
 /// edit placed where its server did not mean it.
@@ -812,6 +817,30 @@ fn place_added_edits(
         .as_ref()
         .is_some_and(|served| !served.is_empty())
     {
+        return;
+    }
+    // A document the peer left as it is: the added edits are the virtual
+    // document's own, with no indentation to regain and no main edit whose
+    // mapping they could disagree with. They go as a document as is sends
+    // them, all or nothing by the region's checks.
+    if offset
+        .prepared()
+        .is_some_and(|prepared| prepared.changes_nothing())
+    {
+        for edit in added.iter_mut() {
+            translate_virtual_range_to_host(&mut edit.range, offset);
+        }
+        // Placed behind the region's line prefixes, as a document as is
+        // places the edits its editor applies verbatim.
+        if place_text_edits_in_region(added.iter_mut(), offset, region_end).is_ok() {
+            item.additional_text_edits = Some(added);
+        } else {
+            warn!(
+                target: "kakehashi::bridge",
+                "completionItem/resolve: dropped the additionalTextEdits ({}) an item's resolve added: a member is unsafe for the injection region",
+                added.len()
+            );
+        }
         return;
     }
     let mains: Vec<TextEdit> = match &item.text_edit {
