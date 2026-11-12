@@ -320,12 +320,15 @@ impl Kakehashi {
         Ok(resolved)
     }
 
-    /// The region's text and its content-precise host-document END position if
-    /// the region is still FRESH — i.e. re-resolving it at the revision the
-    /// action was minted at yields the SAME offset — else `RegionUnavailable`.
+    /// The region's text, its live offset and its content-precise
+    /// host-document END position if the region is still FRESH — i.e.
+    /// re-resolving it at the revision the action was minted at yields the SAME
+    /// offset — else `RegionUnavailable`.
     ///
-    /// The resolve path translates the resolved edit using the envelope's
-    /// SNAPSHOT offset (`RegionOffset::from(&envelope.offset)`). Re-resolve the
+    /// The resolve path translates the resolved edit with that live offset,
+    /// which places the region as the envelope's SNAPSHOT offset
+    /// (`RegionOffset::from(&envelope.offset)`) does and also knows what its
+    /// line prefixes say. Re-resolve the
     /// live offset and compare the WHOLE thing, not just the start: if any
     /// per-line column offset diverged (e.g. an interior blockquote-prefix edit
     /// left the start line intact) translating with the stale offset would bind
@@ -342,7 +345,7 @@ impl Kakehashi {
     async fn code_action_region_if_fresh(
         &self,
         envelope: &CodeActionEnvelope,
-    ) -> std::result::Result<(RequestText, Position), RegionUnavailable> {
+    ) -> std::result::Result<(RequestText, RegionOffset, Position), RegionUnavailable> {
         // A malformed envelope is NOT staleness — the bridge only mints valid
         // URLs/ULIDs, so warn (mirroring the bridge-side host_uri warn) rather
         // than letting it hide under the "stale region" debug line; the
@@ -378,7 +381,7 @@ impl Kakehashi {
         &self,
         envelope: &CodeActionEnvelope,
         host_url: &Url,
-    ) -> Option<(RequestText, Position)> {
+    ) -> Option<(RequestText, RegionOffset, Position)> {
         // Re-resolve the region from the LIVE parse (the same construction the
         // goto/showDocument/applyEdit offset paths use), yielding the current
         // per-line offset and the exact mapped host end. Only at the revision
@@ -422,7 +425,7 @@ impl Kakehashi {
         if live_offset != RegionOffset::from(&envelope.offset) {
             return None;
         }
-        Some((text, region_end))
+        Some((text, live_offset, region_end))
     }
 
     /// Virt layer: bridge the injection region under the requested range.
