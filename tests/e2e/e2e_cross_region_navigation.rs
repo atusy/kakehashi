@@ -10,6 +10,7 @@ use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lsp_polling::poll_until;
 use crate::helpers::lua_bridge::shutdown_client;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn mock_bin() -> &'static str {
     env!("CARGO_BIN_EXE_mock-lsp-formatter")
@@ -24,6 +25,10 @@ const MARKDOWN: &str =
     "# T\n\n```lua\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\nfar()\n```\n";
 
 fn init_client() -> (LspClient, tempfile::TempDir) {
+    init_client_with("cross-region", MARKDOWN)
+}
+
+fn init_client_with(mode: &str, text: &str) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("cross_region.toml");
     std::fs::write(&config_path, "").expect("write config");
@@ -42,7 +47,7 @@ fn init_client() -> (LspClient, tempfile::TempDir) {
             "initializationOptions": {
                 "languageServers": {
                     "mock-cross-region": {
-                        "cmd": [mock_bin(), "cross-region"],
+                        "cmd": [mock_bin(), mode],
                         "languages": ["lua"]
                     }
                 }
@@ -57,7 +62,7 @@ fn init_client() -> (LspClient, tempfile::TempDir) {
                 "uri": MARKDOWN_URI,
                 "languageId": "markdown",
                 "version": 1,
-                "text": MARKDOWN
+                "text": text
             }
         }),
     );
@@ -163,6 +168,56 @@ fn e2e_cross_region_target_outside_its_region_is_dropped() {
     assert!(
         starts(&result).is_empty(),
         "an out-of-region target must not be mapped onto the host: {result:?}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// The first chunk opens with a header line, so an edit can change which
+/// line `greet` sits on without touching the chunk's first byte (that would
+/// reopen the virtual document instead of sending the `didChange` that
+/// releases the mock's parked reply).
+const MARKDOWN_WITH_HEADER: &str =
+    "# T\n\n```lua\n-- header\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\n```\n";
+
+#[test]
+fn e2e_cross_region_answer_for_an_edited_host_is_dropped() {
+    let (mut client, _config_dir) = init_client_with("cross-region-delayed", MARKDOWN_WITH_HEADER);
+    // References are answered at once in this mode: wait until both chunks
+    // are open downstream.
+    poll_until(50, 100, || {
+        let result = request_at(&mut client, "textDocument/references", 10, 1);
+        (starts(&result).len() == 2).then_some(())
+    })
+    .expect("both chunks are open downstream");
+
+    let request_id = client.send_request_async(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI },
+            "position": { "line": 10, "character": 1 }
+        }),
+    );
+    assert!(
+        client.wait_for_log_message("cross-region-definition-started", Duration::from_secs(10)),
+        "definition must reach the downstream before the edit"
+    );
+    // The parked answer says `greet` is on the first chunk's virtual line 1.
+    // After this edit that line holds the inserted comment, so mapping the
+    // old answer through the new geometry would point at the wrong line.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "text": "# T\n\n```lua\n-- header\n-- inserted\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\n```\n"
+            }]
+        }),
+    );
+    let response = client.receive_response_for_id_public(request_id);
+    assert!(
+        starts(&response["result"]).is_empty(),
+        "an answer computed before the host edit must not be mapped through the new geometry: {response}"
     );
 
     shutdown_client(&mut client);

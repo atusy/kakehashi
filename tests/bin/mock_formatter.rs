@@ -322,7 +322,9 @@ fn main() {
                     // R's languageserver: definition and references search
                     // EVERY opened document, so a symbol defined in one
                     // injection region resolves from another.
-                    "cross-region" => json!({
+                    // `cross-region-delayed` parks the definition reply until
+                    // the next `didChange`, so an edit lands mid-flight.
+                    "cross-region" | "cross-region-delayed" => json!({
                         "definitionProvider": true,
                         "referencesProvider": true,
                         "textDocumentSync": 1
@@ -790,6 +792,7 @@ fn main() {
                             | "code-lens-delayed-resolve"
                             | "document-link-delayed-resolve"
                             | "completion-resolve-delayed"
+                            | "cross-region-delayed"
                     ) && let Some((pending_id, pending_result)) = pending_resolve.take()
                     {
                         respond(&mut writer, pending_id, pending_result);
@@ -828,12 +831,20 @@ fn main() {
                     documents.remove(uri);
                 }
             }
-            "textDocument/definition" | "textDocument/references" if mode == "cross-region" => {
-                respond(
-                    &mut writer,
-                    id,
-                    cross_region_locations(&documents, method, &message),
-                );
+            "textDocument/definition" | "textDocument/references"
+                if mode == "cross-region" || mode == "cross-region-delayed" =>
+            {
+                let result = cross_region_locations(&documents, method, &message);
+                if mode == "cross-region-delayed" && method == "textDocument/definition" {
+                    notify(
+                        &mut writer,
+                        "window/logMessage",
+                        json!({ "type": 3, "message": "cross-region-definition-started" }),
+                    );
+                    pending_resolve = Some((id, result));
+                    continue;
+                }
+                respond(&mut writer, id, result);
             }
             "textDocument/definition" => {
                 // Echo the requested URI back in a fixed Location — but only
