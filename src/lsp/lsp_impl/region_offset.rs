@@ -172,9 +172,30 @@ pub(super) fn resolve_region(
     host_url: &Url,
     region_id: &str,
 ) -> Option<ResolvedInjection> {
+    resolve_region_at(documents, language, bridge, host_url, region_id, None)
+}
+
+/// [`resolve_region`], refused (`None`) unless the current snapshot is at
+/// `revision` — the `(incarnation, content_version)` a request resolved its
+/// own region at — when one is given. A caller translating a downstream
+/// answer computed for that revision must not map it through the geometry of
+/// a later edit.
+pub(super) fn resolve_region_at(
+    documents: &DocumentStore,
+    language: &Arc<LanguageCoordinator>,
+    bridge: &BridgeCoordinator,
+    host_url: &Url,
+    region_id: &str,
+    revision: Option<(u64, u64)>,
+) -> Option<ResolvedInjection> {
     // Snapshot is owned, so the document handle (a store lock) is released
     // before `detect_document_language` reaches back into the store.
     let snapshot = documents.get(host_url)?.snapshot()?;
+    if revision
+        .is_some_and(|revision| revision != (snapshot.incarnation(), snapshot.content_version()))
+    {
+        return None;
+    }
     let language_name = super::detect_document_language(language, documents, host_url)?;
     let injection_query = language.injection_query(&language_name)?;
     let resolved = InjectionResolver::resolve_by_region_id(

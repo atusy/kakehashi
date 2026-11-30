@@ -313,7 +313,7 @@ mod tests {
     }
 
     #[test]
-    fn definition_response_filters_cross_region_virtual_uris() {
+    fn definition_response_keeps_cross_region_virtual_uris_verbatim() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let response = serde_json::json!({
@@ -339,15 +339,16 @@ mod tests {
             &RegionOffset::new(region_start_line, 0),
         );
 
-        // Should filter out cross-region virtual URI, resulting in empty array
-        // Preserve empty array to distinguish "found nothing" from "failed/null"
-        assert!(transformed.is_some());
+        // Another region's offset is unknown here: the target stays in that
+        // region's virtual coordinates for the LSP layer's cross-region pass.
         let links = transformed.unwrap();
-        assert!(links.is_empty(), "Should have empty array after filtering");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target_uri.as_str(), other_virtual_uri);
+        assert_eq!(links[0].target_range.start.line, 0); // Untranslated
     }
 
     #[test]
-    fn definition_response_filters_mixed_with_cross_region() {
+    fn definition_response_translates_only_the_requesting_region() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let real_file_uri = "file:///project/real_file.lua";
@@ -390,11 +391,13 @@ mod tests {
 
         assert!(transformed.is_some());
         let links = transformed.unwrap();
-        assert_eq!(links.len(), 2); // Cross-region filtered out
+        assert_eq!(links.len(), 3);
         assert_eq!(links[0].target_uri, host_uri);
         assert_eq!(links[0].target_range.start.line, 3); // Transformed
-        assert_eq!(links[1].target_uri.as_str(), real_file_uri);
-        assert_eq!(links[1].target_range.start.line, 10); // Preserved
+        assert_eq!(links[1].target_uri.as_str(), other_virtual_uri);
+        assert_eq!(links[1].target_range.start.line, 5); // Left for the LSP layer
+        assert_eq!(links[2].target_uri.as_str(), real_file_uri);
+        assert_eq!(links[2].target_range.start.line, 10); // Preserved
     }
 
     #[test]

@@ -12,6 +12,7 @@ use tower_lsp_server::ls_types::{Location, Position, ReferenceParams, Uri};
 use super::super::Kakehashi;
 use crate::lsp::aggregation::server::dispatch_preferred;
 use crate::lsp::lsp_impl::bridge_context::parse_host_verbatim;
+use crate::lsp::lsp_impl::cross_region_navigation::RequestRevision;
 
 const METHOD: &str = "textDocument/references";
 
@@ -61,6 +62,7 @@ impl Kakehashi {
         // Aggregate the fanned-out servers' progress onto the editor's token
         // (ls-bridge-client-progress).
         ctx.document.client_progress_token = client_progress_token;
+        let revision = RequestRevision::of(&ctx);
 
         let (cancel_rx, _cancel_guard) =
             self.subscribe_cancel(ctx.document.upstream_request_id.as_ref());
@@ -94,8 +96,14 @@ impl Kakehashi {
         )
         .await;
 
-        result
+        let locations = result
             .handle(&self.notifier(), "references", None, Ok)
-            .await
+            .await?;
+        // Hits in sibling regions (a server indexing every opened document)
+        // arrive under their own virtual URIs; map them onto their hosts.
+        Ok(match locations {
+            Some(locations) => Some(self.map_cross_region_locations(locations, &revision).await),
+            None => None,
+        })
     }
 }

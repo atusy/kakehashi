@@ -396,12 +396,12 @@ foldingRange, linkedEditingRange, … — lives in `docs/language-features.md`.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| definition (+ declaration / typeDefinition / implementation) | ✅ Implemented | Shared goto transformer; real-file URIs kept, cross-region virtual URIs dropped |
+| definition (+ declaration / typeDefinition / implementation) | ✅ Implemented | Shared goto transformer; real-file URIs kept, cross-region virtual URIs mapped onto their own region (dropped when that region is stale or the range escapes it) |
 | hover | ✅ Implemented | Pass-through with position translation |
 | signatureHelp | ✅ Implemented | Pass-through |
 | completion | ✅ Implemented | Fail-closed edit guards; atomic additionalTextEdits drop |
 | completionItem/resolve | ✅ Implemented | Envelope-routed (virt and host layers); an unsafe resolved PRIMARY edit serves the unresolved item, unsafe additionalTextEdits drop as an atomic set. Host-layer items forward verbatim — already host coordinates, so no translation and no region guard (the lifetime stamp still gates them, and a reply the document was edited under in flight is refused) |
-| references | ✅ Implemented | Real-file URIs kept, cross-region virtual URIs dropped |
+| references | ✅ Implemented | Real-file URIs kept, cross-region virtual URIs mapped as for definition |
 | type hierarchy prepare/supertypes/subtypes | ✅ Implemented | Preferred host/virt preparation; both expansion directions route to the exact producer and preserve recursive item provenance |
 | rename | ✅ Implemented | With workspace edit validation |
 | codeAction | ✅ Implemented | Edit-carrying, lazy (`codeAction/resolve` routed to the origin server), command-carrying (`workspace/executeCommand` name-routing + palette dispatch), host layer, multi-region menu merge; strict edit validation (cross-region / region bounds incl. per-line prefix floor) |

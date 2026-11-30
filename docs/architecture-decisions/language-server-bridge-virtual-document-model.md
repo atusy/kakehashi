@@ -43,7 +43,7 @@ Host: file:///docs/tutorial.md
 | **Conflicts** | ✅ No conflicts—each block can have `fn main()` | ❌ Duplicate symbols cause errors |
 | **Documentation patterns** | ✅ Matches reality—examples are standalone | ❌ Assumes literate programming |
 | **Offset mapping** | ✅ Simple—contiguous region → contiguous virtual | ❌ Complex—non-contiguous gaps |
-| **Cross-block refs** | ❌ Cannot resolve `foo()` from another block | ✅ Would work if combined |
+| **Cross-block refs** | ⚠️ Only when the downstream indexes every opened document (navigation results are then mapped back to the other block) | ✅ Would work if combined |
 
 Real-world documentation code blocks are typically **independent examples** that would conflict if combined.
 

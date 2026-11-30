@@ -100,9 +100,10 @@ impl LanguageServerPool {
 }
 
 /// Normalize a `references` response (`Location[] | null`) into
-/// `io::Result<Option<Vec<Location>>>`, applying the same URI filter as goto:
-/// keep real-file URIs, translate matches on the request's virtual URI, drop
-/// other virtual URIs (cross-region offsets are unsafe). `Ok(Some(vec))` may
+/// `io::Result<Option<Vec<Location>>>`, applying the same URI rule as goto:
+/// keep real-file URIs, translate matches on the request's virtual URI, keep
+/// other virtual URIs verbatim for the LSP layer's cross-region pass
+/// (`cross_region_navigation`). `Ok(Some(vec))` may
 /// be empty — an empty array from the server is preserved as-is, while
 /// `Ok(None)` covers the answers the protocol allows that carry no array: a
 /// JSON-RPC error response or a `null` result. Protocol violations — a
@@ -407,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn references_response_filters_cross_region_virtual_uris() {
+    fn references_response_keeps_cross_region_virtual_uris_verbatim() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let response = serde_json::json!({
@@ -433,16 +434,16 @@ mod tests {
             &RegionOffset::new(region_start_line, 0),
         );
 
-        // Should filter out cross-region virtual URI, resulting in empty array
+        // Another region's offset is unknown here: the location stays in
+        // that region's virtual coordinates for the LSP layer's pass.
         let locations = transformed.unwrap().unwrap();
-        assert!(
-            locations.is_empty(),
-            "Should have empty array after filtering"
-        );
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri.as_str(), other_virtual_uri);
+        assert_eq!(locations[0].range.start.line, 0); // Untranslated
     }
 
     #[test]
-    fn references_response_filters_mixed_with_cross_region() {
+    fn references_response_translates_only_the_requesting_region() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let real_file_uri = "file:///project/real_file.lua";
@@ -484,10 +485,12 @@ mod tests {
         );
 
         let locations = transformed.unwrap().unwrap();
-        assert_eq!(locations.len(), 2); // Cross-region filtered out
+        assert_eq!(locations.len(), 3);
         assert_eq!(locations[0].uri, host_uri);
         assert_eq!(locations[0].range.start.line, 3); // Transformed: 0 + 3
-        assert_eq!(locations[1].uri.as_str(), real_file_uri);
-        assert_eq!(locations[1].range.start.line, 10); // Preserved
+        assert_eq!(locations[1].uri.as_str(), other_virtual_uri);
+        assert_eq!(locations[1].range.start.line, 5); // Left for the LSP layer
+        assert_eq!(locations[2].uri.as_str(), real_file_uri);
+        assert_eq!(locations[2].range.start.line, 10); // Preserved
     }
 }

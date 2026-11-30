@@ -2,6 +2,7 @@ mod apply_edit_translation;
 pub(crate) mod bridge_context;
 mod cli;
 mod coordinator;
+mod cross_region_navigation;
 mod settle_retry;
 pub(crate) use coordinator::DiagnosticPublisher;
 pub(crate) mod kakehashi;
