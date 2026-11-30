@@ -52,7 +52,7 @@ impl RequestRevision {
 }
 
 /// Where a foreign virtual document's coordinates land on its host.
-struct HostTarget {
+pub(super) struct HostTarget {
     host: Uri,
     offset: RegionOffset,
     region_end: Position,
@@ -121,54 +121,59 @@ impl<'a> CrossRegionResolver<'a> {
     }
 }
 
-impl Kakehashi {
-    /// Translate goto-family links that target another injection region's
-    /// virtual document; see the module docs for when a link is dropped.
-    pub(super) async fn map_cross_region_links(
-        &self,
-        links: Vec<LocationLink>,
-        request: &RequestRevision,
-    ) -> Vec<LocationLink> {
-        let mut resolver = CrossRegionResolver::new(self, request);
-        let mut mapped = Vec::with_capacity(links.len());
-        for mut link in links {
-            if !VirtualDocumentUri::is_virtual_uri(link.target_uri.as_str()) {
-                mapped.push(link);
-                continue;
-            }
-            let Some(target) = resolver.target(link.target_uri.as_str()).await else {
-                continue;
-            };
-            if target.translate(&mut link.target_range)
-                && target.translate(&mut link.target_selection_range)
-            {
-                link.target_uri = target.host.clone();
-                mapped.push(link);
-            }
-        }
-        mapped
+/// A navigation answer item that may point into a virtual document.
+pub(super) trait NavigationTarget {
+    fn target_uri(&self) -> &str;
+    /// Move onto `target`'s host; `false` when any range escapes the region.
+    fn retarget(&mut self, target: &HostTarget) -> bool;
+}
+
+impl NavigationTarget for LocationLink {
+    fn target_uri(&self) -> &str {
+        self.target_uri.as_str()
     }
 
-    /// [`Self::map_cross_region_links`] for `Location`-shaped answers
-    /// (references).
-    pub(super) async fn map_cross_region_locations(
+    fn retarget(&mut self, target: &HostTarget) -> bool {
+        let within = target.translate(&mut self.target_range)
+            && target.translate(&mut self.target_selection_range);
+        self.target_uri = target.host.clone();
+        within
+    }
+}
+
+impl NavigationTarget for Location {
+    fn target_uri(&self) -> &str {
+        self.uri.as_str()
+    }
+
+    fn retarget(&mut self, target: &HostTarget) -> bool {
+        let within = target.translate(&mut self.range);
+        self.uri = target.host.clone();
+        within
+    }
+}
+
+impl Kakehashi {
+    /// Translate goto-family links and reference locations that target
+    /// another injection region's virtual document; see the module docs for
+    /// when one is dropped.
+    pub(super) async fn map_cross_region<T: NavigationTarget>(
         &self,
-        locations: Vec<Location>,
+        items: Vec<T>,
         request: &RequestRevision,
-    ) -> Vec<Location> {
+    ) -> Vec<T> {
         let mut resolver = CrossRegionResolver::new(self, request);
-        let mut mapped = Vec::with_capacity(locations.len());
-        for mut location in locations {
-            if !VirtualDocumentUri::is_virtual_uri(location.uri.as_str()) {
-                mapped.push(location);
+        let mut mapped = Vec::with_capacity(items.len());
+        for mut item in items {
+            if !VirtualDocumentUri::is_virtual_uri(item.target_uri()) {
+                mapped.push(item);
                 continue;
             }
-            let Some(target) = resolver.target(location.uri.as_str()).await else {
-                continue;
-            };
-            if target.translate(&mut location.range) {
-                location.uri = target.host.clone();
-                mapped.push(location);
+            let uri = item.target_uri().to_string();
+            if let Some(target) = resolver.target(&uri).await
+                && item.retarget(target)
+            {
+                mapped.push(item);
             }
         }
         mapped

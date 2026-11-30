@@ -101,7 +101,7 @@ impl Kakehashi {
         // Hits in sibling regions (a server indexing every opened document)
         // arrive under their own virtual URIs; map them onto their hosts.
         Ok(match links {
-            Some(links) => Some(self.map_cross_region_links(links, &revision).await),
+            Some(links) => Some(self.map_cross_region(links, &revision).await),
             None => None,
         })
     }
