@@ -318,6 +318,15 @@ fn main() {
                         "documentRangeFormattingProvider": true,
                         "textDocumentSync": 1
                     }),
+                    // `cross-region`: a workspace-wide symbol index, like
+                    // R's languageserver: definition and references search
+                    // EVERY opened document, so a symbol defined in one
+                    // injection region resolves from another.
+                    "cross-region" => json!({
+                        "definitionProvider": true,
+                        "referencesProvider": true,
+                        "textDocumentSync": 1
+                    }),
                     "definition" => json!({
                         "definitionProvider": true,
                         "hoverProvider": true,
@@ -818,6 +827,13 @@ fn main() {
                 {
                     documents.remove(uri);
                 }
+            }
+            "textDocument/definition" | "textDocument/references" if mode == "cross-region" => {
+                respond(
+                    &mut writer,
+                    id,
+                    cross_region_locations(&documents, method, &message),
+                );
             }
             "textDocument/definition" => {
                 // Echo the requested URI back in a fixed Location — but only
@@ -2548,6 +2564,90 @@ fn main() {
 /// Apply the mode's transformation and wrap it in a single whole-document
 /// `TextEdit[]`. The end position stays within the document's real line
 /// count (the bridge drops edits past the virtual EOF).
+/// `cross-region` mode: answer definition/references from every opened
+/// document. Definition finds `function <word>`; references find every
+/// whole-word occurrence. The word `far` instead answers line 99 of every
+/// OTHER document — past the end of any region — so a test can prove an
+/// out-of-region target is dropped rather than mapped onto host text.
+fn cross_region_locations(
+    documents: &HashMap<String, String>,
+    method: &str,
+    message: &Value,
+) -> Value {
+    let Some(uri) = message
+        .pointer("/params/textDocument/uri")
+        .and_then(Value::as_str)
+    else {
+        return Value::Null;
+    };
+    let line = message
+        .pointer("/params/position/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let character = message
+        .pointer("/params/position/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let Some(word) = documents
+        .get(uri)
+        .and_then(|text| text.lines().nth(line))
+        .map(|text| {
+            let chars: Vec<char> = text.chars().collect();
+            let mut start = character.min(chars.len());
+            while start > 0 && is_word(chars[start - 1]) {
+                start -= 1;
+            }
+            let mut end = character.min(chars.len());
+            while end < chars.len() && is_word(chars[end]) {
+                end += 1;
+            }
+            chars[start..end].iter().collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+    else {
+        return Value::Null;
+    };
+    let location = |uri: &str, line: usize, start: usize| {
+        json!({
+            "uri": uri,
+            "range": {
+                "start": { "line": line, "character": start },
+                "end": { "line": line, "character": start + word.len() }
+            }
+        })
+    };
+    if word == "far" {
+        let far: Vec<Value> = documents
+            .keys()
+            .filter(|other| other.as_str() != uri)
+            .map(|other| location(other, 99, 0))
+            .collect();
+        return json!(far);
+    }
+    let mut locations = Vec::new();
+    for (doc_uri, text) in documents {
+        for (line_no, line_text) in text.lines().enumerate() {
+            let mut from = 0;
+            while let Some(found) = line_text[from..].find(word.as_str()) {
+                let start = from + found;
+                let end = start + word.len();
+                from = end;
+                let bounded = !line_text[..start].ends_with(is_word)
+                    && !line_text[end..].starts_with(is_word);
+                if !bounded {
+                    continue;
+                }
+                let is_definition = line_text[..start].trim_end().ends_with("function");
+                if method == "textDocument/references" || is_definition {
+                    locations.push(location(doc_uri, line_no, start));
+                }
+            }
+        }
+    }
+    json!(locations)
+}
+
 fn whole_document_edit(text: &str, mode: &str, options: Option<&Value>) -> Value {
     let new_text = match mode {
         "append" => {
