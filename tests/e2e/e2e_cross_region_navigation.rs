@@ -285,3 +285,79 @@ fn e2e_dropped_cross_region_answer_does_not_mask_the_next_server() {
 
     shutdown_client(&mut client);
 }
+
+const OTHER_URI: &str = "file:///test_cross_region_other.md";
+
+/// Another host whose chunk defines `greet` on its second line, so an edit
+/// inside the chunk moves the definition without touching the chunk's
+/// first byte (the region keeps its identity).
+const OTHER_MARKDOWN: &str = "# B\n\n```lua\n-- header\nfunction greet() end\n```\n";
+
+/// An answer computed before ANOTHER host was edited describes content the
+/// editor no longer holds there; mapping it through that host's new
+/// geometry would point at the wrong line, so it must be dropped.
+#[test]
+fn e2e_cross_region_answer_for_an_edited_other_host_is_dropped() {
+    let (mut client, _config_dir) =
+        init_client_with("cross-region-delayed", "# A\n\n```lua\ngreet()\n```\n");
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": OTHER_URI,
+                "languageId": "markdown",
+                "version": 1,
+                "text": OTHER_MARKDOWN
+            }
+        }),
+    );
+    // References are answered at once in this mode: wait until the other
+    // host's chunk is open downstream and maps onto that host.
+    let references = poll_until(50, 100, || {
+        let result = request_at(&mut client, "textDocument/references", 3, 1);
+        (starts(&result).len() == 2).then_some(result)
+    })
+    .expect("both hosts' chunks are open downstream");
+    assert_eq!(
+        starts(&references),
+        vec![
+            (MARKDOWN_URI.to_string(), 3, 0),
+            (OTHER_URI.to_string(), 4, 9),
+        ],
+        "an unedited other host's chunk maps onto that host"
+    );
+
+    let request_id = client.send_request_async(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI },
+            "position": { "line": 3, "character": 1 }
+        }),
+    );
+    assert!(
+        client.wait_for_log_message("cross-region-definition-started", Duration::from_secs(10)),
+        "definition must reach the downstream before the edit"
+    );
+    // The parked answer says `greet` is on the other chunk's virtual line 1,
+    // which after this edit holds the inserted comment.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": OTHER_URI, "version": 2 },
+            "contentChanges": [{
+                "text": "# B\n\n```lua\n-- header\n-- inserted\nfunction greet() end\n```\n"
+            }]
+        }),
+    );
+    let response = client.receive_response_for_id_public(request_id);
+    assert!(
+        response.get("error").is_none(),
+        "definition must succeed: {response}"
+    );
+    assert!(
+        starts(&response["result"]).is_empty(),
+        "an answer computed before the other host's edit must not be mapped through its new geometry: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
