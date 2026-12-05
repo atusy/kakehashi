@@ -137,9 +137,10 @@ fn poll_definition_of_greet(client: &mut LspClient) -> Option<Value> {
     })
 }
 
-/// Every goto-family method maps a sibling-region hit, in both the
-/// `Location` and the `LocationLink` shape (whose two ranges are each
-/// translated).
+/// Every goto-family method maps a sibling-region hit, whether the client
+/// receives `Location`s or `LocationLink`s (whose two ranges are each
+/// translated). The mock always answers with a `Location`, so a downstream
+/// `LocationLink` with distinct target ranges is not exercised here.
 #[rstest]
 fn e2e_goto_family_jumps_to_another_injection_region(
     #[values(
