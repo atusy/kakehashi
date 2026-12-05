@@ -42,10 +42,12 @@ embedded block as a **standalone snippet** and hands it to the matching language
 server. Two consequences follow from this, and they shape what you can expect:
 
 - **Each block is analyzed on its own.** Two Python blocks can each define
-  `main()` without conflicting. But features that need to see across blocks do
-  not work between them — a definition target addressed through a *different*
-  block's virtual document is filtered out (a server pointing at the host
-  file's own URI can still land anywhere in it).
+  `main()` without conflicting. But features that need to see across blocks
+  mostly do not work between them. The exception is navigation: a server that
+  indexes every opened document (R's languageserver does) can answer
+  go-to-definition or references with a *different* block, and kakehashi maps
+  that answer onto the block's host file (a server pointing at the host file's
+  own URI can still land anywhere in it).
 - **Embedded content is bridged per block; the host document is opt-in.** The
   surrounding document itself (the Markdown prose, the host file as a whole)
   receives the built-in features by default, and can additionally be bridged
@@ -156,17 +158,22 @@ after `(` or `,`). Default combine strategy: `preferred`.
 
 Jumps from a symbol in an embedded block to its definition. The target can be
 **within the same block** or a **real file on disk** (e.g. a library dependency).
-Targets that the server addresses to a *different* block's virtual URI are
-not offered (blocks are independent snippets); host-URI targets are passed
-through without a containment check. Default combine strategy: `preferred`.
+A target that the server addresses to a *different* block's virtual URI — in
+the same file or another open one — is mapped onto that block's host file, so a
+server indexing every opened document can jump between blocks. It is dropped
+instead when it cannot be trusted: the block is gone or edited around the
+request (the server may have answered against older text), or the location
+ends past the block's content. Host-URI targets are passed through without a
+containment check. Default combine strategy: `preferred`.
 
 ### Find references
 
 [`textDocument/references`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_references)
 
 Lists references to the symbol under the cursor. Like go-to-definition,
-results addressed to another block's virtual URI are not included; real-file
-and host-URI results pass through (not containment-checked). Default combine
+results addressed to another block's virtual URI are mapped onto that block's
+host file (or dropped under the same conditions); real-file and host-URI
+results pass through (not containment-checked). Default combine
 strategy: `preferred`.
 
 ### Document highlight
@@ -746,10 +753,10 @@ downstream server advertised in its initialize result once it reaches Ready;
 commands a downstream registers dynamically afterwards are not routed.)
 
 Bridged features are also limited to **embedded code blocks** in one respect:
-navigation and edits do not cross between blocks — on the
-goto/references/rename transforms, results addressed to another block's
-virtual URI are filtered out (document-link targets are the exception and
-pass through untouched), and a code action touching another region stays
+edits do not cross between blocks — rename results addressed to another
+block's virtual URI are filtered out (goto and references map such results
+onto the other block's host instead, and document-link targets pass through
+untouched), and a code action touching another region stays
 visible as a disabled entry for `disabledSupport` clients (without that
 capability: dropped from the initial response, `RequestFailed` on
 `codeAction/resolve`). One `applyEdit` nuance: the translator picks its
