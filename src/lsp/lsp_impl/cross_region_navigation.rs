@@ -306,4 +306,13 @@ mod tests {
             end
         ));
     }
+
+    #[test]
+    fn a_reversed_range_starting_past_the_region_end_is_not_within() {
+        let end = Position::new(3, 20);
+        assert!(!ends_within(
+            &Range::new(Position::new(5, 0), Position::new(3, 9)),
+            end
+        ));
+    }
 }
