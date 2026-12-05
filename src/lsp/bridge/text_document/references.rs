@@ -146,15 +146,19 @@ fn transform_references_response_to_host(
         // Location[] → transform each location
         match serde_json::from_value::<Vec<Location>>(result) {
             Ok(locations) => {
-                let transformed: Vec<Location> = locations
-                    .into_iter()
-                    .filter_map(|location| {
-                        transform_location_for_goto(location, request_virtual_uri, host_uri, offset)
-                    })
-                    .collect();
-
-                // Preserve empty array after filtering
-                return Ok(Some(transformed));
+                return Ok(Some(
+                    locations
+                        .into_iter()
+                        .map(|location| {
+                            transform_location_for_goto(
+                                location,
+                                request_virtual_uri,
+                                host_uri,
+                                offset,
+                            )
+                        })
+                        .collect(),
+                ));
             }
             Err(err) => {
                 log::warn!(
