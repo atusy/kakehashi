@@ -190,7 +190,7 @@ One language server process handles **all virtual documents** for that language,
 
 ### Negative
 
-- **No cross-block navigation**: Cannot go-to-definition across blocks when isolated
+- **Limited cross-block navigation**: Go-to-definition and references reach another block only when the downstream indexes every opened document; kakehashi then maps the result back to that block
 - **Many virtual URIs**: Large documents with many injections create many virtual documents
 - **Disk overhead**: Materialized documents use temp disk space
 - **Non-isolated mode complexity**: Future implementation requires line number preservation logic
