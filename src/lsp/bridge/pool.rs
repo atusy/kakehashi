@@ -2794,6 +2794,7 @@ impl LanguageServerPool {
         let promotion_connection_key = connection_key.clone();
         let promotion_claim = Arc::clone(&claim);
         let transition_locks = Arc::clone(&self.open_transition_locks);
+        let opened_content = virtual_content.to_owned();
         let promotion = tokio::spawn(async move {
             let promoted = queued
                 && tracker
@@ -2804,7 +2805,25 @@ impl LanguageServerPool {
                         &promotion_claim,
                     )
                     .await;
-            if !promoted {
+            if promoted {
+                // The didOpen was confirmed enqueued (the `MessageSender` maps
+                // `Queued` → `Ok`), so seed the content fingerprint with the
+                // opened content. Without this, the FIRST position-only host
+                // edit — which leaves this region's content unchanged — would
+                // still re-send a didChange (and, for a server that clears on
+                // didChange, flicker the diagnostics) because no fingerprint
+                // existed to compare against (#422). Recorded here, before the
+                // transition is released, so a didChange serialized behind it
+                // records its newer content afterwards, and a cancelled caller
+                // cannot skip it.
+                tracker
+                    .record_sent_content_fingerprint(
+                        &promotion_virtual_uri,
+                        &promotion_connection_key,
+                        &opened_content,
+                    )
+                    .await;
+            } else {
                 tracker
                     .rollback_open_claim_if(
                         &promotion_host_uri,
@@ -2831,15 +2850,6 @@ impl LanguageServerPool {
                 "bridge: didOpen claim invalidated during enqueue",
             ));
         }
-        // The didOpen was confirmed enqueued (the `MessageSender` maps `Queued` →
-        // `Ok`), so seed the content fingerprint with the opened content. Without
-        // this, the FIRST position-only host edit — which leaves this region's
-        // content unchanged — would still re-send a didChange (and, for a server that
-        // clears on didChange, flicker the diagnostics) because no fingerprint existed
-        // to compare against (#422).
-        self.document_tracker
-            .record_sent_content_fingerprint(virtual_uri, connection_key, virtual_content)
-            .await;
         Ok(())
     }
 
