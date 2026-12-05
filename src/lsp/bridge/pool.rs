@@ -1990,6 +1990,17 @@ impl LanguageServerPool {
         self.document_tracker.resolve_virtual_uri(virtual_uri).await
     }
 
+    /// Batch form of [`Self::resolve_virtual_uri`]; see
+    /// [`DocumentTracker::resolve_virtual_uris`].
+    pub(super) async fn resolve_virtual_uris<'a>(
+        &self,
+        virtual_uris: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, (Url, String)> {
+        self.document_tracker
+            .resolve_virtual_uris(virtual_uris)
+            .await
+    }
+
     /// The version currently tracked for a virtual document on one connection
     /// (used by the inbound `workspace/applyEdit` version validation). See
     /// [`DocumentTracker::document_version`].

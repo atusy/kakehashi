@@ -191,9 +191,13 @@ impl CrossRegionMapper {
         virtual_uris: &HashSet<String>,
         receipt: &SendReceipt,
     ) -> HashMap<String, HostTarget> {
+        let mut open = self
+            .bridge
+            .resolve_virtual_uris(virtual_uris.iter().map(String::as_str))
+            .await;
         let mut by_host: HashMap<Url, Vec<(&str, String)>> = HashMap::new();
         for virtual_uri in virtual_uris {
-            match self.bridge.resolve_virtual_uri(virtual_uri).await {
+            match open.remove(virtual_uri.as_str()) {
                 Some((host_url, region_id)) => by_host
                     .entry(host_url)
                     .or_default()

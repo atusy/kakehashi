@@ -1182,16 +1182,17 @@ impl DocumentTracker {
 
     /// Resolve a virtual-document URI string back to its `(host_url, region_id)`.
     ///
-    /// Used by the inbound `window/showDocument` translation and the
-    /// cross-region navigation mapping to recover which host document and
+    /// Used by inbound `window/showDocument` / `workspace/applyEdit`
+    /// translation to recover which host document and
     /// injection region a downstream-supplied virtual URI refers to. Returns
     /// `None` when the URI is not a currently-open virtual document.
     ///
     /// O(N) over open virtual docs (the virtual URI string encodes only the host
     /// *directory* + region id, not the host filename, so the host can't be
-    /// derived without a scan). `window/showDocument` is rare, and navigation
-    /// calls it once per distinct foreign URI of an answer — only answers that
-    /// point into other regions pay it — so the scan is acceptable.
+    /// derived without a scan). Inbound `window/showDocument` and
+    /// `workspace/applyEdit` are rare, so the scan is acceptable; navigation,
+    /// which may name many regions per answer, uses
+    /// [`Self::resolve_virtual_uris`] to scan once.
     pub(super) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         // A non-virtual URI can't match any open virtual document, so bail before
         // taking the lock. The parsed `region_id` is then a cheap `&str` pre-filter
@@ -1212,6 +1213,43 @@ impl DocumentTracker {
             }
         }
         None
+    }
+
+    /// [`Self::resolve_virtual_uri`] for many URIs in one pass over the open
+    /// virtual documents (O(open docs + URIs), one lock), so an answer naming
+    /// many regions does not rescan per URI. URIs that name no open virtual
+    /// document are absent from the result.
+    pub(super) async fn resolve_virtual_uris<'a>(
+        &self,
+        virtual_uris: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, (Url, String)> {
+        let mut wanted: HashMap<String, Vec<&'a str>> = HashMap::new();
+        for uri in virtual_uris {
+            if let Some(region_id) = VirtualDocumentUri::region_id_of(uri) {
+                wanted.entry(region_id).or_default().push(uri);
+            }
+        }
+        let mut resolved = HashMap::new();
+        if wanted.is_empty() {
+            return resolved;
+        }
+        let host_map = self.host_to_virtual.lock().await;
+        for (host, docs) in host_map.iter() {
+            for doc in docs {
+                // Region id first: only a candidate pays for the URI string.
+                let Some(candidates) = wanted.get(doc.virtual_uri.region_id()) else {
+                    continue;
+                };
+                let doc_uri = doc.virtual_uri.to_uri_string();
+                for &uri in candidates {
+                    if uri == doc_uri {
+                        resolved
+                            .insert(uri, (host.clone(), doc.virtual_uri.region_id().to_owned()));
+                    }
+                }
+            }
+        }
+        resolved
     }
 }
 
@@ -2592,6 +2630,41 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_virtual_uris_resolves_open_documents_across_hosts() {
+        let tracker = DocumentTracker::new();
+        let doc = Url::parse("file:///project/doc.md").unwrap();
+        let other = Url::parse("file:///project/other.md").unwrap();
+        let in_doc = VirtualDocumentUri::new(&url_to_uri(&doc), "lua", "lua-0");
+        let in_other = VirtualDocumentUri::new(&url_to_uri(&other), "lua", "lua-1");
+        // Same region id under another host directory, never opened.
+        let unopened =
+            VirtualDocumentUri::new(&"file:///elsewhere/doc.md".parse().unwrap(), "lua", "lua-0");
+        let conn = ConnectionKey::for_server("lua");
+        tracker.register_opened_document(&doc, &in_doc, &conn).await;
+        tracker
+            .register_opened_document(&other, &in_other, &conn)
+            .await;
+
+        let (in_doc, in_other, unopened) = (
+            in_doc.to_uri_string(),
+            in_other.to_uri_string(),
+            unopened.to_uri_string(),
+        );
+        let resolved = tracker
+            .resolve_virtual_uris([
+                in_doc.as_str(),
+                in_other.as_str(),
+                unopened.as_str(),
+                "file:///project/real.lua",
+            ])
+            .await;
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[in_doc.as_str()], (doc, "lua-0".to_string()));
+        assert_eq!(resolved[in_other.as_str()], (other, "lua-1".to_string()));
     }
 
     #[tokio::test]
