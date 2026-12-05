@@ -3,22 +3,33 @@
 //!
 //! A downstream server that indexes every opened document — R's
 //! languageserver does — answers a definition or references request from one
-//! code chunk with locations in a sibling chunk's virtual document. The
-//! per-request transforms (`transform_goto_response_to_host`) only know the
-//! requesting region's offset, so they translate that region and keep any
-//! other virtual URI verbatim; this post-pass resolves each such URI to its
-//! host document and live region geometry and translates it there.
+//! code chunk with locations in a sibling chunk's virtual document, of the
+//! same host or another open one. The per-request transforms
+//! (`transform_goto_response_to_host`) only know the requesting region's
+//! offset, so they translate that region and keep any other virtual URI
+//! verbatim; this pass resolves each such URI to its host document and live
+//! region geometry and translates it there. Each fanned-out server maps its
+//! own answer, so the preferred fan-in judges what the client would receive.
 //!
-//! A link is dropped — the pre-existing behavior, never worse than before —
-//! when its target cannot be trusted:
+//! A link is dropped — what happened to every such link before this pass
+//! existed — when its target cannot be trusted:
 //! - the URI names no open virtual document (closed, or never issued);
-//! - the region no longer resolves (removed or invalidated by an edit);
+//! - the region no longer resolves (removed or invalidated by an edit, or
+//!   its host is mid-reparse — this pass does not wait for the parse);
 //! - the region lives in the requesting host and that host was edited after
 //!   the request resolved its own region, so the answer may describe text
 //!   the editor no longer holds;
-//! - the translated range ends past the region's content, which only a
-//!   downstream still holding older, longer content can produce — mapping it
-//!   would land on unrelated host text.
+//! - a downstream holding the region's document did not last receive the
+//!   region's live content before the request was sent: a region keeps its
+//!   identity across edits inside it, so an answer computed on older text
+//!   would map onto the wrong line;
+//! - the translated range ends past the region's content, as an answer
+//!   against other content (or a malformed one) can — mapping it would land
+//!   on unrelated host text.
+//!
+//! Hits in the requesting region itself are translated by the per-request
+//! transforms with the request-time offset and are not end-checked here: that
+//! path predates this pass and is unchanged by it.
 //!
 //! Navigation only reads locations, so the region's contiguity does not
 //! matter here (a combined region's host gaps keep their line geometry); the
