@@ -2579,9 +2579,6 @@ fn main() {
     }
 }
 
-/// Apply the mode's transformation and wrap it in a single whole-document
-/// `TextEdit[]`. The end position stays within the document's real line
-/// count (the bridge drops edits past the virtual EOF).
 /// `cross-region` mode: answer the goto family and references from every
 /// opened document. The goto family finds `function <word>`; references find every
 /// whole-word occurrence. The word `far` instead answers line 99 of every
@@ -2676,6 +2673,9 @@ fn cross_region_locations(
     json!(locations)
 }
 
+/// Apply the mode's transformation and wrap it in a single whole-document
+/// `TextEdit[]`. The end position stays within the document's real line
+/// count (the bridge drops edits past the virtual EOF).
 fn whole_document_edit(text: &str, mode: &str, options: Option<&Value>) -> Value {
     let new_text = match mode {
         "append" => {
