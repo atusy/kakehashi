@@ -226,6 +226,10 @@ fn e2e_cross_region_answer_for_an_edited_host_is_dropped() {
     );
     let response = client.receive_response_for_id_public(request_id);
     assert!(
+        response.get("error").is_none(),
+        "definition must succeed: {response}"
+    );
+    assert!(
         starts(&response["result"]).is_empty(),
         "an answer computed before the host edit must not be mapped through the new geometry: {response}"
     );
