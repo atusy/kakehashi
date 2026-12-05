@@ -121,6 +121,14 @@ fn addresses_content(range: &Range, line_widths: &[u32]) -> bool {
         && exists(range.end)
 }
 
+/// Whether an answer item's `uri` names another region's virtual document.
+/// The per-request transform has already rewritten the requesting region's
+/// hits to the requesting host's URI, which is not one even when its file
+/// name happens to look like a virtual document's.
+fn points_into_another_region(uri: &str, requesting_host: &str) -> bool {
+    uri != requesting_host && VirtualDocumentUri::is_virtual_uri(uri)
+}
+
 /// The UTF-16 width of each LSP line of `text` (split at LF, CRLF and lone
 /// CR, as LSP positions are); a trailing terminator leaves an empty last line.
 fn lsp_line_widths(text: &str) -> Vec<u32> {
@@ -185,10 +193,11 @@ impl CrossRegionMapper {
     ) -> Option<Vec<T>> {
         let items = answer.items?;
         let receipt = answer.receipt?;
+        let requesting_host = self.request.host.as_str();
         let foreign: HashSet<String> = items
             .iter()
             .map(NavigationTarget::target_uri)
-            .filter(|uri| VirtualDocumentUri::is_virtual_uri(uri))
+            .filter(|uri| points_into_another_region(uri, requesting_host))
             .map(str::to_owned)
             .collect();
         if foreign.is_empty() {
@@ -356,6 +365,17 @@ mod tests {
     fn a_reversed_range_does_not_address_the_content() {
         let widths = [2, 4];
         assert!(!addresses_content(&range((1, 2), (0, 1)), &widths));
+    }
+
+    #[test]
+    fn the_requesting_host_is_not_another_region_whatever_its_name() {
+        let host = "file:///project/kakehashi-virtual-uri-notes.md";
+        assert!(!points_into_another_region(host, host));
+        assert!(points_into_another_region(host, "file:///project/notes.md"));
+        assert!(!points_into_another_region(
+            "file:///project/lib.rs",
+            "file:///project/notes.md"
+        ));
     }
 
     #[test]
