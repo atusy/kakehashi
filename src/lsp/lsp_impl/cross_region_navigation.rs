@@ -24,9 +24,9 @@
 //!   a region keeps its identity across edits inside it, so an answer computed
 //!   on other text would map onto the wrong line. Other connections holding
 //!   the document do not matter: each answer is judged by its own producer;
-//! - the translated range ends past the region's content, as an answer
-//!   against other content (or a malformed one) can — mapping it would land
-//!   on unrelated host text.
+//! - the translated range ends past the region's content or is reversed,
+//!   as an answer against other content (or a malformed one) can — mapping
+//!   it would land on unrelated host text.
 //!
 //! Hits in the requesting region itself are translated by the per-request
 //! transforms with the request-time offset and are not end-checked here: that
@@ -102,8 +102,14 @@ impl HostTarget {
     }
 }
 
+/// Whether `range` is well ordered and ends by `region_end`, so that it
+/// lies inside the region (a translated range never starts before it).
 fn ends_within(range: &Range, region_end: Position) -> bool {
-    (range.end.line, range.end.character) <= (region_end.line, region_end.character)
+    let (start, end) = (
+        (range.start.line, range.start.character),
+        (range.end.line, range.end.character),
+    );
+    start <= end && end <= (region_end.line, region_end.character)
 }
 
 /// A navigation answer item that may point into a virtual document.
