@@ -119,7 +119,7 @@ futures = "0.3.31"
 
 # Unix-only dependencies (signal handling; "fs" for FD_CLOEXEC in tests)
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["signal", "process", "fs"] }
+nix = { version = "0.32", features = ["signal", "process", "fs"] }
 
 [features]
 e2e = []
@@ -127,7 +127,7 @@ e2e = []
 # Unix-only dev dependencies: pipe2()/pipe() for deterministic broken-pipe
 # tests, Signal::SIGPIPE for asserting the termination signal.
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", features = ["fs", "signal"] }
+nix = { version = "0.32", features = ["fs", "signal"] }
 
 [dev-dependencies]
 tokio-test = "0.4"
@@ -145,7 +145,7 @@ streaming-iterator = "0.1"
 filetime = "0.2"
 insta = { version = "1", features = ["json", "redactions"] }
 serial_test = "4"
-rstest = "0.27"
+rstest = "0.29"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 # A/B performance comparison of the semantic-tokens hot path across two server
