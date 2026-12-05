@@ -222,6 +222,11 @@ impl CrossRegionMapper {
             let request = &self.request;
             let revision = (host_url == request.host)
                 .then_some((request.incarnation, request.content_version));
+            // The snapshot is not re-checked before returning: from here to
+            // the reply nothing awaits, and an edit after it could as well
+            // land after a re-check, before the editor reads the reply (LSP
+            // responses carry no document version). Every response shares
+            // that window.
             let region_ids: Vec<&str> = regions.iter().map(|(_, id)| id.as_str()).collect();
             let resolved = resolve_regions_at(
                 &self.documents,
