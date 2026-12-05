@@ -20,9 +20,10 @@ const MARKDOWN_URI: &str = "file:///test_cross_region.md";
 
 /// Line 3 defines `greet` (at column 9) in the first chunk; line 9 calls it
 /// from the second chunk; line 10 calls `far`, which the mock answers with a
-/// line past the end of the other chunk.
+/// line past the end of the other chunk; line 11 calls `mixed`, answered with
+/// that line and the other chunk's start.
 const MARKDOWN: &str =
-    "# T\n\n```lua\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\nfar()\n```\n";
+    "# T\n\n```lua\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\nfar()\nmixed()\n```\n";
 
 fn init_client() -> (LspClient, tempfile::TempDir) {
     init_client_with("cross-region", MARKDOWN)
@@ -178,6 +179,15 @@ fn e2e_cross_region_target_outside_its_region_is_dropped() {
     assert!(
         starts(&result).is_empty(),
         "an out-of-region target must not be mapped onto the host: {result:?}"
+    );
+
+    // Only the out-of-region target goes: the in-region one in the same
+    // answer still maps onto the first chunk's start.
+    let result = request_at(&mut client, "textDocument/definition", 11, 1);
+    assert_eq!(
+        starts(&result),
+        vec![(MARKDOWN_URI.to_string(), 3, 0)],
+        "the in-region target of a mixed answer survives: {result:?}"
     );
 
     shutdown_client(&mut client);

@@ -2579,7 +2579,9 @@ fn main() {
 /// document. Definition finds `function <word>`; references find every
 /// whole-word occurrence. The word `far` instead answers line 99 of every
 /// OTHER document — past the end of any region — so a test can prove an
-/// out-of-region target is dropped rather than mapped onto host text.
+/// out-of-region target is dropped rather than mapped onto host text; `mixed`
+/// answers that line plus the start of each other document, so the test can
+/// also prove only the out-of-region target goes.
 fn cross_region_locations(
     documents: &HashMap<String, String>,
     method: &str,
@@ -2635,6 +2637,14 @@ fn cross_region_locations(
             .map(|other| location(other, 99, 0))
             .collect();
         return json!(far);
+    }
+    if word == "mixed" {
+        let mixed: Vec<Value> = documents
+            .keys()
+            .filter(|other| other.as_str() != uri)
+            .flat_map(|other| [location(other, 99, 0), location(other, 0, 0)])
+            .collect();
+        return json!(mixed);
     }
     let mut locations = Vec::new();
     for (doc_uri, text) in documents {
