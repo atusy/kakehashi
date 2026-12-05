@@ -95,13 +95,15 @@ fn ends_within(range: &Range, region_end: Position) -> bool {
 /// many hits in one region, and each resolution walks the host's injections.
 struct CrossRegionResolver<'a> {
     mapper: &'a CrossRegionMapper,
+    sent_by: u64,
     targets: HashMap<String, Option<HostTarget>>,
 }
 
 impl<'a> CrossRegionResolver<'a> {
-    fn new(mapper: &'a CrossRegionMapper) -> Self {
+    fn new(mapper: &'a CrossRegionMapper, sent_by: u64) -> Self {
         Self {
             mapper,
+            sent_by,
             targets: HashMap::new(),
         }
     }
@@ -118,9 +120,9 @@ impl<'a> CrossRegionResolver<'a> {
         let mapper = self.mapper;
         let request = &mapper.request;
         let (host_url, region_id) = mapper.bridge.resolve_virtual_uri(virtual_uri).await?;
-        // Only the requesting host has a revision the answer was computed
-        // for; another open document's regions resolve at their live parse,
-        // which the bridge keeps synchronized downstream.
+        // The requesting host must still be at the revision the request
+        // resolved its own region at; any region (this host's or another's)
+        // must hold the content the downstream answered against, below.
         let revision =
             (host_url == request.host).then_some((request.incarnation, request.content_version));
         let resolved = resolve_region_at(
@@ -131,6 +133,18 @@ impl<'a> CrossRegionResolver<'a> {
             &region_id,
             revision,
         )?;
+        // A region keeps its identity across edits inside it, so the live
+        // geometry only fits the answer when the downstream already held the
+        // live content when the request was sent, and nothing was re-sent
+        // since: a pending sync or a later edit means the answer describes
+        // other text.
+        if !mapper.bridge.pool().downstream_holds(
+            virtual_uri,
+            &resolved.virtual_content,
+            self.sent_by,
+        ) {
+            return None;
+        }
         let (offset, region_end, _, _) = resolved_region_geometry(resolved);
         let host = super::url_to_uri(&host_url).ok()?;
         Some(HostTarget {
@@ -176,10 +190,15 @@ impl NavigationTarget for Location {
 impl CrossRegionMapper {
     /// Translate goto-family links and reference locations that target
     /// another injection region's virtual document; see the module docs for
-    /// when one is dropped. `None` (no answer) stays `None`.
-    pub(super) async fn map<T: NavigationTarget>(&self, items: Option<Vec<T>>) -> Option<Vec<T>> {
+    /// when one is dropped. `None` (no answer) stays `None`. `sent_by` is the
+    /// bridge's sync sequence read before the request was sent.
+    pub(super) async fn map<T: NavigationTarget>(
+        &self,
+        items: Option<Vec<T>>,
+        sent_by: u64,
+    ) -> Option<Vec<T>> {
         let items = items?;
-        let mut resolver = CrossRegionResolver::new(self);
+        let mut resolver = CrossRegionResolver::new(self, sent_by);
         let mut mapped = Vec::with_capacity(items.len());
         for mut item in items {
             if !VirtualDocumentUri::is_virtual_uri(item.target_uri()) {

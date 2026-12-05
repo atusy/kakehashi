@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::{DashMap, DashSet};
 use tokio::sync::Mutex;
@@ -123,6 +123,15 @@ fn content_fingerprint(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// What a connection last received for one virtual document: the content's
+/// [`content_fingerprint`] and the [`DocumentTracker::sync_sequence`] value
+/// stamped when that send was recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentContent {
+    fingerprint: u64,
+    sequence: u64,
+}
+
 /// Represents an opened virtual document for tracking.
 ///
 /// Used for didClose propagation when host document closes.
@@ -174,7 +183,12 @@ pub(crate) struct DocumentTracker {
     /// op, never across an `.await`, so the async mutex's overhead is unwanted (mirrors
     /// `DiagnosticAggregator::last_published`). Poisoning is recovered via
     /// `LockResultExt::recover_poison`.
-    document_fingerprints: std::sync::Mutex<HashMap<ConnectionKey, HashMap<String, u64>>>,
+    document_fingerprints: std::sync::Mutex<HashMap<ConnectionKey, HashMap<String, SentContent>>>,
+    /// Stamps each recorded content send, so a reader can tell whether a
+    /// virtual document was re-sent after a given point (see
+    /// [`Self::downstream_holds`]). Advanced under the `document_fingerprints`
+    /// lock, so the stamps in that map follow the order of recording.
+    sync_sequence: AtomicU64,
     /// Tracks which virtual documents were opened for each host document.
     ///
     /// Each OpenedVirtualDoc stores its connection key for reverse lookup during didClose.
@@ -213,6 +227,7 @@ impl DocumentTracker {
         Self {
             document_versions: Mutex::new(HashMap::new()),
             document_fingerprints: std::sync::Mutex::new(HashMap::new()),
+            sync_sequence: AtomicU64::new(0),
             host_to_virtual: Mutex::new(HashMap::new()),
             opened_documents: DashMap::new(),
             virtual_to_servers: DashMap::new(),
@@ -637,7 +652,7 @@ impl DocumentTracker {
             if fingerprints
                 .get(connection_key)
                 .and_then(|docs| docs.get(&uri_string))
-                == Some(&fp)
+                .is_some_and(|sent| sent.fingerprint == fp)
             {
                 return None;
             }
@@ -664,21 +679,60 @@ impl DocumentTracker {
         content: &str,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let fp = content_fingerprint(content);
+        let fingerprint = content_fingerprint(content);
         let mut fingerprints = self
             .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints");
+        let sent = SentContent {
+            fingerprint,
+            sequence: self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+        };
         // Clone the connection key only when first inserting it (common path: the
         // connection is already present, so look up by borrow).
         if let Some(docs) = fingerprints.get_mut(connection_key) {
-            docs.insert(uri_string, fp);
+            docs.insert(uri_string, sent);
         } else {
             fingerprints
                 .entry(connection_key.clone())
                 .or_default()
-                .insert(uri_string, fp);
+                .insert(uri_string, sent);
         }
+    }
+
+    /// The stamp of the latest recorded content send. A send recorded at or
+    /// before this value was enqueued before any message its caller enqueues
+    /// afterwards.
+    pub(super) fn sync_sequence(&self) -> u64 {
+        self.sync_sequence.load(Ordering::SeqCst)
+    }
+
+    /// Whether every connection holding `virtual_uri` last received exactly
+    /// `content`, recorded no later than `sent_by` (a [`Self::sync_sequence`]
+    /// read taken before a request was enqueued). Such a connection answered
+    /// that request against `content`; a later send, or live content that was
+    /// never sent, means its answer may describe other text. `false` when no
+    /// connection holds the document.
+    ///
+    /// Every holder must agree because the answering connection is not known
+    /// here; a lagging holder that did not answer only costs a dropped item.
+    pub(super) fn downstream_holds(&self, virtual_uri: &str, content: &str, sent_by: u64) -> bool {
+        let fingerprint = content_fingerprint(content);
+        let fingerprints = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints");
+        let mut held = false;
+        for sent in fingerprints
+            .values()
+            .filter_map(|docs| docs.get(virtual_uri))
+        {
+            if sent.fingerprint != fingerprint || sent.sequence > sent_by {
+                return false;
+            }
+            held = true;
+        }
+        held
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1668,6 +1722,58 @@ mod tests {
                 .await,
             Some(3),
             "changed content sends and bumps"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_holds_only_content_sent_before_the_read() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
+            "a document no connection received is not held"
+        );
+
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+        let sent_by = tracker.sync_sequence();
+        assert!(tracker.downstream_holds(&uri, "local x = 1", sent_by));
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", sent_by),
+            "live content that was never sent is not held"
+        );
+
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", sent_by),
+            "a send recorded after the read may have reached the server after the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_holds_requires_every_holder_to_agree() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let first = ConnectionKey::for_server("lua");
+        let second = ConnectionKey::for_server("lua-other");
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &first, "local x = 2")
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &second, "local x = 1")
+            .await;
+
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", tracker.sync_sequence()),
+            "a lagging holder may be the one that answered"
         );
     }
 
