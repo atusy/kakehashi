@@ -39,6 +39,8 @@ use crate::lsp::bridge::{
     BridgeCoordinator, RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host,
 };
 
+const LOG_TARGET: &str = "kakehashi::bridge";
+
 /// The host revision a navigation request resolved its own region at.
 struct RequestRevision {
     host: Url,
@@ -152,7 +154,19 @@ impl CrossRegionMapper {
                         return Some(item);
                     }
                     let target = targets.get(item.target_uri())?;
-                    item.retarget(target).then_some(item)
+                    // Copied only to name the dropped item in the log.
+                    let uri = log::log_enabled!(target: LOG_TARGET, log::Level::Debug)
+                        .then(|| item.target_uri().to_owned());
+                    if item.retarget(target) {
+                        return Some(item);
+                    }
+                    log::debug!(
+                        target: LOG_TARGET,
+                        "dropped a cross-region target in {uri:?}: it ends past its region, \
+                         which ends at {:?} on the host",
+                        target.region_end
+                    );
+                    None
                 })
                 .collect(),
         )
@@ -169,12 +183,15 @@ impl CrossRegionMapper {
     ) -> HashMap<String, HostTarget> {
         let mut by_host: HashMap<Url, Vec<(&str, String)>> = HashMap::new();
         for virtual_uri in virtual_uris {
-            if let Some((host_url, region_id)) = self.bridge.resolve_virtual_uri(virtual_uri).await
-            {
-                by_host
+            match self.bridge.resolve_virtual_uri(virtual_uri).await {
+                Some((host_url, region_id)) => by_host
                     .entry(host_url)
                     .or_default()
-                    .push((virtual_uri, region_id));
+                    .push((virtual_uri, region_id)),
+                None => log::debug!(
+                    target: LOG_TARGET,
+                    "dropped cross-region targets in {virtual_uri:?}: no open virtual document"
+                ),
             }
         }
         let mut targets = HashMap::new();
@@ -200,6 +217,11 @@ impl CrossRegionMapper {
             );
             for ((virtual_uri, _), resolved) in regions.iter().zip(resolved) {
                 let Some(resolved) = resolved else {
+                    log::debug!(
+                        target: LOG_TARGET,
+                        "dropped cross-region targets in {virtual_uri:?}: region does not resolve \
+                         in {host_url:?} (edited, reparsing, or the requesting host changed)"
+                    );
                     continue;
                 };
                 // A region keeps its identity across edits inside it, so the
@@ -212,6 +234,11 @@ impl CrossRegionMapper {
                     &resolved.virtual_content,
                     sent_by,
                 ) {
+                    log::debug!(
+                        target: LOG_TARGET,
+                        "dropped cross-region targets in {virtual_uri:?}: the downstream may \
+                         have answered against other content"
+                    );
                     continue;
                 }
                 let (offset, region_end, _, _) = resolved_region_geometry(resolved);
