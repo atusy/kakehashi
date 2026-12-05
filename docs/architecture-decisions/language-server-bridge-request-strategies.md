@@ -147,11 +147,13 @@ that indexes every opened document (R's languageserver) answers across code
 chunks. Each server's answer is mapped before the preferred fan-in judges it,
 so a server whose other-region hits are all dropped does not win over the next
 server. A target is dropped when it cannot be trusted: its virtual URI names
-no open document, its region no longer resolves, the requesting host was
-edited after the request resolved its own region, a downstream holding the
-document did not last receive the region's live content before the request
-was sent (a later edit or a pending sync means the answer describes other
-text), or its range ends past the region's content.
+no open document, its region no longer resolves, its region lives in the
+requesting host and that host was edited after the request resolved its own
+region, the answering connection did not last receive the region's live
+content before the request was enqueued (a later edit or a pending sync means
+the answer describes other text), or its range ends past the region's
+content. A target in another host is checked against that host's own text, so
+an edit to the requesting host alone does not drop it.
 
 #### textDocument/hover
 
