@@ -168,7 +168,9 @@ pub(crate) struct DocumentTracker {
     /// keeping per-root connections distinct.
     document_versions: Mutex<HashMap<ConnectionKey, HashMap<String, i32>>>,
     /// Map of connection key → (virtual document URI → fingerprint of the content
-    /// last sent to that connection). Lets the virt sync skip re-sending `didChange`
+    /// last sent to that connection, stamped with the [`Self::sync_sequence`] value
+    /// of that send so [`Self::downstream_holds`] can tell whether it preceded a
+    /// request). Lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
     /// edit doesn't re-analyze every region and flicker (#422). An entry is recorded
