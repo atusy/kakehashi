@@ -1758,6 +1758,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn downstream_holds_fails_for_a_holder_with_no_recorded_content() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let recorded = ConnectionKey::for_server("lua");
+        let unrecorded = ConnectionKey::for_server("lua-other");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &recorded)
+            .await;
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &unrecorded)
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &recorded, "local x = 1")
+            .await;
+
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
+            "a holder whose content is unknown may be the one that answered"
+        );
+    }
+
+    #[tokio::test]
     async fn downstream_holds_requires_every_holder_to_agree() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
