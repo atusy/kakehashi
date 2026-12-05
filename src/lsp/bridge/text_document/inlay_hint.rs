@@ -777,9 +777,10 @@ fn build_inlay_hint_request(
 
 /// Translate inlay-hint response items from virtual to host coordinates:
 /// `position` and any `textEdits` go through `offset`. For `InlayHintLabelPart`
-/// labels, each part's `location` is rewritten with the same URI filter as
-/// other handlers — keep real files, translate same-virtual-URI matches and
-/// swap to the host URI, drop cross-region virtual URIs.
+/// labels, each part's `location` is rewritten — keep real files, translate
+/// same-virtual-URI matches and swap to the host URI, drop cross-region
+/// virtual URIs (unlike goto and references, which map those onto their
+/// region's host).
 fn transform_inlay_hint_response_to_host_and_envelope(
     mut response: serde_json::Value,
     request_virtual_uri: &str,
