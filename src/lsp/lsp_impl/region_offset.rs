@@ -174,36 +174,18 @@ pub(super) fn resolve_region(
     host_url: &Url,
     region_id: &str,
 ) -> Option<ResolvedInjection> {
-    resolve_region_at(documents, language, bridge, host_url, region_id, None)
+    resolve_regions_at(documents, language, bridge, host_url, &[region_id], None)
+        .pop()
+        .flatten()
 }
 
-/// [`resolve_region`], refused (`None`) unless the current snapshot is at
+/// [`resolve_region`] for several regions of one host, in order, from one
+/// snapshot: the host's injections are collected once for all of them. When
 /// `revision` — the `(incarnation, content_version)` a request resolved its
-/// own region at — when one is given. A caller translating a downstream
-/// answer computed for that revision must not map it through the geometry of
-/// a later edit.
-pub(super) fn resolve_region_at(
-    documents: &DocumentStore,
-    language: &Arc<LanguageCoordinator>,
-    bridge: &BridgeCoordinator,
-    host_url: &Url,
-    region_id: &str,
-    revision: Option<(u64, u64)>,
-) -> Option<ResolvedInjection> {
-    resolve_regions_at(
-        documents,
-        language,
-        bridge,
-        host_url,
-        &[region_id],
-        revision,
-    )
-    .pop()
-    .flatten()
-}
-
-/// [`resolve_region_at`] for several regions of one host, in order, from one
-/// snapshot: the host's injections are collected once for all of them.
+/// own region at — is given, every region is refused (`None`) unless the
+/// current snapshot is at it: a caller translating a downstream answer
+/// computed for that revision must not map it through a later edit's
+/// geometry.
 pub(super) fn resolve_regions_at(
     documents: &DocumentStore,
     language: &Arc<LanguageCoordinator>,
