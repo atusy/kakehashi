@@ -9,6 +9,7 @@
 use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lsp_polling::poll_until;
 use crate::helpers::lua_bridge::shutdown_client;
+use rstest::rstest;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -39,12 +40,14 @@ fn init_client_with(mode: &str, text: &str) -> (LspClient, tempfile::TempDir) {
                 }
             }
         }),
+        json!({}),
         text,
     )
 }
 
 fn init_client_with_options(
     initialization_options: Value,
+    capabilities: Value,
     text: &str,
 ) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
@@ -60,7 +63,7 @@ fn init_client_with_options(
         json!({
             "processId": std::process::id(),
             "rootUri": null,
-            "capabilities": {},
+            "capabilities": capabilities,
             "workspaceFolders": null,
             "initializationOptions": initialization_options
         }),
@@ -134,17 +137,53 @@ fn poll_definition_of_greet(client: &mut LspClient) -> Option<Value> {
     })
 }
 
-#[test]
-fn e2e_definition_jumps_to_another_injection_region() {
-    let (mut client, _config_dir) = init_client();
-
-    let result = poll_definition_of_greet(&mut client)
-        .expect("definition from the second chunk must reach the first chunk");
-    assert_eq!(
-        starts(&result),
-        vec![(MARKDOWN_URI.to_string(), 3, 9)],
-        "the other chunk's location is translated onto the host document"
+/// Every goto-family method maps a sibling-region hit, in both the
+/// `Location` and the `LocationLink` shape (whose two ranges are each
+/// translated).
+#[rstest]
+fn e2e_goto_family_jumps_to_another_injection_region(
+    #[values(
+        ("textDocument/definition", "definition"),
+        ("textDocument/typeDefinition", "typeDefinition"),
+        ("textDocument/implementation", "implementation"),
+        ("textDocument/declaration", "declaration")
+    )]
+    method: (&str, &str),
+    #[values(false, true)] link_support: bool,
+) {
+    let (method, capability) = method;
+    let (mut client, _config_dir) = init_client_with_options(
+        json!({
+            "languageServers": {
+                "mock-cross-region": {
+                    "cmd": [mock_bin(), "cross-region"],
+                    "languages": ["lua"]
+                }
+            }
+        }),
+        json!({ "textDocument": { capability: { "linkSupport": link_support } } }),
+        MARKDOWN,
     );
+
+    let result = poll_until(50, 100, || {
+        let result = request_at(&mut client, method, 9, 1);
+        (!starts(&result).is_empty()).then_some(result)
+    })
+    .unwrap_or_else(|| panic!("{method} from the second chunk must reach the first chunk"));
+    let greet = json!({
+        "start": { "line": 3, "character": 9 },
+        "end": { "line": 3, "character": 14 }
+    });
+    let expected = if link_support {
+        json!([{
+            "targetUri": MARKDOWN_URI,
+            "targetRange": greet,
+            "targetSelectionRange": greet
+        }])
+    } else {
+        json!([{ "uri": MARKDOWN_URI, "range": greet }])
+    };
+    assert_eq!(result, expected, "{method} maps onto the first chunk");
 
     shutdown_client(&mut client);
 }
@@ -277,6 +316,7 @@ fn e2e_dropped_cross_region_answer_does_not_mask_the_next_server() {
                 }
             }
         }),
+        json!({}),
         MARKDOWN,
     );
     // Only the cross-region server answers references: wait until it has

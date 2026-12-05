@@ -326,6 +326,9 @@ fn main() {
                     // the next `didChange`, so an edit lands mid-flight.
                     "cross-region" | "cross-region-delayed" => json!({
                         "definitionProvider": true,
+                        "typeDefinitionProvider": true,
+                        "implementationProvider": true,
+                        "declarationProvider": true,
                         "referencesProvider": true,
                         "textDocumentSync": 1
                     }),
@@ -831,7 +834,11 @@ fn main() {
                     documents.remove(uri);
                 }
             }
-            "textDocument/definition" | "textDocument/references"
+            "textDocument/definition"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation"
+            | "textDocument/declaration"
+            | "textDocument/references"
                 if mode == "cross-region" || mode == "cross-region-delayed" =>
             {
                 let result = cross_region_locations(&documents, method, &message);
@@ -2575,8 +2582,8 @@ fn main() {
 /// Apply the mode's transformation and wrap it in a single whole-document
 /// `TextEdit[]`. The end position stays within the document's real line
 /// count (the bridge drops edits past the virtual EOF).
-/// `cross-region` mode: answer definition/references from every opened
-/// document. Definition finds `function <word>`; references find every
+/// `cross-region` mode: answer the goto family and references from every
+/// opened document. The goto family finds `function <word>`; references find every
 /// whole-word occurrence. The word `far` instead answers line 99 of every
 /// OTHER document — past the end of any region — so a test can prove an
 /// out-of-region target is dropped rather than mapped onto host text; `mixed`
