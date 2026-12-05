@@ -25,6 +25,7 @@
 //! edit-carrying rename path keeps filtering other regions.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Location, LocationLink, Position, Range, Uri};
 use url::Url;
@@ -32,21 +33,41 @@ use url::Url;
 use super::Kakehashi;
 use super::bridge_context::PositionRequestContext;
 use super::region_offset::{resolve_region_at, resolved_region_geometry};
-use crate::lsp::bridge::{RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host};
+use crate::document::DocumentStore;
+use crate::language::LanguageCoordinator;
+use crate::lsp::bridge::{
+    BridgeCoordinator, RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host,
+};
 
 /// The host revision a navigation request resolved its own region at.
-pub(super) struct RequestRevision {
-    pub(super) host: Url,
-    pub(super) incarnation: u64,
-    pub(super) content_version: u64,
+struct RequestRevision {
+    host: Url,
+    incarnation: u64,
+    content_version: u64,
 }
 
-impl RequestRevision {
-    pub(super) fn of(ctx: &PositionRequestContext) -> Self {
-        Self {
-            host: ctx.document.uri.clone(),
-            incarnation: ctx.incarnation,
-            content_version: ctx.content_version,
+/// Owned handles for mapping one navigation request's answers, so a
+/// fanned-out server task can map its own answer.
+#[derive(Clone)]
+pub(super) struct CrossRegionMapper {
+    documents: Arc<DocumentStore>,
+    language: Arc<LanguageCoordinator>,
+    bridge: Arc<BridgeCoordinator>,
+    request: Arc<RequestRevision>,
+}
+
+impl Kakehashi {
+    /// A mapper for answers to the request `ctx` describes.
+    pub(super) fn cross_region_mapper(&self, ctx: &PositionRequestContext) -> CrossRegionMapper {
+        CrossRegionMapper {
+            documents: Arc::clone(&self.documents),
+            language: Arc::clone(&self.language),
+            bridge: Arc::clone(&self.bridge),
+            request: Arc::new(RequestRevision {
+                host: ctx.document.uri.clone(),
+                incarnation: ctx.incarnation,
+                content_version: ctx.content_version,
+            }),
         }
     }
 }
@@ -73,16 +94,14 @@ fn ends_within(range: &Range, region_end: Position) -> bool {
 /// Resolves foreign virtual URIs once per URI: a references answer may hold
 /// many hits in one region, and each resolution walks the host's injections.
 struct CrossRegionResolver<'a> {
-    kakehashi: &'a Kakehashi,
-    request: &'a RequestRevision,
+    mapper: &'a CrossRegionMapper,
     targets: HashMap<String, Option<HostTarget>>,
 }
 
 impl<'a> CrossRegionResolver<'a> {
-    fn new(kakehashi: &'a Kakehashi, request: &'a RequestRevision) -> Self {
+    fn new(mapper: &'a CrossRegionMapper) -> Self {
         Self {
-            kakehashi,
-            request,
+            mapper,
             targets: HashMap::new(),
         }
     }
@@ -96,17 +115,18 @@ impl<'a> CrossRegionResolver<'a> {
     }
 
     async fn resolve(&self, virtual_uri: &str) -> Option<HostTarget> {
-        let kakehashi = self.kakehashi;
-        let (host_url, region_id) = kakehashi.bridge.resolve_virtual_uri(virtual_uri).await?;
+        let mapper = self.mapper;
+        let request = &mapper.request;
+        let (host_url, region_id) = mapper.bridge.resolve_virtual_uri(virtual_uri).await?;
         // Only the requesting host has a revision the answer was computed
         // for; another open document's regions resolve at their live parse,
         // which the bridge keeps synchronized downstream.
-        let revision = (host_url == self.request.host)
-            .then_some((self.request.incarnation, self.request.content_version));
+        let revision =
+            (host_url == request.host).then_some((request.incarnation, request.content_version));
         let resolved = resolve_region_at(
-            &kakehashi.documents,
-            &kakehashi.language,
-            &kakehashi.bridge,
+            &mapper.documents,
+            &mapper.language,
+            &mapper.bridge,
             &host_url,
             &region_id,
             revision,
@@ -153,16 +173,13 @@ impl NavigationTarget for Location {
     }
 }
 
-impl Kakehashi {
+impl CrossRegionMapper {
     /// Translate goto-family links and reference locations that target
     /// another injection region's virtual document; see the module docs for
-    /// when one is dropped.
-    pub(super) async fn map_cross_region<T: NavigationTarget>(
-        &self,
-        items: Vec<T>,
-        request: &RequestRevision,
-    ) -> Vec<T> {
-        let mut resolver = CrossRegionResolver::new(self, request);
+    /// when one is dropped. `None` (no answer) stays `None`.
+    pub(super) async fn map<T: NavigationTarget>(&self, items: Option<Vec<T>>) -> Option<Vec<T>> {
+        let items = items?;
+        let mut resolver = CrossRegionResolver::new(self);
         let mut mapped = Vec::with_capacity(items.len());
         for mut item in items {
             if !VirtualDocumentUri::is_virtual_uri(item.target_uri()) {
@@ -176,7 +193,7 @@ impl Kakehashi {
                 mapped.push(item);
             }
         }
-        mapped
+        Some(mapped)
     }
 }
 

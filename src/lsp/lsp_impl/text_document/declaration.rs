@@ -14,7 +14,6 @@ use crate::lsp::bridge::{location_link_to_location, normalize_host_goto_result};
 
 use super::super::Kakehashi;
 use crate::lsp::aggregation::server::dispatch_preferred;
-use crate::lsp::lsp_impl::cross_region_navigation::RequestRevision;
 
 const METHOD: &str = "textDocument/declaration";
 
@@ -59,7 +58,7 @@ impl Kakehashi {
         // Aggregate the fanned-out servers' progress onto the editor's token
         // (ls-bridge-client-progress).
         ctx.document.client_progress_token = client_progress_token;
-        let revision = RequestRevision::of(&ctx);
+        let mapper = self.cross_region_mapper(&ctx);
 
         let (cancel_rx, _cancel_guard) =
             self.subscribe_cancel(ctx.document.upstream_request_id.as_ref());
@@ -96,10 +95,7 @@ impl Kakehashi {
             .await?;
         // Hits in sibling regions (a server indexing every opened document)
         // arrive under their own virtual URIs; map them onto their hosts.
-        Ok(match links {
-            Some(links) => Some(self.map_cross_region(links, &revision).await),
-            None => None,
-        })
+        Ok(mapper.map(links).await)
     }
 
     /// Shape the winning links per the client's `LocationLink` support.
