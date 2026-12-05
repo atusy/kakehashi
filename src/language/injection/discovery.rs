@@ -1,6 +1,7 @@
 //! Discovering injection regions in a parse tree and resolving them into
 //! cacheable, virtual-document-ready form for the LSP bridge.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use tree_sitter::{Node, Query, QueryCapture, QueryCursor, QueryMatch, StreamingIterator, Tree};
@@ -953,6 +954,14 @@ pub(crate) struct ResolvedInjection {
     pub contiguous: bool,
 }
 
+/// A host's injections collected once for resolving several region IDs.
+struct CollectedRegions<'tree> {
+    regions: Vec<InjectionRegionInfo<'tree>>,
+    /// Indices into `regions` by content byte range.
+    by_range: HashMap<(usize, usize), Vec<usize>>,
+    lone_crs: LoneCarriageReturns,
+}
+
 /// Central service for resolving injection regions at LSP positions
 pub(crate) struct InjectionResolver;
 
@@ -1333,9 +1342,9 @@ impl InjectionResolver {
         incarnation: u64,
     ) -> Vec<Option<ResolvedInjection>> {
         // Collected on the first ID the tracker still knows, so IDs that miss
-        // there never pay for a whole-host query.
-        let mut collected: Option<Option<(Vec<InjectionRegionInfo<'_>>, LoneCarriageReturns)>> =
-            None;
+        // there never pay for a whole-host query; indexed by content byte
+        // range so each ID finds its candidates without scanning them all.
+        let mut collected: Option<Option<CollectedRegions<'_>>> = None;
         region_ids
             .iter()
             .map(|region_id| {
@@ -1345,20 +1354,40 @@ impl InjectionResolver {
                 if tracked_incarnation != incarnation {
                     return None;
                 }
-                let (regions, lone_crs) = collected
+                let CollectedRegions {
+                    regions,
+                    by_range,
+                    lone_crs,
+                } = collected
                     .get_or_insert_with(|| {
                         let regions =
                             collect_all_injections(&tree.root_node(), text, Some(injection_query))?;
-                        Some((regions, LoneCarriageReturns::new(text)))
+                        let mut by_range: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+                        for (index, region) in regions.iter().enumerate() {
+                            by_range
+                                .entry((
+                                    region.content_node.start_byte(),
+                                    region.content_node.end_byte(),
+                                ))
+                                .or_default()
+                                .push(index);
+                        }
+                        Some(CollectedRegions {
+                            regions,
+                            by_range,
+                            lone_crs: LoneCarriageReturns::new(text),
+                        })
                     })
                     .as_ref()?;
-                let region = regions.iter().find(|candidate| {
-                    candidate.content_node.start_byte() == start
-                        && candidate.content_node.end_byte() == end
-                        && candidate.content_node.kind() == kind
-                        && Self::region_identity_layer(tracker, uri, candidate, incarnation)
-                            == Some(identity_layer)
-                })?;
+                let region = by_range
+                    .get(&(start, end))?
+                    .iter()
+                    .map(|&index| &regions[index])
+                    .find(|candidate| {
+                        candidate.content_node.kind() == kind
+                            && Self::region_identity_layer(tracker, uri, candidate, incarnation)
+                                == Some(identity_layer)
+                    })?;
                 Self::resolve_tracked_region(
                     coordinator,
                     tracker,
