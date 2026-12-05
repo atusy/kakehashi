@@ -178,10 +178,7 @@ impl CrossRegionMapper {
                     if !foreign.contains(item.target_uri()) {
                         return Some(item);
                     }
-                    let target = targets.get(item.target_uri())?;
-                    // Copied only to name the dropped item in the log.
-                    let uri = log::log_enabled!(target: LOG_TARGET, log::Level::Debug)
-                        .then(|| item.target_uri().to_owned());
+                    let (uri, target) = targets.get_key_value(item.target_uri())?;
                     if item.retarget(target) {
                         return Some(item);
                     }
@@ -245,7 +242,8 @@ impl CrossRegionMapper {
                     log::debug!(
                         target: LOG_TARGET,
                         "dropped cross-region targets in {virtual_uri:?}: region does not resolve \
-                         in {host_url:?} (edited, reparsing, or the requesting host changed)"
+                         in {:?} (edited, reparsing, or the requesting host changed)",
+                        host_url.as_str()
                     );
                     continue;
                 };
