@@ -151,7 +151,7 @@ no open document, its region no longer resolves, its region lives in the
 requesting host and that host was edited after the request resolved its own
 region, the answering connection did not last receive the region's live
 content before the request was enqueued (a later edit or a pending sync means
-the answer describes other text), or its range ends past the region's
+the answer describes other text), or its range does not lie within the region's
 content. A target in another host is checked against that host's own text, so
 an edit to the requesting host alone does not drop it.
 

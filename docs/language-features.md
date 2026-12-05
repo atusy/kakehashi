@@ -163,7 +163,7 @@ the same file or another open one — is mapped onto that block's host file, so 
 server indexing every opened document can jump between blocks. It is dropped
 instead when it cannot be trusted: the block is gone or edited around the
 request (the server may have answered against older text), or the location
-ends past the block's content. Host-URI targets are passed through without a
+does not lie within the block's content. Host-URI targets are passed through without a
 containment check. Default combine strategy: `preferred`.
 
 ### Find references

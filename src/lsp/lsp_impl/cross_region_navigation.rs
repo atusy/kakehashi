@@ -24,9 +24,9 @@
 //!   a region keeps its identity across edits inside it, so an answer computed
 //!   on other text would map onto the wrong line. Other connections holding
 //!   the document do not matter: each answer is judged by its own producer;
-//! - the translated range ends past the region's content or is reversed,
-//!   as an answer against other content (or a malformed one) can — mapping
-//!   it would land on unrelated host text.
+//! - the range does not address the region's content (it is reversed, or an
+//!   end lies past the content or past the end of its line), as a malformed
+//!   answer can — mapping it would land on unrelated host text.
 //!
 //! Hits in the requesting region itself are translated by the per-request
 //! transforms with the request-time offset and are not end-checked here: that
@@ -44,7 +44,7 @@ use url::Url;
 
 use super::Kakehashi;
 use super::bridge_context::PositionRequestContext;
-use super::region_offset::{resolve_regions_at, resolved_region_geometry};
+use super::region_offset::resolve_regions_at;
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
@@ -91,31 +91,61 @@ impl Kakehashi {
 pub(super) struct HostTarget {
     host: Uri,
     offset: RegionOffset,
-    region_end: Position,
+    /// UTF-16 width of each line of the region's virtual content.
+    line_widths: Vec<u32>,
 }
 
 impl HostTarget {
-    /// Translate `range` onto the host; `false` when it ends past the region.
+    /// Translate `range` onto the host; `false` when it does not address the
+    /// region's content.
     fn translate(&self, range: &mut Range) -> bool {
+        let within = addresses_content(range, &self.line_widths);
         translate_virtual_range_to_host(range, &self.offset);
-        ends_within(range, self.region_end)
+        within
     }
 }
 
-/// Whether `range` is well ordered and ends by `region_end`, so that it
-/// lies inside the region (a translated range never starts before it).
-fn ends_within(range: &Range, region_end: Position) -> bool {
-    let (start, end) = (
-        (range.start.line, range.start.character),
-        (range.end.line, range.end.character),
-    );
-    start <= end && end <= (region_end.line, region_end.character)
+/// Whether the virtual `range` is well ordered and both its ends name a real
+/// position of content whose lines are `line_widths` wide. Mapping anything
+/// else would land on host text outside the region (past its last line, or
+/// on a line's host text past the region's part of it).
+fn addresses_content(range: &Range, line_widths: &[u32]) -> bool {
+    let exists = |position: Position| {
+        usize::try_from(position.line)
+            .ok()
+            .and_then(|line| line_widths.get(line))
+            .is_some_and(|&width| position.character <= width)
+    };
+    (range.start.line, range.start.character) <= (range.end.line, range.end.character)
+        && exists(range.start)
+        && exists(range.end)
+}
+
+/// The UTF-16 width of each LSP line of `text` (split at LF, CRLF and lone
+/// CR, as LSP positions are); a trailing terminator leaves an empty last line.
+fn lsp_line_widths(text: &str) -> Vec<u32> {
+    let mut widths = Vec::new();
+    let mut width = 0u32;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\n' => widths.push(std::mem::take(&mut width)),
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                widths.push(std::mem::take(&mut width));
+            }
+            _ => width = width.saturating_add(ch.len_utf16() as u32),
+        }
+    }
+    widths.push(width);
+    widths
 }
 
 /// A navigation answer item that may point into a virtual document.
 pub(super) trait NavigationTarget {
     fn target_uri(&self) -> &str;
-    /// Move onto `target`'s host; `false` when any range escapes the region.
+    /// Move onto `target`'s host; `false` when any range does not address
+    /// the region's content.
     fn retarget(&mut self, target: &HostTarget) -> bool;
 }
 
@@ -178,9 +208,8 @@ impl CrossRegionMapper {
                     }
                     log::debug!(
                         target: LOG_TARGET,
-                        "dropped a cross-region target in {uri:?}: it ends past its region, \
-                         which ends at {:?} on the host",
-                        target.region_end
+                        "dropped a cross-region target in {uri:?}: its range does not \
+                         address the region's content"
                     );
                     None
                 })
@@ -274,13 +303,17 @@ impl CrossRegionMapper {
                     );
                     continue;
                 }
-                let (offset, region_end, _, _) = resolved_region_geometry(resolved);
+                let line_widths = lsp_line_widths(&resolved.virtual_content);
+                let offset = RegionOffset::with_per_line_offsets(
+                    resolved.region.line_range.start,
+                    resolved.line_column_offsets,
+                );
                 targets.insert(
                     (*virtual_uri).to_owned(),
                     HostTarget {
                         host: host.clone(),
                         offset,
-                        region_end,
+                        line_widths,
                     },
                 );
             }
@@ -293,32 +326,43 @@ impl CrossRegionMapper {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_range_ending_at_the_region_end_is_within() {
-        let end = Position::new(3, 20);
-        let range = Range::new(Position::new(3, 9), Position::new(3, 20));
-        assert!(ends_within(&range, end));
+    fn range(start: (u32, u32), end: (u32, u32)) -> Range {
+        Range::new(Position::new(start.0, start.1), Position::new(end.0, end.1))
     }
 
     #[test]
-    fn a_range_ending_past_the_region_end_is_not_within() {
-        let end = Position::new(3, 20);
-        assert!(!ends_within(
-            &Range::new(Position::new(3, 9), Position::new(3, 21)),
-            end
-        ));
-        assert!(!ends_within(
-            &Range::new(Position::new(4, 0), Position::new(4, 1)),
-            end
-        ));
+    fn a_range_on_real_positions_addresses_the_content() {
+        // "ab\ncdef"
+        let widths = [2, 4];
+        assert!(addresses_content(&range((0, 0), (1, 4)), &widths));
+        assert!(addresses_content(&range((0, 2), (0, 2)), &widths));
     }
 
     #[test]
-    fn a_reversed_range_starting_past_the_region_end_is_not_within() {
-        let end = Position::new(3, 20);
-        assert!(!ends_within(
-            &Range::new(Position::new(5, 0), Position::new(3, 9)),
-            end
-        ));
+    fn a_range_ending_past_the_content_does_not_address_it() {
+        let widths = [2, 4];
+        assert!(!addresses_content(&range((1, 0), (1, 5)), &widths));
+        assert!(!addresses_content(&range((2, 0), (2, 0)), &widths));
+    }
+
+    #[test]
+    fn a_column_past_an_inner_line_does_not_address_the_content() {
+        let widths = [2, 4];
+        assert!(!addresses_content(&range((0, 3), (1, 0)), &widths));
+        assert!(!addresses_content(&range((0, 0), (0, 500)), &widths));
+    }
+
+    #[test]
+    fn a_reversed_range_does_not_address_the_content() {
+        let widths = [2, 4];
+        assert!(!addresses_content(&range((1, 2), (0, 1)), &widths));
+    }
+
+    #[test]
+    fn line_widths_follow_lsp_line_breaks_in_utf16() {
+        assert_eq!(lsp_line_widths("ab\ncdef"), vec![2, 4]);
+        assert_eq!(lsp_line_widths("a\r\nb\rc\n"), vec![1, 1, 1, 0]);
+        assert_eq!(lsp_line_widths("\u{1F600}x"), vec![3]);
+        assert_eq!(lsp_line_widths(""), vec![0]);
     }
 }
