@@ -700,25 +700,93 @@ impl DocumentTracker {
         content: &str,
     ) {
         let uri_string = virtual_uri.to_uri_string();
+        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        // A respawn purge does not wait for the sender's transition, so it may
+        // have cleared this connection's records between the send and this
+        // record. It drops the version entries before the records, so a
+        // missing entry means the purge came first: take the record back
+        // rather than leave it under a key a replacement process reuses.
+        let still_open = self
+            .document_versions
+            .lock()
+            .await
+            .get(connection_key)
+            .is_some_and(|docs| docs.contains_key(&uri_string));
+        if !still_open {
+            self.take_back_sent_content(&uri_string, connection_key, sequence);
+        }
+    }
+
+    /// Remove the record stamped `sequence`, unless a later one replaced it.
+    fn take_back_sent_content(
+        &self,
+        uri_string: &str,
+        connection_key: &ConnectionKey,
+        sequence: u64,
+    ) {
+        if let Some(docs) = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get_mut(connection_key)
+            && docs
+                .get(uri_string)
+                .is_some_and(|sent| sent.sequence == sequence)
+        {
+            docs.remove(uri_string);
+        }
+    }
+
+    /// Record a `didOpen`'s content like [`Self::record_sent_content_fingerprint`],
+    /// unless the connection was purged since the open was confirmed for
+    /// `expected_generation`. The purge does not wait for the open, so its
+    /// clearing of this connection's records may come first; a record left
+    /// after it would vouch, under a key a replacement process reuses, for a
+    /// document that process never received. A purge bumps the generation
+    /// before it clears the records, so either it clears this record or the
+    /// check below sees the bump and takes the record back.
+    pub(super) fn record_opened_content(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+        expected_generation: u64,
+    ) {
+        let uri_string = virtual_uri.to_uri_string();
+        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        if self.connection_generation(connection_key) != expected_generation {
+            self.take_back_sent_content(&uri_string, connection_key, sequence);
+        }
+    }
+
+    /// Stamp and store `content` as last sent; returns the stamp.
+    fn record_sent_content(
+        &self,
+        uri_string: &str,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) -> u64 {
         let fingerprint = content_fingerprint(content);
         let mut fingerprints = self
             .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints");
+        let sequence = self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let sent = SentContent {
             fingerprint,
-            sequence: self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1,
+            sequence,
         };
         // Clone the connection key only when first inserting it (common path: the
         // connection is already present, so look up by borrow).
         if let Some(docs) = fingerprints.get_mut(connection_key) {
-            docs.insert(uri_string, sent);
+            docs.insert(uri_string.to_owned(), sent);
         } else {
             fingerprints
                 .entry(connection_key.clone())
                 .or_default()
-                .insert(uri_string, sent);
+                .insert(uri_string.to_owned(), sent);
         }
+        sequence
     }
 
     /// The stamp of the latest recorded content send. A send recorded at or
@@ -1791,6 +1859,9 @@ mod tests {
             !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
             "a document the connection never received is not held"
         );
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
 
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
@@ -1841,6 +1912,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_open_recorded_after_its_connection_was_purged_leaves_no_record() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        let generation = tracker.connection_generation(&conn);
+
+        // The purge ran between the open's confirmation and its record.
+        tracker.purge_connection(&conn).await;
+        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
+            "a replacement process under the same key never received this content"
+        );
+
+        let generation = tracker.connection_generation(&conn);
+        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()));
+    }
+
+    #[tokio::test]
+    async fn content_recorded_after_its_connection_was_purged_leaves_no_record() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+
+        // A didChange was enqueued, then the purge ran before its record.
+        tracker.purge_connection(&conn).await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2")
+            .await;
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", &conn, tracker.sync_sequence()),
+            "a replacement process under the same key never received this content"
+        );
+    }
+
+    #[tokio::test]
     async fn downstream_holds_judges_only_the_answering_connection() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
@@ -1848,6 +1963,11 @@ mod tests {
         let uri = virtual_uri.to_uri_string();
         let current = ConnectionKey::for_server("lua");
         let lagging = ConnectionKey::for_server("lua-other");
+        for conn in [&current, &lagging] {
+            tracker
+                .register_opened_document(&host_uri, &virtual_uri, conn)
+                .await;
+        }
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &lagging, "local x = 1")
             .await;
