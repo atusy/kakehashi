@@ -72,34 +72,38 @@ impl Kakehashi {
         let result = dispatch_preferred(
             &ctx.document,
             pool.clone(),
-            |t| async move {
-                t.pool
-                    .send_references_request(
-                        &t.server_name,
-                        &t.server_config,
-                        &t.uri,
-                        position,
-                        t.region_end(),
-                        &t.injection_language,
-                        &t.region_id,
-                        t.offset,
-                        &t.virtual_content,
-                        include_declaration,
-                        t.upstream_id,
-                        t.client_progress_token,
-                    )
-                    .await
+            |t| {
+                let mapper = mapper.clone();
+                async move {
+                    // Map before the fan-in judges emptiness: an answer whose
+                    // sibling-region hits are all dropped must not win.
+                    let answer = t
+                        .pool
+                        .send_references_request(
+                            &t.server_name,
+                            &t.server_config,
+                            &t.uri,
+                            position,
+                            t.region_end(),
+                            &t.injection_language,
+                            &t.region_id,
+                            t.offset,
+                            &t.virtual_content,
+                            include_declaration,
+                            t.upstream_id,
+                            t.client_progress_token,
+                        )
+                        .await?;
+                    Ok(mapper.map(answer).await)
+                }
             },
             |opt| matches!(opt, Some(v) if !v.is_empty()),
             cancel_rx,
         )
         .await;
 
-        let locations = result
+        result
             .handle(&self.notifier(), "references", None, Ok)
-            .await?;
-        // Hits in sibling regions (a server indexing every opened document)
-        // arrive under their own virtual URIs; map them onto their hosts.
-        Ok(mapper.map(locations).await)
+            .await
     }
 }
