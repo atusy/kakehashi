@@ -401,6 +401,42 @@ mod tests {
         assert_eq!(clamped((0, 5), (0, 1), &widths), None);
     }
 
+    /// A region starting on host line 10 with its lines indented by 2 and 4
+    /// columns, holding "ab\ncdef".
+    fn host_target() -> HostTarget {
+        HostTarget {
+            host: "file:///project/doc.md".parse().unwrap(),
+            offset: RegionOffset::with_per_line_offsets(10, vec![2, 4]),
+            line_widths: vec![2, 4],
+        }
+    }
+
+    fn link(target_range: Range, target_selection_range: Range) -> LocationLink {
+        LocationLink {
+            origin_selection_range: None,
+            target_uri: "file:///project/kakehashi-virtual-uri-01J.lua"
+                .parse()
+                .unwrap(),
+            target_range,
+            target_selection_range,
+        }
+    }
+
+    #[test]
+    fn a_link_translates_its_two_ranges_independently() {
+        let mut item = link(range((0, 0), (1, 4)), range((1, 1), (1, 3)));
+        assert!(item.retarget(&host_target()));
+        assert_eq!(item.target_uri.as_str(), "file:///project/doc.md");
+        assert_eq!(item.target_range, range((10, 2), (11, 8)));
+        assert_eq!(item.target_selection_range, range((11, 5), (11, 7)));
+    }
+
+    #[test]
+    fn a_link_whose_selection_range_leaves_the_content_is_refused() {
+        let mut item = link(range((0, 0), (1, 4)), range((2, 0), (2, 1)));
+        assert!(!item.retarget(&host_target()));
+    }
+
     #[test]
     fn the_requesting_host_is_not_another_region_whatever_its_name() {
         let host = "file:///project/kakehashi-virtual-uri-notes.md";
