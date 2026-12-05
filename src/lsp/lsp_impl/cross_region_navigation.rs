@@ -24,7 +24,7 @@
 //! matter here (a combined region's host gaps keep their line geometry); the
 //! edit-carrying rename path keeps filtering other regions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Location, LocationLink, Position, Range, Uri};
@@ -32,7 +32,7 @@ use url::Url;
 
 use super::Kakehashi;
 use super::bridge_context::PositionRequestContext;
-use super::region_offset::{resolve_region_at, resolved_region_geometry};
+use super::region_offset::{resolve_regions_at, resolved_region_geometry};
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
@@ -91,70 +91,6 @@ fn ends_within(range: &Range, region_end: Position) -> bool {
     (range.end.line, range.end.character) <= (region_end.line, region_end.character)
 }
 
-/// Resolves foreign virtual URIs once per URI: a references answer may hold
-/// many hits in one region, and each resolution walks the host's injections.
-struct CrossRegionResolver<'a> {
-    mapper: &'a CrossRegionMapper,
-    sent_by: u64,
-    targets: HashMap<String, Option<HostTarget>>,
-}
-
-impl<'a> CrossRegionResolver<'a> {
-    fn new(mapper: &'a CrossRegionMapper, sent_by: u64) -> Self {
-        Self {
-            mapper,
-            sent_by,
-            targets: HashMap::new(),
-        }
-    }
-
-    async fn target(&mut self, virtual_uri: &str) -> Option<&HostTarget> {
-        if !self.targets.contains_key(virtual_uri) {
-            let target = self.resolve(virtual_uri).await;
-            self.targets.insert(virtual_uri.to_string(), target);
-        }
-        self.targets.get(virtual_uri).and_then(Option::as_ref)
-    }
-
-    async fn resolve(&self, virtual_uri: &str) -> Option<HostTarget> {
-        let mapper = self.mapper;
-        let request = &mapper.request;
-        let (host_url, region_id) = mapper.bridge.resolve_virtual_uri(virtual_uri).await?;
-        // The requesting host must still be at the revision the request
-        // resolved its own region at; any region (this host's or another's)
-        // must hold the content the downstream answered against, below.
-        let revision =
-            (host_url == request.host).then_some((request.incarnation, request.content_version));
-        let resolved = resolve_region_at(
-            &mapper.documents,
-            &mapper.language,
-            &mapper.bridge,
-            &host_url,
-            &region_id,
-            revision,
-        )?;
-        // A region keeps its identity across edits inside it, so the live
-        // geometry only fits the answer when the downstream already held the
-        // live content when the request was sent, and nothing was re-sent
-        // since: a pending sync or a later edit means the answer describes
-        // other text.
-        if !mapper.bridge.pool().downstream_holds(
-            virtual_uri,
-            &resolved.virtual_content,
-            self.sent_by,
-        ) {
-            return None;
-        }
-        let (offset, region_end, _, _) = resolved_region_geometry(resolved);
-        let host = super::url_to_uri(&host_url).ok()?;
-        Some(HostTarget {
-            host,
-            offset,
-            region_end,
-        })
-    }
-}
-
 /// A navigation answer item that may point into a virtual document.
 pub(super) trait NavigationTarget {
     fn target_uri(&self) -> &str;
@@ -198,21 +134,98 @@ impl CrossRegionMapper {
         sent_by: u64,
     ) -> Option<Vec<T>> {
         let items = items?;
-        let mut resolver = CrossRegionResolver::new(self, sent_by);
-        let mut mapped = Vec::with_capacity(items.len());
-        for mut item in items {
-            if !VirtualDocumentUri::is_virtual_uri(item.target_uri()) {
-                mapped.push(item);
-                continue;
-            }
-            let uri = item.target_uri().to_string();
-            if let Some(target) = resolver.target(&uri).await
-                && item.retarget(target)
+        let foreign: HashSet<String> = items
+            .iter()
+            .map(NavigationTarget::target_uri)
+            .filter(|uri| VirtualDocumentUri::is_virtual_uri(uri))
+            .map(str::to_owned)
+            .collect();
+        if foreign.is_empty() {
+            return Some(items);
+        }
+        let targets = self.resolve_targets(&foreign, sent_by).await;
+        Some(
+            items
+                .into_iter()
+                .filter_map(|mut item| {
+                    if !foreign.contains(item.target_uri()) {
+                        return Some(item);
+                    }
+                    let target = targets.get(item.target_uri())?;
+                    item.retarget(target).then_some(item)
+                })
+                .collect(),
+        )
+    }
+
+    /// Resolve each foreign virtual URI once (a references answer may hold
+    /// many hits in one region), batching the regions of one host so its
+    /// injections are collected once. A URI absent from the result is
+    /// dropped; see the module docs.
+    async fn resolve_targets(
+        &self,
+        virtual_uris: &HashSet<String>,
+        sent_by: u64,
+    ) -> HashMap<String, HostTarget> {
+        let mut by_host: HashMap<Url, Vec<(&str, String)>> = HashMap::new();
+        for virtual_uri in virtual_uris {
+            if let Some((host_url, region_id)) = self.bridge.resolve_virtual_uri(virtual_uri).await
             {
-                mapped.push(item);
+                by_host
+                    .entry(host_url)
+                    .or_default()
+                    .push((virtual_uri, region_id));
             }
         }
-        Some(mapped)
+        let mut targets = HashMap::new();
+        for (host_url, regions) in by_host {
+            let Ok(host) = super::url_to_uri(&host_url) else {
+                continue;
+            };
+            // The requesting host must still be at the revision the request
+            // resolved its own region at; any region (this host's or
+            // another's) must hold the content the downstream answered
+            // against, below.
+            let request = &self.request;
+            let revision = (host_url == request.host)
+                .then_some((request.incarnation, request.content_version));
+            let region_ids: Vec<&str> = regions.iter().map(|(_, id)| id.as_str()).collect();
+            let resolved = resolve_regions_at(
+                &self.documents,
+                &self.language,
+                &self.bridge,
+                &host_url,
+                &region_ids,
+                revision,
+            );
+            for ((virtual_uri, _), resolved) in regions.iter().zip(resolved) {
+                let Some(resolved) = resolved else {
+                    continue;
+                };
+                // A region keeps its identity across edits inside it, so the
+                // live geometry only fits the answer when the downstream
+                // already held the live content when the request was sent,
+                // and nothing was re-sent since: a pending sync or a later
+                // edit means the answer describes other text.
+                if !self.bridge.pool().downstream_holds(
+                    virtual_uri,
+                    &resolved.virtual_content,
+                    sent_by,
+                ) {
+                    continue;
+                }
+                let (offset, region_end, _, _) = resolved_region_geometry(resolved);
+                targets.insert(
+                    (*virtual_uri).to_owned(),
+                    HostTarget {
+                        host: host.clone(),
+                        offset,
+                        region_end,
+                    },
+                );
+            }
+        }
+        targets
     }
 }
 

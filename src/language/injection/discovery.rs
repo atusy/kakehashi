@@ -1057,7 +1057,7 @@ impl InjectionResolver {
     /// Deliberately keyed on the **raw** `content_node` bytes, not the
     /// effective post-`#offset!` span that `find_injection_at_position`
     /// measures. This is a tracker identity key — "which host node is this?" —
-    /// not a containment question, and [`Self::resolve_by_region_id`] looks the
+    /// not a containment question, and [`Self::resolve_by_region_ids`] looks the
     /// region back up by those same raw bytes. Re-keying it on the effective
     /// span would break region-id stability across the mint/resolve pair for
     /// every offset-bearing region.
@@ -1316,43 +1316,83 @@ impl InjectionResolver {
         Self::resolve_from_regions(coordinator, tracker, uri, &injections, text, incarnation)
     }
 
-    /// Resolve the exact bridge layer identified by an opaque region ID.
-    ///
-    /// A byte lookup alone is ambiguous when multiple query patterns assign
-    /// alternate languages or geometry to the same host node.
+    /// Resolve the exact bridge layers identified by opaque region IDs of one
+    /// host snapshot, in order. A byte lookup alone is ambiguous when multiple
+    /// query patterns assign alternate languages or geometry to the same host
+    /// node. The host's injections are collected at most once, rather than
+    /// once per ID.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_by_region_id(
+    pub(crate) fn resolve_by_region_ids(
         coordinator: &LanguageCoordinator,
         tracker: &NodeTracker,
         uri: &Url,
         tree: &Tree,
         text: &str,
         injection_query: &Query,
+        region_ids: &[&str],
+        incarnation: u64,
+    ) -> Vec<Option<ResolvedInjection>> {
+        // Collected on the first ID the tracker still knows, so IDs that miss
+        // there never pay for a whole-host query.
+        let mut collected: Option<Option<(Vec<InjectionRegionInfo<'_>>, LoneCarriageReturns)>> =
+            None;
+        region_ids
+            .iter()
+            .map(|region_id| {
+                let ulid = Ulid::from_string(region_id).ok()?;
+                let (start, end, kind, identity_layer, tracked_incarnation) =
+                    tracker.lookup_node(uri, &ulid)?;
+                if tracked_incarnation != incarnation {
+                    return None;
+                }
+                let (regions, lone_crs) = collected
+                    .get_or_insert_with(|| {
+                        let regions =
+                            collect_all_injections(&tree.root_node(), text, Some(injection_query))?;
+                        Some((regions, LoneCarriageReturns::new(text)))
+                    })
+                    .as_ref()?;
+                let region = regions.iter().find(|candidate| {
+                    candidate.content_node.start_byte() == start
+                        && candidate.content_node.end_byte() == end
+                        && candidate.content_node.kind() == kind
+                        && Self::region_identity_layer(tracker, uri, candidate, incarnation)
+                            == Some(identity_layer)
+                })?;
+                Self::resolve_tracked_region(
+                    coordinator,
+                    tracker,
+                    uri,
+                    regions,
+                    region,
+                    text,
+                    lone_crs,
+                    region_id,
+                    incarnation,
+                )
+            })
+            .collect()
+    }
+
+    /// Build the bridge layer for `region`, an entry of `regions` that the
+    /// tracker matched to `region_id`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_tracked_region(
+        coordinator: &LanguageCoordinator,
+        tracker: &NodeTracker,
+        uri: &Url,
+        regions: &[InjectionRegionInfo<'_>],
+        region: &InjectionRegionInfo<'_>,
+        text: &str,
+        lone_crs: &LoneCarriageReturns,
         region_id: &str,
         incarnation: u64,
     ) -> Option<ResolvedInjection> {
-        let ulid = Ulid::from_string(region_id).ok()?;
-        let (start, end, kind, identity_layer, tracked_incarnation) =
-            tracker.lookup_node(uri, &ulid)?;
-        if tracked_incarnation != incarnation {
-            return None;
-        }
-
-        let regions = collect_all_injections(&tree.root_node(), text, Some(injection_query))?;
-        let region = regions.iter().find(|candidate| {
-            candidate.content_node.start_byte() == start
-                && candidate.content_node.end_byte() == end
-                && candidate.content_node.kind() == kind
-                && Self::region_identity_layer(tracker, uri, candidate, incarnation)
-                    == Some(identity_layer)
-        })?;
-
         // An opaque ID for a capture whose child exclusions leave no bytes is
         // not a bridge layer, even when another member of the same combined
         // group remains active.
-        let lone_crs = LoneCarriageReturns::new(text);
         let selected =
-            CacheableInjectionRegion::from_region_info(region, region_id, text, &lone_crs);
+            CacheableInjectionRegion::from_region_info(region, region_id, text, lone_crs);
         extract_virtual_content_and_offsets(region, &selected, text)?;
 
         if region.combined {
@@ -1370,7 +1410,7 @@ impl InjectionResolver {
             // document rather than rejecting non-first captures below.
             Self::build_combined_injection(
                 coordinator,
-                Some((tracker, uri, incarnation, &lone_crs)),
+                Some((tracker, uri, incarnation, lone_crs)),
                 &group,
                 None,
                 text,
@@ -1382,7 +1422,7 @@ impl InjectionResolver {
                 uri,
                 region,
                 text,
-                &lone_crs,
+                lone_crs,
                 incarnation,
             )?;
             (resolved.region.region_id == region_id).then_some(resolved)
@@ -2652,16 +2692,18 @@ mod tests {
         let second_id = InjectionResolver::calculate_region_id(&tracker, &uri, &regions[1], 0)
             .unwrap()
             .to_string();
-        let via_second = InjectionResolver::resolve_by_region_id(
+        let via_second = InjectionResolver::resolve_by_region_ids(
             &coordinator,
             &tracker,
             &uri,
             &tree,
             text,
             &query,
-            &second_id,
+            &[second_id.as_str()],
             0,
         )
+        .pop()
+        .flatten()
         .expect("a non-first combined capture resolves the shared document");
         assert_eq!(via_second.region.region_id, resolved[0].region.region_id);
         assert_eq!(via_second.virtual_content, resolved[0].virtual_content);
@@ -3217,18 +3259,47 @@ mod tests {
             "alternate language layers at one host range need distinct identities"
         );
         let second_id = resolved_all[1].region.region_id.clone();
-        let second = InjectionResolver::resolve_by_region_id(
+        let second = InjectionResolver::resolve_by_region_ids(
             &test_coordinator(),
             &tracker,
             &uri,
             &tree,
             text,
             &query,
-            &second_id,
+            &[second_id.as_str()],
             0,
         )
+        .pop()
+        .flatten()
         .expect("the exact alternate layer resolves from its region ID");
         assert_eq!(second.injection_language, "comment");
+        let first_id = resolved_all[0].region.region_id.clone();
+        let batch: Vec<_> = InjectionResolver::resolve_by_region_ids(
+            &test_coordinator(),
+            &tracker,
+            &uri,
+            &tree,
+            text,
+            &query,
+            &[
+                second_id.as_str(),
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                first_id.as_str(),
+            ],
+            0,
+        )
+        .into_iter()
+        .map(|resolved| resolved.map(|resolved| resolved.injection_language))
+        .collect();
+        assert_eq!(
+            batch,
+            [
+                Some("comment".to_string()),
+                None,
+                Some(resolved_all[0].injection_language.clone()),
+            ],
+            "a batch answers every ID in order, an unknown one with None"
+        );
         let resolved = InjectionResolver::resolve_at_byte_offset(
             &test_coordinator(),
             &tracker,

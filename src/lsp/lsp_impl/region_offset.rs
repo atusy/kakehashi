@@ -188,30 +188,54 @@ pub(super) fn resolve_region_at(
     region_id: &str,
     revision: Option<(u64, u64)>,
 ) -> Option<ResolvedInjection> {
-    // Snapshot is owned, so the document handle (a store lock) is released
-    // before `detect_document_language` reaches back into the store.
-    let snapshot = documents.get(host_url)?.snapshot()?;
-    if revision
-        .is_some_and(|revision| revision != (snapshot.incarnation(), snapshot.content_version()))
-    {
-        return None;
-    }
-    let language_name = super::detect_document_language(language, documents, host_url)?;
-    let injection_query = language.injection_query(&language_name)?;
-    let resolved = InjectionResolver::resolve_by_region_id(
+    resolve_regions_at(
+        documents,
         language,
-        bridge.node_tracker(),
+        bridge,
         host_url,
-        snapshot.tree(),
-        snapshot.text(),
-        injection_query.as_ref(),
-        region_id,
-        snapshot.incarnation(),
-    )?;
-    // Exact-ID resolution also validates the tracker incarnation and rejects
-    // an edit race: if this snapshot no longer contains the tracked layer, no
-    // candidate has the ID and callers fall back safely.
-    Some(resolved)
+        &[region_id],
+        revision,
+    )
+    .pop()
+    .flatten()
+}
+
+/// [`resolve_region_at`] for several regions of one host, in order, from one
+/// snapshot: the host's injections are collected once for all of them.
+pub(super) fn resolve_regions_at(
+    documents: &DocumentStore,
+    language: &Arc<LanguageCoordinator>,
+    bridge: &BridgeCoordinator,
+    host_url: &Url,
+    region_ids: &[&str],
+    revision: Option<(u64, u64)>,
+) -> Vec<Option<ResolvedInjection>> {
+    let resolve = || {
+        // Snapshot is owned, so the document handle (a store lock) is released
+        // before `detect_document_language` reaches back into the store.
+        let snapshot = documents.get(host_url)?.snapshot()?;
+        if revision.is_some_and(|revision| {
+            revision != (snapshot.incarnation(), snapshot.content_version())
+        }) {
+            return None;
+        }
+        let language_name = super::detect_document_language(language, documents, host_url)?;
+        let injection_query = language.injection_query(&language_name)?;
+        // Exact-ID resolution also validates the tracker incarnation and
+        // rejects an edit race: if this snapshot no longer contains the
+        // tracked layer, no candidate has the ID and callers fall back safely.
+        Some(InjectionResolver::resolve_by_region_ids(
+            language,
+            bridge.node_tracker(),
+            host_url,
+            snapshot.tree(),
+            snapshot.text(),
+            injection_query.as_ref(),
+            region_ids,
+            snapshot.incarnation(),
+        ))
+    };
+    resolve().unwrap_or_else(|| region_ids.iter().map(|_| None).collect())
 }
 
 /// Same rebuild under the name the call hierarchy gate was written against
