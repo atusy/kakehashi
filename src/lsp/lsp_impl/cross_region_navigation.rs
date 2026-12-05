@@ -109,6 +109,12 @@ impl HostTarget {
 /// position of content whose lines are `line_widths` wide. Mapping anything
 /// else would land on host text outside the region (past its last line, or
 /// on a line's host text past the region's part of it).
+///
+/// Positions in a combined region's masked gaps (whitespace standing in for
+/// host text between captures) pass: telling them apart needs the included
+/// spans in the translation model every bridged position shares (#996). The
+/// content check before this one means the server saw those positions as
+/// blank, so only a malformed answer names one.
 fn addresses_content(range: &Range, line_widths: &[u32]) -> bool {
     let exists = |position: Position| {
         usize::try_from(position.line)
