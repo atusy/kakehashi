@@ -36,6 +36,7 @@
 //! edit-carrying rename path keeps filtering other regions.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Location, LocationLink, Position, Range, Uri};
@@ -137,11 +138,24 @@ impl NavigationTarget for Location {
 }
 
 impl CrossRegionMapper {
+    /// Await one server's `send` and map its answer. The bridge's sync
+    /// sequence is read before `send` is first polled, i.e. before the
+    /// request can be enqueued, so a content send recorded at or before that
+    /// read reached the server ahead of the request.
+    pub(super) async fn send_and_map<T: NavigationTarget>(
+        &self,
+        send: impl Future<Output = io::Result<Option<Vec<T>>>>,
+    ) -> io::Result<Option<Vec<T>>> {
+        let sent_by = self.bridge.pool().sync_sequence();
+        let answer = send.await?;
+        Ok(self.map(answer, sent_by).await)
+    }
+
     /// Translate goto-family links and reference locations that target
     /// another injection region's virtual document; see the module docs for
     /// when one is dropped. `None` (no answer) stays `None`. `sent_by` is the
     /// bridge's sync sequence read before the request was sent.
-    pub(super) async fn map<T: NavigationTarget>(
+    async fn map<T: NavigationTarget>(
         &self,
         items: Option<Vec<T>>,
         sent_by: u64,
