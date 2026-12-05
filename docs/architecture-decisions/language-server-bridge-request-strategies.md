@@ -32,7 +32,10 @@ A single bridge strategy doesn't fit all methods. We need per-method strategies 
 **Critical insight**: Injection regions are isolated code fragments with no
 relationship to OTHER VIRTUAL REGIONS — each is analyzed on its own. Real
 files on disk (library sources, workspace files) remain valid targets. This
-affects how we handle features that can return cross-file results.
+affects how we handle features that can return cross-file results. The one
+exception is navigation: a server that indexes every opened document can
+answer goto or references with another region's virtual URI, and those
+read-only locations are mapped onto that region's host (edits never are).
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -52,7 +55,8 @@ affects how we handle features that can return cross-file results.
 │         └──────────────────────────────┘                        │
 │                                                                 │
 │  Result: Location in serde crate → KEPT (real file on disk);   │
-│  only OTHER VIRTUAL-REGION locations are filtered out           │
+│  OTHER VIRTUAL-REGION locations: mapped (navigation) or         │
+│  filtered (edits)                                               │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
