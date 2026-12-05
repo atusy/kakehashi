@@ -130,8 +130,9 @@ impl LanguageServerPool {
                     version,
                 );
                 // Record the fingerprint ONLY on a confirmed enqueue (#422): a dropped
-                // send (full/closed queue) must leave the old fingerprint so the next
-                // edit re-sends, rather than marking content the server never received.
+                // send (full/closed queue) must leave no fingerprint for this content
+                // so the next edit re-sends, rather than marking content the server
+                // never received.
                 if matches!(send_result, NotificationSendResult::Queued) {
                     self.record_sent_content_fingerprint(
                         &virtual_uri,

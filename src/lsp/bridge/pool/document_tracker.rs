@@ -178,8 +178,9 @@ pub(crate) struct DocumentTracker {
     /// `didOpen` (`LanguageServerPool::ensure_document_opened`) and updated on each
     /// `didChange` (`record_sent_content_fingerprint`, called only on a `Queued`
     /// send) — keeping "fingerprint set ⟺ content sent" so the gate is never bumped
-    /// without a corresponding sync (a dropped send leaves the old fingerprint, and
-    /// the next edit re-syncs).
+    /// without a corresponding sync. A content-changing version bump forgets the
+    /// entry until its send is recorded, so a dropped send leaves none and the next
+    /// edit re-syncs.
     ///
     /// A `std::sync::Mutex` (not tokio's): only ever held for a brief synchronous map
     /// op, never across an `.await`, so the async mutex's overhead is unwanted (mirrors
@@ -626,8 +627,9 @@ impl DocumentTracker {
     /// Like [`Self::increment_document_version`], but a no-op (`None`) when
     /// `content` is unchanged since the last `didChange` sent to this connection
     /// for this virtual document — so a host edit that doesn't alter a region's
-    /// extracted content doesn't re-sync and re-analyze it (#422). This method does
-    /// **not** record the fingerprint; the caller records it via
+    /// extracted content doesn't re-sync and re-analyze it (#422). On a bump it
+    /// forgets the recorded fingerprint (the content is about to change downstream)
+    /// but does **not** record the new one; the caller records it via
     /// [`Self::record_sent_content_fingerprint`] only after the `didChange` is
     /// confirmed enqueued, keeping "fingerprint set ⟺ content sent". `None` is also
     /// returned when the document isn't registered for this connection (as for
@@ -642,10 +644,10 @@ impl DocumentTracker {
         let fp = content_fingerprint(content);
 
         // Unchanged content (vs the last fingerprint **recorded as sent**) → skip the
-        // re-send and the version bump. The fingerprint is NOT updated here (see the
-        // doc): a dropped send leaves the old fingerprint so the next edit re-sends
-        // (self-healing). Held briefly and released before the version lock (the two
-        // maps are never locked together).
+        // re-send and the version bump. The new fingerprint is NOT recorded here (see
+        // the doc), so a dropped send never marks content the server lacks. Held
+        // briefly and released before the version lock (the two maps are never
+        // locked together).
         {
             let fingerprints = self
                 .document_fingerprints
@@ -663,10 +665,27 @@ impl DocumentTracker {
         // Content changed (or first didChange / unknown): bump the version inline,
         // reusing `uri_string` (rather than delegating to `increment_document_version`,
         // which would recompute it). `None` means the doc isn't registered here.
-        let mut versions = self.document_versions.lock().await;
-        let version = versions.get_mut(connection_key)?.get_mut(&uri_string)?;
-        *version += 1;
-        Some(*version)
+        let version = {
+            let mut versions = self.document_versions.lock().await;
+            let version = versions.get_mut(connection_key)?.get_mut(&uri_string)?;
+            *version += 1;
+            *version
+        };
+        // The caller is about to send this content, so the previously recorded
+        // content no longer describes the server once that send lands: forget it
+        // until the send is recorded. Otherwise, should the region return to the
+        // old text before then, `downstream_holds` would vouch for it while the
+        // server answers against this content. A dropped send stays self-healing:
+        // with nothing recorded, the next edit re-sends.
+        if let Some(docs) = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get_mut(connection_key)
+        {
+            docs.remove(&uri_string);
+        }
+        Some(version)
     }
 
     /// Record the fingerprint of the content just **successfully enqueued** as a
