@@ -1773,6 +1773,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn downstream_holds_fails_while_a_content_update_is_in_flight() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+
+        // A change to new content is about to be sent; until its send is
+        // recorded the server may already hold it, even if the live content
+        // has since returned to the old text.
+        assert!(
+            tracker
+                .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+                .await
+                .is_some()
+        );
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
+            "content superseded by an in-flight send is not what the server holds"
+        );
+    }
+
+    #[tokio::test]
     async fn downstream_holds_fails_for_a_holder_with_no_recorded_content() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
