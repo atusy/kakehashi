@@ -341,7 +341,8 @@ impl BridgeCoordinator {
     // ========================================
 
     /// Resolve a virtual-document URI string to its `(host_url, region_id)`
-    /// (used by `window/showDocument` translation). Delegates to the pool.
+    /// (used by `window/showDocument` translation and cross-region
+    /// navigation). Delegates to the pool.
     pub(crate) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         self.pool.resolve_virtual_uri(virtual_uri).await
     }

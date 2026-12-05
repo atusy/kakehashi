@@ -1166,15 +1166,16 @@ impl DocumentTracker {
 
     /// Resolve a virtual-document URI string back to its `(host_url, region_id)`.
     ///
-    /// Used by the inbound `window/showDocument` translation to recover which
-    /// host document and injection region a downstream-supplied virtual URI
-    /// refers to. Returns `None` when the URI is not a currently-open virtual
-    /// document.
+    /// Used by the inbound `window/showDocument` translation and the
+    /// cross-region navigation mapping to recover which host document and
+    /// injection region a downstream-supplied virtual URI refers to. Returns
+    /// `None` when the URI is not a currently-open virtual document.
     ///
     /// O(N) over open virtual docs (the virtual URI string encodes only the host
     /// *directory* + region id, not the host filename, so the host can't be
-    /// derived without a scan). `window/showDocument` is rare, so the scan is
-    /// acceptable.
+    /// derived without a scan). `window/showDocument` is rare, and navigation
+    /// calls it once per distinct foreign URI of an answer — only answers that
+    /// point into other regions pay it — so the scan is acceptable.
     pub(super) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         // A non-virtual URI can't match any open virtual document, so bail before
         // taking the lock. The parsed `region_id` is then a cheap `&str` pre-filter
