@@ -25,8 +25,10 @@
 //!   on other text would map onto the wrong line. Other connections holding
 //!   the document do not matter: each answer is judged by its own producer;
 //! - the range does not address the region's content (it is reversed, or an
-//!   end lies past the content or past the end of its line), as a malformed
-//!   answer can — mapping it would land on unrelated host text.
+//!   end lies on a line past the content), as a malformed answer can —
+//!   mapping it would land on unrelated host text. A column past its line's
+//!   end is clamped to the line's end, as LSP defines it, in the region's
+//!   own coordinates.
 //!
 //! Hits in the requesting region itself are translated by the per-request
 //! transforms with the request-time offset and are not end-checked here: that
@@ -99,32 +101,38 @@ impl HostTarget {
     /// Translate `range` onto the host; `false` when it does not address the
     /// region's content.
     fn translate(&self, range: &mut Range) -> bool {
-        let within = addresses_content(range, &self.line_widths);
+        let within = clamp_to_content(range, &self.line_widths);
         translate_virtual_range_to_host(range, &self.offset);
         within
     }
 }
 
-/// Whether the virtual `range` is well ordered and both its ends name a real
-/// position of content whose lines are `line_widths` wide. Mapping anything
-/// else would land on host text outside the region (past its last line, or
-/// on a line's host text past the region's part of it).
+/// Clamp the virtual `range` onto content whose lines are `line_widths`
+/// wide; `false` when it does not address that content. A column past its
+/// line's end means the line's end (LSP `Position`), so it is clamped here,
+/// in virtual space: left to the client, it would clamp to the end of the
+/// HOST line, which may lie past the region's part of it. A line past the
+/// content or a reversed range would land outside the region and is refused.
 ///
 /// Positions in a combined region's masked gaps (whitespace standing in for
 /// host text between captures) pass: telling them apart needs the included
 /// spans in the translation model every bridged position shares (#996). The
 /// content check before this one means the server saw those positions as
 /// blank, so only a malformed answer names one.
-fn addresses_content(range: &Range, line_widths: &[u32]) -> bool {
-    let exists = |position: Position| {
-        usize::try_from(position.line)
+fn clamp_to_content(range: &mut Range, line_widths: &[u32]) -> bool {
+    let clamp = |position: &mut Position| {
+        let Some(&width) = usize::try_from(position.line)
             .ok()
             .and_then(|line| line_widths.get(line))
-            .is_some_and(|&width| position.character <= width)
+        else {
+            return false;
+        };
+        position.character = position.character.min(width);
+        true
     };
-    (range.start.line, range.start.character) <= (range.end.line, range.end.character)
-        && exists(range.start)
-        && exists(range.end)
+    clamp(&mut range.start)
+        && clamp(&mut range.end)
+        && (range.start.line, range.start.character) <= (range.end.line, range.end.character)
 }
 
 /// Whether an answer item's `uri` names another region's virtual document.
@@ -223,8 +231,8 @@ impl CrossRegionMapper {
                     }
                     log::debug!(
                         target: LOG_TARGET,
-                        "dropped a cross-region target in {uri:?}: its range does not \
-                         address the region's content"
+                        "dropped a cross-region target in {uri:?}: its range is reversed \
+                         or runs past the region's last line"
                     );
                     None
                 })
@@ -345,32 +353,52 @@ mod tests {
         Range::new(Position::new(start.0, start.1), Position::new(end.0, end.1))
     }
 
+    /// The range after clamping, or `None` when it is refused.
+    fn clamped(start: (u32, u32), end: (u32, u32), widths: &[u32]) -> Option<Range> {
+        let mut range = range(start, end);
+        clamp_to_content(&mut range, widths).then_some(range)
+    }
+
     #[test]
-    fn a_range_on_real_positions_addresses_the_content() {
+    fn a_range_on_real_positions_is_kept_as_is() {
         // "ab\ncdef"
         let widths = [2, 4];
-        assert!(addresses_content(&range((0, 0), (1, 4)), &widths));
-        assert!(addresses_content(&range((0, 2), (0, 2)), &widths));
+        assert_eq!(
+            clamped((0, 0), (1, 4), &widths),
+            Some(range((0, 0), (1, 4)))
+        );
+        assert_eq!(
+            clamped((0, 2), (0, 2), &widths),
+            Some(range((0, 2), (0, 2)))
+        );
     }
 
     #[test]
-    fn a_range_ending_past_the_content_does_not_address_it() {
+    fn a_column_past_its_line_is_clamped_to_the_line_end() {
         let widths = [2, 4];
-        assert!(!addresses_content(&range((1, 0), (1, 5)), &widths));
-        assert!(!addresses_content(&range((2, 0), (2, 0)), &widths));
+        assert_eq!(
+            clamped((0, 0), (0, 500), &widths),
+            Some(range((0, 0), (0, 2)))
+        );
+        assert_eq!(
+            clamped((0, 3), (1, 9), &widths),
+            Some(range((0, 2), (1, 4)))
+        );
     }
 
     #[test]
-    fn a_column_past_an_inner_line_does_not_address_the_content() {
+    fn a_line_past_the_content_is_refused() {
         let widths = [2, 4];
-        assert!(!addresses_content(&range((0, 3), (1, 0)), &widths));
-        assert!(!addresses_content(&range((0, 0), (0, 500)), &widths));
+        assert_eq!(clamped((1, 0), (2, 0), &widths), None);
+        assert_eq!(clamped((2, 0), (2, 0), &widths), None);
     }
 
     #[test]
-    fn a_reversed_range_does_not_address_the_content() {
+    fn a_reversed_range_is_refused() {
         let widths = [2, 4];
-        assert!(!addresses_content(&range((1, 2), (0, 1)), &widths));
+        assert_eq!(clamped((1, 2), (0, 1), &widths), None);
+        // Reversed only once clamped: (0, 5) means (0, 2), past (0, 1).
+        assert_eq!(clamped((0, 5), (0, 1), &widths), None);
     }
 
     #[test]
