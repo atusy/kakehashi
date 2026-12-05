@@ -341,9 +341,19 @@ impl BridgeCoordinator {
     // ========================================
 
     /// Resolve a virtual-document URI string to its `(host_url, region_id)`
-    /// (used by `window/showDocument` translation). Delegates to the pool.
+    /// (used by `window/showDocument` and `workspace/applyEdit`
+    /// translation). Delegates to the pool.
     pub(crate) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         self.pool.resolve_virtual_uri(virtual_uri).await
+    }
+
+    /// Resolve many virtual-document URIs in one pass over the open virtual
+    /// documents (cross-region navigation); unopened URIs are absent.
+    pub(crate) async fn resolve_virtual_uris<'a>(
+        &self,
+        virtual_uris: impl IntoIterator<Item = &'a str>,
+    ) -> std::collections::HashMap<&'a str, (Url, String)> {
+        self.pool.resolve_virtual_uris(virtual_uris).await
     }
 
     /// The version currently tracked for a virtual document on one connection

@@ -51,6 +51,7 @@ pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
 pub(in crate::lsp::bridge) use document_tracker::DocumentTracker;
 pub(crate) use document_tracker::{OpenedVirtualDoc, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
+pub(crate) use execute::{NavigationAnswer, SendReceipt};
 pub(crate) use message_sender::{ConnectionHandleSender, MessageSender};
 use pending_reopen::PendingReopenRegistry;
 /// Re-exported so the server-side re-open handler bounds its work by the same
@@ -1982,10 +1983,22 @@ impl LanguageServerPool {
     }
 
     /// Resolve a virtual-document URI string to its `(host_url, region_id)`
-    /// (used by `window/showDocument` translation). See
+    /// (used by `window/showDocument` translation and cross-region
+    /// navigation). See
     /// [`DocumentTracker::resolve_virtual_uri`].
     pub(super) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         self.document_tracker.resolve_virtual_uri(virtual_uri).await
+    }
+
+    /// Batch form of [`Self::resolve_virtual_uri`]; see
+    /// [`DocumentTracker::resolve_virtual_uris`].
+    pub(super) async fn resolve_virtual_uris<'a>(
+        &self,
+        virtual_uris: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, (Url, String)> {
+        self.document_tracker
+            .resolve_virtual_uris(virtual_uris)
+            .await
     }
 
     /// The version currently tracked for a virtual document on one connection
@@ -2793,6 +2806,7 @@ impl LanguageServerPool {
         let promotion_connection_key = connection_key.clone();
         let promotion_claim = Arc::clone(&claim);
         let transition_locks = Arc::clone(&self.open_transition_locks);
+        let opened_content = virtual_content.to_owned();
         let promotion = tokio::spawn(async move {
             let promoted = queued
                 && tracker
@@ -2803,7 +2817,25 @@ impl LanguageServerPool {
                         &promotion_claim,
                     )
                     .await;
-            if !promoted {
+            if promoted {
+                // The didOpen was confirmed enqueued (the `MessageSender` maps
+                // `Queued` → `Ok`), so seed the content fingerprint with the
+                // opened content. Without this, the FIRST position-only host
+                // edit — which leaves this region's content unchanged — would
+                // still re-send a didChange (and, for a server that clears on
+                // didChange, flicker the diagnostics) because no fingerprint
+                // existed to compare against (#422). Recorded here, before the
+                // transition is released, so a didChange serialized behind it
+                // records its newer content afterwards, and a cancelled caller
+                // cannot skip it. A respawn purge does not wait for this
+                // transition, so the record is taken back if one came first.
+                tracker.record_opened_content(
+                    &promotion_virtual_uri,
+                    &promotion_connection_key,
+                    &opened_content,
+                    connection_generation,
+                );
+            } else {
                 tracker
                     .rollback_open_claim_if(
                         &promotion_host_uri,
@@ -2830,15 +2862,6 @@ impl LanguageServerPool {
                 "bridge: didOpen claim invalidated during enqueue",
             ));
         }
-        // The didOpen was confirmed enqueued (the `MessageSender` maps `Queued` →
-        // `Ok`), so seed the content fingerprint with the opened content. Without
-        // this, the FIRST position-only host edit — which leaves this region's
-        // content unchanged — would still re-send a didChange (and, for a server that
-        // clears on didChange, flicker the diagnostics) because no fingerprint existed
-        // to compare against (#422).
-        self.document_tracker
-            .record_sent_content_fingerprint(virtual_uri, connection_key, virtual_content)
-            .await;
         Ok(())
     }
 
@@ -3037,6 +3060,29 @@ impl LanguageServerPool {
         self.document_tracker
             .increment_version_if_content_changed(virtual_uri, connection_key, content)
             .await
+    }
+
+    /// The stamp of the latest recorded virtual-document content send. See
+    /// [`DocumentTracker::sync_sequence`].
+    pub(super) fn sync_sequence(&self) -> u64 {
+        self.document_tracker.sync_sequence()
+    }
+
+    /// Whether the connection named by `receipt` answered its request against
+    /// exactly `content` for `virtual_uri`. See
+    /// [`DocumentTracker::downstream_holds`].
+    pub(crate) fn downstream_holds(
+        &self,
+        virtual_uri: &str,
+        content: &str,
+        receipt: &SendReceipt,
+    ) -> bool {
+        self.document_tracker.downstream_holds(
+            virtual_uri,
+            content,
+            &receipt.connection,
+            receipt.sent_by,
+        )
     }
 
     /// Record `content`'s fingerprint as sent to this connection — call only after a
@@ -11413,6 +11459,188 @@ mod tests {
             Some(3),
             "didChange should advance version after didOpen promotion"
         );
+    }
+
+    /// The didOpen's promotion outlives a cancelled caller, so the content
+    /// it opened with must be recorded as sent by the promotion itself:
+    /// otherwise the server holds a document the tracker has no content for,
+    /// and recording only after the transition is released also lets a
+    /// didChange serialized behind it be overwritten by the older content.
+    #[tokio::test]
+    async fn didopen_records_its_content_even_when_the_caller_is_cancelled() {
+        struct GatedSender {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            sent: Arc<tokio::sync::Notify>,
+        }
+
+        impl message_sender::MessageSender for GatedSender {
+            async fn send_notification<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.sent.notify_one();
+                Ok(())
+            }
+        }
+
+        let pool = Arc::new(LanguageServerPool::new());
+        let host_uri = Url::parse("file:///test/cancelled-open.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let connection_key = ConnectionKey::for_server("lua");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let task = {
+            let pool = Arc::clone(&pool);
+            let host_uri = host_uri.clone();
+            let virtual_uri = virtual_uri.clone();
+            let connection_key = connection_key.clone();
+            let mut sender = GatedSender {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                sent: Arc::clone(&sent),
+            };
+            tokio::spawn(async move {
+                pool.ensure_document_opened(
+                    &mut sender,
+                    &host_uri,
+                    &virtual_uri,
+                    "print('sent')",
+                    &connection_key,
+                )
+                .await
+            })
+        };
+
+        // Park the detached promotion on the version map, then cancel the
+        // caller that awaits it.
+        entered.notified().await;
+        let versions = pool
+            .document_tracker
+            .lock_document_versions_for_test()
+            .await;
+        release.notify_one();
+        sent.notified().await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished(), "the caller awaits the promotion");
+        task.abort();
+        let _ = task.await;
+        drop(versions);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !pool
+                .document_tracker
+                .is_document_opened_on_connection(&virtual_uri, &connection_key)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("detached promotion finishes after caller cancellation");
+
+        assert!(
+            pool.document_tracker.downstream_holds(
+                &virtual_uri.to_uri_string(),
+                "print('sent')",
+                &connection_key,
+                pool.sync_sequence(),
+            ),
+            "the opened content is recorded as what the server holds"
+        );
+    }
+
+    /// A didChange serialized behind the didOpen takes the open transition
+    /// next; by then the opened content must already be recorded as sent, or
+    /// the opener's late record overwrites the didChange's newer content.
+    #[tokio::test]
+    async fn didopen_records_its_content_before_releasing_the_transition() {
+        struct GatedSender {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            sent: Arc<tokio::sync::Notify>,
+        }
+
+        impl message_sender::MessageSender for GatedSender {
+            async fn send_notification<P: serde::Serialize + Send>(
+                &mut self,
+                _notification: JsonRpcNotification<P>,
+            ) -> io::Result<()> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.sent.notify_one();
+                Ok(())
+            }
+        }
+
+        let pool = Arc::new(LanguageServerPool::new());
+        let host_uri = Url::parse("file:///test/open-then-change.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let connection_key = ConnectionKey::for_server("lua");
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let opening = {
+            let pool = Arc::clone(&pool);
+            let host_uri = host_uri.clone();
+            let virtual_uri = virtual_uri.clone();
+            let connection_key = connection_key.clone();
+            let mut sender = GatedSender {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                sent: Arc::clone(&sent),
+            };
+            tokio::spawn(async move {
+                pool.ensure_document_opened(
+                    &mut sender,
+                    &host_uri,
+                    &virtual_uri,
+                    "print('sent')",
+                    &connection_key,
+                )
+                .await
+            })
+        };
+
+        // Park the promotion on the version map while it holds the
+        // transition, and queue a waiter on that transition behind it.
+        entered.notified().await;
+        let versions = pool
+            .document_tracker
+            .lock_document_versions_for_test()
+            .await;
+        release.notify_one();
+        sent.notified().await;
+        let next_transition_holder = {
+            let pool = Arc::clone(&pool);
+            let virtual_uri = virtual_uri.clone();
+            let connection_key = connection_key.clone();
+            tokio::spawn(async move {
+                let transition = pool.open_transition_lock(&virtual_uri, &connection_key);
+                let _guard = transition.lock().await;
+                pool.document_tracker.downstream_holds(
+                    &virtual_uri.to_uri_string(),
+                    "print('sent')",
+                    &connection_key,
+                    pool.sync_sequence(),
+                )
+            })
+        };
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !next_transition_holder.is_finished(),
+            "the waiter queues behind the promotion's transition"
+        );
+        drop(versions);
+
+        assert!(
+            next_transition_holder.await.unwrap(),
+            "the opened content is recorded before the transition is released"
+        );
+        opening.await.unwrap().expect("didOpen enqueues");
     }
 
     /// When the same virtual doc is opened on two servers (e.g., emmylua and lua_ls),

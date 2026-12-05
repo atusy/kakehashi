@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::{DashMap, DashSet};
 use tokio::sync::Mutex;
@@ -123,6 +123,15 @@ fn content_fingerprint(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// What a connection last received for one virtual document: the content's
+/// [`content_fingerprint`] and the [`DocumentTracker::sync_sequence`] value
+/// stamped when that send was recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SentContent {
+    fingerprint: u64,
+    sequence: u64,
+}
+
 /// Represents an opened virtual document for tracking.
 ///
 /// Used for didClose propagation when host document closes.
@@ -159,7 +168,9 @@ pub(crate) struct DocumentTracker {
     /// keeping per-root connections distinct.
     document_versions: Mutex<HashMap<ConnectionKey, HashMap<String, i32>>>,
     /// Map of connection key → (virtual document URI → fingerprint of the content
-    /// last sent to that connection). Lets the virt sync skip re-sending `didChange`
+    /// last sent to that connection, stamped with the [`Self::sync_sequence`] value
+    /// of that send so [`Self::downstream_holds`] can tell whether it preceded a
+    /// request). Lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
     /// edit doesn't re-analyze every region and flicker (#422). An entry is recorded
@@ -167,14 +178,20 @@ pub(crate) struct DocumentTracker {
     /// `didOpen` (`LanguageServerPool::ensure_document_opened`) and updated on each
     /// `didChange` (`record_sent_content_fingerprint`, called only on a `Queued`
     /// send) — keeping "fingerprint set ⟺ content sent" so the gate is never bumped
-    /// without a corresponding sync (a dropped send leaves the old fingerprint, and
-    /// the next edit re-syncs).
+    /// without a corresponding sync. A content-changing version bump forgets the
+    /// entry until its send is recorded, so a dropped send leaves none and the next
+    /// edit re-syncs.
     ///
     /// A `std::sync::Mutex` (not tokio's): only ever held for a brief synchronous map
     /// op, never across an `.await`, so the async mutex's overhead is unwanted (mirrors
     /// `DiagnosticAggregator::last_published`). Poisoning is recovered via
     /// `LockResultExt::recover_poison`.
-    document_fingerprints: std::sync::Mutex<HashMap<ConnectionKey, HashMap<String, u64>>>,
+    document_fingerprints: std::sync::Mutex<HashMap<ConnectionKey, HashMap<String, SentContent>>>,
+    /// Stamps each recorded content send, so a reader can tell whether a
+    /// virtual document was re-sent after a given point (see
+    /// [`Self::downstream_holds`]). Advanced under the `document_fingerprints`
+    /// lock, so the stamps in that map follow the order of recording.
+    sync_sequence: AtomicU64,
     /// Tracks which virtual documents were opened for each host document.
     ///
     /// Each OpenedVirtualDoc stores its connection key for reverse lookup during didClose.
@@ -213,6 +230,7 @@ impl DocumentTracker {
         Self {
             document_versions: Mutex::new(HashMap::new()),
             document_fingerprints: std::sync::Mutex::new(HashMap::new()),
+            sync_sequence: AtomicU64::new(0),
             host_to_virtual: Mutex::new(HashMap::new()),
             opened_documents: DashMap::new(),
             virtual_to_servers: DashMap::new(),
@@ -609,8 +627,9 @@ impl DocumentTracker {
     /// Like [`Self::increment_document_version`], but a no-op (`None`) when
     /// `content` is unchanged since the last `didChange` sent to this connection
     /// for this virtual document — so a host edit that doesn't alter a region's
-    /// extracted content doesn't re-sync and re-analyze it (#422). This method does
-    /// **not** record the fingerprint; the caller records it via
+    /// extracted content doesn't re-sync and re-analyze it (#422). On a bump it
+    /// forgets the recorded fingerprint (the content is about to change downstream)
+    /// but does **not** record the new one; the caller records it via
     /// [`Self::record_sent_content_fingerprint`] only after the `didChange` is
     /// confirmed enqueued, keeping "fingerprint set ⟺ content sent". `None` is also
     /// returned when the document isn't registered for this connection (as for
@@ -625,10 +644,10 @@ impl DocumentTracker {
         let fp = content_fingerprint(content);
 
         // Unchanged content (vs the last fingerprint **recorded as sent**) → skip the
-        // re-send and the version bump. The fingerprint is NOT updated here (see the
-        // doc): a dropped send leaves the old fingerprint so the next edit re-sends
-        // (self-healing). Held briefly and released before the version lock (the two
-        // maps are never locked together).
+        // re-send and the version bump. The new fingerprint is NOT recorded here (see
+        // the doc), so a dropped send never marks content the server lacks. Held
+        // briefly and released before the version lock (the two maps are never
+        // locked together).
         {
             let fingerprints = self
                 .document_fingerprints
@@ -637,7 +656,7 @@ impl DocumentTracker {
             if fingerprints
                 .get(connection_key)
                 .and_then(|docs| docs.get(&uri_string))
-                == Some(&fp)
+                .is_some_and(|sent| sent.fingerprint == fp)
             {
                 return None;
             }
@@ -646,10 +665,27 @@ impl DocumentTracker {
         // Content changed (or first didChange / unknown): bump the version inline,
         // reusing `uri_string` (rather than delegating to `increment_document_version`,
         // which would recompute it). `None` means the doc isn't registered here.
-        let mut versions = self.document_versions.lock().await;
-        let version = versions.get_mut(connection_key)?.get_mut(&uri_string)?;
-        *version += 1;
-        Some(*version)
+        let version = {
+            let mut versions = self.document_versions.lock().await;
+            let version = versions.get_mut(connection_key)?.get_mut(&uri_string)?;
+            *version += 1;
+            *version
+        };
+        // The caller is about to send this content, so the previously recorded
+        // content no longer describes the server once that send lands: forget it
+        // until the send is recorded. Otherwise, should the region return to the
+        // old text before then, `downstream_holds` would vouch for it while the
+        // server answers against this content. A dropped send stays self-healing:
+        // with nothing recorded, the next edit re-sends.
+        if let Some(docs) = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get_mut(connection_key)
+        {
+            docs.remove(&uri_string);
+        }
+        Some(version)
     }
 
     /// Record the fingerprint of the content just **successfully enqueued** as a
@@ -664,21 +700,123 @@ impl DocumentTracker {
         content: &str,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let fp = content_fingerprint(content);
+        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        // A respawn purge does not wait for the sender's transition, so it may
+        // have cleared this connection's records between the send and this
+        // record. It drops the version entries before the records, so a
+        // missing entry means the purge came first: take the record back
+        // rather than leave it under a key a replacement process reuses.
+        let still_open = self
+            .document_versions
+            .lock()
+            .await
+            .get(connection_key)
+            .is_some_and(|docs| docs.contains_key(&uri_string));
+        if !still_open {
+            self.take_back_sent_content(&uri_string, connection_key, sequence);
+        }
+    }
+
+    /// Remove the record stamped `sequence`, unless a later one replaced it.
+    fn take_back_sent_content(
+        &self,
+        uri_string: &str,
+        connection_key: &ConnectionKey,
+        sequence: u64,
+    ) {
+        if let Some(docs) = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get_mut(connection_key)
+            && docs
+                .get(uri_string)
+                .is_some_and(|sent| sent.sequence == sequence)
+        {
+            docs.remove(uri_string);
+        }
+    }
+
+    /// Record a `didOpen`'s content like [`Self::record_sent_content_fingerprint`],
+    /// unless the connection was purged since the open was confirmed for
+    /// `expected_generation`. The purge does not wait for the open, so its
+    /// clearing of this connection's records may come first; a record left
+    /// after it would vouch, under a key a replacement process reuses, for a
+    /// document that process never received. A purge bumps the generation
+    /// before it clears the records, so either it clears this record or the
+    /// check below sees the bump and takes the record back.
+    pub(super) fn record_opened_content(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+        expected_generation: u64,
+    ) {
+        let uri_string = virtual_uri.to_uri_string();
+        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        if self.connection_generation(connection_key) != expected_generation {
+            self.take_back_sent_content(&uri_string, connection_key, sequence);
+        }
+    }
+
+    /// Stamp and store `content` as last sent; returns the stamp.
+    fn record_sent_content(
+        &self,
+        uri_string: &str,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) -> u64 {
+        let fingerprint = content_fingerprint(content);
         let mut fingerprints = self
             .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints");
+        let sequence = self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let sent = SentContent {
+            fingerprint,
+            sequence,
+        };
         // Clone the connection key only when first inserting it (common path: the
         // connection is already present, so look up by borrow).
         if let Some(docs) = fingerprints.get_mut(connection_key) {
-            docs.insert(uri_string, fp);
+            docs.insert(uri_string.to_owned(), sent);
         } else {
             fingerprints
                 .entry(connection_key.clone())
                 .or_default()
-                .insert(uri_string, fp);
+                .insert(uri_string.to_owned(), sent);
         }
+        sequence
+    }
+
+    /// The stamp of the latest recorded content send. A send recorded at or
+    /// before this value was enqueued before any message its caller enqueues
+    /// afterwards.
+    pub(super) fn sync_sequence(&self) -> u64 {
+        self.sync_sequence.load(Ordering::SeqCst)
+    }
+
+    /// Whether `connection` last received exactly `content` for `virtual_uri`,
+    /// recorded no later than `sent_by` (a [`Self::sync_sequence`] read taken
+    /// right before a request was enqueued on that connection). Then the
+    /// connection answered that request against `content`. A later send, an
+    /// update still in flight, a document the connection does not hold (closed,
+    /// or never opened there), or live content that was never sent means its
+    /// answer may describe other text.
+    pub(super) fn downstream_holds(
+        &self,
+        virtual_uri: &str,
+        content: &str,
+        connection: &ConnectionKey,
+        sent_by: u64,
+    ) -> bool {
+        let fingerprint = content_fingerprint(content);
+        self.document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get(connection)
+            .and_then(|docs| docs.get(virtual_uri))
+            .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1112,15 +1250,17 @@ impl DocumentTracker {
 
     /// Resolve a virtual-document URI string back to its `(host_url, region_id)`.
     ///
-    /// Used by the inbound `window/showDocument` translation to recover which
-    /// host document and injection region a downstream-supplied virtual URI
-    /// refers to. Returns `None` when the URI is not a currently-open virtual
-    /// document.
+    /// Used by inbound `window/showDocument` / `workspace/applyEdit`
+    /// translation to recover which host document and
+    /// injection region a downstream-supplied virtual URI refers to. Returns
+    /// `None` when the URI is not a currently-open virtual document.
     ///
     /// O(N) over open virtual docs (the virtual URI string encodes only the host
     /// *directory* + region id, not the host filename, so the host can't be
-    /// derived without a scan). `window/showDocument` is rare, so the scan is
-    /// acceptable.
+    /// derived without a scan). Inbound `window/showDocument` and
+    /// `workspace/applyEdit` are rare, so the scan is acceptable; navigation,
+    /// which may name many regions per answer, uses
+    /// [`Self::resolve_virtual_uris`] to scan once.
     pub(super) async fn resolve_virtual_uri(&self, virtual_uri: &str) -> Option<(Url, String)> {
         // A non-virtual URI can't match any open virtual document, so bail before
         // taking the lock. The parsed `region_id` is then a cheap `&str` pre-filter
@@ -1141,6 +1281,43 @@ impl DocumentTracker {
             }
         }
         None
+    }
+
+    /// [`Self::resolve_virtual_uri`] for many URIs in one pass over the open
+    /// virtual documents (O(open docs + URIs), one lock), so an answer naming
+    /// many regions does not rescan per URI. URIs that name no open virtual
+    /// document are absent from the result.
+    pub(super) async fn resolve_virtual_uris<'a>(
+        &self,
+        virtual_uris: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<&'a str, (Url, String)> {
+        let mut wanted: HashMap<String, Vec<&'a str>> = HashMap::new();
+        for uri in virtual_uris {
+            if let Some(region_id) = VirtualDocumentUri::region_id_of(uri) {
+                wanted.entry(region_id).or_default().push(uri);
+            }
+        }
+        let mut resolved = HashMap::new();
+        if wanted.is_empty() {
+            return resolved;
+        }
+        let host_map = self.host_to_virtual.lock().await;
+        for (host, docs) in host_map.iter() {
+            for doc in docs {
+                // Region id first: only a candidate pays for the URI string.
+                let Some(candidates) = wanted.get(doc.virtual_uri.region_id()) else {
+                    continue;
+                };
+                let doc_uri = doc.virtual_uri.to_uri_string();
+                for &uri in candidates {
+                    if uri == doc_uri {
+                        resolved
+                            .insert(uri, (host.clone(), doc.virtual_uri.region_id().to_owned()));
+                    }
+                }
+            }
+        }
+        resolved
     }
 }
 
@@ -1668,6 +1845,144 @@ mod tests {
                 .await,
             Some(3),
             "changed content sends and bumps"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_holds_only_content_sent_before_the_read() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
+            "a document the connection never received is not held"
+        );
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+        let sent_by = tracker.sync_sequence();
+        assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by));
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", &conn, sent_by),
+            "live content that was never sent is not held"
+        );
+
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by),
+            "a send recorded after the read may have reached the server after the request"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_holds_fails_while_a_content_update_is_in_flight() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .await;
+
+        // A change to new content is about to be sent; until its send is
+        // recorded the server may already hold it, even if the live content
+        // has since returned to the old text.
+        assert!(
+            tracker
+                .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+                .await
+                .is_some()
+        );
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
+            "content superseded by an in-flight send is not what the server holds"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_recorded_after_its_connection_was_purged_leaves_no_record() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        let generation = tracker.connection_generation(&conn);
+
+        // The purge ran between the open's confirmation and its record.
+        tracker.purge_connection(&conn).await;
+        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
+            "a replacement process under the same key never received this content"
+        );
+
+        let generation = tracker.connection_generation(&conn);
+        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()));
+    }
+
+    #[tokio::test]
+    async fn content_recorded_after_its_connection_was_purged_leaves_no_record() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+
+        // A didChange was enqueued, then the purge ran before its record.
+        tracker.purge_connection(&conn).await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2")
+            .await;
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", &conn, tracker.sync_sequence()),
+            "a replacement process under the same key never received this content"
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_holds_judges_only_the_answering_connection() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let uri = virtual_uri.to_uri_string();
+        let current = ConnectionKey::for_server("lua");
+        let lagging = ConnectionKey::for_server("lua-other");
+        for conn in [&current, &lagging] {
+            tracker
+                .register_opened_document(&host_uri, &virtual_uri, conn)
+                .await;
+        }
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &lagging, "local x = 1")
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &current, "local x = 2")
+            .await;
+        let sent_by = tracker.sync_sequence();
+
+        assert!(
+            tracker.downstream_holds(&uri, "local x = 2", &current, sent_by),
+            "another connection lagging behind does not taint this one's answer"
+        );
+        assert!(
+            !tracker.downstream_holds(&uri, "local x = 2", &lagging, sent_by),
+            "the lagging connection's own answer is still refused"
         );
     }
 
@@ -2435,6 +2750,41 @@ mod tests {
                 .await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_virtual_uris_resolves_open_documents_across_hosts() {
+        let tracker = DocumentTracker::new();
+        let doc = Url::parse("file:///project/doc.md").unwrap();
+        let other = Url::parse("file:///project/other.md").unwrap();
+        let in_doc = VirtualDocumentUri::new(&url_to_uri(&doc), "lua", "lua-0");
+        let in_other = VirtualDocumentUri::new(&url_to_uri(&other), "lua", "lua-1");
+        // Same region id under another host directory, never opened.
+        let unopened =
+            VirtualDocumentUri::new(&"file:///elsewhere/doc.md".parse().unwrap(), "lua", "lua-0");
+        let conn = ConnectionKey::for_server("lua");
+        tracker.register_opened_document(&doc, &in_doc, &conn).await;
+        tracker
+            .register_opened_document(&other, &in_other, &conn)
+            .await;
+
+        let (in_doc, in_other, unopened) = (
+            in_doc.to_uri_string(),
+            in_other.to_uri_string(),
+            unopened.to_uri_string(),
+        );
+        let resolved = tracker
+            .resolve_virtual_uris([
+                in_doc.as_str(),
+                in_other.as_str(),
+                unopened.as_str(),
+                "file:///project/real.lua",
+            ])
+            .await;
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[in_doc.as_str()], (doc, "lua-0".to_string()));
+        assert_eq!(resolved[in_other.as_str()], (other, "lua-1".to_string()));
     }
 
     #[tokio::test]

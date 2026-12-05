@@ -8,6 +8,7 @@
 //! This handler uses `send_request()` to queue requests via the channel-based
 //! writer task, ensuring FIFO ordering with other messages.
 
+use crate::lsp::bridge::NavigationAnswer;
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
@@ -42,7 +43,7 @@ impl LanguageServerPool {
         include_declaration: bool,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<tower_lsp_server::ls_types::NumberOrString>,
-    ) -> io::Result<Option<Vec<Location>>> {
+    ) -> io::Result<NavigationAnswer<Location>> {
         let handle = self
             .get_or_create_virtual_connection(
                 server_name,
@@ -53,7 +54,7 @@ impl LanguageServerPool {
             )
             .await?;
         if !handle.has_capability("textDocument/references") {
-            return Ok(None);
+            return Ok(NavigationAnswer::unsent());
         }
         self.execute_position_bridge_request_with_handle(
             handle,
@@ -93,6 +94,10 @@ impl LanguageServerPool {
                     ctx.host_uri_lsp,
                     ctx.offset,
                 )
+                .map(|items| NavigationAnswer {
+                    items,
+                    receipt: Some(ctx.receipt.clone()),
+                })
             },
         )
         .await?
@@ -100,9 +105,10 @@ impl LanguageServerPool {
 }
 
 /// Normalize a `references` response (`Location[] | null`) into
-/// `io::Result<Option<Vec<Location>>>`, applying the same URI filter as goto:
-/// keep real-file URIs, translate matches on the request's virtual URI, drop
-/// other virtual URIs (cross-region offsets are unsafe). `Ok(Some(vec))` may
+/// `io::Result<Option<Vec<Location>>>`, applying the same URI rule as goto:
+/// keep real-file URIs, translate matches on the request's virtual URI, keep
+/// other virtual URIs verbatim for the LSP layer's cross-region pass
+/// (`cross_region_navigation`). `Ok(Some(vec))` may
 /// be empty — an empty array from the server is preserved as-is, while
 /// `Ok(None)` covers the answers the protocol allows that carry no array: a
 /// JSON-RPC error response or a `null` result. Protocol violations — a
@@ -145,15 +151,19 @@ fn transform_references_response_to_host(
         // Location[] → transform each location
         match serde_json::from_value::<Vec<Location>>(result) {
             Ok(locations) => {
-                let transformed: Vec<Location> = locations
-                    .into_iter()
-                    .filter_map(|location| {
-                        transform_location_for_goto(location, request_virtual_uri, host_uri, offset)
-                    })
-                    .collect();
-
-                // Preserve empty array after filtering
-                return Ok(Some(transformed));
+                return Ok(Some(
+                    locations
+                        .into_iter()
+                        .map(|location| {
+                            transform_location_for_goto(
+                                location,
+                                request_virtual_uri,
+                                host_uri,
+                                offset,
+                            )
+                        })
+                        .collect(),
+                ));
             }
             Err(err) => {
                 log::warn!(
@@ -407,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn references_response_filters_cross_region_virtual_uris() {
+    fn references_response_keeps_cross_region_virtual_uris_verbatim() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let response = serde_json::json!({
@@ -433,16 +443,16 @@ mod tests {
             &RegionOffset::new(region_start_line, 0),
         );
 
-        // Should filter out cross-region virtual URI, resulting in empty array
+        // Another region's offset is unknown here: the location stays in
+        // that region's virtual coordinates for the LSP layer's pass.
         let locations = transformed.unwrap().unwrap();
-        assert!(
-            locations.is_empty(),
-            "Should have empty array after filtering"
-        );
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].uri.as_str(), other_virtual_uri);
+        assert_eq!(locations[0].range.start.line, 0); // Untranslated
     }
 
     #[test]
-    fn references_response_filters_mixed_with_cross_region() {
+    fn references_response_translates_only_the_requesting_region() {
         let request_virtual_uri = "file:///project/kakehashi-virtual-uri-region-0.lua";
         let other_virtual_uri = "file:///project/kakehashi-virtual-uri-region-1.lua";
         let real_file_uri = "file:///project/real_file.lua";
@@ -484,10 +494,12 @@ mod tests {
         );
 
         let locations = transformed.unwrap().unwrap();
-        assert_eq!(locations.len(), 2); // Cross-region filtered out
+        assert_eq!(locations.len(), 3);
         assert_eq!(locations[0].uri, host_uri);
         assert_eq!(locations[0].range.start.line, 3); // Transformed: 0 + 3
-        assert_eq!(locations[1].uri.as_str(), real_file_uri);
-        assert_eq!(locations[1].range.start.line, 10); // Preserved
+        assert_eq!(locations[1].uri.as_str(), other_virtual_uri);
+        assert_eq!(locations[1].range.start.line, 5); // Left for the LSP layer
+        assert_eq!(locations[2].uri.as_str(), real_file_uri);
+        assert_eq!(locations[2].range.start.line, 10); // Preserved
     }
 }

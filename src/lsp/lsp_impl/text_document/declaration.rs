@@ -58,6 +58,7 @@ impl Kakehashi {
         // Aggregate the fanned-out servers' progress onto the editor's token
         // (ls-bridge-client-progress).
         ctx.document.client_progress_token = client_progress_token;
+        let mapper = self.cross_region_mapper(&ctx);
 
         let (cancel_rx, _cancel_guard) =
             self.subscribe_cancel(ctx.document.upstream_request_id.as_ref());
@@ -68,22 +69,29 @@ impl Kakehashi {
         let result = dispatch_preferred(
             &ctx.document,
             pool.clone(),
-            |t| async move {
-                t.pool
-                    .send_declaration_request(
-                        &t.server_name,
-                        &t.server_config,
-                        &t.uri,
-                        position,
-                        t.region_end(),
-                        &t.injection_language,
-                        &t.region_id,
-                        t.offset,
-                        &t.virtual_content,
-                        t.upstream_id,
-                        t.client_progress_token,
-                    )
-                    .await
+            |t| {
+                let mapper = mapper.clone();
+                async move {
+                    // Map before the fan-in judges emptiness: an answer whose
+                    // sibling-region hits are all dropped must not win.
+                    let answer = t
+                        .pool
+                        .send_declaration_request(
+                            &t.server_name,
+                            &t.server_config,
+                            &t.uri,
+                            position,
+                            t.region_end(),
+                            &t.injection_language,
+                            &t.region_id,
+                            t.offset,
+                            &t.virtual_content,
+                            t.upstream_id,
+                            t.client_progress_token,
+                        )
+                        .await?;
+                    Ok(mapper.map(answer).await)
+                }
             },
             |opt| matches!(opt, Some(v) if !v.is_empty()),
             cancel_rx,

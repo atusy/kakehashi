@@ -20,6 +20,33 @@ use crate::lsp::bridge::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, host_position_within_region_bounds,
 };
 
+/// Which connection a bridge request went to, and the pool's sync sequence
+/// read right before that request was enqueued: every virtual-document
+/// content send recorded at or before `sent_by` reached the server ahead of
+/// the request.
+#[derive(Debug, Clone)]
+pub(crate) struct SendReceipt {
+    pub(crate) connection: super::ConnectionKey,
+    pub(crate) sent_by: u64,
+}
+
+/// A navigation answer (goto family, references) with the receipt of the
+/// request that produced it; `receipt` is `None` when no request was sent.
+pub(crate) struct NavigationAnswer<T> {
+    pub(crate) items: Option<Vec<T>>,
+    pub(crate) receipt: Option<SendReceipt>,
+}
+
+impl<T> NavigationAnswer<T> {
+    /// No request was sent (the server lacks the capability).
+    pub(crate) fn unsent() -> Self {
+        Self {
+            items: None,
+            receipt: None,
+        }
+    }
+}
+
 /// Context provided to response transformers during bridge request execution.
 ///
 /// This struct holds the data that response transformers commonly need to
@@ -34,6 +61,8 @@ pub(crate) struct BridgeResponseContext<'a> {
     pub host_uri_lsp: &'a Uri,
     /// The injection region offset for coordinate translation back to host space.
     pub offset: &'a RegionOffset,
+    /// The connection and sync sequence the request was sent with.
+    pub receipt: SendReceipt,
 }
 
 pub(crate) struct RequestHostLifecycle<'a> {
@@ -240,6 +269,7 @@ impl LanguageServerPool {
         // the claim + send excludes the purge from interleaving — the same
         // guard the host path (`execute_host_request`) uses. Lock order
         // connections → document tracker matches the respawn purge.
+        let sent_by;
         {
             let connections = self.connections().await;
             if !connections.get(connection_key).is_some_and(|current| {
@@ -275,6 +305,9 @@ impl LanguageServerPool {
                 return Err(e);
             }
 
+            // Read the sync sequence as late as possible: every content send
+            // recorded by now is already ahead of this request in the FIFO.
+            sent_by = self.sync_sequence();
             // Queue the request via single-writer loop (ls-bridge-message-ordering)
             if let Err(e) = handle.send_request(request, request_id) {
                 drop(connections);
@@ -303,6 +336,10 @@ impl LanguageServerPool {
             virtual_uri_string: virtual_uri.to_uri_string(),
             host_uri_lsp: &host_uri_lsp,
             offset,
+            receipt: SendReceipt {
+                connection: connection_key.clone(),
+                sent_by,
+            },
         };
 
         Ok(transform_response(response?, &context))
@@ -473,10 +510,16 @@ impl LanguageServerPool {
             let host_uri_lsp = crate::lsp::lsp_impl::url_to_uri(host_uri)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let virtual_uri = VirtualDocumentUri::new(&host_uri_lsp, injection_language, region_id);
+            // No request is sent: the receipt names the connection, and its
+            // sequence vouches for nothing sent after this point.
             let context = BridgeResponseContext {
                 virtual_uri_string: virtual_uri.to_uri_string(),
                 host_uri_lsp: &host_uri_lsp,
                 offset,
+                receipt: SendReceipt {
+                    connection: handle.key().clone(),
+                    sent_by: self.sync_sequence(),
+                },
             };
             return Ok(transform_response(
                 serde_json::json!({ "result": null }),
@@ -980,6 +1023,10 @@ mod tests {
             virtual_uri_string: "file:///project/virtual.lua".to_string(),
             host_uri_lsp: &host_uri,
             offset: &offset,
+            receipt: SendReceipt {
+                connection: super::super::ConnectionKey::for_server("lua"),
+                sent_by: 0,
+            },
         };
         assert_eq!(ctx.virtual_uri_string, "file:///project/virtual.lua");
         assert_eq!(ctx.host_uri_lsp, &host_uri);

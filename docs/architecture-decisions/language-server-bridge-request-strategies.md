@@ -32,7 +32,10 @@ A single bridge strategy doesn't fit all methods. We need per-method strategies 
 **Critical insight**: Injection regions are isolated code fragments with no
 relationship to OTHER VIRTUAL REGIONS — each is analyzed on its own. Real
 files on disk (library sources, workspace files) remain valid targets. This
-affects how we handle features that can return cross-file results.
+affects how we handle features that can return cross-file results. The one
+exception is navigation: a server that indexes every opened document can
+answer goto or references with another region's virtual URI, and those
+read-only locations are mapped onto that region's host (edits never are).
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -52,7 +55,8 @@ affects how we handle features that can return cross-file results.
 │         └──────────────────────────────┘                        │
 │                                                                 │
 │  Result: Location in serde crate → KEPT (real file on disk);   │
-│  only OTHER VIRTUAL-REGION locations are filtered out           │
+│  OTHER VIRTUAL-REGION locations: mapped (navigation) or         │
+│  filtered (edits)                                               │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -104,16 +108,16 @@ affects how we handle features that can return cross-file results.
 Request (cursor in injection) ──▶ Forward to language server
                                          │
                                          ▼
-                                  Filter response
+                                  Transform response
                                   (translate same-region virtual URIs,
-                                   keep real-file URIs untranslated, drop
-                                   other virtual-region URIs)
+                                   keep real-file URIs untranslated, keep
+                                   other virtual-region URIs verbatim)
                                          │
                                          ▼
-                                  Translate positions
-                                  (virtual → host — same-region
-                                   targets only; real-file locations
-                                   keep URI and range unchanged)
+                                  Map other regions (goto family and
+                                  references, per server before fan-in)
+                                  (other-region targets → their host;
+                                   dropped when untrustworthy)
 ```
 
 **Per-Method Details**:
@@ -124,8 +128,8 @@ Request (cursor in injection) ──▶ Forward to language server
 |--------|----------|
 | Input | Position (host → virtual translation) |
 | Output | Location[] (a scalar downstream Location is normalized to a vector) or LocationLink[] (for link-capable clients) |
-| Cross-file | Real-file targets preserved (incl. host-URI targets, not containment-checked); only locations addressed to OTHER regions' virtual URIs filtered |
-| Position mapping | Range start/end: virtual → host. Known gap: a LocationLink whose target is a real/host URI passes through whole, leaving its `originSelectionRange` (a source-document range) in virtual coordinates |
+| Cross-file | Real-file targets preserved (incl. host-URI targets, not containment-checked); targets addressed to OTHER regions' virtual URIs are mapped onto their region's host, or dropped (see below) |
+| Position mapping | Range start/end: virtual → host (an other-region target through its own region's live geometry). Known gap: a LocationLink whose target is a real/host URI passes through whole, leaving its `originSelectionRange` (a source-document range) in virtual coordinates |
 
 #### textDocument/references
 
@@ -133,12 +137,23 @@ Request (cursor in injection) ──▶ Forward to language server
 |--------|----------|
 | Input | Position + includeDeclaration flag |
 | Output | Location[] |
-| Cross-file | Real-file locations preserved (incl. host-URI, not containment-checked); only locations addressed to OTHER regions' virtual URIs filtered |
-| Position mapping | Own-virtual-URI locations' ranges: virtual → host; real/host-URI locations keep their ranges unchanged |
+| Cross-file | Real-file locations preserved (incl. host-URI, not containment-checked); locations addressed to OTHER regions' virtual URIs are mapped onto their region's host, or dropped (see below) |
+| Position mapping | Own-virtual-URI locations' ranges: virtual → host; other-region locations through their own region's live geometry; real/host-URI locations keep their ranges unchanged |
 
 **Important**: References may return many locations. Real-file locations pass
-through as-is; locations in OTHER injection regions of the host document are
-filtered (their virtual URIs would be meaningless to the editor).
+through as-is. A location in ANOTHER injection region — of this host or of
+another open document — is mapped onto that region's host, because a server
+that indexes every opened document (R's languageserver) answers across code
+chunks. Each server's answer is mapped before the preferred fan-in judges it,
+so a server whose other-region hits are all dropped does not win over the next
+server. A target is dropped when it cannot be trusted: its virtual URI names
+no open document, its region no longer resolves, its region lives in the
+requesting host and that host was edited after the request resolved its own
+region, the answering connection did not last receive the region's live
+content before the request was enqueued (a later edit or a pending sync means
+the answer describes other text), or its range does not lie within the region's
+content. A target in another host is checked against that host's own text, so
+an edit to the requesting host alone does not drop it.
 
 #### textDocument/hover
 
@@ -396,12 +411,12 @@ foldingRange, linkedEditingRange, … — lives in `docs/language-features.md`.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| definition (+ declaration / typeDefinition / implementation) | ✅ Implemented | Shared goto transformer; real-file URIs kept, cross-region virtual URIs dropped |
+| definition (+ declaration / typeDefinition / implementation) | ✅ Implemented | Shared goto transformer; real-file URIs kept, cross-region virtual URIs mapped onto their own region (dropped when that region is stale or the range escapes it) |
 | hover | ✅ Implemented | Pass-through with position translation |
 | signatureHelp | ✅ Implemented | Pass-through |
 | completion | ✅ Implemented | Fail-closed edit guards; atomic additionalTextEdits drop |
 | completionItem/resolve | ✅ Implemented | Envelope-routed (virt and host layers); an unsafe resolved PRIMARY edit serves the unresolved item, unsafe additionalTextEdits drop as an atomic set. Host-layer items forward verbatim — already host coordinates, so no translation and no region guard (the lifetime stamp still gates them, and a reply the document was edited under in flight is refused) |
-| references | ✅ Implemented | Real-file URIs kept, cross-region virtual URIs dropped |
+| references | ✅ Implemented | Real-file URIs kept, cross-region virtual URIs mapped as for definition |
 | type hierarchy prepare/supertypes/subtypes | ✅ Implemented | Preferred host/virt preparation; both expansion directions route to the exact producer and preserve recursive item provenance |
 | rename | ✅ Implemented | With workspace edit validation |
 | codeAction | ✅ Implemented | Edit-carrying, lazy (`codeAction/resolve` routed to the origin server), command-carrying (`workspace/executeCommand` name-routing + palette dispatch), host layer, multi-region menu merge; strict edit validation (cross-region / region bounds incl. per-line prefix floor) |

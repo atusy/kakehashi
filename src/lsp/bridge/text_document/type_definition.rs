@@ -8,6 +8,7 @@
 //! This handler uses `send_request()` to queue requests via the channel-based
 //! writer task, ensuring FIFO ordering with other messages.
 
+use crate::lsp::bridge::NavigationAnswer;
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
@@ -40,7 +41,7 @@ impl LanguageServerPool {
         virtual_content: &str,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<tower_lsp_server::ls_types::NumberOrString>,
-    ) -> io::Result<Option<Vec<LocationLink>>> {
+    ) -> io::Result<NavigationAnswer<LocationLink>> {
         let handle = self
             .get_or_create_virtual_connection(
                 server_name,
@@ -51,7 +52,7 @@ impl LanguageServerPool {
             )
             .await?;
         if !handle.has_capability("textDocument/typeDefinition") {
-            return Ok(None);
+            return Ok(NavigationAnswer::unsent());
         }
         self.execute_position_bridge_request_with_handle(
             handle,
@@ -73,13 +74,14 @@ impl LanguageServerPool {
                     client_progress_token,
                 )
             },
-            |response, ctx| {
-                transform_goto_response_to_host(
+            |response, ctx| NavigationAnswer {
+                items: transform_goto_response_to_host(
                     response,
                     &ctx.virtual_uri_string,
                     ctx.host_uri_lsp,
                     ctx.offset,
-                )
+                ),
+                receipt: Some(ctx.receipt.clone()),
             },
         )
         .await

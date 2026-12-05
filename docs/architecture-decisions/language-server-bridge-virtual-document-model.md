@@ -43,7 +43,7 @@ Host: file:///docs/tutorial.md
 | **Conflicts** | ✅ No conflicts—each block can have `fn main()` | ❌ Duplicate symbols cause errors |
 | **Documentation patterns** | ✅ Matches reality—examples are standalone | ❌ Assumes literate programming |
 | **Offset mapping** | ✅ Simple—contiguous region → contiguous virtual | ❌ Complex—non-contiguous gaps |
-| **Cross-block refs** | ❌ Cannot resolve `foo()` from another block | ✅ Would work if combined |
+| **Cross-block refs** | ⚠️ Only when the downstream indexes every opened document (navigation results are then mapped back to the other block) | ✅ Would work if combined |
 
 Real-world documentation code blocks are typically **independent examples** that would conflict if combined.
 
@@ -190,7 +190,7 @@ One language server process handles **all virtual documents** for that language,
 
 ### Negative
 
-- **No cross-block navigation**: Cannot go-to-definition across blocks when isolated
+- **Limited cross-block navigation**: Go-to-definition and references reach another block only when the downstream indexes every opened document; kakehashi then maps the result back to that block
 - **Many virtual URIs**: Large documents with many injections create many virtual documents
 - **Disk overhead**: Materialized documents use temp disk space
 - **Non-isolated mode complexity**: Future implementation requires line number preservation logic

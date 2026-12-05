@@ -2,9 +2,11 @@
 //! coordinates via `RegionOffset` (line offset + first-line column adjust),
 //! returning strongly-typed LSP values. All transformers share the signature
 //! `fn(response, request_virtual_uri, host_uri, offset: &RegionOffset)` and
-//! the same URI filter: keep real files (cross-file jumps), translate
-//! request-virtual-URI matches, drop other virtual URIs (cross-region offsets
-//! are unsafe). Used by goto definition/type_definition/implementation/declaration.
+//! the same URI rule: keep real files (cross-file jumps), translate
+//! request-virtual-URI matches, and keep other virtual URIs verbatim — only
+//! the requesting region's offset is known here, so the LSP layer maps those
+//! onto their own regions afterwards (`cross_region_navigation`). Used by goto
+//! definition/type_definition/implementation/declaration and references.
 
 use super::jsonrpc::response_has_jsonrpc_error;
 use super::translation::{RegionOffset, translate_virtual_range_to_host};
@@ -17,11 +19,11 @@ use tower_lsp_server::ls_types::{Location, LocationLink, Uri};
 
 /// Normalize the `Location | Location[] | LocationLink[]` shapes returned by
 /// goto-family endpoints (definition, type_definition, implementation, declaration)
-/// into `Vec<LocationLink>`, filtering URIs in the process: keep real files
-/// (cross-file jumps), translate matches on the request's virtual URI, drop
-/// other virtual URIs since cross-region offsets are unsafe.
+/// into `Vec<LocationLink>`, rewriting URIs in the process: keep real files
+/// (cross-file jumps), translate matches on the request's virtual URI, and
+/// keep other virtual URIs verbatim for the LSP layer's cross-region pass.
 ///
-/// An empty filtered vec is preserved (not collapsed to `None`) so callers can
+/// An empty answer is preserved (not collapsed to `None`) so callers can
 /// distinguish "searched, no results" from "search failed".
 pub(crate) fn transform_goto_response_to_host(
     mut response: serde_json::Value,
@@ -49,8 +51,9 @@ pub(crate) fn transform_goto_response_to_host(
     if result.is_object() {
         // Single Location → convert to LocationLink
         if let Ok(location) = serde_json::from_value::<Location>(result) {
-            return transform_location_for_goto(location, request_virtual_uri, host_uri, offset)
-                .map(|loc| vec![location_to_location_link(loc)]);
+            return Some(vec![location_to_location_link(
+                transform_location_for_goto(location, request_virtual_uri, host_uri, offset),
+            )]);
         }
     } else if result.is_array() {
         // Could be Location[] or LocationLink[]
@@ -64,34 +67,36 @@ pub(crate) fn transform_goto_response_to_host(
         if arr.first()?.get("targetUri").is_some() {
             // LocationLink[] → use directly
             if let Ok(links) = serde_json::from_value::<Vec<LocationLink>>(result) {
-                let transformed: Vec<LocationLink> = links
-                    .into_iter()
-                    .filter_map(|link| {
-                        transform_location_link_for_goto(
-                            link,
-                            request_virtual_uri,
-                            host_uri,
-                            offset,
-                        )
-                    })
-                    .collect();
-
-                // Preserve empty array after filtering
-                return Some(transformed);
+                return Some(
+                    links
+                        .into_iter()
+                        .map(|link| {
+                            transform_location_link_for_goto(
+                                link,
+                                request_virtual_uri,
+                                host_uri,
+                                offset,
+                            )
+                        })
+                        .collect(),
+                );
             }
         } else {
             // Location[] → convert each to LocationLink
             if let Ok(locations) = serde_json::from_value::<Vec<Location>>(result) {
-                let transformed: Vec<LocationLink> = locations
-                    .into_iter()
-                    .filter_map(|location| {
-                        transform_location_for_goto(location, request_virtual_uri, host_uri, offset)
-                            .map(location_to_location_link)
-                    })
-                    .collect();
-
-                // Preserve empty array after filtering
-                return Some(transformed);
+                return Some(
+                    locations
+                        .into_iter()
+                        .map(|location| {
+                            location_to_location_link(transform_location_for_goto(
+                                location,
+                                request_virtual_uri,
+                                host_uri,
+                                offset,
+                            ))
+                        })
+                        .collect(),
+                );
             }
         }
     }
@@ -128,30 +133,32 @@ pub(crate) fn location_link_to_location(link: LocationLink) -> Location {
     }
 }
 
-/// Transform a single Location to host coordinates for goto endpoints, returning
-/// `None` to filter out a cross-region virtual URI (its offsets are unsafe here).
+/// Transform a single Location to host coordinates for goto endpoints. A
+/// location in ANOTHER virtual document is returned verbatim: its region's
+/// offset is unknown here, and the LSP layer maps it (`cross_region_navigation`).
 pub(crate) fn transform_location_for_goto(
     mut location: Location,
     request_virtual_uri: &str,
     host_uri: &Uri,
     offset: &RegionOffset,
-) -> Option<Location> {
+) -> Location {
     let uri_str = location.uri.as_str();
 
     // Case 1: NOT a virtual URI (real file reference) → preserve as-is
     if !VirtualDocumentUri::is_virtual_uri(uri_str) {
-        return Some(location);
+        return location;
     }
 
     // Case 2: Same virtual URI as request → use request's context
     if uri_str == request_virtual_uri {
         location.uri = host_uri.clone();
         translate_virtual_range_to_host(&mut location.range, offset);
-        return Some(location);
+        return location;
     }
 
-    // Case 3: Different virtual URI (cross-region) → filter out
-    None
+    // Case 3: Different virtual URI (cross-region) → verbatim; the LSP layer
+    // resolves that region's own offset.
+    location
 }
 
 /// Transform a single LocationLink to host coordinates for goto endpoints.
@@ -159,14 +166,14 @@ pub(crate) fn transform_location_for_goto(
 /// `originSelectionRange` belongs to the requesting virtual document, so it is
 /// always translated to host coordinates. Target ranges are translated only when
 /// the target points back to the same virtual document; real-file targets are
-/// preserved as-is. Targets pointing at a different virtual URI are filtered
-/// out because cross-region offsets are unsafe.
+/// preserved as-is. Targets pointing at a different virtual URI keep their
+/// virtual coordinates for the LSP layer's cross-region pass.
 fn transform_location_link_for_goto(
     mut link: LocationLink,
     request_virtual_uri: &str,
     host_uri: &Uri,
     offset: &RegionOffset,
-) -> Option<LocationLink> {
+) -> LocationLink {
     if let Some(ref mut origin_range) = link.origin_selection_range {
         translate_virtual_range_to_host(origin_range, offset);
     }
@@ -174,7 +181,7 @@ fn transform_location_link_for_goto(
 
     // Case 1: NOT a virtual URI (real file reference) → preserve as-is
     if !VirtualDocumentUri::is_virtual_uri(uri_str) {
-        return Some(link);
+        return link;
     }
 
     // Case 2: Same virtual URI as request → use request's context
@@ -182,11 +189,12 @@ fn transform_location_link_for_goto(
         link.target_uri = host_uri.clone();
         translate_virtual_range_to_host(&mut link.target_range, offset);
         translate_virtual_range_to_host(&mut link.target_selection_range, offset);
-        return Some(link);
+        return link;
     }
 
-    // Case 3: Different virtual URI (cross-region) → filter out
-    None
+    // Case 3: Different virtual URI (cross-region) → verbatim target; the LSP
+    // layer resolves that region's own offset.
+    link
 }
 
 #[cfg(test)]

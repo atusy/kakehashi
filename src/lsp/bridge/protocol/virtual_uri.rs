@@ -255,6 +255,12 @@ impl VirtualDocumentUri {
     /// files. Uses URL parsing rather than string splitting so query strings containing
     /// slashes (e.g. `?path=/foo/bar`) don't confuse filename extraction.
     pub(crate) fn is_virtual_uri(uri: &str) -> bool {
+        // The filename check below compares the raw (undecoded) segment, so
+        // a URI lacking the raw prefix anywhere can never match: rejecting it
+        // here spares real-file locations in a large answer a full parse.
+        if !uri.contains(VIRTUAL_URI_PREFIX) {
+            return false;
+        }
         // Parse URI using the url crate for proper RFC 3986 handling
         let Ok(url) = url::Url::parse(uri) else {
             return false;
