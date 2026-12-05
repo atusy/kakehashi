@@ -74,8 +74,9 @@ impl Kakehashi {
                 async move {
                     // Map before the fan-in judges emptiness: an answer whose
                     // sibling-region hits are all dropped must not win.
-                    mapper
-                        .send_and_map(t.pool.send_type_definition_request(
+                    let answer = t
+                        .pool
+                        .send_type_definition_request(
                             &t.server_name,
                             &t.server_config,
                             &t.uri,
@@ -87,8 +88,9 @@ impl Kakehashi {
                             &t.virtual_content,
                             t.upstream_id,
                             t.client_progress_token,
-                        ))
-                        .await
+                        )
+                        .await?;
+                    Ok(mapper.map(answer).await)
                 }
             },
             |opt| matches!(opt, Some(v) if !v.is_empty()),

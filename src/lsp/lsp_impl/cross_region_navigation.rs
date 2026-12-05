@@ -19,10 +19,11 @@
 //! - the region lives in the requesting host and that host was edited after
 //!   the request resolved its own region, so the answer may describe text
 //!   the editor no longer holds;
-//! - a downstream holding the region's document did not last receive the
-//!   region's live content before the request was sent: a region keeps its
-//!   identity across edits inside it, so an answer computed on older text
-//!   would map onto the wrong line;
+//! - the answering connection did not last receive the region's live content
+//!   before the request was enqueued (or an update to it is still in flight):
+//!   a region keeps its identity across edits inside it, so an answer computed
+//!   on other text would map onto the wrong line. Other connections holding
+//!   the document do not matter: each answer is judged by its own producer;
 //! - the translated range ends past the region's content, as an answer
 //!   against other content (or a malformed one) can — mapping it would land
 //!   on unrelated host text.
@@ -36,7 +37,6 @@
 //! edit-carrying rename path keeps filtering other regions.
 
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Location, LocationLink, Position, Range, Uri};
@@ -48,7 +48,8 @@ use super::region_offset::{resolve_regions_at, resolved_region_geometry};
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
-    BridgeCoordinator, RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host,
+    BridgeCoordinator, NavigationAnswer, RegionOffset, SendReceipt, VirtualDocumentUri,
+    translate_virtual_range_to_host,
 };
 
 const LOG_TARGET: &str = "kakehashi::bridge";
@@ -138,29 +139,16 @@ impl NavigationTarget for Location {
 }
 
 impl CrossRegionMapper {
-    /// Await one server's `send` and map its answer. The bridge's sync
-    /// sequence is read before `send` is first polled, i.e. before the
-    /// request can be enqueued, so a content send recorded at or before that
-    /// read reached the server ahead of the request.
-    pub(super) async fn send_and_map<T: NavigationTarget>(
-        &self,
-        send: impl Future<Output = io::Result<Option<Vec<T>>>>,
-    ) -> io::Result<Option<Vec<T>>> {
-        let sent_by = self.bridge.pool().sync_sequence();
-        let answer = send.await?;
-        Ok(self.map(answer, sent_by).await)
-    }
-
     /// Translate goto-family links and reference locations that target
     /// another injection region's virtual document; see the module docs for
-    /// when one is dropped. `None` (no answer) stays `None`. `sent_by` is the
-    /// bridge's sync sequence read before the request was sent.
-    async fn map<T: NavigationTarget>(
+    /// when one is dropped. `None` (no answer) stays `None`; the receipt says
+    /// what the producing connection had been sent when it got the request.
+    pub(super) async fn map<T: NavigationTarget>(
         &self,
-        items: Option<Vec<T>>,
-        sent_by: u64,
+        answer: NavigationAnswer<T>,
     ) -> Option<Vec<T>> {
-        let items = items?;
+        let items = answer.items?;
+        let receipt = answer.receipt?;
         let foreign: HashSet<String> = items
             .iter()
             .map(NavigationTarget::target_uri)
@@ -170,7 +158,7 @@ impl CrossRegionMapper {
         if foreign.is_empty() {
             return Some(items);
         }
-        let targets = self.resolve_targets(&foreign, sent_by).await;
+        let targets = self.resolve_targets(&foreign, &receipt).await;
         Some(
             items
                 .into_iter()
@@ -201,7 +189,7 @@ impl CrossRegionMapper {
     async fn resolve_targets(
         &self,
         virtual_uris: &HashSet<String>,
-        sent_by: u64,
+        receipt: &SendReceipt,
     ) -> HashMap<String, HostTarget> {
         let mut by_host: HashMap<Url, Vec<(&str, String)>> = HashMap::new();
         for virtual_uri in virtual_uris {
@@ -248,14 +236,14 @@ impl CrossRegionMapper {
                     continue;
                 };
                 // A region keeps its identity across edits inside it, so the
-                // live geometry only fits the answer when the downstream
-                // already held the live content when the request was sent,
-                // and nothing was re-sent since: a pending sync or a later
-                // edit means the answer describes other text.
+                // live geometry only fits the answer when the answering
+                // connection already held the live content when the request
+                // was enqueued, and nothing was re-sent since: a pending sync
+                // or a later edit means the answer describes other text.
                 if !self.bridge.pool().downstream_holds(
                     virtual_uri,
                     &resolved.virtual_content,
-                    sent_by,
+                    receipt,
                 ) {
                     log::debug!(
                         target: LOG_TARGET,

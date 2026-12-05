@@ -51,6 +51,7 @@ pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
 pub(in crate::lsp::bridge) use document_tracker::DocumentTracker;
 pub(crate) use document_tracker::{OpenedVirtualDoc, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
+pub(crate) use execute::{NavigationAnswer, SendReceipt};
 pub(crate) use message_sender::{ConnectionHandleSender, MessageSender};
 use pending_reopen::PendingReopenRegistry;
 /// Re-exported so the server-side re-open handler bounds its work by the same
@@ -3052,16 +3053,25 @@ impl LanguageServerPool {
 
     /// The stamp of the latest recorded virtual-document content send. See
     /// [`DocumentTracker::sync_sequence`].
-    pub(crate) fn sync_sequence(&self) -> u64 {
+    pub(super) fn sync_sequence(&self) -> u64 {
         self.document_tracker.sync_sequence()
     }
 
-    /// Whether the downstream holders of `virtual_uri` answered a request
-    /// enqueued after `sent_by` against exactly `content`. See
+    /// Whether the connection named by `receipt` answered its request against
+    /// exactly `content` for `virtual_uri`. See
     /// [`DocumentTracker::downstream_holds`].
-    pub(crate) fn downstream_holds(&self, virtual_uri: &str, content: &str, sent_by: u64) -> bool {
-        self.document_tracker
-            .downstream_holds(virtual_uri, content, sent_by)
+    pub(crate) fn downstream_holds(
+        &self,
+        virtual_uri: &str,
+        content: &str,
+        receipt: &SendReceipt,
+    ) -> bool {
+        self.document_tracker.downstream_holds(
+            virtual_uri,
+            content,
+            &receipt.connection,
+            receipt.sent_by,
+        )
     }
 
     /// Record `content`'s fingerprint as sent to this connection — call only after a
@@ -11523,6 +11533,7 @@ mod tests {
             pool.document_tracker.downstream_holds(
                 &virtual_uri.to_uri_string(),
                 "print('sent')",
+                &connection_key,
                 pool.sync_sequence(),
             ),
             "the opened content is recorded as what the server holds"
@@ -11600,6 +11611,7 @@ mod tests {
                 pool.document_tracker.downstream_holds(
                     &virtual_uri.to_uri_string(),
                     "print('sent')",
+                    &connection_key,
                     pool.sync_sequence(),
                 )
             })

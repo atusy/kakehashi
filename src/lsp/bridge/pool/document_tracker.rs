@@ -728,42 +728,27 @@ impl DocumentTracker {
         self.sync_sequence.load(Ordering::SeqCst)
     }
 
-    /// Whether every connection holding or opening `virtual_uri` last
-    /// received exactly `content`, recorded no later than `sent_by` (a
-    /// [`Self::sync_sequence`] read taken before a request was enqueued). Such
-    /// a connection answered that request against `content`; a later send, a
-    /// holder with no recorded content, or live content that was never sent
-    /// means its answer may describe other text. `false` when no connection
-    /// holds the document.
-    ///
-    /// Every holder must agree rather than only the one that answered: the
-    /// callers' answers do not say which connection produced them, and a
-    /// lagging holder that did not answer only costs a dropped item.
-    pub(super) fn downstream_holds(&self, virtual_uri: &str, content: &str, sent_by: u64) -> bool {
-        let mut holders = self
-            .virtual_to_servers
-            .get(virtual_uri)
-            .map(|keys| keys.clone())
-            .unwrap_or_default();
-        for claim in self.open_claims.iter() {
-            if claim.key().1 == virtual_uri && !holders.contains(&claim.key().0) {
-                holders.push(claim.key().0.clone());
-            }
-        }
-        if holders.is_empty() {
-            return false;
-        }
+    /// Whether `connection` last received exactly `content` for `virtual_uri`,
+    /// recorded no later than `sent_by` (a [`Self::sync_sequence`] read taken
+    /// right before a request was enqueued on that connection). Then the
+    /// connection answered that request against `content`. A later send, an
+    /// update still in flight, a document the connection does not hold (closed,
+    /// or never opened there), or live content that was never sent means its
+    /// answer may describe other text.
+    pub(super) fn downstream_holds(
+        &self,
+        virtual_uri: &str,
+        content: &str,
+        connection: &ConnectionKey,
+        sent_by: u64,
+    ) -> bool {
         let fingerprint = content_fingerprint(content);
-        let fingerprints = self
-            .document_fingerprints
+        self.document_fingerprints
             .lock()
-            .recover_poison("DocumentTracker::document_fingerprints");
-        holders.iter().all(|holder| {
-            fingerprints
-                .get(holder)
-                .and_then(|docs| docs.get(virtual_uri))
-                .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
-        })
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get(connection)
+            .and_then(|docs| docs.get(virtual_uri))
+            .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1765,20 +1750,17 @@ mod tests {
         let uri = virtual_uri.to_uri_string();
         let conn = ConnectionKey::for_server("lua");
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
-            "a document no connection received is not held"
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
+            "a document the connection never received is not held"
         );
-        tracker
-            .register_opened_document(&host_uri, &virtual_uri, &conn)
-            .await;
 
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
             .await;
         let sent_by = tracker.sync_sequence();
-        assert!(tracker.downstream_holds(&uri, "local x = 1", sent_by));
+        assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by));
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 2", sent_by),
+            !tracker.downstream_holds(&uri, "local x = 2", &conn, sent_by),
             "live content that was never sent is not held"
         );
 
@@ -1786,7 +1768,7 @@ mod tests {
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
             .await;
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 1", sent_by),
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by),
             "a send recorded after the read may have reached the server after the request"
         );
     }
@@ -1815,58 +1797,34 @@ mod tests {
                 .is_some()
         );
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
+            !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
             "content superseded by an in-flight send is not what the server holds"
         );
     }
 
     #[tokio::test]
-    async fn downstream_holds_fails_for_a_holder_with_no_recorded_content() {
+    async fn downstream_holds_judges_only_the_answering_connection() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
         let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
         let uri = virtual_uri.to_uri_string();
-        let recorded = ConnectionKey::for_server("lua");
-        let unrecorded = ConnectionKey::for_server("lua-other");
+        let current = ConnectionKey::for_server("lua");
+        let lagging = ConnectionKey::for_server("lua-other");
         tracker
-            .register_opened_document(&host_uri, &virtual_uri, &recorded)
+            .record_sent_content_fingerprint(&virtual_uri, &lagging, "local x = 1")
             .await;
         tracker
-            .register_opened_document(&host_uri, &virtual_uri, &unrecorded)
+            .record_sent_content_fingerprint(&virtual_uri, &current, "local x = 2")
             .await;
-        tracker
-            .record_sent_content_fingerprint(&virtual_uri, &recorded, "local x = 1")
-            .await;
+        let sent_by = tracker.sync_sequence();
 
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
-            "a holder whose content is unknown may be the one that answered"
+            tracker.downstream_holds(&uri, "local x = 2", &current, sent_by),
+            "another connection lagging behind does not taint this one's answer"
         );
-    }
-
-    #[tokio::test]
-    async fn downstream_holds_requires_every_holder_to_agree() {
-        let tracker = DocumentTracker::new();
-        let host_uri = Url::parse("file:///test/doc.md").unwrap();
-        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
-        let uri = virtual_uri.to_uri_string();
-        let first = ConnectionKey::for_server("lua");
-        let second = ConnectionKey::for_server("lua-other");
-        for holder in [&first, &second] {
-            tracker
-                .register_opened_document(&host_uri, &virtual_uri, holder)
-                .await;
-        }
-        tracker
-            .record_sent_content_fingerprint(&virtual_uri, &first, "local x = 2")
-            .await;
-        tracker
-            .record_sent_content_fingerprint(&virtual_uri, &second, "local x = 1")
-            .await;
-
         assert!(
-            !tracker.downstream_holds(&uri, "local x = 2", tracker.sync_sequence()),
-            "a lagging holder may be the one that answered"
+            !tracker.downstream_holds(&uri, "local x = 2", &lagging, sent_by),
+            "the lagging connection's own answer is still refused"
         );
     }
 
