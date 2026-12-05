@@ -5,7 +5,7 @@ edition = "2024"
 # Tracks the latest stable toolchain (the Nix dev shell and CI both build with
 # it). Declared so an older toolchain fails with a clear MSRV message instead of
 # a missing-method error.
-rust-version = "1.100"
+rust-version = "1.98"
 default-run = "kakehashi"
 
 [[bin]]
