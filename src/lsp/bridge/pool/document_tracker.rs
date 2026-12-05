@@ -707,32 +707,42 @@ impl DocumentTracker {
         self.sync_sequence.load(Ordering::SeqCst)
     }
 
-    /// Whether every connection holding `virtual_uri` last received exactly
-    /// `content`, recorded no later than `sent_by` (a [`Self::sync_sequence`]
-    /// read taken before a request was enqueued). Such a connection answered
-    /// that request against `content`; a later send, or live content that was
-    /// never sent, means its answer may describe other text. `false` when no
-    /// connection holds the document.
+    /// Whether every connection holding or opening `virtual_uri` last
+    /// received exactly `content`, recorded no later than `sent_by` (a
+    /// [`Self::sync_sequence`] read taken before a request was enqueued). Such
+    /// a connection answered that request against `content`; a later send, a
+    /// holder with no recorded content, or live content that was never sent
+    /// means its answer may describe other text. `false` when no connection
+    /// holds the document.
     ///
-    /// Every holder must agree because the answering connection is not known
-    /// here; a lagging holder that did not answer only costs a dropped item.
+    /// Every holder must agree rather than only the one that answered: the
+    /// callers' answers do not say which connection produced them, and a
+    /// lagging holder that did not answer only costs a dropped item.
     pub(super) fn downstream_holds(&self, virtual_uri: &str, content: &str, sent_by: u64) -> bool {
+        let mut holders = self
+            .virtual_to_servers
+            .get(virtual_uri)
+            .map(|keys| keys.clone())
+            .unwrap_or_default();
+        for claim in self.open_claims.iter() {
+            if claim.key().1 == virtual_uri && !holders.contains(&claim.key().0) {
+                holders.push(claim.key().0.clone());
+            }
+        }
+        if holders.is_empty() {
+            return false;
+        }
         let fingerprint = content_fingerprint(content);
         let fingerprints = self
             .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints");
-        let mut held = false;
-        for sent in fingerprints
-            .values()
-            .filter_map(|docs| docs.get(virtual_uri))
-        {
-            if sent.fingerprint != fingerprint || sent.sequence > sent_by {
-                return false;
-            }
-            held = true;
-        }
-        held
+        holders.iter().all(|holder| {
+            fingerprints
+                .get(holder)
+                .and_then(|docs| docs.get(virtual_uri))
+                .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
+        })
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1737,6 +1747,9 @@ mod tests {
             !tracker.downstream_holds(&uri, "local x = 1", tracker.sync_sequence()),
             "a document no connection received is not held"
         );
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
 
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
@@ -1789,6 +1802,11 @@ mod tests {
         let uri = virtual_uri.to_uri_string();
         let first = ConnectionKey::for_server("lua");
         let second = ConnectionKey::for_server("lua-other");
+        for holder in [&first, &second] {
+            tracker
+                .register_opened_document(&host_uri, &virtual_uri, holder)
+                .await;
+        }
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &first, "local x = 2")
             .await;
