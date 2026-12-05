@@ -29,6 +29,23 @@ fn init_client() -> (LspClient, tempfile::TempDir) {
 }
 
 fn init_client_with(mode: &str, text: &str) -> (LspClient, tempfile::TempDir) {
+    init_client_with_options(
+        json!({
+            "languageServers": {
+                "mock-cross-region": {
+                    "cmd": [mock_bin(), mode],
+                    "languages": ["lua"]
+                }
+            }
+        }),
+        text,
+    )
+}
+
+fn init_client_with_options(
+    initialization_options: Value,
+    text: &str,
+) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("cross_region.toml");
     std::fs::write(&config_path, "").expect("write config");
@@ -44,14 +61,7 @@ fn init_client_with(mode: &str, text: &str) -> (LspClient, tempfile::TempDir) {
             "rootUri": null,
             "capabilities": {},
             "workspaceFolders": null,
-            "initializationOptions": {
-                "languageServers": {
-                    "mock-cross-region": {
-                        "cmd": [mock_bin(), mode],
-                        "languages": ["lua"]
-                    }
-                }
-            }
+            "initializationOptions": initialization_options
         }),
     );
     client.send_notification("initialized", json!({}));
@@ -218,6 +228,59 @@ fn e2e_cross_region_answer_for_an_edited_host_is_dropped() {
     assert!(
         starts(&response["result"]).is_empty(),
         "an answer computed before the host edit must not be mapped through the new geometry: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// A preferred server whose whole answer is dropped by the cross-region
+/// checks must not win the fan-in: the next server's answer stands.
+#[test]
+fn e2e_dropped_cross_region_answer_does_not_mask_the_next_server() {
+    let (mut client, _config_dir) = init_client_with_options(
+        json!({
+            "languageServers": {
+                "mock-cross-region": {
+                    "cmd": [mock_bin(), "cross-region"],
+                    "languages": ["lua"]
+                },
+                "mock-definition": {
+                    "cmd": [mock_bin(), "definition"],
+                    "languages": ["lua"]
+                }
+            },
+            "languages": {
+                "markdown": {
+                    "bridge": {
+                        "lua": {
+                            "aggregation": {
+                                "textDocument/definition": {
+                                    "priorities": ["mock-cross-region", "mock-definition"]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+        MARKDOWN,
+    );
+    // Only the cross-region server answers references: wait until it has
+    // both chunks open, so its `far` answer really is a sibling-region link.
+    poll_until(50, 100, || {
+        let result = request_at(&mut client, "textDocument/references", 9, 1);
+        (starts(&result).len() == 2).then_some(())
+    })
+    .expect("both chunks are open downstream");
+
+    // The cross-region server answers `far` only with a link past the end of
+    // the first chunk, which is dropped; the definition server answers the
+    // requesting chunk's virtual line 1, i.e. host line 10.
+    let result = request_at(&mut client, "textDocument/definition", 10, 1);
+    assert_eq!(
+        starts(&result),
+        vec![(MARKDOWN_URI.to_string(), 10, 0)],
+        "the lower-priority server's answer must stand: {result:?}"
     );
 
     shutdown_client(&mut client);
