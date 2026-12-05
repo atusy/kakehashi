@@ -212,7 +212,13 @@ impl CrossRegionMapper {
             // The requesting host must still be at the revision the request
             // resolved its own region at; any region (this host's or
             // another's) must hold the content the downstream answered
-            // against, below.
+            // against, below. Another host's target is not refused when only
+            // the requesting host was edited: it is translated through its
+            // own host's live geometry and content, so it is right for the
+            // editor's current text either way. What the requesting host's
+            // edit can stale — the origin range and hits in the requesting
+            // region — the per-request transform translates with the
+            // request-time offset, for every goto answer alike.
             let request = &self.request;
             let revision = (host_url == request.host)
                 .then_some((request.incarnation, request.content_version));
