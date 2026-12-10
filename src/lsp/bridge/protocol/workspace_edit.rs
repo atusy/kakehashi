@@ -2049,6 +2049,28 @@ mod tests {
     }
 
     #[test]
+    fn placing_never_reads_a_cr_that_joins_the_next_line_break_as_an_added_line() {
+        // A new text ending in a lone CR adds no line when an LF stands
+        // right behind the range: the two read as one CRLF. Which character
+        // stands there is not known from the region's offsets, so such an
+        // edit is refused rather than given a prefix ahead of that LF.
+        let region = quoted_ab();
+        let blank_inside = prefixed_region("> ", &[("> ", "a"), (">", ""), ("> ", "b")], true);
+
+        for (region, edit) in [
+            // LF to CRLF at the end of a line of text…
+            (&region, text_edit((0, 1), (0, 1), "\r")),
+            // …on a blank line…
+            (&blank_inside, text_edit((1, 0), (1, 0), "\r")),
+            // …and across lines, up to a blank one.
+            (&blank_inside, text_edit((0, 1), (1, 0), "\r")),
+        ] {
+            let edits = std::slice::from_ref(&edit);
+            assert_eq!(host_after(region, edits), None, "{edit:?}");
+        }
+    }
+
+    #[test]
     fn placing_reads_each_edit_of_a_set_against_the_document_as_it_was() {
         // Two lines inserted at one position, and a third edit starting on
         // the line the first two end at.
