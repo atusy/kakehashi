@@ -595,6 +595,53 @@ mod tests {
         assert!(matches!(outcome, SnapshotWait::Stale));
     }
 
+    /// A second settings reload re-stamps the placeholder at a newer version
+    /// without touching the text: the action's coordinates still hold, so it
+    /// keeps settling for the reparse instead of reading stale.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_reload_during_the_placeholder_wait_still_settles_for_the_reparse() {
+        let uri = Url::parse("file:///second_reload.rs").unwrap();
+        let text = "fn main() {}";
+        let (service, inc) = server_with_doc(&uri, text);
+        let server = service.inner();
+        publish(&service, &uri, text, 0, inc);
+        server.documents.invalidate_all_parses();
+
+        let reload_then_reparse = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            server.documents.invalidate_all_parses();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let reload_version = server
+                .documents
+                .latest_snapshot(&uri)
+                .unwrap()
+                .content_version;
+            let landed = server.documents.get(&uri).is_some_and(|doc| {
+                doc.publish_snapshot(&Arc::new(ParseSnapshot {
+                    text: Arc::from(text),
+                    tree: Some(rust_tree(text)),
+                    language: Some("rust".to_string()),
+                    parsed_version: reload_version,
+                    incarnation: inc,
+                    injection_regions: None,
+                    regions: None,
+                    layer_trees: Arc::new(std::sync::OnceLock::new()),
+                    awaiting_reparse: false,
+                }))
+            });
+            assert!(landed, "the reparse must land over the placeholder");
+        };
+        let (outcome, ()) = tokio::join!(
+            server.wait_for_explicit_action_snapshot(&uri),
+            reload_then_reparse
+        );
+
+        let SnapshotWait::Current(snapshot) = outcome else {
+            panic!("the second reload's reparse is current for the unchanged text");
+        };
+        assert!(snapshot.tree.is_some());
+    }
+
     /// An explicit action answers for the text it was sent against: a newer
     /// edit reparsed during the wait is not that text.
     #[tokio::test(start_paused = true)]
