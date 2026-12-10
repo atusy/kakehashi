@@ -638,7 +638,13 @@ impl ConnectionHandle {
                     "$/cancelRequest",
                     serde_json::json!({"id": request_id.as_i64()}),
                 );
-                let _ = self.send_notification(cancel);
+                if self.send_notification(cancel) != NotificationSendResult::Queued {
+                    log::warn!(
+                        target: "kakehashi::bridge::prepare",
+                        "Prepare request {} timed out and its cancellation was not queued",
+                        request_id.as_i64()
+                    );
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "bridge: prepare request timeout",
