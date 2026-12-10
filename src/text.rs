@@ -24,3 +24,18 @@ pub(crate) fn is_markdown_blank(text: &str) -> bool {
     text.bytes()
         .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
 }
+
+/// The width markdown reads `text` as from a line start when it holds only
+/// spaces and tabs (a tab reaches the next multiple of 4, CommonMark §2.2);
+/// `None` when it holds anything else.
+pub(crate) fn markdown_indent_width(text: &str) -> Option<u32> {
+    let mut width = 0u32;
+    for byte in text.bytes() {
+        match byte {
+            b' ' => width = width.saturating_add(1),
+            b'\t' => width = (width / 4).saturating_add(1).saturating_mul(4),
+            _ => return None,
+        }
+    }
+    Some(width)
+}
