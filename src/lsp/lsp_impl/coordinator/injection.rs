@@ -2453,6 +2453,118 @@ mod tests {
         assert!(pool.is_document_opened_on_connection(&scratch_doc, &key));
     }
 
+    /// Once the last region slot is evicted, the reparse loop sees no region
+    /// slot left and does not republish, so the pass that evicts it must take
+    /// what the editor shows for it back out. A reload that drops the host's
+    /// injection query while its server stays selected leaves no region and
+    /// nothing else to publish.
+    #[tokio::test]
+    async fn injection_pass_retracts_the_last_orphaned_region_diagnostics() {
+        use crate::lsp::bridge::{
+            ConnectionKey, ConnectionState, VirtualDocumentUri, test_helpers,
+        };
+
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), language.clone());
+        server.language.query_store().insert_injection_query(
+            "rust".into(),
+            Arc::new(
+                tree_sitter::Query::new(
+                    &language,
+                    r#"((string_literal (string_content) @injection.content)
+                    (#set! injection.language "rust"))"#,
+                )
+                .unwrap(),
+            ),
+        );
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let uri = Url::parse("file:///retracted-orphan.rs").unwrap();
+        let text = r#"fn main() { let a = "live"; }"#;
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            text.into(),
+            Some("rust".into()),
+            parser.parse(text, None),
+        );
+        let coordinator = server.injection_coordinator();
+        let regions = coordinator.resolve_injection_data(&uri, "rust").unwrap();
+        assert_eq!(regions.len(), 1);
+
+        let pool = server.bridge.pool();
+        pool.open_host_incarnation(&uri, incarnation).await;
+        let key = ConnectionKey::for_server("test");
+        pool.insert_connection(
+            test_helpers::create_handle_with_state(ConnectionState::Ready).await,
+        )
+        .await;
+        server
+            .settings_manager
+            .apply_settings(crate::config::WorkspaceSettings {
+                auto_install: false,
+                language_servers: std::collections::HashMap::from([(
+                    "test".into(),
+                    crate::config::settings::BridgeServerConfig {
+                        cmd: Some(vec!["sh".into(), "-c".into(), "cat > /dev/null".into()]),
+                        languages: Some(vec!["rust".into()]),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            });
+        let host_uri = crate::lsp::lsp_impl::url_to_uri(&uri).unwrap();
+        let region_doc = VirtualDocumentUri::new(&host_uri, "rust", &regions[0].region_id);
+        let (mut sender, mut received) = tokio::sync::mpsc::channel(8);
+        pool.ensure_document_opened_from_snapshot(&mut sender, &uri, &region_doc, "live", &key)
+            .await
+            .unwrap();
+        received.recv().await.unwrap();
+        server.diagnostics.record(
+            &uri,
+            crate::lsp::diagnostic_cache::DiagnosticSource::Region(regions[0].region_id.clone()),
+            "test".into(),
+            None,
+            vec![tower_lsp_server::ls_types::Diagnostic {
+                message: "from the region".into(),
+                ..Default::default()
+            }],
+        );
+        super::super::DiagnosticPublisher::new(server)
+            .republish(&uri)
+            .await;
+        assert_eq!(
+            server
+                .diagnostics
+                .last_published(&uri)
+                .map(|published| published.len()),
+            Some(1),
+            "precondition: the editor shows the region's diagnostic"
+        );
+
+        server.language.query_store().remove_queries("rust");
+        coordinator
+            .process_injections_after_lifecycle_lock(&uri, false, None, async {})
+            .await;
+
+        assert!(!pool.is_document_opened_on_connection(&region_doc, &key));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while server
+                .diagnostics
+                .last_published(&uri)
+                .is_some_and(|published| !published.is_empty())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pass that evicts the last region slot must retract its diagnostics");
+    }
+
     #[rstest::rstest]
     #[case::completed_reload(false)]
     #[case::reload_in_progress(true)]
