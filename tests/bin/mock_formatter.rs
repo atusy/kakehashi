@@ -54,6 +54,9 @@
 //!   replaced by `MOCK_PREPARE_PLACEHOLDER` (default `--`). A document whose
 //!   content holds `FAIL` gets an error; one holding `SLOW` is answered
 //!   after two seconds.
+//! - `failing-prepare-peer` — advertises as `prepare-peer` does, and answers
+//!   every `kakehashi/virtualDocument/prepare` with an error: a peer that
+//!   fails whatever the content, beside a `prepare-peer` that prepares it.
 //! - `slow-empty` — advertises formatting, range and on-type (`;`)
 //!   formatting, and answers each with no edits after a second and a half:
 //!   a slow host layer for a test to edit the host while it runs.
@@ -392,7 +395,7 @@ fn main() {
                         "hoverProvider": true,
                         "textDocumentSync": 1
                     }),
-                    "prepare-peer" => json!({
+                    "prepare-peer" | "failing-prepare-peer" => json!({
                         "textDocumentSync": { "openClose": true, "change": 1 },
                         "experimental": { "kakehashi": { "virtualDocumentPrepare": true } },
                     }),
@@ -2928,6 +2931,9 @@ fn main() {
                         "newText": "renamed"
                     }] } }),
                 );
+            }
+            "kakehashi/virtualDocument/prepare" if mode == "failing-prepare-peer" => {
+                respond_error(&mut writer, id, -32603, "refusing to prepare");
             }
             "kakehashi/virtualDocument/prepare" if mode == "prepare-peer" => {
                 let segments = message
