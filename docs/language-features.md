@@ -298,11 +298,13 @@ selection, and always combined with `preferred` — the sequential
 Shows inline hints (types, parameter names) for every embedded block the
 requested range overlaps, so a visible-range or whole-document request that
 starts in host text still covers the blocks inside it; the hints are merged in
-document order. Under the `preferred` layer walk, a `bridge._self` host server's
-hints show only when no embedded block in the range produced any, so a range
-that covers embedded blocks does not show the host server's hints (combining
-both layers is tracked in
-[#1168](https://github.com/atusy/kakehashi/issues/1168)). A hint whose
+document order. Under the `preferred` layer walk with the default `virt`-first
+layer `priorities`, a `bridge._self` host server's hints show only when no
+embedded block in the range produced any: once an embedded block returns hints,
+the host server's hints are not shown (combining both layers is tracked in
+[#1168](https://github.com/atusy/kakehashi/issues/1168)). With `host` ahead of
+`virt`, the reverse holds: non-empty host hints replace the embedded blocks'.
+A hint whose
 accept-time text edits would corrupt the host
 document around the embedded block is served without them (the edits drop as
 one atomic set). Label-part commands are re-keyed so `workspace/executeCommand`
