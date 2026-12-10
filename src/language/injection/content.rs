@@ -81,15 +81,7 @@ pub(crate) enum LinePrefix {
 impl LinePrefix {
     /// The class of a container continuation spanning `text`.
     pub(super) fn continuation(text: &str) -> Self {
-        let mut width = 0u32;
-        for byte in text.bytes() {
-            match byte {
-                b' ' => width = width.saturating_add(1),
-                b'\t' => width = (width / 4).saturating_add(1).saturating_mul(4),
-                _ => return Self::Container,
-            }
-        }
-        Self::Whitespace(width)
+        crate::text::markdown_indent_width(text).map_or(Self::Container, Self::Whitespace)
     }
 }
 
