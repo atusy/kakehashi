@@ -572,6 +572,13 @@ fn keep_line_prefixes(
 
     let lines = split_lines(&e.new_text);
     let (last_text, _) = lines[lines.len() - 1];
+    // A lone CR ending the new text joins an LF standing right behind the
+    // range into one line break, adding no line. Whether one stands there
+    // is not known from the offsets, so neither is how many lines the edit
+    // adds.
+    if last_text.is_empty() && lines.len() > 1 && lines[lines.len() - 2].1 == "\r" {
+        return None;
+    }
     let mut new_text = String::with_capacity(e.new_text.len() + lines.len() * uniform.len());
 
     if after_region(start) {
