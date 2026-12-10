@@ -52,9 +52,10 @@ impl Kakehashi {
         // former reader on-demand parse: readers never parse inline.
         let deadline = tokio::time::Instant::now() + SELECTION_RANGE_WAIT;
         let mut expired = false;
-        // The live input the request's positions were authored against: an
+        // The live text the request's positions were authored against: an
         // edit landing while it waits is newer text, which no answer here
-        // may be computed on.
+        // may be computed on. A settings reload keeps the text, so it does
+        // not move this pin (see `TextLineage`).
         let mut request_lineage = None;
         let snapshot = loop {
             // Subscribe BEFORE checking (lost-wakeup guard, see
@@ -68,8 +69,11 @@ impl Kakehashi {
                 // Unregistered or closed.
                 return Ok(None);
             };
-            let lineage = (view.slot.current_incarnation, view.content_version);
-            if *request_lineage.get_or_insert(lineage) != lineage {
+            let lineage = view.text_lineage();
+            if !request_lineage
+                .get_or_insert_with(|| lineage.clone())
+                .same_text(&lineage)
+            {
                 return Err(crate::error::content_modified_error());
             }
             let current = view
