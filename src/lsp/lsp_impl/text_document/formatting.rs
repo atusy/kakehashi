@@ -1768,31 +1768,39 @@ async fn dispatch_concatenated_formatting(
     if cancelled {
         return None;
     }
-    if owed && !answered.load(std::sync::atomic::Ordering::Relaxed) {
-        count_request_errors(&owed_sink, 1);
-    }
-
-    let final_text = final_text?;
-    if offset.prepared().is_some() {
-        return prepared_pipeline_edits(
+    // A step's answer the map refuses is no answer for the span: an earlier
+    // alternative's failure still counts beside its own.
+    let mut refused = false;
+    let edits = final_text.and_then(|final_text| {
+        if offset.prepared().is_some() {
+            return prepared_pipeline_edits(
+                &region_ctx.resolved.virtual_content,
+                &final_text,
+                &offset,
+                &host_line_prefixes,
+                &region_ctx.uri,
+                &prepared_failure_sink,
+            )
+            .unwrap_or_else(|Refused| {
+                refused = true;
+                None
+            });
+        }
+        let final_text = pipeline_region_text(
             &region_ctx.resolved.virtual_content,
             &final_text,
             &offset,
             &host_line_prefixes,
-            &region_ctx.uri,
-            &prepared_failure_sink,
-        );
+        )?;
+        Some(vec![TextEdit {
+            range: replacement_range,
+            new_text: final_text,
+        }])
+    });
+    if owed && (refused || !answered.load(std::sync::atomic::Ordering::Relaxed)) {
+        count_request_errors(&owed_sink, 1);
     }
-    let final_text = pipeline_region_text(
-        &region_ctx.resolved.virtual_content,
-        &final_text,
-        &offset,
-        &host_line_prefixes,
-    )?;
-    Some(vec![TextEdit {
-        range: replacement_range,
-        new_text: final_text,
-    }])
+    edits
 }
 
 /// A scratch virtual document opened during a concatenated-formatting run that
@@ -2097,8 +2105,8 @@ fn extract_host_line_prefixes(
 /// back through the prepared map as one formatting answer, which restores
 /// the indentation the peer removed and keeps the host text it hid. Host
 /// line prefixes are not re-applied on this path: a prefixed region fails
-/// closed, as does a result the map refuses; both count as request errors.
-/// `None` also when the result changes nothing.
+/// closed, as does a result the map refuses: both count as request errors
+/// and are [`Refused`]. `Ok(None)` when the result changes nothing.
 fn prepared_pipeline_edits(
     prepared: &str,
     final_text: &str,
@@ -2106,7 +2114,7 @@ fn prepared_pipeline_edits(
     host_line_prefixes: &[String],
     uri: &url::Url,
     failure_sink: &RequestErrorSink,
-) -> Option<Vec<TextEdit>> {
+) -> std::result::Result<Option<Vec<TextEdit>>, Refused> {
     let opens_after_a_delimiter = opens_after_a_delimiter(offset, host_line_prefixes);
     let restored = crate::text::edge_layout::restore_edge_layout(
         prepared,
@@ -2114,7 +2122,7 @@ fn prepared_pipeline_edits(
         opens_after_a_delimiter,
     );
     if restored == prepared {
-        return None;
+        return Ok(None);
     }
     let prefixed = host_line_prefixes
         .iter()
@@ -2127,9 +2135,12 @@ fn prepared_pipeline_edits(
             uri
         );
         count_request_errors(failure_sink, 1);
-        return None;
+        return Err(Refused);
     }
-    let end = crate::text::PositionMapper::new(prepared).byte_to_position(prepared.len())?;
+    let Some(end) = crate::text::PositionMapper::new(prepared).byte_to_position(prepared.len())
+    else {
+        return Ok(None);
+    };
     let mut edits = vec![TextEdit {
         range: Range::new(Position::new(0, 0), end),
         new_text: restored,
@@ -2143,10 +2154,16 @@ fn prepared_pipeline_edits(
             uri
         );
         count_request_errors(failure_sink, 1);
-        return None;
+        return Err(Refused);
     }
-    Some(edits)
+    Ok(Some(edits))
 }
+
+/// A concatenated pipeline's result that cannot go back to the host (see
+/// [`prepared_pipeline_edits`]): its step answered, but the span is left
+/// without an answer.
+#[derive(Debug, PartialEq)]
+struct Refused;
 
 /// Whether a region opens mid-line, after a delimiter on its first line (a
 /// Nix `''`): its leading line break is then layout, and its first line has
@@ -2824,6 +2841,7 @@ mod tests {
         let failures_sink = sink();
         let edits =
             prepared_pipeline_edits(&prepared, "a\nb\n", &offset, &[], &uri, &failures_sink)
+                .unwrap()
                 .unwrap();
         assert_eq!(
             crate::text::edit::apply_text_edits(virtual_text, &edits),
@@ -2833,7 +2851,7 @@ mod tests {
         // A result changing nothing is no edit and no failure.
         assert_eq!(
             prepared_pipeline_edits(&prepared, &prepared, &offset, &[], &uri, &failures_sink),
-            None
+            Ok(None)
         );
         assert_eq!(failures(&failures_sink), 0);
     }
@@ -2857,6 +2875,7 @@ mod tests {
             &uri,
             &sink(),
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             crate::text::edit::apply_text_edits(host, &edits),
@@ -2880,14 +2899,14 @@ mod tests {
                 &uri,
                 &failures_sink
             ),
-            None
+            Err(Refused)
         );
         assert_eq!(failures(&failures_sink), 1);
         // A line created where the removed indents differ: refused.
         let (offset, prepared) = prepared_region("  a\n    b\n", &[2, 4]);
         assert_eq!(
             prepared_pipeline_edits(&prepared, "a\nb\nc\n", &offset, &[], &uri, &failures_sink),
-            None
+            Err(Refused)
         );
         assert_eq!(failures(&failures_sink), 2);
         // A region opening mid-line after a blockquote marker: the marker
@@ -2904,7 +2923,7 @@ mod tests {
                 &uri,
                 &failures_sink
             ),
-            None
+            Err(Refused)
         );
         assert_eq!(failures(&failures_sink), 3);
     }
