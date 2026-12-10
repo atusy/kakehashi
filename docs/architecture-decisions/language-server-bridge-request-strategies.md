@@ -245,6 +245,9 @@ refused whole, never clamped:
   such as a lazy continuation line), and **an offset that knows only the
   widths** — one echoed back in a resolve envelope and not rebuilt from the
   live parse, as on `inlayHint/resolve`.
+- **A new text ending in a lone CR.** Right ahead of an LF it adds no line —
+  the two read as one CRLF, as when a formatter turns LF into CRLF — and the
+  offsets do not tell what stands behind the range.
 
 Refusal was the only rule at first, because a region's offsets recorded how
 wide each prefix is and not what it says. The text now travels with an offset
