@@ -932,6 +932,89 @@ languages = ["lua"]
 }
 
 #[test]
+fn e2e_format_counts_a_failed_prepare_peer_whose_span_a_later_pipeline_answers_unmappably() {
+    // `peerlang`, found first, has a peer that fails, so it takes no span;
+    // lua, after it, is prepared by its own peer and formatted by the
+    // concatenated pipeline. The step answers, but the list item's prefix
+    // keeps the answer from mapping back (see
+    // `e2e_format_fails_a_prefixed_prepared_region_through_the_pipeline`):
+    // the span is left without an answer and its taker failed too, so both
+    // operations count.
+    let markdown = "- a\n\n  ```lua\n\n\n  local x = 1; local y = 2\n  ```\n";
+    let ws = workspace_with(&[("doc.md", markdown)]);
+    std::fs::write(
+        ws.path().join("injections.scm"),
+        r#"
+(fenced_code_block
+  (code_fence_content) @injection.content
+  (#set! injection.language "peerlang"))
+
+(fenced_code_block
+  (info_string (language) @injection.language)
+  (code_fence_content) @injection.content)
+"#,
+    )
+    .expect("write injection query");
+    std::fs::write(
+        ws.path().join("kakehashi.toml"),
+        format!(
+            r#"autoInstall = false
+
+[languages.markdown]
+queries = [{{ path = "injections.scm", kind = "injections" }}]
+
+[languages.markdown.bridge.peerlang.aggregation."kakehashi/virtualDocument/prepare"]
+priorities = ["failing-peer"]
+
+[languages.markdown.bridge.lua.aggregation."kakehashi/virtualDocument/prepare"]
+priorities = ["peer"]
+
+[languages.markdown.bridge.lua.aggregation."textDocument/formatting"]
+strategy = "concatenated"
+priorities = ["mock-echo"]
+
+[languageServers.failing-peer]
+cmd = ['{bin}', 'failing-prepare-peer']
+languages = ["peerlang"]
+
+[languageServers.mock-peerlang]
+cmd = ['{bin}', 'upper']
+languages = ["peerlang"]
+
+[languageServers.peer]
+cmd = ['{bin}', 'prepare-peer']
+languages = ["lua"]
+
+[languageServers.mock-echo]
+cmd = ['{bin}', 'echo-document']
+languages = ["lua"]
+"#,
+            bin = env!("CARGO_BIN_EXE_mock-lsp-formatter")
+        ),
+    )
+    .expect("write prepare config");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kakehashi"))
+        .arg("format")
+        .arg("--config-file")
+        .arg("kakehashi.toml")
+        .arg("doc.md")
+        .current_dir(ws.path())
+        .env("KAKEHASHI_DATA_DIR", data_dir())
+        .env("KAKEHASHI_EXPERIMENTAL", "true")
+        .output()
+        .expect("spawn kakehashi format");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("doc.md: 2 downstream formatting operation(s) failed"),
+        "the peer's failure and the unmappable answer must both count; \
+         stderr: {stderr}"
+    );
+    assert_eq!(read(ws.path(), "doc.md"), markdown);
+}
+
+#[test]
 fn e2e_format_formats_a_region_its_prepare_peer_prepared() {
     // The same region, prepared by its peer (dedented), is formatted: the
     // formatter's answer maps back with the indentation restored, on the
