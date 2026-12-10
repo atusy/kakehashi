@@ -1781,6 +1781,45 @@ mod tests {
         );
     }
 
+    /// No textEdit: the client inserts insertText, or the label, at the
+    /// request position. On a protected blank row of a list item's fence
+    /// ("- item\n\n  ```py\n  a = 1\n\n\n  ```\n", request on host row 4)
+    /// that is host column 0: any text there ends the list item, written as
+    /// insertText or as the label, on one line or several. Blank text still
+    /// applies; on a content row the same items stay.
+    #[test]
+    fn transform_drops_fallback_text_at_a_blank_row_of_a_list_item_fence() {
+        let offset = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        let region_end = Position::new(6, 0);
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": [
+                { "label": "insert-text", "insertText": "b = 2" },
+                { "label": "label-fallback" },
+                { "label": "multiline", "insertText": "if a:\n    b" },
+                { "label": "blank", "insertText": "  " }
+            ]
+        });
+        let labels = |host_line: u32| {
+            transform_for_non_resolving_server(
+                response.clone(),
+                &offset,
+                region_end,
+                Some(host_line),
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(labels(4), vec!["blank"]);
+        // On the content row the single-line items apply (the multi-line one
+        // drops there as it always did, before the next row's prefix).
+        assert_eq!(labels(3), vec!["insert-text", "label-fallback", "blank"]);
+    }
+
     #[test]
     fn transform_drops_prefix_breaking_insert_replace_items() {
         // InsertReplaceEdit variant: reject when EITHER range is unsafe.
