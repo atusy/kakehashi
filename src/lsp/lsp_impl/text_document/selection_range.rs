@@ -320,6 +320,33 @@ mod tests {
         assert!(result.is_err(), "{result:?}");
     }
 
+    /// A settings reload landing while the request waits re-stamps the
+    /// document at a newer version but leaves its text, so the positions
+    /// still hold: settle for the reparse instead of `ContentModified`.
+    #[tokio::test]
+    async fn a_reload_during_the_wait_still_settles_for_the_reparse() {
+        let uri = Url::parse("file:///reload_during_wait.rs").unwrap();
+        let service = server_with_parsed_doc(&uri);
+        let server = service.inner();
+        server.documents.invalidate_all_parses();
+
+        let reload_then_reparse = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.documents.invalidate_all_parses();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            install_current_parse(server, &uri, Some(rust_tree(TEXT)));
+        };
+        let (result, ()) = tokio::join!(
+            server.selection_range_impl(params(&uri)),
+            reload_then_reparse
+        );
+
+        let ranges = result
+            .expect("the text the positions were sent against is unchanged")
+            .expect("the reparse's tree answers the request");
+        assert!(ranges[0].parent.is_some());
+    }
+
     /// The request's positions belong to the text it was sent against: an
     /// edit and its reparse landing while it waits must not be answered
     /// with ranges computed on the newer text.
