@@ -3260,6 +3260,26 @@ mod tests {
         "a\nz\nb\n",
         Some("- item\n\n  ```py\n  a\n\tz\n  b\n  ```\n")
     )]
+    // Content rows indented by a tab and by two spaces share no prefix, yet
+    // each gives the item its indentation: the blank row takes the
+    // narrowest of them, not their empty common part.
+    #[case::text_onto_a_blank_row_beside_a_tab_row(
+        "- item\n\n  ```py\n  a\n\n\tb\n  ```\n",
+        "a\nz\nb\n",
+        Some("- item\n\n  ```py\n  a\n  z\n\tb\n  ```\n")
+    )]
+    // " \t" and "  " share one space, short of the item's two.
+    #[case::text_onto_a_blank_row_beside_a_space_tab_row(
+        "- item\n\n  ```py\n  a\n\n \tb\n  ```\n",
+        "a\nz\nb\n",
+        Some("- item\n\n  ```py\n  a\n  z\n \tb\n  ```\n")
+    )]
+    // Line count changed: new lines take that prefix too.
+    #[case::line_added_beside_a_tab_row(
+        "- item\n\n  ```py\n  a\n\n\tb\n  ```\n",
+        "a\n\nb\nc\n",
+        Some("- item\n\n  ```py\n  a\n\n  b\n  c\n  ```\n")
+    )]
     fn pipeline_indents_a_short_whitespace_blank_row_of_a_list_item_fence(
         #[case] host: &str,
         #[case] formatted: &str,
@@ -3308,6 +3328,21 @@ mod tests {
         .map(|new_text| crate::text::edit::apply_text_edits(host, &[TextEdit { range, new_text }]));
 
         assert_eq!(edited.as_deref(), expected_host);
+        // Read back by injection discovery, the host holds the formatted text.
+        if let Some(edited) = edited {
+            let tree = parser.parse(&edited, None).unwrap();
+            let resolved = crate::language::InjectionResolver::resolve_all(
+                &crate::language::LanguageCoordinator::new(),
+                &crate::language::NodeTracker::new(),
+                &url::Url::parse("file:///test.md").unwrap(),
+                &tree,
+                &edited,
+                &query,
+                0,
+            );
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].virtual_content, formatted);
+        }
     }
 
     /// Filling the blank rows of a long list-item fence takes time linear
