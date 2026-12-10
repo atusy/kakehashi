@@ -509,6 +509,7 @@ impl DocumentStore {
         Some(SnapshotView {
             slot,
             content_version: doc.content_version(),
+            text: doc.text_arc(),
         })
     }
 
@@ -655,6 +656,40 @@ impl DocumentStore {
 pub(crate) struct SnapshotView {
     pub(crate) slot: super::snapshot::SnapshotSlot,
     pub(crate) content_version: u64,
+    /// The live text, read under the same lock as `content_version`.
+    text: Arc<str>,
+}
+
+impl SnapshotView {
+    /// The live text this view was read against, as a request pins it.
+    pub(crate) fn text_lineage(&self) -> TextLineage {
+        TextLineage {
+            incarnation: self.slot.current_incarnation,
+            text: Arc::clone(&self.text),
+        }
+    }
+}
+
+/// The text a position- or range-bearing request was authored against: the
+/// document lifetime plus the identity of its live text.
+///
+/// Not `content_version`: a settings reload advances that version (so
+/// pre-reload parses read stale) while the text, and so every coordinate
+/// the client sent, stays valid. Only an edit or a close/reopen moves this
+/// lineage. Identity, not content: an edit that happens to restore the same
+/// text still counts as an edit. Holding the `Arc` keeps the allocation
+/// alive, so its address cannot be reused by a later edit.
+#[derive(Clone)]
+pub(crate) struct TextLineage {
+    incarnation: u64,
+    text: Arc<str>,
+}
+
+impl TextLineage {
+    /// Whether `other` still reads the same text in the same lifetime.
+    pub(crate) fn same_text(&self, other: &Self) -> bool {
+        self.incarnation == other.incarnation && Arc::ptr_eq(&self.text, &other.text)
+    }
 }
 
 /// How `install_parse` treats the document's stored language.

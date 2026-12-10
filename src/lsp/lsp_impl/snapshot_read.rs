@@ -200,8 +200,10 @@ enum ReloadPlaceholder {
     Accept,
     /// It is not a parse: keep waiting (bounded by the settle wait) for the
     /// reparse, and report one still standing at the deadline as `Unparsed`.
-    /// The wait answers only for the text current at entry: an edit landing
-    /// meanwhile reads as `Stale`, even once its own reparse is current.
+    /// The wait answers only for the text current at entry
+    /// ([`TextLineage`](crate::document::store::TextLineage)): an edit landing
+    /// meanwhile reads as `Stale`, even once its own reparse is current,
+    /// while a further reload, which keeps the text, is waited past too.
     AwaitReparse,
 }
 
@@ -235,8 +237,11 @@ async fn wait_for_snapshot_in(
             return SnapshotWait::Gone;
         };
         if placeholder == ReloadPlaceholder::AwaitReparse {
-            let lineage = (view.slot.current_incarnation, view.content_version);
-            if *request_lineage.get_or_insert(lineage) != lineage {
+            let lineage = view.text_lineage();
+            if !request_lineage
+                .get_or_insert_with(|| lineage.clone())
+                .same_text(&lineage)
+            {
                 return SnapshotWait::Stale;
             }
         }
