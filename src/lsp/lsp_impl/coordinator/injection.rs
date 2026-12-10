@@ -177,13 +177,32 @@ impl InjectionCoordinator {
     /// language close it sits after `cancel_eager_open`, so an older pass's
     /// eager task cannot reopen what this closes.
     ///
-    /// Eviction follows the tracker removal for the reason given there, and
-    /// needs no publish: the merge skips a region with no current offset.
+    /// Eviction follows the tracker removal for the reason given there. The
+    /// merge already skips a region with no current offset, but something has
+    /// to publish that merge: the reparse loop republishes only while a region
+    /// slot remains, so evicting the last one (a reload that drops the
+    /// injection query leaves no region at all) would leave its diagnostics in
+    /// the editor. A pass that evicted anything therefore publishes the
+    /// retraction itself, detached as [`Self::retract_deselected_docs`] does
+    /// and for the same reason; a pass that evicted nothing publishes nothing.
     async fn close_orphaned_virtual_docs(&self, uri: &Url, injections: &[BridgeInjection]) {
+        let mut evicted = false;
         for region_id in self.bridge.close_orphaned_docs(uri, injections).await {
-            self.diagnostics
+            evicted |= self
+                .diagnostics
                 .evict_source(uri, &DiagnosticSource::Region(region_id));
         }
+        if !evicted {
+            return;
+        }
+        let publisher = self.publisher.clone();
+        let host = uri.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            if !shutdown.is_cancelled() {
+                publisher.publish_retraction(&host, true).await;
+            }
+        });
     }
 
     /// Close the virtual documents current settings no longer route to their
