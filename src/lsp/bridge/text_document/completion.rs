@@ -327,6 +327,16 @@ pub(super) fn transform_completion_item(
     true
 }
 
+/// Whether `resolved`'s fallback insertion keeps a list item's protected
+/// blank rows. Not judged yet: every resolved fallback is served.
+pub(super) fn resolved_fallback_keeps_blank_rows(
+    _unresolved: &CompletionItem,
+    _resolved: &CompletionItem,
+    _offset: &RegionOffset,
+) -> bool {
+    true
+}
+
 /// Whether the host line carries region-adjacent host content an unprefixed
 /// insertion would break. Lines before the region are fail-closed `true`.
 /// Lines past
@@ -1830,6 +1840,51 @@ mod tests {
         // On the content row the single-line items apply (the multi-line one
         // drops there as it always did, before the next row's prefix).
         assert_eq!(labels(3), vec!["insert-text", "label-fallback", "blank"]);
+    }
+
+    /// A resolve carries no request position. A fallback it leaves as it was
+    /// was judged at the request row and is served resolved; one it changes
+    /// is new text at an unknown row, refused in a region with protected
+    /// blank rows unless it is blank.
+    #[test]
+    fn a_resolved_fallback_is_judged_against_the_unresolved_one() {
+        let offset = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        let item =
+            |value: serde_json::Value| -> CompletionItem { serde_json::from_value(value).unwrap() };
+        let unresolved = item(json!({ "label": "b", "insertText": "b = 2" }));
+        let check = |resolved: serde_json::Value, offset: &RegionOffset| {
+            resolved_fallback_keeps_blank_rows(&unresolved, &item(resolved), offset)
+        };
+
+        // Only documentation added: served resolved.
+        assert!(check(
+            json!({ "label": "b", "insertText": "b = 2", "documentation": "doc" }),
+            &offset
+        ));
+        // The insertion changed: refused, so the unresolved item is served.
+        assert!(!check(
+            json!({ "label": "b", "insertText": "c = 3" }),
+            &offset
+        ));
+        // The client inserts the label when insertText is gone: compared as
+        // the text inserted, the same text is the same insertion.
+        assert!(!check(json!({ "label": "c" }), &offset));
+        assert!(check(json!({ "label": "b = 2" }), &offset));
+        // Blank text, or a region with no protected row, applies anywhere.
+        assert!(check(json!({ "label": "b", "insertText": "  " }), &offset));
+        let plain = RegionOffset::with_per_line_offsets(3, vec![2, 2, 2, 0]);
+        assert!(check(
+            json!({ "label": "b", "insertText": "c = 3" }),
+            &plain
+        ));
+        // A textEdit is judged by its range, not here.
+        assert!(check(
+            json!({ "label": "b", "textEdit": {
+                "range": { "start": { "line": 3, "character": 2 },
+                           "end": { "line": 3, "character": 2 } },
+                "newText": "c = 3" } }),
+            &offset
+        ));
     }
 
     #[test]
