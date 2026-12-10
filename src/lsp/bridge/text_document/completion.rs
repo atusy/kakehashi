@@ -22,7 +22,7 @@ use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
-    response_has_jsonrpc_error, text_edit_safe_in_region,
+    response_has_jsonrpc_error, text_edit_safe_in_region, writes_text_on_protected_blank_row,
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
@@ -276,7 +276,8 @@ pub(super) fn transform_completion_item(
     // unprefixed/splitting lines — the same class the textEdit guard rejects —
     // and the transform has no range to check, so the newline itself is the
     // reject signal. All-zero (plain fenced) regions take multi-line
-    // insertions safely and stay exempt.
+    // insertions safely and stay exempt. A protected blank row takes no text
+    // at all.
     if item.text_edit.is_none() {
         let effective = item.insert_text.as_deref().unwrap_or(&item.label);
         if (effective.contains('\n') || effective.contains('\r'))
@@ -285,6 +286,17 @@ pub(super) fn transform_completion_item(
             return false;
         }
         if snippet_unsafe(effective, request_host_line) {
+            return false;
+        }
+        // On a protected blank row of a list item's fence the request
+        // position maps short of the item's indentation: any text inserted
+        // there, on one line or several, reads back dedented or ends the
+        // item — the rule a textEdit starting there is judged by. A resolve
+        // (`None`) is judged against its unresolved item by its caller
+        // instead.
+        if request_host_line.is_some_and(|line| {
+            writes_text_on_protected_blank_row(offset, region_end, line, effective)
+        }) {
             return false;
         }
     }
