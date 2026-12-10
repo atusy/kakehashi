@@ -135,12 +135,12 @@ impl Kakehashi {
                 self.warn_on_misconfigured_settings(&warnings).await;
                 // The client's configuration was read while the session sat in
                 // the old workspace, and even unscoped an editor may resolve it
-                // per workspace. Asked only once the new root is in effect, so
-                // the answer anchors to it; a rejected reload keeps the old
-                // root, where an answer would anchor to a workspace the editor
-                // has left. Awaited like the pull a
-                // no-payload `didChangeConfiguration` triggers, under the same
-                // timeout and single-flight.
+                // per workspace. The pull waits until the new root is in
+                // effect, so the answer anchors to it; a rejected reload keeps
+                // the old root, where an answer would anchor to a workspace the
+                // editor has left. It is awaited under the same timeout and
+                // single-flight as the pull that a no-payload
+                // `didChangeConfiguration` triggers.
                 if root_changed {
                     self.pull_client_configuration().await;
                 }
