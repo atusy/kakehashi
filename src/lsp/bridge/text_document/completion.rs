@@ -292,8 +292,8 @@ pub(super) fn transform_completion_item(
         // position maps short of the item's indentation: any text inserted
         // there, on one line or several, reads back dedented or ends the
         // item — the rule a textEdit starting there is judged by. A resolve
-        // (`None`) is judged against its unresolved item by its caller
-        // instead.
+        // (`None`) has no row: its caller judges it against the unresolved
+        // item ([`resolved_fallback_keeps_blank_rows`]).
         if request_host_line.is_some_and(|line| {
             writes_text_on_protected_blank_row(offset, region_end, line, effective)
         }) {
@@ -327,14 +327,35 @@ pub(super) fn transform_completion_item(
     true
 }
 
-/// Whether `resolved`'s fallback insertion keeps a list item's protected
-/// blank rows. Not judged yet: every resolved fallback is served.
+/// Whether `resolved`'s fallback insertion (insertText or label, applied at
+/// the cursor without a textEdit) keeps a list item's protected blank rows.
+///
+/// A resolve carries no request position, so the row
+/// [`transform_completion_item`] judges a fallback at is unknown here. A
+/// fallback the resolve leaves as it was is the text already judged at the
+/// request row — refusing it would only withhold the resolved
+/// documentation, as the client inserts the same text either way. Changed
+/// text is new at an unknown row: in a region with protected blank rows it
+/// must be blank, or the unresolved item is served instead.
 pub(super) fn resolved_fallback_keeps_blank_rows(
-    _unresolved: &CompletionItem,
-    _resolved: &CompletionItem,
-    _offset: &RegionOffset,
+    unresolved: &CompletionItem,
+    resolved: &CompletionItem,
+    offset: &RegionOffset,
 ) -> bool {
-    true
+    let Some(text) = fallback_insertion(resolved) else {
+        return true;
+    };
+    fallback_insertion(unresolved) == Some(text)
+        || !offset.has_protected_blank_rows()
+        || crate::text::is_markdown_blank(text)
+}
+
+/// The text a client inserts for `item` without a textEdit: its insertText,
+/// or its label. `None` when a textEdit says what to insert.
+fn fallback_insertion(item: &CompletionItem) -> Option<&str> {
+    item.text_edit
+        .is_none()
+        .then(|| item.insert_text.as_deref().unwrap_or(&item.label))
 }
 
 /// Whether the host line carries region-adjacent host content an unprefixed
