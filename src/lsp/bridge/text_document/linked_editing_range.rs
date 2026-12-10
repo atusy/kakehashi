@@ -376,6 +376,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_prepared_linked_range_is_checked_for_prefixes_on_the_host_lines_it_covers() {
+        use super::super::super::protocol::{VirtualLayout, apply_prepare_result};
+        // The peer deleted the leading blank line, so prepared line `n` is
+        // virtual (host) line `n + 1`. Only the last content line opens with
+        // a prefix the virtual document leaves out.
+        let virtual_text = "\nfoo\nbar\n";
+        let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}
+        ]}]}))
+        .unwrap();
+        let prepared = apply_prepare_result(
+            virtual_text,
+            &VirtualLayout::single(virtual_text),
+            Some(answer),
+        )
+        .unwrap();
+        let offset =
+            RegionOffset::with_per_line_offsets(5, vec![0, 0, 2, 0]).with_prepared(prepared.map);
+        let response = |ranges: serde_json::Value| json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": ranges}});
+        // Prepared `foo\nbar` is host lines 6-7: typing into it would delete
+        // line 7's prefix. Read at the prepared lines (0-1), no prefix would
+        // be crossed.
+        assert!(
+            transform_linked_editing_range_response_to_host(
+                response(json!([
+                    {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
+                ])),
+                &offset,
+            )
+            .is_none()
+        );
+    }
+
     /// Many linked ranges on one long line of a prepared document convert
     /// all at once, not one conversion each.
     #[test]
