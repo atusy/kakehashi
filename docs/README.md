@@ -240,12 +240,13 @@ layers below say. The newest answer sits above every push that arrived before
 it. An answer holding nothing for kakehashi (`{}`, or only keys such as
 `trace.server`) withdraws the previous answer. An answer of `null`, an error
 response, or no answer within 10 seconds leaves the settings in effect
-unchanged, and so does an answer to a request made for a root the session has
-since left — the root change asks again. Until the root change's answer
-arrives, the previous answer stays in effect. Unlike a push, an answer containing
-keys kakehashi does not know (editors keep settings such as `trace.server` in
-the same section) is not rejected: those keys are ignored and the rest
-applies.
+unchanged, and so does an answer that arrives after the workspace root has
+moved away from the root it was asked for — the root change asks again. An
+answer that arrives before the root moves is applied as usual. Until the root
+change's answer arrives, the previous answer stays in effect. Unlike a push, an
+answer containing keys kakehashi does not know (editors keep settings such as
+`trace.server` in the same section) is not rejected: those keys are ignored and
+the rest applies.
 
 A field answered with an empty container (`{}` or `[]`) means what the same
 spelling means in a config file — for most settings, it clears the value below
