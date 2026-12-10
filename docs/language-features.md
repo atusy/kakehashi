@@ -211,7 +211,10 @@ and [`textDocument/prepareRename`](https://microsoft.github.io/language-server-p
 
 Renames a symbol within its embedded block. An edit that adds or joins lines
 in a block nested in a blockquote or a list item keeps the block's line prefix
-on them, as in formatting. Edits that the server addresses
+on them, as in formatting, when the block's edits come in one array and the
+server addresses nothing to the host document beside them. Spread over several
+`TextDocumentEdit`s, or beside host-addressed edits, they must keep the
+prefixes as they come, or the whole rename is refused. Edits that the server addresses
 to OTHER regions' virtual URIs are filtered out; edits to other real files
 (e.g. a cross-file rename from a project-aware server) pass through. An edit
 the server addresses to the host document itself must stay inside the block
@@ -313,7 +316,11 @@ selection, and always combined with `preferred` — the sequential
 
 Shows inline hints (types, parameter names) for the embedded block overlapping the
 requested range. Accept-time text edits that add lines in a block nested in a
-blockquote or a list item keep the block's line prefix, as in formatting. A
+blockquote or a list item keep the block's line prefix, as in formatting —
+in the initial response only: edits that `inlayHint/resolve` fills in are
+read against offsets echoed back from the hint, which hold the prefixes'
+widths and not their text, so such an edit is dropped and the hint keeps the
+edits it was served with. A
 hint whose accept-time text edits would still corrupt the host
 document around the embedded block is served without them (the edits drop as
 one atomic set). Label-part commands are re-keyed so `workspace/executeCommand`
@@ -391,7 +398,10 @@ since the action was produced. Request fresh actions to recover.
 Edit safety differs by layer and direction. An INJECTION-layer action edit
 that adds or joins lines in a block nested in a blockquote or a list item keeps
 the block's line prefix on them, as in formatting — in the initial response,
-after `codeAction/resolve`, and in a relayed `workspace/applyEdit` alike. One
+after `codeAction/resolve`, and in a relayed `workspace/applyEdit` alike —
+when the block's edits come in one array and nothing is addressed to the host
+document beside them; spread over several `TextDocumentEdit`s, or beside
+host-addressed edits, they must keep the prefixes as they come. One
 that cannot be represented in the host document (touching another injection
 region, virtual-document file operations, escaping the block, or breaking line
 prefixes that cannot be restored) is
