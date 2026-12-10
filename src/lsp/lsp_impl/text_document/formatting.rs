@@ -1763,6 +1763,9 @@ fn pipeline_region_text(
 /// row keeps none, a part, or a tab of the item's indentation, and none of
 /// those may narrow the prefix the item's content takes. Every other row
 /// counts, so a region without such rows gets the prefix it always did.
+/// With such rows, when every counted prefix is indentation only, the
+/// narrowest of them (as markdown measures a tab) is the prefix: the rows'
+/// common part can be narrower than any of them (`  ` and `\t`).
 fn block_common_prefix(prefixes: &[String], container_blank_rows: &[u32]) -> String {
     let mut content = prefixes;
     while let [rest @ .., last] = content {
@@ -1772,14 +1775,32 @@ fn block_common_prefix(prefixes: &[String], container_blank_rows: &[u32]) -> Str
         content = rest;
     }
     let mut skipped = container_blank_rows.iter().peekable();
-    let mut kept = (0u32..).zip(content).filter_map(|(row, prefix)| {
-        while skipped.next_if(|&&blank| blank < row).is_some() {}
-        if skipped.next_if_eq(&&row).is_some() {
-            None
-        } else {
-            Some(prefix)
-        }
-    });
+    let kept: Vec<&String> = (0u32..)
+        .zip(content)
+        .filter_map(|(row, prefix)| {
+            while skipped.next_if(|&&blank| blank < row).is_some() {}
+            if skipped.next_if_eq(&&row).is_some() {
+                None
+            } else {
+                Some(prefix)
+            }
+        })
+        .collect();
+    // A list item's rows can reach its indentation differently (`  ` on
+    // one, a tab on another), so their common part can fall short of it
+    // (empty, or one space of `  ` and ` \t`). Each content row's
+    // indentation reaches the item's, so the narrowest of them, as markdown
+    // measures it, does too, and is text the host already holds.
+    if !container_blank_rows.is_empty()
+        && let Some(narrowest) = kept
+            .iter()
+            .map(|prefix| crate::text::markdown_indent_width(prefix).map(|width| (width, *prefix)))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|widths| widths.into_iter().min_by_key(|&(width, _)| width))
+    {
+        return narrowest.1.clone();
+    }
+    let mut kept = kept.into_iter();
     let Some(first) = kept.next() else {
         return String::new();
     };
