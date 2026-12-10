@@ -1227,6 +1227,10 @@ fn e2e_inlay_hint_range_starting_before_regions_covers_every_intersected_region(
                 }
             }),
         );
+        assert!(
+            response.get("error").is_none(),
+            "{start}..{end}: {response}"
+        );
         assert!(response["result"].is_null(), "{start}..{end}: {response}");
     }
 
@@ -1542,6 +1546,7 @@ fn e2e_inlay_hint_range_inside_a_stripped_prefix_asks_no_region() {
     assert!(prefix_only.get("error").is_none(), "{prefix_only}");
     assert!(prefix_only["result"].is_null(), "{prefix_only}");
     let caret_in_prefix = request(&mut client, 1, 1);
+    assert!(caret_in_prefix.get("error").is_none(), "{caret_in_prefix}");
     assert!(caret_in_prefix["result"].is_null(), "{caret_in_prefix}");
 
     let into_text = request(&mut client, 1, 5);
@@ -1618,6 +1623,10 @@ fn e2e_inlay_hint_range_stops_at_the_virtual_end_before_a_closing_prefix() {
         );
 
         let in_closing_prefix = request(&mut client, (closing, 0), (closing, prefix - 1));
+        assert!(
+            in_closing_prefix.get("error").is_none(),
+            "{uri}: {in_closing_prefix}"
+        );
         assert!(
             in_closing_prefix["result"].is_null(),
             "{uri}: {in_closing_prefix}"
