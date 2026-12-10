@@ -452,21 +452,15 @@ pub(crate) fn text_edit_preserves_line_prefixes(
     let columns = offset.columns();
     if columns.iter().all(|&column| column == 0) {
         // A list item's fence holding only blank rows records no prefix on
-        // any row, yet its rows are protected: text written on one is
-        // refused, and so is text written at the region end, column 0 of
-        // the closing fence's row, which lies before the fence's
-        // indentation (the boundary a fence with text refuses edits on).
-        // Every other edit is judged as in a plain fence.
-        let start = e.range.start;
-        let on_protected_row = start
-            .line
-            .checked_sub(offset.line())
-            .is_some_and(|row| offset.is_protected_blank_row(row as usize));
-        let on_closing_row = offset.has_protected_blank_rows()
-            && region_end.character == 0
-            && start.line >= region_end.line;
-        let writes_text = !crate::text::is_markdown_blank(&e.new_text);
-        return !((on_protected_row || on_closing_row) && writes_text);
+        // any row, yet its rows are protected (see
+        // [`writes_text_on_protected_blank_row`]). Every other edit is judged
+        // as in a plain fence.
+        return !writes_text_on_protected_blank_row(
+            offset,
+            region_end,
+            e.range.start.line,
+            &e.new_text,
+        );
     }
     let content_prefixed = columns.len() > 1;
     let boundary_at = |host_line: u32| {
@@ -506,38 +500,59 @@ pub(crate) fn text_edit_preserves_line_prefixes(
         // the host line continues past the region and a newline would split
         // it, so line 0's offset still rejects there.
         let newline_splits_nothing = columns.len() == 1 && region_end.line > offset.line();
-        // A protected blank row of a list item's fence (one recording no
-        // prefix, or whitespace short of the item's indentation; discovery
-        // marks them from tree-sitter-md's container continuations, see
-        // `language::injection::content::container_blank_rows`, and the offset
-        // carries them through `RegionOffset::with_protected_blank_rows`)
-        // maps virtual column 0 short of the item's content, while the
-        // block's other rows map it past the prefix, so text written there
-        // reads back dedented, or ends the block. Only the prefix's width is recorded, not its text
-        // (`  ` vs `> `), so such an edit is refused rather than re-prefixed;
-        // text of only spaces, tabs and line breaks, and deletions, still
-        // apply. Rows recording no prefix that hold text (lazy continuation
-        // lines, a plain fence after a blockquoted one) are content.
-        let inside_prefixed_block = |host_line: u32| {
-            content_prefixed
-                && host_line
-                    .checked_sub(offset.line())
-                    .is_some_and(|row| offset.is_protected_blank_row(row as usize))
-        };
         let inserts_unprefixed_line = !newline_splits_nothing
             && (e.new_text.contains('\n') || e.new_text.contains('\r'))
             && (prefix_at(start.line) || prefix_at(start.line.saturating_add(1)));
         // With or without a line break: the first line lands on the blank
         // row itself, and a range running on past it either ends on a row
         // recording no prefix, whose rest already sits at column 0, or is
-        // refused as spanning a prefixed one.
+        // refused as spanning a prefixed one. (The closing row the predicate
+        // also covers is a boundary here, refused above.)
         let writes_on_blank_row =
-            inside_prefixed_block(start.line) && !crate::text::is_markdown_blank(&e.new_text);
+            writes_text_on_protected_blank_row(offset, region_end, start.line, &e.new_text);
         !touches_boundary
             && !spans_prefixed_line
             && !inserts_unprefixed_line
             && !writes_on_blank_row
     }
+}
+
+/// Whether text starting on `host_line` writes onto a protected blank row of
+/// a list item's fence, which the edit checks refuse.
+///
+/// A protected blank row (one recording no prefix, or whitespace markdown
+/// reads as short of the item's indentation; discovery marks them from
+/// tree-sitter-md's container continuations, see
+/// `language::injection::content::container_blank_rows`, and the offset
+/// carries them through `RegionOffset::with_protected_blank_rows`) maps
+/// virtual column 0 short of the item's content, while the block's other
+/// rows map it past the prefix, so text written there reads back dedented,
+/// or ends the block. Only the prefix's width is recorded, not its text
+/// (`  ` vs `> `), so such text is refused rather than re-prefixed; text of
+/// only spaces, tabs and line breaks (what markdown counts as blank), and
+/// deletions, still apply. Rows recording no prefix that hold text (lazy
+/// continuation lines, a plain fence after a blockquoted one) are content.
+///
+/// In a region with protected rows, the closing fence's row at a
+/// character-0 region end counts too: its column 0 lies before the fence's
+/// indentation. That is the boundary a prefixed region refuses edits on
+/// anyway; a fence holding only blank rows records no prefix to mark it.
+pub(crate) fn writes_text_on_protected_blank_row(
+    offset: &RegionOffset,
+    region_end: Position,
+    host_line: u32,
+    new_text: &str,
+) -> bool {
+    if crate::text::is_markdown_blank(new_text) {
+        return false;
+    }
+    let on_protected_row = host_line
+        .checked_sub(offset.line())
+        .is_some_and(|row| offset.is_protected_blank_row(row as usize));
+    let on_closing_row = offset.has_protected_blank_rows()
+        && region_end.character == 0
+        && host_line >= region_end.line;
+    on_protected_row || on_closing_row
 }
 
 /// Whether every text edit targeting `host_uri` (across both the `changes` map
