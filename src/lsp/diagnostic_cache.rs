@@ -1169,6 +1169,16 @@ impl DiagnosticAggregator {
         removed
     }
 
+    /// The last merged-and-recorded set for `host`, read without recording.
+    #[cfg(test)]
+    pub(crate) fn last_published(&self, host: &Url) -> Option<Arc<[Diagnostic]>> {
+        self.last_published
+            .lock()
+            .recover_poison("DiagnosticAggregator::last_published")
+            .get(host)
+            .cloned()
+    }
+
     /// Whether `diagnostics` differs from the last merged-and-recorded set for
     /// `host` (see the `last_published` field doc — the wire send can lag or be
     /// sealed), recording it as the new last when it does. Returns `false` when
