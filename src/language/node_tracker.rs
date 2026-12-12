@@ -2360,9 +2360,19 @@ mod tests {
         let host = tracker
             .get_or_create_for_incarnation(&uri, 0, 4, "word", 1)
             .unwrap();
-        let injected = tracker
-            .get_or_create_in_layer_for_incarnation(&uri, 0, 4, "word", 1, 1)
-            .unwrap();
+        let epoch = tracker.mint_epoch(&uri);
+        let [injected] = tracker
+            .mint_tree_batch(
+                &uri,
+                epoch,
+                1,
+                Some(&scope(&[(10, 20)])),
+                [(12, 14, "word")],
+            )
+            .unwrap()[..]
+        else {
+            unreachable!()
+        };
 
         mint_regions(&tracker, &uri, &[(10, 20, "code")]);
 
