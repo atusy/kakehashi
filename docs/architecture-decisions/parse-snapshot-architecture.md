@@ -386,8 +386,10 @@ The decision therefore **separates three concerns that today all ride the tracke
   stale-read path. **Implemented** (`NodeTracker::mint_batch_if_unshifted`):
   the pass latches the tracker's (shift generation, cleanup epoch) at entry,
   derives its region geometry, then maps that geometry to tracker ULIDs in one
-  batch — reusing an existing id by position, minting a fresh one for a
-  genuinely new region — with the latch re-checked under the tracker entry's
+  batch — reusing an existing id by position, re-keying the one tracked
+  region the tree moved unambiguously (lazy-node-identity-tracking), minting a
+  fresh one for a genuinely new region, and retiring region keys the tree no
+  longer has — with the latch re-checked under the tracker entry's
   exclusive lock, the same lock the `didChange` edit-shift takes. The latch is
   necessary but not sufficient on its own: `didChange` shifts the tracker
   BEFORE it bumps `content_version`, so the pass captures the latch **and**
