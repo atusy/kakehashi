@@ -1991,6 +1991,34 @@ mod tests {
         );
     }
 
+    /// A replaced injection query can capture another node at the same start
+    /// (the outer of two nested expressions instead of the inner one), with
+    /// no edit at all. That node is not the old region grown: only keys minted
+    /// under the same query are paired.
+    #[test]
+    fn region_batch_does_not_re_key_across_a_query_change() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_query_change");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                epoch,
+                1,
+                [(10, 25, "code", 0, "lua")],
+                1,
+                || 1,
+            )
+            .unwrap();
+
+        assert_ne!(after, [region]);
+    }
+
     /// Two current regions could each be the one that moved: neither takes
     /// the old id, so no region is handed another's document.
     #[test]
