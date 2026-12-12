@@ -431,7 +431,8 @@ impl CacheCoordinator {
                 // A reload bumps the generation before and after it swaps the
                 // queries: a pass that read the old query must not re-key or
                 // retire the regions the reload's own pass minted.
-                || self.semantic_token_generation() == generation,
+                generation,
+                || self.semantic_token_generation(),
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with
@@ -647,7 +648,8 @@ impl CacheCoordinator {
                 entry_mint_epoch,
                 incarnation,
                 std::iter::empty(),
-                || self.semantic_token_generation() == generation,
+                generation,
+                || self.semantic_token_generation(),
             )
             .map(drop)
     }

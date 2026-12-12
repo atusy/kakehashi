@@ -1376,17 +1376,19 @@ impl NodeTracker {
     ///
     /// `keys` must be every region the current tree has: the batch re-keys
     /// moved regions against them and retires every other region key.
-    /// `current` is asked under the entry lock, after the latch, whether the
-    /// pass still describes the current regions (the latch sees edits and
-    /// closes, not a query reload); a batch it rejects mints nothing. Like
-    /// `keys`, it must not touch this tracker.
+    /// `generation` is the settings generation the pass read its injection
+    /// query under; `live_generation` is asked under the entry lock, after the
+    /// latch, and a batch whose generation is no longer live mints nothing
+    /// (the latch sees edits and closes, not a query reload). Like `keys`, it
+    /// must not touch this tracker.
     pub(crate) fn mint_named_batch_if_unshifted_for_incarnation<'a>(
         &self,
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
-        current: impl FnOnce() -> bool,
+        generation: u64,
+        live_generation: impl FnOnce() -> u64,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
             return None;
@@ -1402,7 +1404,8 @@ impl NodeTracker {
                 expected,
                 incarnation,
                 keys,
-                current,
+                generation,
+                live_generation,
             );
         }
         let mut entry = self.entries.entry(uri.clone()).or_default();
@@ -1411,7 +1414,14 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, keys, current)
+        self.mint_named_batch_in_entry(
+            &mut entry,
+            expected,
+            incarnation,
+            keys,
+            generation,
+            live_generation,
+        )
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1420,7 +1430,8 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
-        current: impl FnOnce() -> bool,
+        generation: u64,
+        live_generation: impl FnOnce() -> u64,
     ) -> Option<Vec<Ulid>> {
         // Every key below is a bridge region, which is what lets the batch
         // re-key and retire region keys by layer alone.
@@ -1428,7 +1439,7 @@ impl NodeTracker {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected || !current() {
+        if (entry.shift_gen, epoch) != expected || live_generation() != generation {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
@@ -1834,7 +1845,8 @@ mod tests {
                     stale_epoch,
                     1,
                     [(0, 4, "word", 0, "javascript")],
-                    || true
+                    0,
+                    || 0
                 )
                 .is_none()
         );
@@ -1871,7 +1883,8 @@ mod tests {
                 incarnation,
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
-                || true,
+                0,
+                || 0,
             )
             .expect("an unshifted latch mints")
     }
@@ -1967,7 +1980,8 @@ mod tests {
             epoch,
             1,
             [(30, 40, "code", 0, "lua")],
-            || false,
+            1,
+            || 0,
         );
 
         assert_eq!(stale, None);
@@ -2052,7 +2066,8 @@ mod tests {
                 epoch,
                 1,
                 [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
-                || true,
+                0,
+                || 0,
             )
             .unwrap();
         assert!(
@@ -2274,7 +2289,8 @@ mod tests {
                 epoch,
                 1,
                 [(0, 4, "word", 0, "old-language")],
-                || true,
+                0,
+                || 0,
             )
             .unwrap()[0];
 
@@ -2284,7 +2300,8 @@ mod tests {
                 epoch,
                 1,
                 [(0, 4, "word", 0, "new-language")],
-                || true,
+                0,
+                || 0,
             )
             .unwrap();
 
