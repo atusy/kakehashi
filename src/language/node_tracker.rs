@@ -236,26 +236,35 @@ impl UriEntries {
     fn rekey_moved_regions(&mut self, keys: &[PositionKey], incarnation: u64) {
         type Anchor = (usize, &'static str, usize);
         let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
+        // The one candidate at an anchor, or `None` once a second distinct
+        // key shows there is no single one: constant work per key, however
+        // many nested nodes a query captures at one start.
+        fn note(at: &mut HashMap<Anchor, Option<PositionKey>>, anchor: Anchor, key: PositionKey) {
+            at.entry(anchor)
+                .and_modify(|only| {
+                    if *only != Some(key) {
+                        *only = None;
+                    }
+                })
+                .or_insert(Some(key));
+        }
         // Most passes re-key nothing: every key is already tracked, and this
         // returns before allocating anything.
-        let mut unmatched: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
+        let mut unmatched: HashMap<Anchor, Option<PositionKey>> = HashMap::new();
         for key in keys {
             let tracked = self
                 .forward
                 .get(key)
                 .is_some_and(|tracked| tracked.incarnation == incarnation);
             if !tracked {
-                let candidates = unmatched.entry(anchor(key)).or_default();
-                if !candidates.contains(key) {
-                    candidates.push(*key);
-                }
+                note(&mut unmatched, anchor(key), *key);
             }
         }
         if unmatched.is_empty() {
             return;
         }
         let batch: std::collections::HashSet<&PositionKey> = keys.iter().collect();
-        let mut lost: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
+        let mut lost: HashMap<Anchor, Option<PositionKey>> = HashMap::new();
         // `forward` also holds every host and syntax-tree node id: test the
         // layer before hashing the key.
         for (key, tracked) in &self.forward {
@@ -264,14 +273,14 @@ impl UriEntries {
                 && unmatched.contains_key(&anchor(key))
                 && !batch.contains(key)
             {
-                lost.entry(anchor(key)).or_default().push(*key);
+                note(&mut lost, anchor(key), *key);
             }
         }
         for (anchor, old) in lost {
-            let ([old], Some([new])) = (old.as_slice(), unmatched.get(&anchor).map(Vec::as_slice))
-            else {
+            let (Some(old), Some(&Some(new))) = (old, unmatched.get(&anchor)) else {
                 continue;
             };
+            let (old, new) = (&old, &new);
             // The region an edit left at its start reaches at least as far as
             // predicted (it grew at its end, or took the text typed at its
             // start in). A shorter node there is a newcomer that took the
