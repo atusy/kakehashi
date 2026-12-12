@@ -1711,6 +1711,95 @@ mod tests {
         );
     }
 
+    const REGION_BASE: usize = crate::language::injection::REGION_IDENTITY_LAYER_BASE;
+
+    /// Mint `keys` as one region batch under the tracker's current latch.
+    fn mint_regions(
+        tracker: &NodeTracker,
+        uri: &Url,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        let epoch = tracker.mint_epoch(uri);
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                epoch,
+                1,
+                REGION_BASE,
+                OtherNamedLayers::Retire,
+                keys.iter()
+                    .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+            )
+            .expect("an unshifted latch mints")
+    }
+
+    /// An insert exactly at a region's end leaves its predicted key where it
+    /// was, while the reparsed content node grows. The node starts where it
+    /// did, so the region keeps its id and resolves to the grown node.
+    #[test]
+    fn region_batch_keeps_the_id_of_a_region_that_grew_at_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_grew_at_end");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region, "the grown region keeps its id");
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 25, "code", 1)),
+            "and resolves to the node the tree has"
+        );
+        assert_eq!(
+            tracker.lookup_in_layer(&uri, 10, 20, "code", REGION_BASE),
+            None,
+            "the predicted key is gone"
+        );
+    }
+
+    /// Two current regions could each be the one that moved: neither takes
+    /// the old id, so no region is handed another's document.
+    #[test]
+    fn region_batch_mints_anew_when_more_than_one_region_could_be_the_moved_one() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_ambiguous");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 30, "code")]);
+
+        assert!(!after.contains(&region), "an ambiguous move mints anew");
+    }
+
+    /// A region whose key the tree confirms keeps its id, and an old key the
+    /// tree lost does not take it over.
+    #[test]
+    fn region_batch_prefers_the_exact_key_over_a_moved_one() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_exact_first");
+        tracker.open_incarnation(&uri, 1);
+        let [lost, kept] = mint_regions(&tracker, &uri, &[(10, 20, "code"), (10, 25, "code")])[..]
+        else {
+            unreachable!()
+        };
+
+        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, kept);
+        assert_ne!(after, lost);
+    }
+
     #[test]
     fn successful_named_batch_retires_obsolete_languages() {
         let tracker = NodeTracker::new();
