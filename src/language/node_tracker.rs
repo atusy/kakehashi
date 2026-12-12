@@ -235,8 +235,8 @@ impl UriEntries {
     /// after the node, and a text diff knows nothing of the new tree. Identity
     /// is the START (lazy-node-identity-tracking), so a key of the batch that
     /// matches nothing takes over a tracked key that no key of the batch
-    /// matches when both share start, kind and layer and neither has another
-    /// such partner. With two candidates on either side no pairing is
+    /// matches when both share start, kind and layer, neither has another
+    /// such partner, and the batch key reaches at least as far. With two candidates on either side no pairing is
     /// trustworthy, and the batch mints anew. The batch holds every region the
     /// current tree has, which is what makes "no key of the batch matches it"
     /// mean the tracked region is gone.
@@ -271,6 +271,13 @@ impl UriEntries {
             else {
                 continue;
             };
+            // The region an edit left at its start reaches at least as far as
+            // predicted (it grew at its end, or took the text typed at its
+            // start in). A shorter node there is a newcomer that took the
+            // start while the region itself moved on.
+            if new.end_byte < old.end_byte {
+                continue;
+            }
             // `old` comes from iterating `forward` and nothing removed it since.
             let tracked = self.forward.remove(old).expect("a lost key is tracked");
             // `new` is unmatched only for this lifetime: an older one's entry
