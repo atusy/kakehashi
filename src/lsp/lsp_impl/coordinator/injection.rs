@@ -3292,6 +3292,138 @@ mod tests {
         .expect("the pass that evicts the last region slot must retract its diagnostics");
     }
 
+    /// The orphan sweep reads the regions the tree has, held ones included:
+    /// a held region (its prepare pending or failed) is live, only not sent,
+    /// so the document its server holds prepared stays open through the pass.
+    #[tokio::test]
+    async fn the_orphan_sweep_keeps_a_held_regions_documents() {
+        use crate::lsp::bridge::{ConnectionKey, VirtualDocumentUri};
+        let pool = Arc::new(crate::lsp::bridge::LanguageServerPool::preparing());
+        let (service, _socket) = LspService::new(|client| {
+            crate::lsp::lsp_impl::Kakehashi::with_cancel_forwarder(
+                client,
+                Arc::clone(&pool),
+                crate::lsp::CancelForwarder::new(Arc::clone(&pool)),
+            )
+        });
+        let server = service.inner();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), language.clone());
+        server.language.query_store().insert_injection_query(
+            "rust".into(),
+            Arc::new(
+                tree_sitter::Query::new(
+                    &language,
+                    r#"((string_literal) @injection.content (#set! injection.language "rust"))"#,
+                )
+                .unwrap(),
+            ),
+        );
+        let settings = crate::config::WorkspaceSettings {
+            auto_install: false,
+            language_servers: [(
+                "peer".to_string(),
+                crate::lsp::bridge::test_helpers::devnull_config_for_language("rust"),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        // Selected, so the pass's retraction of deselected servers keeps it.
+        server.settings_manager.apply_settings(settings.clone());
+        server.bridge.prepare_settings_changed(&Arc::new(settings));
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let uri = Url::parse("file:///held-survives-sweep.rs").unwrap();
+        let text = r#"fn main() { let x = "a"; }"#;
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            text.into(),
+            Some("rust".into()),
+            parser.parse(text, None),
+        );
+        pool.open_host_incarnation(&uri, incarnation).await;
+        let key = ConnectionKey::for_server("peer");
+        pool.record_prepare_advertisement(&key, true);
+        let region = server
+            .injection_coordinator()
+            .resolve_injection_data(&uri, "rust")
+            .unwrap()
+            .remove(0);
+        let virtual_text = {
+            let tree = parser.parse(text, None).unwrap();
+            let query = server.language.injection_query("rust").unwrap();
+            crate::language::injection::InjectionResolver::resolve_all(
+                &server.language,
+                &crate::language::NodeTracker::new(),
+                &uri,
+                &tree,
+                text,
+                &query,
+                incarnation,
+            )
+            .remove(0)
+            .virtual_content
+        };
+        let target = server.bridge.prepare_target("rust", "rust").unwrap();
+        server.bridge.answer_prepare_for_test(
+            &target,
+            crate::lsp::bridge::PrepareInput {
+                host_uri: &uri,
+                host_language: "rust",
+                injection_language: "rust",
+                region_id: &region.region_id,
+                virtual_text: &virtual_text,
+                gaps: &[],
+            },
+            crate::lsp::bridge::PrepareAnswer::Unusable,
+            true,
+        );
+        // Its server holds the text prepared, sent before the peer failed:
+        // the unprepared-held close keeps that.
+        let held_doc = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&uri).unwrap(),
+            "rust",
+            &region.region_id,
+        );
+        let map = crate::lsp::bridge::apply_prepare_result(
+            &virtual_text,
+            &crate::lsp::bridge::VirtualLayout::single(&virtual_text),
+            None,
+        )
+        .unwrap()
+        .map;
+        server.bridge.insert_ready_test_connection("peer").await;
+        server
+            .bridge
+            .register_opened_document_for_test(&uri, &held_doc, &key)
+            .await;
+        server
+            .bridge
+            .record_sent_prepared_for_test(&held_doc, &key, &virtual_text, &map);
+        let injection = server.injection_coordinator();
+        assert!(
+            injection
+                .resolve_injection_data(&uri, "rust")
+                .unwrap()
+                .iter()
+                .all(|injection| injection.held),
+            "precondition: the region is held"
+        );
+
+        injection
+            .process_injections_after_lifecycle_lock(&uri, false, None, async {})
+            .await;
+
+        assert!(
+            pool.is_document_opened_on_connection(&held_doc, &key),
+            "a held region is one the tree has: its document must stay open"
+        );
+    }
+
     /// Closing a held region's document on the server that holds it as is
     /// evicts that server's diagnostics for the region only: another server
     /// holding the region prepared keeps its own.
