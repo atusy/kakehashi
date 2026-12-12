@@ -383,11 +383,15 @@ The decision therefore **separates three concerns that today all ride the tracke
   downstream language server's virtual document is keyed by — **remains the shared `NodeTracker` ULID**, a live-position (`content_version`) concern. Because regions
   are only *discovered* by a parse, minting still originates from a parse pass, but
   as a distinct **reconciliation step**, not an inline per-region mint off the
-  stale-read path. **Implemented** (`NodeTracker::mint_batch_if_unshifted`):
+  stale-read path. **Implemented**
+  (`NodeTracker::mint_named_batch_if_unshifted_for_incarnation`):
   the pass latches the tracker's (shift generation, cleanup epoch) at entry,
   derives its region geometry, then maps that geometry to tracker ULIDs in one
-  batch — reusing an existing id by position, minting a fresh one for a
-  genuinely new region — with the latch re-checked under the tracker entry's
+  batch — reusing an existing id by position, re-keying the one tracked
+  region the tree moved unambiguously (lazy-node-identity-tracking), minting a
+  fresh one for a genuinely new region, and retiring region keys the tree no
+  longer has (refused, too, when a query reload outdated the pass's
+  generation) — with the latch re-checked under the tracker entry's
   exclusive lock, the same lock the `didChange` edit-shift takes. The latch is
   necessary but not sufficient on its own: `didChange` shifts the tracker
   BEFORE it bumps `content_version`, so the pass captures the latch **and**

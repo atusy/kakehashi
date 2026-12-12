@@ -48,6 +48,10 @@ impl Drop for ResolutionHold {
 pub(crate) struct CacheCoordinator {
     #[cfg(test)]
     resolution_hold: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    /// Run once by the next populate pass just before its region batch: lets
+    /// a test change the world between the pass's reads and its batch.
+    #[cfg(test)]
+    before_region_batch: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     semantic_cache: SemanticTokenCache,
     /// Most-recent `semanticTokens/range` result per URI (#535), keyed by viewport
     /// range + the same `cache_key` as `semantic_cache`. Cleared on a generation
@@ -135,6 +139,8 @@ impl CacheCoordinator {
                 std::sync::Mutex::new(false),
                 std::sync::Condvar::new(),
             )),
+            #[cfg(test)]
+            before_region_batch: std::sync::Mutex::new(None),
             semantic_cache: SemanticTokenCache::new(),
             semantic_range_cache: SemanticTokenRangeCache::new(),
             injection_map: InjectionMap::new(),
@@ -319,7 +325,12 @@ impl CacheCoordinator {
                 // clobber state the newer text's own populate maintains). A
                 // refused clear aborts the pass (`None`): reporting a result
                 // while the old entries survive would leave them unreclaimed
-                // until another parse.
+                // until another parse. The region keys stay: a reload removes
+                // the queries before installing them again, parser still
+                // published, so this can be a gap rather than an absence.
+                // Kept keys cannot be re-keyed after it, since a reload
+                // changes the generation the region batch re-keys under, and
+                // the next batch with a query retires whatever is gone.
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -367,7 +378,9 @@ impl CacheCoordinator {
                 // Clear any existing regions and caches for this document —
                 // epoch-gated like the commit below, and aborting (`None`)
                 // on refusal like it too: ran-and-empty must only be
-                // reported after the clear actually landed.
+                // reported after the clear actually landed. The region keys
+                // go too, as the batch below retires those it does not hold.
+                self.retire_all_regions(tracker, uri, entry_mint_epoch, incarnation, generation)?;
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -377,10 +390,11 @@ impl CacheCoordinator {
 
             // Mint reconciliation step (parse-snapshot ADR §3): map the
             // pass's region geometry to tracker ULIDs in ONE latch-gated
-            // batch — reusing an existing id by position, minting a fresh
-            // one for a genuinely new region — instead of an inline
-            // per-region mint. The latch check runs under the tracker
-            // entry's exclusive lock (the lock the didChange edit-shift also
+            // batch — reusing an existing id by position, re-keying a region
+            // the tree moved unambiguously, minting a fresh one for a
+            // genuinely new region, and retiring region keys the tree no
+            // longer has — instead of an inline per-region mint. The latch
+            // check runs under the tracker entry's exclusive lock (the lock the didChange edit-shift also
             // takes), so a passing batch is correct-at-birth and needs no
             // purge set; a refused batch minted NOTHING. Refusal means an
             // edit outran this pass: withhold every region-id-bearing
@@ -402,12 +416,17 @@ impl CacheCoordinator {
                     info.language.as_str(),
                 ));
             }
+            self.run_before_region_batch();
             let region_ids = tracker.mint_named_batch_if_unshifted_for_incarnation(
                 uri,
                 entry_mint_epoch,
                 incarnation,
-                crate::language::injection::REGION_IDENTITY_LAYER_BASE,
                 region_keys,
+                // A reload bumps the generation before and after it swaps the
+                // queries: a pass that read the old query must not re-key or
+                // retire the regions the reload's own pass minted.
+                generation,
+                || self.semantic_token_generation(),
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with
@@ -606,6 +625,43 @@ impl CacheCoordinator {
 
     #[cfg(not(test))]
     fn await_resolution_hold(&self) {}
+
+    /// Retire every region key of `uri`: an empty region batch, under the
+    /// same latch and reload check as a full one. `None` when refused.
+    fn retire_all_regions(
+        &self,
+        tracker: &NodeTracker,
+        uri: &Url,
+        entry_mint_epoch: (u64, u64),
+        incarnation: u64,
+        generation: u64,
+    ) -> Option<()> {
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                entry_mint_epoch,
+                incarnation,
+                std::iter::empty(),
+                generation,
+                || self.semantic_token_generation(),
+            )
+            .map(drop)
+    }
+
+    #[cfg(test)]
+    fn run_before_region_batch(&self) {
+        let hook = self
+            .before_region_batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn run_before_region_batch(&self) {}
 
     /// Share the per-region injection token cache for use on the blocking
     /// semantic-token pool (#529), where the hot path reuses/stores region tokens.
@@ -1093,6 +1149,176 @@ mod tests {
             ),
             "a settled language without an injection query publishes a definitive empty set"
         );
+    }
+
+    /// A pass that read the injection query before a reload is outdated even
+    /// when no edit landed: its batch must mint nothing, so the regions the
+    /// reload's own pass minted keep their ids.
+    #[test]
+    fn populate_outdated_by_a_reload_mints_no_regions() {
+        use tree_sitter::Parser;
+
+        let cache = std::sync::Arc::new(CacheCoordinator::new());
+        let tracker = NodeTracker::new();
+        let coordinator = LanguageCoordinator::new();
+        let uri = create_test_uri("reload-outdated.md");
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &language,
+            "(fenced_code_block (info_string (language) @injection.language) \
+             (code_fence_content) @injection.content)",
+        )
+        .expect("valid markdown injection query");
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        coordinator
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), language.clone());
+        let text = "```lua\nprint(1)\n```\n";
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        let populate = || {
+            cache.populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &coordinator,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                1,
+                true,
+            )
+        };
+        let region_id = |populated: PopulatedInjections| {
+            populated.regions.expect("resolved").bridge[0]
+                .region_id
+                .clone()
+        };
+        let region = region_id(populate().expect("the pass ran"));
+
+        let reloaded = std::sync::Arc::clone(&cache);
+        *cache.before_region_batch.lock().unwrap() =
+            Some(Box::new(move || reloaded.bump_semantic_token_generation()));
+        assert!(populate().is_none(), "the outdated pass mints nothing");
+
+        assert_eq!(region_id(populate().expect("the pass ran")), region);
+    }
+
+    /// A tree with no regions is as definitive as one with some: the region
+    /// keys its last pass minted are gone, and must not be left for a later
+    /// region at the same start to take over with its old document's id.
+    #[test]
+    fn populate_finding_no_regions_retires_the_region_keys() {
+        let cache = CacheCoordinator::new();
+        let tracker = NodeTracker::new();
+        let coordinator = LanguageCoordinator::new();
+        let uri = create_test_uri("regions-gone.md");
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &language,
+            "(fenced_code_block (info_string (language) @injection.language) \
+             (code_fence_content) @injection.content)",
+        )
+        .expect("valid markdown injection query");
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        coordinator
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), language.clone());
+        let populate = |text: &str| {
+            let tree = parser_tree(&language, text);
+            cache.populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &coordinator,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                1,
+                true,
+            )
+        };
+        let region = populate("```lua\nprint(1)\n```\n")
+            .and_then(|populated| populated.regions)
+            .expect("resolved")
+            .bridge[0]
+            .region_id
+            .parse::<ulid::Ulid>()
+            .unwrap();
+
+        populate("no fences\n").expect("the pass ran");
+
+        assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
+    /// A reload removes a language's queries before it installs them again,
+    /// with the parser still published: a pass in that window finds no query
+    /// though the language has one. It must not retire the regions, or the
+    /// reload's own pass mints every one anew and reopens its document.
+    #[test]
+    fn populate_in_a_reload_s_query_gap_keeps_the_region_keys() {
+        let cache = CacheCoordinator::new();
+        let tracker = NodeTracker::new();
+        let coordinator = LanguageCoordinator::new();
+        let uri = create_test_uri("query-gap.md");
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = std::sync::Arc::new(
+            tree_sitter::Query::new(
+                &language,
+                "(fenced_code_block (info_string (language) @injection.language) \
+                 (code_fence_content) @injection.content)",
+            )
+            .expect("valid markdown injection query"),
+        );
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::clone(&query));
+        coordinator
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), language.clone());
+        let text = "```lua\nprint(1)\n```\n";
+        let tree = parser_tree(&language, text);
+        let populate = || {
+            cache.populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &coordinator,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                1,
+                true,
+            )
+        };
+        let region_id = |populated: Option<PopulatedInjections>| {
+            populated
+                .and_then(|populated| populated.regions)
+                .expect("resolved")
+                .bridge[0]
+                .region_id
+                .clone()
+        };
+        let region = region_id(populate());
+
+        coordinator.query_store().remove_queries("markdown");
+        populate();
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), query);
+
+        assert_eq!(region_id(populate()), region);
+    }
+
+    fn parser_tree(language: &tree_sitter::Language, text: &str) -> Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(language).unwrap();
+        parser.parse(text, None).unwrap()
     }
 
     /// The token readers consume the discovery and the tree, never the

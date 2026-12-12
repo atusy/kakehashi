@@ -132,7 +132,7 @@ impl InjectionCoordinator {
 
     /// Send didClose for invalidated virtual documents.
     ///
-    /// Region IDs invalidated by edits touching their START orphan their virtual
+    /// Region IDs invalidated by edits replacing their START orphan their virtual
     /// documents downstream; this delegates their didClose to the
     /// BridgeCoordinator and evicts their diagnostic slots (the injection-token
     /// cache is content-addressed and needs no per-ULID eviction — see below).
@@ -169,10 +169,13 @@ impl InjectionCoordinator {
     /// and evict their diagnostic slots.
     ///
     /// [`Self::close_invalidated_virtual_docs`] acts on the edit, before the
-    /// reparse, and closes the regions whose START the edit touched. Every
-    /// other region keeps its id only if the reparsed node lands where the
-    /// tracker predicted; one that does not is minted anew, and its old id is
-    /// named by no edit. `injections` is what the current tree has, so every
+    /// reparse, and closes the regions whose START the edit replaced. Every
+    /// other region keeps its id only if the populate batch finds it in the
+    /// reparsed tree, at the predicted key or, after an edit at its end, as
+    /// the only region at the same START, kind and layer that reaches as far
+    /// (see lazy-node-identity-tracking);
+    /// one it does not find is minted anew, and its old id is named by
+    /// no edit. `injections` is what the current tree has, so every
     /// open document outside it belongs to such a region. Like the replaced-
     /// language close it sits after `cancel_eager_open`, so an older pass's
     /// eager task cannot reopen what this closes.
@@ -2363,8 +2366,9 @@ mod tests {
     }
 
     /// The tree says which regions exist. An edit can leave the identity
-    /// tracker predicting a region where the reparsed tree has none (the node
-    /// grew at its end, or the text diff placed it elsewhere), so the region
+    /// tracker predicting a region where the reparsed tree has none (text typed
+    /// at its start that the tree places before it, or a text diff that moved
+    /// its start), so the region
     /// is minted under a new id and the document opened under the old id has
     /// nothing left to close it but this pass.
     #[tokio::test]

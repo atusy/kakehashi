@@ -24,10 +24,15 @@
 //!   the host bridge forwards the real client URI and returns the response
 //!   verbatim (host-document-bridge).
 //! - `open-documents` — advertises `hoverProvider`; answers hover on a
-//!   document it holds with a JSON string naming that document's text and
-//!   every URI it holds open (`{"text": .., "open": [..]}`). Used by
-//!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region an edit mints
-//!   anew does not leave its old virtual document open beside the new one.
+//!   document it holds with a JSON string naming that document's text, every
+//!   URI it holds open, how many times that document was opened, and how
+//!   many changes it received for documents it did not hold (`{"text":
+//!   .., "open": [..], "opened": n, "stray_changes": n}`). Such a change is
+//!   counted, not applied: a closed document stays closed. Used by
+//!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region keeps its
+//!   virtual document across an edit that leaves its start in place, and that
+//!   one an edit mints anew does not leave its old document open beside the
+//!   new one.
 //! - `options-echo` — advertises `documentFormattingProvider`; replaces the
 //!   text with a line echoing the received `FormattingOptions` (`tabSize`,
 //!   `insertSpaces`), so tests can assert the options a client sent actually
@@ -237,6 +242,12 @@ fn main() {
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut documents: HashMap<String, String> = HashMap::new();
+    // `didOpen`s per URI over this process's life (`open-documents`): a
+    // close and reopen under one URI leaves the same open set behind.
+    let mut opens: HashMap<String, u64> = HashMap::new();
+    // Changes to a document not held open (`open-documents`): a protocol
+    // violation a later valid open of the same URI would otherwise mask.
+    let mut stray_changes: u64 = 0;
     // `workspace-folders` mode: every folder URI this server has been told
     // about, via `initialize` params and `workspace/didChangeWorkspaceFolders`.
     let mut workspace_folders: Vec<String> = Vec::new();
@@ -668,6 +679,7 @@ fn main() {
                         .and_then(Value::as_str),
                 ) {
                     documents.insert(uri.to_string(), text.to_string());
+                    *opens.entry(uri.to_string()).or_default() += 1;
                     // The `-reopen-delayed-` resolvers answer their parked
                     // reply on the reopened lifetime's own `didOpen`: the
                     // upstream has processed the close and the reopen by the
@@ -776,7 +788,13 @@ fn main() {
                         .and_then(|change| change.get("text"))
                         .and_then(Value::as_str),
                 ) {
-                    documents.insert(uri.to_string(), text.to_string());
+                    // `open-documents` reports what the server holds: a change
+                    // to a document it closed must not bring that one back.
+                    if mode != "open-documents" || documents.contains_key(uri) {
+                        documents.insert(uri.to_string(), text.to_string());
+                    } else {
+                        stray_changes += 1;
+                    }
                     // `diagnostics-push`: a follow-up push with an EMPTY list clears
                     // this source's contribution (#427).
                     if mode == "diagnostics-push" {
@@ -997,11 +1015,17 @@ fn main() {
                     message
                         .pointer("/params/textDocument/uri")
                         .and_then(Value::as_str)
-                        .and_then(|uri| documents.get(uri))
-                        .map(|text| {
+                        .and_then(|uri| Some((documents.get(uri)?, opens.get(uri)?)))
+                        .map(|(text, opened)| {
                             let mut open: Vec<&String> = documents.keys().collect();
                             open.sort();
-                            json!({ "contents": json!({ "text": text, "open": open }).to_string() })
+                            let state = json!({
+                                "text": text,
+                                "open": open,
+                                "opened": opened,
+                                "stray_changes": stray_changes,
+                            });
+                            json!({ "contents": state.to_string() })
                         })
                         .unwrap_or(Value::Null)
                 } else if mode.starts_with("will-save") {

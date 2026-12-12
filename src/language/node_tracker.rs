@@ -28,9 +28,11 @@ use url::Url;
 /// - reverse (`Ulid -> (PositionKey, incarnation)`) for resolving a held ULID back to a node
 ///   range (used by `kakehashi/node/text` and future navigation methods).
 ///
-/// Both directions are kept in sync across `get_or_create`, `adjust_for_edits`,
-/// and `cleanup` so an invalidated ULID becomes indistinguishable from a never-issued
-/// one (per lazy-node-identity-tracking "no tombstone" rule).
+/// Both directions are kept in sync across `get_or_create`, `apply_input_edits`
+/// and `apply_text_diff`, the
+/// region batch's re-key and retirement, layer and scope reconciliation, and
+/// `cleanup`, so an invalidated ULID becomes indistinguishable from a
+/// never-issued one (per lazy-node-identity-tracking "no tombstone" rule).
 pub(crate) struct NodeTracker {
     entries: DashMap<Url, UriEntries>,
     /// Current document lifetime for URIs managed by the LSP lifecycle.
@@ -68,12 +70,23 @@ struct UriEntries {
     latest_incarnation: u64,
     /// Count of coordinate shifts (edit applications) this index has
     /// received. Read/written under the same DashMap entry lock as the maps,
-    /// so [`mint_batch_if_unshifted`](NodeTracker::mint_batch_if_unshifted)
+    /// so the region batch
+    /// ([`mint_named_batch_if_unshifted_for_incarnation`](NodeTracker::mint_named_batch_if_unshifted_for_incarnation))
     /// can atomically prove "no shift intervened between the pass's latch
     /// and this batch" — the correct-at-birth predicate (coordinate
     /// comparison alone cannot: with two mid-pass edits, an entry minted
     /// between them is shifted by the second yet still missed the first).
     shift_gen: u64,
+    /// Settings generation of the last region batch this index accepted. A
+    /// moved region is re-keyed only by a batch of that same generation: a
+    /// replaced injection query can capture another node at a region's start
+    /// with no edit at all, and that node is not the region grown.
+    region_generation: Option<u64>,
+    /// Region ids an edit began at the end of since the last region batch.
+    /// Only those may be re-keyed: an edit at a node's end is what a key
+    /// adjusted from the edit alone mispredicts, while a longer node at the
+    /// same start with no such edit is another node the query now captures.
+    ends_touched: std::collections::HashSet<Ulid>,
     /// Collision-free discriminators for bridge injection alternatives. Kept
     /// with the URI lifecycle so document-controlled dynamic language names
     /// are reclaimed on close instead of accumulating process-wide.
@@ -211,6 +224,125 @@ impl UriEntries {
         Some(ulid)
     }
 
+    /// Give each region of a batch that the tree places where no tracked key
+    /// predicted it the id of the one tracked region it must be.
+    ///
+    /// A key is adjusted from the edit alone, so it can miss the node the
+    /// reparse produced: an insert exactly at a node's end reads as an edit
+    /// after the node, and a text diff knows nothing of the new tree. Identity
+    /// is the START (lazy-node-identity-tracking), so a key of the batch that
+    /// matches nothing takes over a tracked key that no key of the batch
+    /// matches when both share start, kind and layer, neither has another
+    /// such partner, an edit since the last batch began at the tracked key's
+    /// end, and the batch key reaches at least as far. With more than
+    /// one candidate on either side no pairing is trustworthy, and the batch
+    /// mints anew. The batch holds every region the current tree has, which is
+    /// what makes "no key of the batch matches it" mean the tracked region is
+    /// gone.
+    fn rekey_moved_regions(&mut self, keys: &[PositionKey], incarnation: u64) {
+        type Anchor = (usize, &'static str, usize);
+        let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
+        // The one candidate at an anchor, or `None` once a second distinct
+        // key shows there is no single one: constant work per key, however
+        // many nested nodes a query captures at one start.
+        fn note(at: &mut HashMap<Anchor, Option<PositionKey>>, anchor: Anchor, key: PositionKey) {
+            at.entry(anchor)
+                .and_modify(|only| {
+                    if *only != Some(key) {
+                        *only = None;
+                    }
+                })
+                .or_insert(Some(key));
+        }
+        // Most passes re-key nothing: every key is already tracked, and this
+        // returns before allocating anything.
+        let mut unmatched: HashMap<Anchor, Option<PositionKey>> = HashMap::new();
+        for key in keys {
+            let tracked = self
+                .forward
+                .get(key)
+                .is_some_and(|tracked| tracked.incarnation == incarnation);
+            if !tracked {
+                note(&mut unmatched, anchor(key), *key);
+            }
+        }
+        if unmatched.is_empty() {
+            return;
+        }
+        let batch: std::collections::HashSet<&PositionKey> = keys.iter().collect();
+        let mut lost: HashMap<Anchor, Option<PositionKey>> = HashMap::new();
+        // `forward` also holds every host and syntax-tree node id: test the
+        // layer before hashing the key.
+        for (key, tracked) in &self.forward {
+            if key.is_region()
+                && tracked.incarnation == incarnation
+                && unmatched.contains_key(&anchor(key))
+                && !batch.contains(key)
+            {
+                note(&mut lost, anchor(key), *key);
+            }
+        }
+        for (anchor, old) in lost {
+            let (Some(old), Some(&Some(new))) = (old, unmatched.get(&anchor)) else {
+                continue;
+            };
+            let (old, new) = (&old, &new);
+            // Only an edit at the region's end explains the tree reaching
+            // further than predicted; with none, a longer node at its start is
+            // another node the query now captures. And the edit grows the
+            // region: a shorter node there is a newcomer.
+            if new.end_byte < old.end_byte {
+                continue;
+            }
+            if !self
+                .forward
+                .get(old)
+                .is_some_and(|tracked| self.ends_touched.contains(&tracked.ulid))
+            {
+                continue;
+            }
+            // `old` comes from iterating `forward` and nothing removed it since.
+            let tracked = self.forward.remove(old).expect("a lost key is tracked");
+            // `new` is unmatched only for this lifetime: an older one's entry
+            // there is replaced, and its id must stop resolving.
+            if let Some(replaced) = self.forward.insert(*new, tracked) {
+                self.reverse.remove(&replaced.ulid);
+            }
+            self.reverse.insert(
+                tracked.ulid,
+                TrackedPosition {
+                    key: *new,
+                    incarnation: tracked.incarnation,
+                },
+            );
+        }
+    }
+
+    /// Retire every region key outside `batch`, which holds every region the
+    /// current tree has.
+    ///
+    /// Region ids are minted inline too (a request resolving its region), and
+    /// such a mint can land at coordinates an edit has already shifted; a
+    /// region minted anew also leaves its old key behind. Nothing names those
+    /// keys again, and one left at a region's start is a second candidate
+    /// there that would keep [`Self::rekey_moved_regions`] from ever pairing
+    /// that region. Their documents are closed from the injection list, not
+    /// from here.
+    fn retire_regions_outside(&mut self, batch: &[PositionKey]) {
+        let batch: std::collections::HashSet<&PositionKey> = batch.iter().collect();
+        let mut retired = Vec::new();
+        self.forward.retain(|key, tracked| {
+            let keep = !key.is_region() || batch.contains(key);
+            if !keep {
+                retired.push(tracked.ulid);
+            }
+            keep
+        });
+        for id in retired {
+            self.reverse.remove(&id);
+        }
+    }
+
     /// Returns the number of (key, ulid) pairs currently tracked.
     fn len(&self) -> usize {
         debug_assert_eq!(
@@ -302,6 +434,11 @@ impl PositionKey {
         }
     }
 
+    /// Whether the key names a bridge injection region rather than a node.
+    fn is_region(&self) -> bool {
+        self.layer >= crate::language::injection::REGION_IDENTITY_LAYER_BASE
+    }
+
     /// Create a position key with adjusted positions (for edit operations).
     ///
     /// `kind` and `layer` are carried over verbatim via struct-update syntax —
@@ -380,6 +517,13 @@ fn apply_delta(position: usize, delta: i64) -> usize {
 /// Returns the adjusted `PositionKey`, or `None` if the range collapsed
 /// (the node should then be invalidated).
 fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Option<PositionKey> {
+    if key.is_region() && edit.is_insertion_only() && key.start_byte == edit.start_byte {
+        // A region an insert touches at its START is predicted to take the
+        // text in (typing at a code block's first column); the region batch
+        // after the reparse confirms that against the tree, or mints anew and
+        // retires this key.
+        return Some(key.with_positions(key.start_byte, apply_delta(key.end_byte, delta)));
+    }
     if key.start_byte >= edit.old_end_byte {
         // Node E: AFTER edit → shift both start and end
         Some(key.with_positions(
@@ -943,12 +1087,19 @@ impl NodeTracker {
     ///
     /// For zero-length inserts the ADR compares old- vs new-tree START, but we
     /// have no tree access here, so we conservatively invalidate iff the insert
-    /// lands exactly at the node's START. This may over-invalidate when the
-    /// start happens to remain stable, but never preserves stale identity.
+    /// lands exactly at the node's START. For node ids this may over-invalidate
+    /// when the start happens to remain stable, but never preserves stale
+    /// identity.
+    ///
+    /// Bridge regions are the exception: the populate batch that follows the
+    /// reparse holds every region the tree has, so a region an insert touches
+    /// at its START is kept there (see [`adjust_position_for_edit`]) and the
+    /// batch confirms it, or mints anew and retires the kept key. Node ids
+    /// clients hold have no such check and keep the conservative rule.
     fn should_invalidate_node(key: &PositionKey, edit: &EditInfo) -> bool {
         if edit.is_insertion_only() {
             // Zero-length insert: invalidate if insert is AT node's START
-            key.start_byte == edit.start_byte
+            key.start_byte == edit.start_byte && !key.is_region()
         } else {
             // Normal edit: invalidate if START is inside [edit.start, edit.old_end)
             key.start_byte >= edit.start_byte && key.start_byte < edit.old_end_byte
@@ -983,6 +1134,8 @@ impl NodeTracker {
             reverse: HashMap::with_capacity(entries.len()),
             latest_incarnation: entries.latest_incarnation,
             shift_gen: entries.shift_gen + 1,
+            region_generation: entries.region_generation,
+            ends_touched: std::mem::take(&mut entries.ends_touched),
             named_layers: std::mem::take(&mut entries.named_layers),
             next_named_layer: entries.next_named_layer,
             free_named_layers: std::mem::take(&mut entries.free_named_layers),
@@ -992,6 +1145,9 @@ impl NodeTracker {
         new_entries.tree_scopes.shift(edit);
 
         for (key, tracked) in entries.drain() {
+            if key.is_region() && edit.start_byte == key.end_byte {
+                new_entries.ends_touched.insert(tracked.ulid);
+            }
             if Self::should_invalidate_node(&key, edit)
                 || ((TREE_SCOPE_BASE..crate::language::injection::REGION_IDENTITY_LAYER_BASE)
                     .contains(&key.layer)
@@ -1249,13 +1405,22 @@ impl NodeTracker {
     /// Atomically allocate named layer discriminators and mint their position
     /// keys under the same parse-snapshot latch. A rejected stale batch leaves
     /// neither ULIDs nor dynamic-language reservations behind.
+    ///
+    /// `keys` must be every region the current tree has: the batch re-keys
+    /// moved regions against them and retires every other region key.
+    /// `generation` is the settings generation the pass read its injection
+    /// query under; `live_generation` is asked under the entry lock, after the
+    /// latch, and a batch whose generation is no longer live mints nothing
+    /// (the latch sees edits and closes, not a query reload). Like `keys`, it
+    /// must not touch this tracker.
     pub(crate) fn mint_named_batch_if_unshifted_for_incarnation<'a>(
         &self,
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
+        generation: u64,
+        live_generation: impl FnOnce() -> u64,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
             return None;
@@ -1270,8 +1435,9 @@ impl NodeTracker {
                 &mut entry,
                 expected,
                 incarnation,
-                layer_base,
                 keys,
+                generation,
+                live_generation,
             );
         }
         let mut entry = self.entries.entry(uri.clone()).or_default();
@@ -1280,7 +1446,14 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, layer_base, keys)
+        self.mint_named_batch_in_entry(
+            &mut entry,
+            expected,
+            incarnation,
+            keys,
+            generation,
+            live_generation,
+        )
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1288,13 +1461,23 @@ impl NodeTracker {
         entry: &mut UriEntries,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
+        generation: u64,
+        live_generation: impl FnOnce() -> u64,
     ) -> Option<Vec<Ulid>> {
+        // Every key below is a bridge region, which is what lets the batch
+        // re-key and retire region keys by layer alone.
+        let layer_base = crate::language::injection::REGION_IDENTITY_LAYER_BASE;
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected {
+        // Every way the batch can be refused is settled before it changes
+        // anything, layers included. (Running out of layer slots, half of
+        // `usize`, is the one refusal left after this point.)
+        if (entry.shift_gen, epoch) != expected
+            || live_generation() != generation
+            || incarnation < entry.latest_incarnation
+        {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
@@ -1303,13 +1486,25 @@ impl NodeTracker {
             .map(|(_, _, _, pattern, language)| (*pattern, *language))
             .collect();
         entry.reconcile_named_layers(&active, layer_base);
-        keys.into_iter()
+        let keys: Vec<PositionKey> = keys
+            .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = layer_base.checked_add(slot)?;
-                entry.get_or_insert(PositionKey::new(start, end, kind, layer), incarnation)
+                Some(PositionKey::new(start, end, kind, layer))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        if entry.region_generation == Some(generation) {
+            entry.rekey_moved_regions(&keys, incarnation);
+        }
+        let ids = keys
+            .iter()
+            .map(|key| entry.get_or_insert(*key, incarnation))
+            .collect::<Option<Vec<_>>>()?;
+        entry.retire_regions_outside(&keys);
+        entry.region_generation = Some(generation);
+        entry.ends_touched.clear();
+        Some(ids)
     }
 
     /// The latch check + mint body of
@@ -1686,8 +1881,9 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    usize::MAX / 2 + 1,
                     [(0, 4, "word", 0, "javascript")],
+                    0,
+                    || 0
                 )
                 .is_none()
         );
@@ -1697,6 +1893,548 @@ mod tests {
                 .get(&uri)
                 .is_none_or(|entry| entry.named_layers.is_empty())
         );
+    }
+
+    const REGION_BASE: usize = crate::language::injection::REGION_IDENTITY_LAYER_BASE;
+
+    /// Mint `keys` as one region batch under the tracker's current latch.
+    fn mint_regions(
+        tracker: &NodeTracker,
+        uri: &Url,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        mint_regions_in(tracker, uri, 1, keys)
+    }
+
+    fn mint_regions_in(
+        tracker: &NodeTracker,
+        uri: &Url,
+        incarnation: u64,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        let epoch = tracker.mint_epoch(uri);
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                epoch,
+                incarnation,
+                keys.iter()
+                    .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+                0,
+                || 0,
+            )
+            .expect("an unshifted latch mints")
+    }
+
+    /// A key an older lifetime still holds is replaced, not shared: its id
+    /// must stop resolving, or the two indices drift apart. Nor does the older
+    /// lifetime's key count as this lifetime's region, which would stop the
+    /// re-key. The current region is minted inline (a request resolving it),
+    /// so no batch of this lifetime has retired the older key yet.
+    #[test]
+    fn region_rekey_onto_an_older_lifetimes_key_retires_that_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_rekey_older_lifetime");
+        let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+        let region = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 20, "code", REGION_BASE, 2)
+            .unwrap();
+
+        // The region grows at its end onto the older lifetime's key, which the
+        // same insert grew from within.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 30, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+        assert_eq!(tracker.lookup_node(&uri, &older), None);
+        assert_eq!(tracker.entries.get(&uri).unwrap().len(), 1);
+    }
+
+    /// Under one query, a capture can move to another node at the same start
+    /// with no edit at the region's end: edits that keep every length (`b` to
+    /// `d` and `c` to `b` in `a + b + c`, for a query selecting the expression
+    /// whose right operand is `b`) move it from the inner expression to the
+    /// outer one. Only an edit at the region's end explains a longer node at
+    /// its start; without one the outer node is minted anew.
+    #[test]
+    fn region_batch_re_keys_only_a_region_an_edit_touched_at_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_capture_moved");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(0, 5, "expr")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(4, 5, 5), EditInfo::new(8, 9, 9)]);
+        let after = mint_regions(&tracker, &uri, &[(0, 9, "expr")]);
+
+        assert_ne!(after, [region]);
+    }
+
+    /// An insert exactly at a region's end leaves its predicted key where it
+    /// was, while the reparsed content node grows. The node starts where it
+    /// did, so the region keeps its id and resolves to the grown node.
+    #[test]
+    fn region_batch_keeps_the_id_of_a_region_that_grew_at_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_grew_at_end");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region, "the grown region keeps its id");
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 25, "code", 1)),
+            "and resolves to the node the tree has"
+        );
+        assert_eq!(
+            tracker.lookup_in_layer(&uri, 10, 20, "code", REGION_BASE),
+            None,
+            "the predicted key is gone"
+        );
+    }
+
+    /// A batch can name one region twice (two captures of one node); that is
+    /// still one region, not two candidates.
+    #[test]
+    fn region_batch_re_keys_a_region_it_names_twice() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_duplicate_key");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 25, "code")]);
+
+        assert_eq!(after, [region, region]);
+    }
+
+    /// A batch from a pass that read an older injection query is not the
+    /// current tree's regions: a reload's own pass may already have minted
+    /// those. It must neither re-key nor retire anything, so it mints nothing.
+    #[test]
+    fn region_batch_of_a_stale_query_changes_nothing() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_stale_query");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let stale = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            epoch,
+            1,
+            [(30, 40, "code", 0, "lua")],
+            1,
+            || 0,
+        );
+
+        assert_eq!(stale, None);
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 20, "code", 1))
+        );
+    }
+
+    /// A replaced injection query can capture another node at the same start
+    /// (the outer of two nested expressions instead of the inner one), with
+    /// no edit at all. That node is not the old region grown: only keys minted
+    /// under the same query are paired.
+    #[test]
+    fn region_batch_does_not_re_key_across_a_query_change() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_query_change");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        // Even an edit at its end does not make the reloaded query's node it.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let epoch = tracker.mint_epoch(&uri);
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                epoch,
+                1,
+                [(10, 25, "code", 0, "lua")],
+                1,
+                || 1,
+            )
+            .unwrap();
+
+        assert_ne!(after, [region]);
+    }
+
+    /// Two current regions could each be the one that moved: neither takes
+    /// the old id, so no region is handed another's document.
+    #[test]
+    fn region_batch_mints_anew_when_more_than_one_region_could_be_the_moved_one() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_ambiguous");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 30, "code")]);
+
+        assert!(!after.contains(&region), "an ambiguous move mints anew");
+    }
+
+    /// A region whose key the tree confirms keeps it, even when it could pair
+    /// with a new key at the same start; the region the tree lost takes the
+    /// new key instead.
+    #[test]
+    fn region_batch_prefers_the_exact_key_over_a_moved_one() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_exact_first");
+        tracker.open_incarnation(&uri, 1);
+        let [lost, kept] = mint_regions(&tracker, &uri, &[(10, 20, "code"), (10, 25, "code")])[..]
+        else {
+            unreachable!()
+        };
+
+        // The insert lands inside the longer region and at the end of the
+        // shorter one, which the tree then reaches to 25.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 30, "code")]);
+
+        assert_eq!(after, [lost, kept]);
+    }
+
+    /// Two tracked regions at one start could each be the one that grew.
+    #[test]
+    fn region_batch_mints_anew_when_more_than_one_tracked_region_could_have_moved() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_ambiguous_lost");
+        tracker.open_incarnation(&uri, 1);
+        let before = mint_regions(&tracker, &uri, &[(10, 20, "code"), (10, 22, "code")]);
+        // Inserts at both ends: each could have grown.
+        tracker.apply_input_edits(
+            &uri,
+            &[EditInfo::new(22, 22, 24), EditInfo::new(20, 20, 22)],
+        );
+
+        let [after] = mint_regions(&tracker, &uri, &[(10, 30, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert!(!before.contains(&after));
+    }
+
+    /// The start alone is not the region: a node of another kind there, or a
+    /// region of another language, is a different one.
+    #[test]
+    fn region_batch_pairs_only_the_same_kind_and_layer() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_anchor_kind_layer");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [other_kind] = mint_regions(&tracker, &uri, &[(10, 25, "other")])[..] else {
+            unreachable!()
+        };
+        assert_ne!(other_kind, region, "another kind is another region");
+
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let epoch = tracker.mint_epoch(&uri);
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                epoch,
+                1,
+                [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
+                0,
+                || 0,
+            )
+            .unwrap();
+        assert!(
+            !after.contains(&region),
+            "another language is another region"
+        );
+    }
+
+    /// A batch an older lifetime of the document produced is refused before it
+    /// touches anything: its languages must not drop the newer lifetime's
+    /// region layers.
+    #[test]
+    fn region_batch_of_an_older_lifetime_changes_nothing() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_older_lifetime");
+        let [region] = mint_regions_in(&tracker, &uri, 2, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let refused = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            epoch,
+            1,
+            [(30, 40, "code", 0, "python")],
+            0,
+            || 0,
+        );
+
+        assert_eq!(refused, None);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
+    }
+
+    /// A region an older lifetime of the document left at the same start is
+    /// not this lifetime's: it neither takes the id nor makes this lifetime's
+    /// grown region ambiguous. The current region is minted inline, so no
+    /// batch of this lifetime has retired the older key yet.
+    #[test]
+    fn region_batch_does_not_count_an_older_lifetimes_region() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_older_lifetime_lost");
+        let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        let region = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 22, "code", REGION_BASE, 2)
+            .unwrap();
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(22, 22, 30)]);
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 30, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+        assert_ne!(after, older);
+    }
+
+    /// Edits are applied in order, each in the coordinates the previous left:
+    /// an insert at the end then one at the start leave a key the tree
+    /// confirms after the re-key.
+    #[test]
+    fn region_keeps_its_id_across_several_edits_in_one_change() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_several_edits");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(
+            &uri,
+            &[EditInfo::new(20, 20, 25), EditInfo::new(10, 10, 13)],
+        );
+        let [after] = mint_regions(&tracker, &uri, &[(10, 28, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+    }
+
+    /// A whole-document change is applied as a reconstructed diff: text
+    /// appended at a region's end reaches it the same way as an insert.
+    #[test]
+    fn region_keeps_its_id_across_a_text_diff_that_grows_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_text_diff");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let old = "0123456789abcdefghij!";
+        let new = "0123456789abcdefghijXYZ!";
+        assert!(tracker.apply_text_diff(&uri, old, new).is_empty());
+        let [after] = mint_regions(&tracker, &uri, &[(10, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+    }
+
+    /// Text typed at a region's start most often lands inside its content
+    /// node (the first column of a code block's first line), whose start does
+    /// not move. The edit alone cannot tell, so the region is kept at its
+    /// start for the batch to confirm against the tree.
+    #[test]
+    fn region_keeps_its_id_when_text_is_typed_at_its_start() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_typed_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let invalidated = tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert!(invalidated.is_empty(), "the edit alone does not end it");
+        assert_eq!(after, region, "the tree confirms the region");
+    }
+
+    /// When the tree places the typed text before the node instead, the node starts
+    /// later and is not the same region: the tree overrules the prediction.
+    #[test]
+    fn region_the_tree_starts_after_text_typed_at_its_start_is_minted_anew() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_typed_before_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+        let [after] = mint_regions(&tracker, &uri, &[(13, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_ne!(after, region);
+    }
+
+    /// An edit at a region's end lets it grow, not shrink: a shorter node at
+    /// its start (the block split where text was typed) is a new region.
+    #[test]
+    fn a_shorter_region_at_a_kept_start_does_not_take_its_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_shorter_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 15, "code")]);
+
+        assert_ne!(after, [region]);
+    }
+
+    /// A line inserted at a region's start can be a new region of its own
+    /// (a duplicated comment line) that now holds that start while the
+    /// original moves down. The newcomer ends before the kept region's end,
+    /// so it is not the region the edit grew and must not take its id.
+    #[test]
+    fn a_new_region_at_a_kept_start_does_not_take_its_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_sibling_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 16)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 15, "code"), (16, 26, "code")]);
+
+        assert!(!after.contains(&region), "{after:?} must be minted anew");
+    }
+
+    /// A region key no batch confirms (an id minted inline at coordinates an
+    /// edit then shifted, or one a region left behind when minted anew) is
+    /// retired by the next batch: left in place, it would be a second
+    /// candidate at its start and stop that region from ever re-keying.
+    #[test]
+    fn region_batch_retires_keys_the_tree_does_not_have() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_retires");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        let stray = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 22, "code", REGION_BASE, 1)
+            .unwrap();
+
+        mint_regions(&tracker, &uri, &[(10, 20, "code")]);
+        assert_eq!(
+            tracker.lookup_node(&uri, &stray),
+            None,
+            "the batch that does not hold the stray key retires it"
+        );
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region, "so the region still re-keys");
+    }
+
+    /// The region batch is the authority on regions only: the node ids
+    /// clients hold for the host tree and injected trees are not its to retire.
+    #[test]
+    fn region_batch_keeps_node_ids_it_does_not_name() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_keeps_nodes");
+        tracker.open_incarnation(&uri, 1);
+        let host = tracker
+            .get_or_create_for_incarnation(&uri, 0, 4, "word", 1)
+            .unwrap();
+        let epoch = tracker.mint_epoch(&uri);
+        let [injected] = tracker
+            .mint_tree_batch(
+                &uri,
+                epoch,
+                1,
+                Some(&scope(&[(10, 20)])),
+                [(12, 14, "word")],
+            )
+            .unwrap()[..]
+        else {
+            unreachable!()
+        };
+
+        mint_regions(&tracker, &uri, &[(10, 20, "code")]);
+
+        assert!(tracker.lookup_node(&uri, &host).is_some());
+        assert!(tracker.lookup_node(&uri, &injected).is_some());
+    }
+
+    /// The kept start grows by the inserted text, so a newcomer that took the
+    /// start and still ends past the old end is told apart: it ends before
+    /// the grown region does.
+    #[test]
+    fn a_new_region_reaching_past_the_old_end_does_not_take_the_kept_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_long_sibling_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 22)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 21, "code"), (22, 32, "code")]);
+
+        assert!(!after.contains(&region), "{after:?} must be minted anew");
+    }
+
+    /// Only regions wait for the tree: a node id a client holds still ends
+    /// when text is typed at its start (node-reference-protocol).
+    #[test]
+    fn host_node_typed_at_its_start_is_still_invalidated() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("host_typed_at_start");
+        let node = tracker.get_or_create(&uri, 10, 20, "word");
+
+        let invalidated = tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+
+        assert_eq!(invalidated, vec![node]);
     }
 
     #[test]
@@ -1710,8 +2448,9 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 [(0, 4, "word", 0, "old-language")],
+                0,
+                || 0,
             )
             .unwrap()[0];
 
@@ -1720,8 +2459,9 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 [(0, 4, "word", 0, "new-language")],
+                0,
+                || 0,
             )
             .unwrap();
 
