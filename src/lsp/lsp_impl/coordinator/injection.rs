@@ -171,8 +171,9 @@ impl InjectionCoordinator {
     /// [`Self::close_invalidated_virtual_docs`] acts on the edit, before the
     /// reparse, and closes the regions whose START the edit replaced. Every
     /// other region keeps its id only if the populate batch finds it in the
-    /// reparsed tree, at the predicted key or as the only region at the same
-    /// START, kind and layer that reaches as far (see lazy-node-identity-tracking);
+    /// reparsed tree, at the predicted key or, after an edit at its end, as
+    /// the only region at the same START, kind and layer that reaches as far
+    /// (see lazy-node-identity-tracking);
     /// one it does not find is minted anew, and its old id is named by
     /// no edit. `injections` is what the current tree has, so every
     /// open document outside it belongs to such a region. Like the replaced-
