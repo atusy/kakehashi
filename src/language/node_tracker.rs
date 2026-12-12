@@ -1853,7 +1853,10 @@ mod tests {
     }
 
     /// A key an older lifetime still holds is replaced, not shared: its id
-    /// must stop resolving, or the two indices drift apart.
+    /// must stop resolving, or the two indices drift apart. Nor does the older
+    /// lifetime's key count as this lifetime's region, which would stop the
+    /// re-key. The current region is minted inline (a request resolving it),
+    /// so no batch of this lifetime has retired the older key yet.
     #[test]
     fn region_rekey_onto_an_older_lifetimes_key_retires_that_id() {
         let tracker = NodeTracker::new();
@@ -1861,9 +1864,9 @@ mod tests {
         let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 25, "code")])[..] else {
             unreachable!()
         };
-        let [region] = mint_regions_in(&tracker, &uri, 2, &[(10, 20, "code")])[..] else {
-            unreachable!()
-        };
+        let region = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 20, "code", REGION_BASE, 2)
+            .unwrap();
 
         // The tree places the region on the older lifetime's key.
         let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 25, "code")])[..] else {
