@@ -59,7 +59,7 @@ fn downstream_state(
     client: &mut LspClient,
     uri: &str,
     position: (u32, u32),
-) -> Option<(String, Vec<String>, u64)> {
+) -> Option<(String, Vec<String>, u64, u64)> {
     let response = client.send_request(
         "textDocument/hover",
         json!({
@@ -81,7 +81,8 @@ fn downstream_state(
         .filter_map(|uri| uri.as_str().map(str::to_string))
         .collect();
     let opened = state.get("opened")?.as_u64()?;
-    Some((text, open, opened))
+    let stray_changes = state.get("stray_changes")?.as_u64()?;
+    Some((text, open, opened, stray_changes))
 }
 
 /// Wait until the server holds the region as `text` in its only open document,
@@ -96,10 +97,14 @@ fn expect_single_document(
     let mut last = None;
     while Instant::now() < deadline {
         last = downstream_state(client, uri, position);
-        if let Some((held, open, opened)) = &last
+        if let Some((held, open, opened, stray_changes)) = &last
             && held == text
             && let [only] = open.as_slice()
         {
+            assert_eq!(
+                *stray_changes, 0,
+                "the server must not be sent a change for a document it does not hold"
+            );
             return (only.clone(), *opened);
         }
         std::thread::sleep(Duration::from_millis(50));

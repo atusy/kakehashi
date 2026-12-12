@@ -25,9 +25,10 @@
 //!   verbatim (host-document-bridge).
 //! - `open-documents` — advertises `hoverProvider`; answers hover on a
 //!   document it holds with a JSON string naming that document's text, every
-//!   URI it holds open, and how many times that document was opened
-//!   (`{"text": .., "open": [..], "opened": n}`). A change to a document it
-//!   does not hold is ignored, as a closed document stays closed. Used by
+//!   URI it holds open, how many times that document was opened, and how
+//!   many changes it received for documents it did not hold (`{"text":
+//!   .., "open": [..], "opened": n, "stray_changes": n}`). Such a change is
+//!   counted, not applied: a closed document stays closed. Used by
 //!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region keeps its
 //!   virtual document across an edit that leaves its start in place, and that
 //!   one an edit mints anew does not leave its old document open beside the
@@ -264,6 +265,9 @@ fn main() {
     // `didOpen`s per URI over this process's life (`open-documents`): a
     // close and reopen under one URI leaves the same open set behind.
     let mut opens: HashMap<String, u64> = HashMap::new();
+    // Changes to a document not held open (`open-documents`): a protocol
+    // violation a later valid open of the same URI would otherwise mask.
+    let mut stray_changes: u64 = 0;
     // `workspace-folders` mode: every folder URI this server has been told
     // about, via `initialize` params and `workspace/didChangeWorkspaceFolders`.
     let mut workspace_folders: Vec<String> = Vec::new();
@@ -820,6 +824,8 @@ fn main() {
                     // to a document it closed must not bring that one back.
                     if mode != "open-documents" || documents.contains_key(uri) {
                         documents.insert(uri.to_string(), text.to_string());
+                    } else {
+                        stray_changes += 1;
                     }
                     // `diagnostics-push`: a follow-up push with an EMPTY list clears
                     // this source's contribution (#427).
@@ -1054,7 +1060,12 @@ fn main() {
                         .map(|(text, opened)| {
                             let mut open: Vec<&String> = documents.keys().collect();
                             open.sort();
-                            let state = json!({ "text": text, "open": open, "opened": opened });
+                            let state = json!({
+                                "text": text,
+                                "open": open,
+                                "opened": opened,
+                                "stray_changes": stray_changes,
+                            });
                             json!({ "contents": state.to_string() })
                         })
                         .unwrap_or(Value::Null)
