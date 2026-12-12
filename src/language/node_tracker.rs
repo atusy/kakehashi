@@ -295,6 +295,31 @@ impl UriEntries {
         }
     }
 
+    /// Retire every region key outside `batch`, which holds every region the
+    /// current tree has.
+    ///
+    /// Region ids are minted inline too (a request resolving its region), and
+    /// such a mint can land at coordinates an edit has already shifted; a
+    /// region minted anew also leaves its old key behind. Nothing names those
+    /// keys again, and one left at a region's start is a second candidate
+    /// there that would keep [`Self::rekey_moved_regions`] from ever pairing
+    /// that region. Their documents are closed from the injection list, not
+    /// from here.
+    fn retire_regions_outside(&mut self, batch: &[PositionKey]) {
+        let batch: std::collections::HashSet<&PositionKey> = batch.iter().collect();
+        let mut retired = Vec::new();
+        self.forward.retain(|key, tracked| {
+            let keep = !key.is_region() || batch.contains(key);
+            if !keep {
+                retired.push(tracked.ulid);
+            }
+            keep
+        });
+        for id in retired {
+            self.reverse.remove(&id);
+        }
+    }
+
     /// Returns the number of (key, ulid) pairs currently tracked.
     fn len(&self) -> usize {
         debug_assert_eq!(
@@ -1394,6 +1419,9 @@ impl NodeTracker {
         if (entry.shift_gen, epoch) != expected {
             return None;
         }
+        // Every key below is a bridge region, which is what lets the batch
+        // re-key and retire region keys by layer alone.
+        debug_assert!(layer_base >= crate::language::injection::REGION_IDENTITY_LAYER_BASE);
         let keys: Vec<_> = keys.into_iter().collect();
         if other_layers == OtherNamedLayers::Retire {
             let active = keys
@@ -1418,9 +1446,12 @@ impl NodeTracker {
         }
         let placed: Vec<PositionKey> = keys.iter().flatten().copied().collect();
         entry.rekey_moved_regions(&placed, incarnation);
-        keys.into_iter()
+        let ids = keys
+            .into_iter()
             .map(|key| entry.get_or_insert(key?, incarnation))
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        entry.retire_regions_outside(&placed);
+        Some(ids)
     }
 
     /// The latch check + mint body of
