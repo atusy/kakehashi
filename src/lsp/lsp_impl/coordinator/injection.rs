@@ -253,7 +253,7 @@ impl InjectionCoordinator {
     }
 
     /// Close the virtual documents of regions the current tree no longer has,
-    /// and evict their diagnostic slots.
+    /// forget their prepare answers, and evict their diagnostic slots.
     ///
     /// [`Self::close_invalidated_virtual_docs`] acts on the edit, before the
     /// reparse, and closes the regions whose START the edit touched. Every
@@ -273,8 +273,16 @@ impl InjectionCoordinator {
     /// retraction itself, detached as [`Self::retract_deselected_docs`] does
     /// and for the same reason; a pass that evicted nothing publishes nothing.
     async fn close_orphaned_virtual_docs(&self, uri: &Url, injections: &[BridgeInjection]) {
+        let orphaned = self.bridge.close_orphaned_docs(uri, injections).await;
+        // Their prepare lookups go too, as on every other region close, with
+        // the prepare layer only. Before the eviction return: a region may
+        // hold an answer but no diagnostic slot.
+        if self.bridge.pool().prepares() && !orphaned.is_empty() {
+            let region_ids: Vec<String> = orphaned.iter().cloned().collect();
+            self.bridge.forget_prepared_regions(uri, &region_ids);
+        }
         let mut evicted = false;
-        for region_id in self.bridge.close_orphaned_docs(uri, injections).await {
+        for region_id in orphaned {
             evicted |= self
                 .diagnostics
                 .evict_source(uri, &DiagnosticSource::Region(region_id));
