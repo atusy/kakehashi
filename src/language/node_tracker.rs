@@ -1933,6 +1933,27 @@ mod tests {
         assert_eq!(tracker.entries.get(&uri).unwrap().len(), 1);
     }
 
+    /// Under one query, a capture can move to another node at the same start
+    /// with no edit at the region's end: edits that keep every length (`b` to
+    /// `d` and `c` to `b` in `a + b + c`, for a query selecting the expression
+    /// whose right operand is `b`) move it from the inner expression to the
+    /// outer one. Only an edit at the region's end explains a longer node at
+    /// its start; without one the outer node is minted anew.
+    #[test]
+    fn region_batch_re_keys_only_a_region_an_edit_touched_at_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_capture_moved");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(0, 5, "expr")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(4, 5, 5), EditInfo::new(8, 9, 9)]);
+        let after = mint_regions(&tracker, &uri, &[(0, 9, "expr")]);
+
+        assert_ne!(after, [region]);
+    }
+
     /// An insert exactly at a region's end leaves its predicted key where it
     /// was, while the reparsed content node grows. The node starts where it
     /// did, so the region keeps its id and resolves to the grown node.
