@@ -2,8 +2,9 @@
 //! in place, and one an edit makes kakehashi mint anew leaves no virtual
 //! document behind.
 //!
-//! A region's identity is its node's start. When the reparsed tree keeps it,
-//! the server receives the new text as a change to the document it holds.
+//! A region's identity is its node's start. When the reparsed tree keeps it
+//! and the region can be told apart from any other there, the server receives
+//! the new text as a change to the document it holds.
 //! When the tree moves it, the region is minted under a new id and opened
 //! under a new virtual URI; the document opened under the old id must be
 //! closed. A server that reads every open document together

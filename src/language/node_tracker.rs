@@ -44,7 +44,8 @@ pub(crate) enum OtherNamedLayers {
 /// - reverse (`Ulid -> (PositionKey, incarnation)`) for resolving a held ULID back to a node
 ///   range (used by `kakehashi/node/text` and future navigation methods).
 ///
-/// Both directions are kept in sync across `get_or_create`, `apply_*_edits`, the
+/// Both directions are kept in sync across `get_or_create`, `apply_input_edits`
+/// and `apply_text_diff`, the
 /// region batch's re-key and retirement, layer and scope reconciliation, and
 /// `cleanup`, so an invalidated ULID becomes indistinguishable from a
 /// never-issued one (per lazy-node-identity-tracking "no tombstone" rule).
@@ -85,7 +86,8 @@ struct UriEntries {
     latest_incarnation: u64,
     /// Count of coordinate shifts (edit applications) this index has
     /// received. Read/written under the same DashMap entry lock as the maps,
-    /// so [`mint_batch_if_unshifted`](NodeTracker::mint_batch_if_unshifted)
+    /// so the region batch
+    /// ([`mint_named_batch_if_unshifted_for_incarnation`](NodeTracker::mint_named_batch_if_unshifted_for_incarnation))
     /// can atomically prove "no shift intervened between the pass's latch
     /// and this batch" — the correct-at-birth predicate (coordinate
     /// comparison alone cannot: with two mid-pass edits, an entry minted

@@ -386,8 +386,8 @@ impl CacheCoordinator {
             // batch — reusing an existing id by position, re-keying a region
             // the tree moved unambiguously, minting a fresh one for a
             // genuinely new region, and retiring region keys the tree no
-            // longer has — instead of an inline per-region mint. The latch check runs under the tracker
-            // entry's exclusive lock (the lock the didChange edit-shift also
+            // longer has — instead of an inline per-region mint. The latch
+            // check runs under the tracker entry's exclusive lock (the lock the didChange edit-shift also
             // takes), so a passing batch is correct-at-birth and needs no
             // purge set; a refused batch minted NOTHING. Refusal means an
             // edit outran this pass: withhold every region-id-bearing
@@ -416,9 +416,9 @@ impl CacheCoordinator {
                 incarnation,
                 crate::language::node_tracker::OtherNamedLayers::Retire,
                 region_keys,
-                // A reload swaps queries, then bumps the generation: a pass
-                // that read the old query must not re-key or retire the
-                // regions the reload's own pass minted.
+                // A reload bumps the generation before and after it swaps the
+                // queries: a pass that read the old query must not re-key or
+                // retire the regions the reload's own pass minted.
                 || self.semantic_token_generation() == generation,
             )?;
 
