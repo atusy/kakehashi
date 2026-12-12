@@ -1372,6 +1372,13 @@ impl NodeTracker {
     /// Atomically allocate named layer discriminators and mint their position
     /// keys under the same parse-snapshot latch. A rejected stale batch leaves
     /// neither ULIDs nor dynamic-language reservations behind.
+    ///
+    /// `keys` must be every region the current tree has: the batch re-keys
+    /// moved regions against them and retires every other region key.
+    /// `current` is asked under the entry lock, after the latch, whether the
+    /// pass still describes the current regions (the latch sees edits and
+    /// closes, not a query reload); a batch it rejects mints nothing. Like
+    /// `keys`, it must not touch this tracker.
     pub(crate) fn mint_named_batch_if_unshifted_for_incarnation<'a>(
         &self,
         uri: &Url,
@@ -1379,7 +1386,7 @@ impl NodeTracker {
         incarnation: u64,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
-        _current: impl FnOnce() -> bool,
+        current: impl FnOnce() -> bool,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
             return None;
@@ -1396,6 +1403,7 @@ impl NodeTracker {
                 incarnation,
                 other_layers,
                 keys,
+                current,
             );
         }
         let mut entry = self.entries.entry(uri.clone()).or_default();
@@ -1404,7 +1412,14 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, other_layers, keys)
+        self.mint_named_batch_in_entry(
+            &mut entry,
+            expected,
+            incarnation,
+            other_layers,
+            keys,
+            current,
+        )
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1414,6 +1429,7 @@ impl NodeTracker {
         incarnation: u64,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
+        current: impl FnOnce() -> bool,
     ) -> Option<Vec<Ulid>> {
         // Every key below is a bridge region, which is what lets the batch
         // re-key and retire region keys by layer alone.
@@ -1421,7 +1437,7 @@ impl NodeTracker {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected {
+        if (entry.shift_gen, epoch) != expected || !current() {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();

@@ -408,7 +408,10 @@ impl CacheCoordinator {
                 incarnation,
                 crate::language::node_tracker::OtherNamedLayers::Retire,
                 region_keys,
-                || true,
+                // A reload swaps queries, then bumps the generation: a pass
+                // that read the old query must not re-key or retire the
+                // regions the reload's own pass minted.
+                || self.semantic_token_generation() == generation,
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with
