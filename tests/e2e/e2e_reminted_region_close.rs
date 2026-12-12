@@ -226,3 +226,19 @@ fn e2e_line_inserted_above_the_closing_fence_keeps_the_virtual_document() {
     assert_eq!(after, before, "the region must keep its virtual document");
     shutdown(&mut client);
 }
+
+/// Text typed at the start of a block's first line lands inside the content
+/// node, whose start does not move: the region keeps its identity.
+#[test]
+fn e2e_text_typed_at_the_start_of_the_first_content_line_keeps_the_virtual_document() {
+    let (mut client, _config_dir) = init_client();
+    let uri = "file:///test_region_keeps_identity_start.md";
+    open_lua_fence(&mut client, uri);
+    let before = expect_single_document(&mut client, uri, (3, 6), "local x = 1\n");
+
+    insert(&mut client, uri, 2, (3, 0), "-- ");
+
+    let after = expect_single_document(&mut client, uri, (3, 9), "-- local x = 1\n");
+    assert_eq!(after, before, "the region must keep its virtual document");
+    shutdown(&mut client);
+}
