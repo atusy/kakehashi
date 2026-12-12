@@ -1,10 +1,12 @@
-//! E2E: a region an edit makes kakehashi mint anew leaves no virtual document
-//! behind.
+//! E2E: a region keeps its virtual document across edits that leave its start
+//! in place, and one an edit makes kakehashi mint anew leaves no virtual
+//! document behind.
 //!
-//! A region's identity is kept across edits by predicting where its node
-//! lands. When the reparsed tree puts the node elsewhere, the region is minted
-//! under a new id and opened under a new virtual URI; the document opened under
-//! the old id must be closed. A server that reads every open document together
+//! A region's identity is its node's start. When the reparsed tree keeps it,
+//! the server receives the new text as a change to the document it holds.
+//! When the tree moves it, the region is minted under a new id and opened
+//! under a new virtual URI; the document opened under the old id must be
+//! closed. A server that reads every open document together
 //! (gopls) otherwise sees the same code twice and reports each declaration as
 //! a redeclaration.
 //!
@@ -110,7 +112,7 @@ fn shutdown(client: &mut LspClient) {
 
 /// A line inserted where a fence's content ends (a line pasted above the
 /// closing fence, Vim's `O` on it) grows the content node at its end, which
-/// the identity prediction reads as an edit after the node.
+/// the edit alone reads as an edit after the node.
 #[test]
 fn e2e_line_inserted_above_the_closing_fence_leaves_one_virtual_document() {
     let (mut client, _config_dir) = init_client();
