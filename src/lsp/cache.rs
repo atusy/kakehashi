@@ -1178,6 +1178,61 @@ mod tests {
         assert_eq!(region_id(populate().expect("the pass ran")), region);
     }
 
+    /// A tree with no regions is as definitive as one with some: the region
+    /// keys its last pass minted are gone, and must not be left for a later
+    /// region at the same start to take over with its old document's id.
+    #[test]
+    fn populate_finding_no_regions_retires_the_region_keys() {
+        let cache = CacheCoordinator::new();
+        let tracker = NodeTracker::new();
+        let coordinator = LanguageCoordinator::new();
+        let uri = create_test_uri("regions-gone.md");
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &language,
+            "(fenced_code_block (info_string (language) @injection.language) \
+             (code_fence_content) @injection.content)",
+        )
+        .expect("valid markdown injection query");
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        coordinator
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), language.clone());
+        let populate = |text: &str| {
+            let tree = parser_tree(&language, text);
+            cache.populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &coordinator,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                1,
+                true,
+            )
+        };
+        let region = populate("```lua\nprint(1)\n```\n")
+            .and_then(|populated| populated.regions)
+            .expect("resolved")
+            .bridge[0]
+            .region_id
+            .parse::<ulid::Ulid>()
+            .unwrap();
+
+        populate("no fences\n").expect("the pass ran");
+
+        assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
+    fn parser_tree(language: &tree_sitter::Language, text: &str) -> Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(language).unwrap();
+        parser.parse(text, None).unwrap()
+    }
+
     /// The token readers consume the discovery and the tree, never the
     /// resolution (virtual content and canonical languages for the bridge),
     /// so populate hands the discovery out — for the parse to publish —
