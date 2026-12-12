@@ -129,7 +129,7 @@ fn e2e_whole_document_replacement_leaves_one_virtual_document() {
             }
         }),
     );
-    expect_single_document(&mut client, uri, (3, 12), "      local x = 1\n");
+    let (before, _) = expect_single_document(&mut client, uri, (3, 12), "      local x = 1\n");
 
     client.send_notification(
         "textDocument/didChange",
@@ -141,7 +141,11 @@ fn e2e_whole_document_replacement_leaves_one_virtual_document() {
         }),
     );
 
-    expect_single_document(&mut client, uri, (5, 8), "local x = 1\n");
+    let (after, _) = expect_single_document(&mut client, uri, (5, 8), "local x = 1\n");
+    assert_ne!(
+        after, before,
+        "the moved region is minted anew, so the old document is the one closed"
+    );
     shutdown(&mut client);
 }
 
