@@ -377,9 +377,10 @@ impl CacheCoordinator {
 
             // Mint reconciliation step (parse-snapshot ADR §3): map the
             // pass's region geometry to tracker ULIDs in ONE latch-gated
-            // batch — reusing an existing id by position, minting a fresh
-            // one for a genuinely new region — instead of an inline
-            // per-region mint. The latch check runs under the tracker
+            // batch — reusing an existing id by position, re-keying a region
+            // the tree moved unambiguously, minting a fresh one for a
+            // genuinely new region, and retiring region keys the tree no
+            // longer has — instead of an inline per-region mint. The latch check runs under the tracker
             // entry's exclusive lock (the lock the didChange edit-shift also
             // takes), so a passing batch is correct-at-birth and needs no
             // purge set; a refused batch minted NOTHING. Refusal means an
