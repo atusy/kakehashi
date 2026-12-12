@@ -2225,6 +2225,24 @@ mod tests {
         assert!(tracker.lookup_node(&uri, &injected).is_some());
     }
 
+    /// The kept start grows by the inserted text, so a newcomer that took the
+    /// start and still ends past the old end is told apart: it ends before
+    /// the grown region does.
+    #[test]
+    fn a_new_region_reaching_past_the_old_end_does_not_take_the_kept_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_long_sibling_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 22)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 21, "code"), (22, 32, "code")]);
+
+        assert!(!after.contains(&region), "{after:?} must be minted anew");
+    }
+
     /// Only regions wait for the tree: a node id a client holds still ends
     /// when text is typed at its start (node-reference-protocol).
     #[test]
