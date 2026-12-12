@@ -1376,6 +1376,7 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
+        _current: impl FnOnce() -> bool,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
             return None;
@@ -1812,6 +1813,7 @@ mod tests {
                     stale_epoch,
                     1,
                     [(0, 4, "word", 0, "javascript")],
+                    || true
                 )
                 .is_none()
         );
@@ -1848,6 +1850,7 @@ mod tests {
                 incarnation,
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+                || true,
             )
             .expect("an unshifted latch mints")
     }
@@ -1925,6 +1928,34 @@ mod tests {
         assert_eq!(after, [region, region]);
     }
 
+    /// A batch from a pass that read an older injection query is not the
+    /// current tree's regions: a reload's own pass may already have minted
+    /// those. It must neither re-key nor retire anything, so it mints nothing.
+    #[test]
+    fn region_batch_of_a_stale_query_changes_nothing() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_stale_query");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let stale = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            epoch,
+            1,
+            [(30, 40, "code", 0, "lua")],
+            || false,
+        );
+
+        assert_eq!(stale, None);
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 20, "code", 1))
+        );
+    }
+
     /// Two current regions could each be the one that moved: neither takes
     /// the old id, so no region is handed another's document.
     #[test]
@@ -2000,6 +2031,7 @@ mod tests {
                 epoch,
                 1,
                 [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
+                || true,
             )
             .unwrap();
         assert!(
@@ -2183,6 +2215,7 @@ mod tests {
                 epoch,
                 1,
                 [(0, 4, "word", 0, "old-language")],
+                || true,
             )
             .unwrap()[0];
 
@@ -2192,6 +2225,7 @@ mod tests {
                 epoch,
                 1,
                 [(0, 4, "word", 0, "new-language")],
+                || true,
             )
             .unwrap();
 

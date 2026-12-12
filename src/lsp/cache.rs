@@ -407,6 +407,7 @@ impl CacheCoordinator {
                 entry_mint_epoch,
                 incarnation,
                 region_keys,
+                || true,
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with
