@@ -133,7 +133,7 @@ impl InjectionCoordinator {
 
     /// Send didClose for invalidated virtual documents.
     ///
-    /// Region IDs invalidated by edits touching their START orphan their virtual
+    /// Region IDs invalidated by edits replacing their START orphan their virtual
     /// documents downstream; this delegates their didClose to the
     /// BridgeCoordinator and evicts their diagnostic slots (the injection-token
     /// cache is content-addressed and needs no per-ULID eviction — see below).
@@ -2506,7 +2506,8 @@ mod tests {
 
     /// The tree says which regions exist. An edit can leave the identity
     /// tracker predicting a region where the reparsed tree has none (text typed
-    /// before the node, or a text diff that moved its start), so the region
+    /// at its start that the tree places before it, or a text diff that moved
+    /// its start), so the region
     /// is minted under a new id and the document opened under the old id has
     /// nothing left to close it but this pass.
     #[tokio::test]

@@ -72,7 +72,7 @@ All "KEEP" cases preserve the node's ULID. Position/size adjustments are applied
 
 **Position sync requirement**: When identities are preserved, the node's positional data must be re-synchronized with the **new tree** rather than reusing stale old-tree coordinates.
 
-For bridge injection regions the populate pass does this. Its mint batch holds every region the reparsed tree has, and an edit-adjusted key can miss its node: an insert exactly at a node's END leaves the key's end in place while the node grows (a line added above a closing code fence), and a text diff knows nothing of the new tree. A batch key that matches no tracked key takes over the one tracked key that matches no batch key when both share START, kind and layer. With more than one candidate on either side no pairing is trusted and the batch mints anew. Node ids clients hold (node-reference-protocol) are not re-synchronized: only the region batch knows the full set it pairs against.
+For bridge injection regions the populate pass does this whenever its batch mints the reparsed tree's regions first (a batch the latch refuses leaves identity to the next one, and requests then mint inline by exact key). Its mint batch holds every region the reparsed tree has, and an edit-adjusted key can miss its node: an insert exactly at a node's END leaves the key's end in place while the node grows (a line added above a closing code fence), and a text diff knows nothing of the new tree. A batch key that matches no tracked key takes over the one tracked key that matches no batch key when both share START, kind and layer. With more than one candidate on either side, or a batch key that ends before the tracked one (a new region that took the START while the old one moved on), no pairing is trusted and the batch mints anew. The batch then retires every region key it does not hold, so a key an inline mint left at shifted coordinates, or one a region left when minted anew, cannot stand as a second candidate at a START. Node ids clients hold (node-reference-protocol) are not re-synchronized: only the region batch knows the full set it pairs against.
 
 This matches AST semantics: a `fenced_code_block` remains the "same" block when you edit its contents, because the opening ``` marker (START) defines the block's identity.
 
@@ -193,7 +193,7 @@ forward:  PositionKey → Ulid    (assignment / dedup)
 reverse:  Ulid → PositionKey    (text/range resolution, parent/children navigation)
 ```
 
-Both maps are kept in sync on `get_or_create`, `adjust_for_edits`, and `didClose`. The reverse direction is required because clients hold ULIDs as opaque references and have no way to reconstruct positions on their own.
+Both maps are kept in sync on `get_or_create`, `adjust_for_edits`, the region batch's re-key and retirement, and `didClose`. The reverse direction is required because clients hold ULIDs as opaque references and have no way to reconstruct positions on their own.
 
 Each pair also carries the document **incarnation** that minted it. `didClose`
 passes the closing incarnation to `NodeTracker`; cleanup removes entries from
@@ -258,7 +258,7 @@ More text
 - **Injection restructuring churn**: a changed language, depth, or included-range geometry that no longer matches the shifted tree scope makes held IDs resolve to `null`; clients re-acquire them. Edits at a scope boundary also retire its interior IDs.
 - **START edits invalidate**: Editing a code block's opening delimiter invalidates its ID
 - **START shifts outside range**: Nodes whose START shifts due to earlier edits are preserved
-- **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone. A region whose START the tree moves (text typed before a node, a whole-document replacement that re-indents it), or one the region batch cannot pair unambiguously, is minted under a new ID; the old pair stays until `didClose` and is named by no edit. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
+- **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone. A region whose START the tree moves (text typed at its START that the tree places before the node, a whole-document replacement that re-indents it), or one the region batch cannot pair unambiguously, is minted under a new ID; the old pair is named by no edit and lasts until the next region batch retires it (or `didClose`). Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
 - **Node ids still end on a START insert**: outside bridge regions, an insert at a node's START invalidates it even when the new tree keeps that START, and an insert at its END leaves a key the new tree may not match
 - **Injection region reordering**: When code blocks are inserted or deleted above tracked injection regions, those regions' container nodes are preserved (START unchanged), but their ordinal position changes. Systems relying on positional region IDs (e.g., `region-0`, `region-1`) must handle URI changes via close/reopen cycles
 

@@ -236,10 +236,11 @@ impl UriEntries {
     /// is the START (lazy-node-identity-tracking), so a key of the batch that
     /// matches nothing takes over a tracked key that no key of the batch
     /// matches when both share start, kind and layer, neither has another
-    /// such partner, and the batch key reaches at least as far. With two candidates on either side no pairing is
-    /// trustworthy, and the batch mints anew. The batch holds every region the
-    /// current tree has, which is what makes "no key of the batch matches it"
-    /// mean the tracked region is gone.
+    /// such partner, and the batch key reaches at least as far. With more than
+    /// one candidate on either side no pairing is trustworthy, and the batch
+    /// mints anew. The batch holds every region the current tree has, which is
+    /// what makes "no key of the batch matches it" mean the tracked region is
+    /// gone.
     fn rekey_moved_regions(&mut self, keys: &[PositionKey], incarnation: u64) {
         type Anchor = (usize, &'static str, usize);
         let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
@@ -505,7 +506,8 @@ fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Op
     if key.is_region() && edit.is_insertion_only() && key.start_byte == edit.start_byte {
         // A region an insert touches at its START is predicted to take the
         // text in (typing at a code block's first column); the region batch
-        // after the reparse confirms that against the tree or mints anew.
+        // after the reparse confirms that against the tree, or mints anew and
+        // retires this key.
         return Some(key.with_positions(key.start_byte, apply_delta(key.end_byte, delta)));
     }
     if key.start_byte >= edit.old_end_byte {
@@ -1056,14 +1058,15 @@ impl NodeTracker {
     ///
     /// For zero-length inserts the ADR compares old- vs new-tree START, but we
     /// have no tree access here, so we conservatively invalidate iff the insert
-    /// lands exactly at the node's START. This may over-invalidate when the
-    /// start happens to remain stable, but never preserves stale identity.
+    /// lands exactly at the node's START. For node ids this may over-invalidate
+    /// when the start happens to remain stable, but never preserves stale
+    /// identity.
     ///
     /// Bridge regions are the exception: the populate batch that follows the
     /// reparse holds every region the tree has, so a region an insert touches
     /// at its START is kept there (see [`adjust_position_for_edit`]) and the
-    /// batch confirms it or mints anew. Node ids clients hold have no such
-    /// check and keep the conservative rule.
+    /// batch confirms it, or mints anew and retires the kept key. Node ids
+    /// clients hold have no such check and keep the conservative rule.
     fn should_invalidate_node(key: &PositionKey, edit: &EditInfo) -> bool {
         if edit.is_insertion_only() {
             // Zero-length insert: invalidate if insert is AT node's START
@@ -2103,10 +2106,10 @@ mod tests {
         assert_eq!(after, region, "the tree confirms the region");
     }
 
-    /// When the typed text went before the node instead, the node starts
+    /// When the tree places the typed text before the node instead, the node starts
     /// later and is not the same region: the tree overrules the prediction.
     #[test]
-    fn region_typed_before_its_start_is_minted_anew() {
+    fn region_the_tree_starts_after_text_typed_at_its_start_is_minted_anew() {
         let tracker = NodeTracker::new();
         let uri = test_uri("region_typed_before_start");
         tracker.open_incarnation(&uri, 1);
