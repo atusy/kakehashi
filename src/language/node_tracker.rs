@@ -1435,21 +1435,25 @@ impl NodeTracker {
             .map(|(_, _, _, pattern, language)| (*pattern, *language))
             .collect();
         entry.reconcile_named_layers(&active, layer_base);
-        let keys: Vec<Option<PositionKey>> = keys
+        // Every way the batch can fail is settled before it re-keys, mints or
+        // retires anything, so a refused batch changes no region.
+        if incarnation < entry.latest_incarnation {
+            return None;
+        }
+        let keys: Vec<PositionKey> = keys
             .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = layer_base.checked_add(slot)?;
                 Some(PositionKey::new(start, end, kind, layer))
             })
-            .collect();
-        let placed: Vec<PositionKey> = keys.iter().flatten().copied().collect();
-        entry.rekey_moved_regions(&placed, incarnation);
+            .collect::<Option<_>>()?;
+        entry.rekey_moved_regions(&keys, incarnation);
         let ids = keys
-            .into_iter()
-            .map(|key| entry.get_or_insert(key?, incarnation))
+            .iter()
+            .map(|key| entry.get_or_insert(*key, incarnation))
             .collect::<Option<Vec<_>>>()?;
-        entry.retire_regions_outside(&placed);
+        entry.retire_regions_outside(&keys);
         Some(ids)
     }
 
