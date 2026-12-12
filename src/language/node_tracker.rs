@@ -211,6 +211,60 @@ impl UriEntries {
         Some(ulid)
     }
 
+    /// Give each region of a batch that the tree places where no tracked key
+    /// predicted it the id of the one tracked region it must be.
+    ///
+    /// A key is adjusted from the edit alone, so it can miss the node the
+    /// reparse produced: an insert exactly at a node's end reads as an edit
+    /// after the node, and a text diff knows nothing of the new tree. Identity
+    /// is the START (lazy-node-identity-tracking), so a key of the batch that
+    /// matches nothing takes over a tracked key that no key of the batch
+    /// matches when both share start, kind and layer and neither has another
+    /// such partner. With two candidates on either side no pairing is
+    /// trustworthy, and the batch mints anew. The batch holds every region the
+    /// current tree has, which is what makes "no key of the batch matches it"
+    /// mean the tracked region is gone.
+    fn rekey_moved_regions(&mut self, keys: &[PositionKey], incarnation: u64) {
+        type Anchor = (usize, &'static str, usize);
+        let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
+        let batch: std::collections::HashSet<PositionKey> = keys.iter().copied().collect();
+        let mut unmatched: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
+        for key in &batch {
+            let tracked = self
+                .forward
+                .get(key)
+                .is_some_and(|tracked| tracked.incarnation == incarnation);
+            if !tracked {
+                unmatched.entry(anchor(key)).or_default().push(*key);
+            }
+        }
+        if unmatched.is_empty() {
+            return;
+        }
+        let mut lost: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
+        for (key, tracked) in &self.forward {
+            if tracked.incarnation == incarnation
+                && !batch.contains(key)
+                && unmatched.contains_key(&anchor(key))
+            {
+                lost.entry(anchor(key)).or_default().push(*key);
+            }
+        }
+        for (anchor, old) in lost {
+            let ([old], Some([new])) = (old.as_slice(), unmatched.get(&anchor).map(Vec::as_slice))
+            else {
+                continue;
+            };
+            let Some(tracked) = self.forward.remove(old) else {
+                continue;
+            };
+            self.forward.insert(*new, tracked);
+            if let Some(position) = self.reverse.get_mut(&tracked.ulid) {
+                position.key = *new;
+            }
+        }
+    }
+
     /// Returns the number of (key, ulid) pairs currently tracked.
     fn len(&self) -> usize {
         debug_assert_eq!(
@@ -1303,12 +1357,18 @@ impl NodeTracker {
             .map(|(_, _, _, pattern, language)| (*pattern, *language))
             .collect();
         entry.reconcile_named_layers(&active, layer_base);
-        keys.into_iter()
+        let keys: Vec<Option<PositionKey>> = keys
+            .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = layer_base.checked_add(slot)?;
-                entry.get_or_insert(PositionKey::new(start, end, kind, layer), incarnation)
+                Some(PositionKey::new(start, end, kind, layer))
             })
+            .collect();
+        let placed: Vec<PositionKey> = keys.iter().flatten().copied().collect();
+        entry.rekey_moved_regions(&placed, incarnation);
+        keys.into_iter()
+            .map(|key| entry.get_or_insert(key?, incarnation))
             .collect()
     }
 
