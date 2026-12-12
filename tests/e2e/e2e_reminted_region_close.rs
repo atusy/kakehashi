@@ -80,17 +80,23 @@ fn downstream_state(
     Some((text, open))
 }
 
-/// Wait until the server holds the region as `text` in its only open document.
-fn expect_single_document(client: &mut LspClient, uri: &str, position: (u32, u32), text: &str) {
+/// Wait until the server holds the region as `text` in its only open document,
+/// and return that document's URI.
+fn expect_single_document(
+    client: &mut LspClient,
+    uri: &str,
+    position: (u32, u32),
+    text: &str,
+) -> String {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = None;
     while Instant::now() < deadline {
         last = downstream_state(client, uri, position);
         if let Some((held, open)) = &last
             && held == text
-            && open.len() == 1
+            && let [only] = open.as_slice()
         {
-            return;
+            return only.clone();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -170,5 +176,53 @@ fn e2e_whole_document_replacement_leaves_one_virtual_document() {
     );
 
     expect_single_document(&mut client, uri, (5, 8), "local x = 1\n");
+    shutdown(&mut client);
+}
+
+/// Insert `text` at `(line, character)` of the host document.
+fn insert(client: &mut LspClient, uri: &str, version: i32, at: (u32, u32), text: &str) {
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": at.0, "character": at.1 },
+                    "end": { "line": at.0, "character": at.1 }
+                },
+                "text": text
+            }]
+        }),
+    );
+}
+
+fn open_lua_fence(client: &mut LspClient, uri: &str) {
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "markdown",
+                "version": 1,
+                "text": "# Title\n\n```lua\nlocal x = 1\n```\n"
+            }
+        }),
+    );
+}
+
+/// The region a line grows at its end is still the same code block: its
+/// content node starts where it did, so the server must receive the new text
+/// as a change to the document it already holds, not as a new document.
+#[test]
+fn e2e_line_inserted_above_the_closing_fence_keeps_the_virtual_document() {
+    let (mut client, _config_dir) = init_client();
+    let uri = "file:///test_region_keeps_identity_insert.md";
+    open_lua_fence(&mut client, uri);
+    let before = expect_single_document(&mut client, uri, (3, 6), "local x = 1\n");
+
+    insert(&mut client, uri, 2, (4, 0), "local y = 2\n");
+
+    let after = expect_single_document(&mut client, uri, (3, 6), "local x = 1\nlocal y = 2\n");
+    assert_eq!(after, before, "the region must keep its virtual document");
     shutdown(&mut client);
 }
