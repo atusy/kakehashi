@@ -1994,6 +1994,36 @@ mod tests {
         assert!(!after.contains(&region), "{after:?} must be minted anew");
     }
 
+    /// A region key no batch confirms (an id minted inline at coordinates an
+    /// edit then shifted, or one a region left behind when minted anew) is
+    /// retired by the next batch: left in place, it would be a second
+    /// candidate at its start and stop that region from ever re-keying.
+    #[test]
+    fn region_batch_retires_keys_the_tree_does_not_have() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_retires");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        let stray = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 22, "code", REGION_BASE, 1)
+            .unwrap();
+
+        mint_regions(&tracker, &uri, &[(10, 20, "code")]);
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(
+            tracker.lookup_node(&uri, &stray),
+            None,
+            "the stray key is gone"
+        );
+        assert_eq!(after, region, "so the region still re-keys");
+    }
+
     /// Only regions wait for the tree: a node id a client holds still ends
     /// when text is typed at its start (node-reference-protocol).
     #[test]
