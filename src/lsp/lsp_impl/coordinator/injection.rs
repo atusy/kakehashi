@@ -3369,6 +3369,132 @@ mod tests {
         );
     }
 
+    /// The orphan sweep forgets the prepare answers of the regions it closes,
+    /// as every other region close does: a reminted region's old id is named
+    /// by nothing again, so its answer would otherwise linger until the host
+    /// closes.
+    #[tokio::test]
+    async fn the_orphan_sweep_forgets_the_prepare_answers_of_regions_it_closes() {
+        use crate::lsp::bridge::{ConnectionKey, VirtualDocumentUri};
+        let pool = Arc::new(crate::lsp::bridge::LanguageServerPool::preparing());
+        let (service, _socket) = LspService::new(|client| {
+            crate::lsp::lsp_impl::Kakehashi::with_cancel_forwarder(
+                client,
+                Arc::clone(&pool),
+                crate::lsp::CancelForwarder::new(Arc::clone(&pool)),
+            )
+        });
+        let server = service.inner();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), language.clone());
+        server.language.query_store().insert_injection_query(
+            "rust".into(),
+            Arc::new(
+                tree_sitter::Query::new(
+                    &language,
+                    r#"((string_literal) @injection.content (#set! injection.language "rust"))"#,
+                )
+                .unwrap(),
+            ),
+        );
+        // Selected, so the pass's retraction of deselected servers keeps the
+        // orphaned document for the sweep.
+        server
+            .settings_manager
+            .apply_settings(crate::config::WorkspaceSettings {
+                auto_install: false,
+                language_servers: [(
+                    "peer".to_string(),
+                    crate::lsp::bridge::test_helpers::devnull_config_for_language("rust"),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            });
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let uri = Url::parse("file:///orphan-forgets-prepare.rs").unwrap();
+        let text = r#"fn main() { let x = "a"; }"#;
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            text.into(),
+            Some("rust".into()),
+            parser.parse(text, None),
+        );
+        pool.open_host_incarnation(&uri, incarnation).await;
+        let orphaned = ulid::Ulid::generate().to_string();
+        let orphaned_doc = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&uri).unwrap(),
+            "rust",
+            &orphaned,
+        );
+        let key = ConnectionKey::for_server("peer");
+        server.bridge.insert_ready_test_connection("peer").await;
+        server
+            .bridge
+            .register_opened_document_for_test(&uri, &orphaned_doc, &key)
+            .await;
+        // Answered while the region still existed.
+        let target = crate::lsp::bridge::PrepareTarget {
+            candidates: vec![crate::lsp::bridge::ResolvedServerConfig {
+                server_name: "peer".to_string(),
+                config: Arc::new(crate::config::settings::BridgeServerConfig {
+                    cmd: Some(vec!["/nonexistent/kakehashi-prepare-peer".to_string()]),
+                    ..Default::default()
+                }),
+            }]
+            .into(),
+            epoch: pool.prepare_epoch(),
+        };
+        let content = "x";
+        let answer =
+            serde_json::from_value(serde_json::json!({"segments": [{"type": "content"}]})).unwrap();
+        server.bridge.answer_prepare_for_test(
+            &target,
+            crate::lsp::bridge::PrepareInput {
+                host_uri: &uri,
+                host_language: "rust",
+                injection_language: "rust",
+                region_id: &orphaned,
+                virtual_text: content,
+                gaps: &[],
+            },
+            crate::lsp::bridge::PrepareAnswer::Prepared(Arc::new(
+                crate::lsp::bridge::apply_prepare_result(
+                    content,
+                    &crate::lsp::bridge::VirtualLayout::single(content),
+                    Some(answer),
+                )
+                .unwrap(),
+            )),
+            true,
+        );
+        let prepared = || {
+            server
+                .bridge
+                .prepare_region(&uri, "rust", &orphaned)
+                .prepared
+        };
+        assert!(prepared(), "precondition: the region's answer is held");
+
+        server
+            .injection_coordinator()
+            .process_injections_after_lifecycle_lock(&uri, false, None, async {})
+            .await;
+
+        assert!(
+            !pool.is_document_opened_on_connection(&orphaned_doc, &key),
+            "precondition: the sweep closed the orphaned region's document"
+        );
+        assert!(
+            !prepared(),
+            "the sweep must forget the prepare answer of the region it closed"
+        );
+    }
+
     /// Closing a held region's document on the server that holds it as is
     /// evicts that server's diagnostics for the region only: another server
     /// holding the region prepared keeps its own.
