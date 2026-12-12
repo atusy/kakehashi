@@ -28,9 +28,10 @@ use url::Url;
 /// - reverse (`Ulid -> (PositionKey, incarnation)`) for resolving a held ULID back to a node
 ///   range (used by `kakehashi/node/text` and future navigation methods).
 ///
-/// Both directions are kept in sync across `get_or_create`, `adjust_for_edits`,
-/// and `cleanup` so an invalidated ULID becomes indistinguishable from a never-issued
-/// one (per lazy-node-identity-tracking "no tombstone" rule).
+/// Both directions are kept in sync across `get_or_create`, `apply_*_edits`, the
+/// region batch's re-key and retirement, layer and scope reconciliation, and
+/// `cleanup`, so an invalidated ULID becomes indistinguishable from a
+/// never-issued one (per lazy-node-identity-tracking "no tombstone" rule).
 pub(crate) struct NodeTracker {
     entries: DashMap<Url, UriEntries>,
     /// Current document lifetime for URIs managed by the LSP lifecycle.
@@ -229,7 +230,7 @@ impl UriEntries {
         type Anchor = (usize, &'static str, usize);
         let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
         // Most passes re-key nothing: every key is already tracked, and this
-        // returns before allocating anything but the empty map.
+        // returns before allocating anything.
         let mut unmatched: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
         for key in keys {
             let tracked = self
@@ -2191,16 +2192,16 @@ mod tests {
             .unwrap();
 
         mint_regions(&tracker, &uri, &[(10, 20, "code")]);
+        assert_eq!(
+            tracker.lookup_node(&uri, &stray),
+            None,
+            "the batch that does not hold the stray key retires it"
+        );
         tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
         let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
             unreachable!()
         };
 
-        assert_eq!(
-            tracker.lookup_node(&uri, &stray),
-            None,
-            "the stray key is gone"
-        );
         assert_eq!(after, region, "so the region still re-keys");
     }
 
