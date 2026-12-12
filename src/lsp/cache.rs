@@ -325,7 +325,18 @@ impl CacheCoordinator {
                 // clobber state the newer text's own populate maintains). A
                 // refused clear aborts the pass (`None`): reporting a result
                 // while the old entries survive would leave them unreclaimed
-                // until another parse.
+                // until another parse. A definitive absence also retires the
+                // region keys; an undetermined one leaves them to the pass
+                // that can look.
+                if parser_published {
+                    self.retire_all_regions(
+                        tracker,
+                        uri,
+                        entry_mint_epoch,
+                        incarnation,
+                        generation,
+                    )?;
+                }
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -373,7 +384,9 @@ impl CacheCoordinator {
                 // Clear any existing regions and caches for this document —
                 // epoch-gated like the commit below, and aborting (`None`)
                 // on refusal like it too: ran-and-empty must only be
-                // reported after the clear actually landed.
+                // reported after the clear actually landed. The region keys
+                // go too, as the batch below retires those it does not hold.
+                self.retire_all_regions(tracker, uri, entry_mint_epoch, incarnation, generation)?;
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -617,6 +630,27 @@ impl CacheCoordinator {
 
     #[cfg(not(test))]
     fn await_resolution_hold(&self) {}
+
+    /// Retire every region key of `uri`: an empty region batch, under the
+    /// same latch and reload check as a full one. `None` when refused.
+    fn retire_all_regions(
+        &self,
+        tracker: &NodeTracker,
+        uri: &Url,
+        entry_mint_epoch: (u64, u64),
+        incarnation: u64,
+        generation: u64,
+    ) -> Option<()> {
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                entry_mint_epoch,
+                incarnation,
+                std::iter::empty(),
+                || self.semantic_token_generation() == generation,
+            )
+            .map(drop)
+    }
 
     #[cfg(test)]
     fn run_before_region_batch(&self) {
