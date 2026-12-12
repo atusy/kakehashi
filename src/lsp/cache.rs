@@ -1262,6 +1262,65 @@ mod tests {
         assert_eq!(tracker.lookup_node(&uri, &region), None);
     }
 
+    /// A reload removes a language's queries before it installs them again,
+    /// with the parser still published: a pass in that window finds no query
+    /// though the language has one. It must not retire the regions, or the
+    /// reload's own pass mints every one anew and reopens its document.
+    #[test]
+    fn populate_in_a_reload_s_query_gap_keeps_the_region_keys() {
+        let cache = CacheCoordinator::new();
+        let tracker = NodeTracker::new();
+        let coordinator = LanguageCoordinator::new();
+        let uri = create_test_uri("query-gap.md");
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = std::sync::Arc::new(
+            tree_sitter::Query::new(
+                &language,
+                "(fenced_code_block (info_string (language) @injection.language) \
+                 (code_fence_content) @injection.content)",
+            )
+            .expect("valid markdown injection query"),
+        );
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::clone(&query));
+        coordinator
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), language.clone());
+        let text = "```lua\nprint(1)\n```\n";
+        let tree = parser_tree(&language, text);
+        let populate = || {
+            cache.populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &coordinator,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                1,
+                true,
+            )
+        };
+        let region_id = |populated: Option<PopulatedInjections>| {
+            populated
+                .and_then(|populated| populated.regions)
+                .expect("resolved")
+                .bridge[0]
+                .region_id
+                .clone()
+        };
+        let region = region_id(populate());
+
+        coordinator.query_store().remove_queries("markdown");
+        populate();
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), query);
+
+        assert_eq!(region_id(populate()), region);
+    }
+
     fn parser_tree(language: &tree_sitter::Language, text: &str) -> Tree {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(language).unwrap();
