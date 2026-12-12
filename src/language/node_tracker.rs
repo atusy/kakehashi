@@ -372,6 +372,11 @@ impl PositionKey {
         }
     }
 
+    /// Whether the key names a bridge injection region rather than a node.
+    fn is_region(&self) -> bool {
+        self.layer >= crate::language::injection::REGION_IDENTITY_LAYER_BASE
+    }
+
     /// Create a position key with adjusted positions (for edit operations).
     ///
     /// `kind` and `layer` are carried over verbatim via struct-update syntax —
@@ -450,6 +455,12 @@ fn apply_delta(position: usize, delta: i64) -> usize {
 /// Returns the adjusted `PositionKey`, or `None` if the range collapsed
 /// (the node should then be invalidated).
 fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Option<PositionKey> {
+    if key.is_region() && edit.is_insertion_only() && key.start_byte == edit.start_byte {
+        // A region an insert touches at its START is predicted to take the
+        // text in (typing at a code block's first column); the region batch
+        // after the reparse confirms that against the tree or mints anew.
+        return Some(key.with_positions(key.start_byte, apply_delta(key.end_byte, delta)));
+    }
     if key.start_byte >= edit.old_end_byte {
         // Node E: AFTER edit → shift both start and end
         Some(key.with_positions(
@@ -1000,10 +1011,16 @@ impl NodeTracker {
     /// have no tree access here, so we conservatively invalidate iff the insert
     /// lands exactly at the node's START. This may over-invalidate when the
     /// start happens to remain stable, but never preserves stale identity.
+    ///
+    /// Bridge regions are the exception: the populate batch that follows the
+    /// reparse holds every region the tree has, so a region an insert touches
+    /// at its START is kept there (see [`adjust_position_for_edit`]) and the
+    /// batch confirms it or mints anew. Node ids clients hold have no such
+    /// check and keep the conservative rule.
     fn should_invalidate_node(key: &PositionKey, edit: &EditInfo) -> bool {
         if edit.is_insertion_only() {
             // Zero-length insert: invalidate if insert is AT node's START
-            key.start_byte == edit.start_byte
+            key.start_byte == edit.start_byte && !key.is_region()
         } else {
             // Normal edit: invalidate if START is inside [edit.start, edit.old_end)
             key.start_byte >= edit.start_byte && key.start_byte < edit.old_end_byte
