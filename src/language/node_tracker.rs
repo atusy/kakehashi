@@ -2231,6 +2231,26 @@ mod tests {
         assert_eq!(after, region, "so the region still re-keys");
     }
 
+    /// The region batch is the authority on regions only: the node ids
+    /// clients hold for the host tree and injected trees are not its to retire.
+    #[test]
+    fn region_batch_keeps_node_ids_it_does_not_name() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_keeps_nodes");
+        tracker.open_incarnation(&uri, 1);
+        let host = tracker
+            .get_or_create_for_incarnation(&uri, 0, 4, "word", 1)
+            .unwrap();
+        let injected = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 0, 4, "word", 1, 1)
+            .unwrap();
+
+        mint_regions(&tracker, &uri, &[(10, 20, "code")]);
+
+        assert!(tracker.lookup_node(&uri, &host).is_some());
+        assert!(tracker.lookup_node(&uri, &injected).is_some());
+    }
+
     /// Only regions wait for the tree: a node id a client holds still ends
     /// when text is typed at its start (node-reference-protocol).
     #[test]
