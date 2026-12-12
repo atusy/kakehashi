@@ -408,6 +408,7 @@ impl CacheCoordinator {
                 incarnation,
                 crate::language::node_tracker::OtherNamedLayers::Retire,
                 region_keys,
+                || true,
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with

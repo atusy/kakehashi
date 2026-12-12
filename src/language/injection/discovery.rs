@@ -1498,6 +1498,7 @@ impl InjectionResolver {
                     region.language.as_str(),
                 )
             }),
+            || true,
         )?;
         let lone_crs = LoneCarriageReturns::new(text);
         let cacheable: Vec<_> = regions
