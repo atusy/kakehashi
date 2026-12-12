@@ -82,6 +82,11 @@ struct UriEntries {
     /// replaced injection query can capture another node at a region's start
     /// with no edit at all, and that node is not the region grown.
     region_generation: Option<u64>,
+    /// Region ids an edit began at the end of since the last region batch.
+    /// Only those may be re-keyed: an edit at a node's end is what a key
+    /// adjusted from the edit alone mispredicts, while a longer node at the
+    /// same start with no such edit is another node the query now captures.
+    ends_touched: std::collections::HashSet<Ulid>,
     /// Collision-free discriminators for bridge injection alternatives. Kept
     /// with the URI lifecycle so document-controlled dynamic language names
     /// are reclaimed on close instead of accumulating process-wide.
@@ -228,7 +233,8 @@ impl UriEntries {
     /// is the START (lazy-node-identity-tracking), so a key of the batch that
     /// matches nothing takes over a tracked key that no key of the batch
     /// matches when both share start, kind and layer, neither has another
-    /// such partner, and the batch key reaches at least as far. With more than
+    /// such partner, an edit since the last batch began at the tracked key's
+    /// end, and the batch key reaches at least as far. With more than
     /// one candidate on either side no pairing is trustworthy, and the batch
     /// mints anew. The batch holds every region the current tree has, which is
     /// what makes "no key of the batch matches it" mean the tracked region is
@@ -281,11 +287,18 @@ impl UriEntries {
                 continue;
             };
             let (old, new) = (&old, &new);
-            // The region an edit left at its start reaches at least as far as
-            // predicted (it grew at its end, or took the text typed at its
-            // start in). A shorter node there is a newcomer that took the
-            // start while the region itself moved on.
+            // Only an edit at the region's end explains the tree reaching
+            // further than predicted; with none, a longer node at its start is
+            // another node the query now captures. And the edit grows the
+            // region: a shorter node there is a newcomer.
             if new.end_byte < old.end_byte {
+                continue;
+            }
+            if !self
+                .forward
+                .get(old)
+                .is_some_and(|tracked| self.ends_touched.contains(&tracked.ulid))
+            {
                 continue;
             }
             // `old` comes from iterating `forward` and nothing removed it since.
@@ -1122,6 +1135,7 @@ impl NodeTracker {
             latest_incarnation: entries.latest_incarnation,
             shift_gen: entries.shift_gen + 1,
             region_generation: entries.region_generation,
+            ends_touched: std::mem::take(&mut entries.ends_touched),
             named_layers: std::mem::take(&mut entries.named_layers),
             next_named_layer: entries.next_named_layer,
             free_named_layers: std::mem::take(&mut entries.free_named_layers),
@@ -1131,6 +1145,9 @@ impl NodeTracker {
         new_entries.tree_scopes.shift(edit);
 
         for (key, tracked) in entries.drain() {
+            if key.is_region() && edit.start_byte == key.end_byte {
+                new_entries.ends_touched.insert(tracked.ulid);
+            }
             if Self::should_invalidate_node(&key, edit)
                 || ((TREE_SCOPE_BASE..crate::language::injection::REGION_IDENTITY_LAYER_BASE)
                     .contains(&key.layer)
@@ -1485,6 +1502,7 @@ impl NodeTracker {
             .collect::<Option<Vec<_>>>()?;
         entry.retire_regions_outside(&keys);
         entry.region_generation = Some(generation);
+        entry.ends_touched.clear();
         Some(ids)
     }
 
@@ -1923,8 +1941,10 @@ mod tests {
             .get_or_create_in_layer_for_incarnation(&uri, 10, 20, "code", REGION_BASE, 2)
             .unwrap();
 
-        // The tree places the region on the older lifetime's key.
-        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 25, "code")])[..] else {
+        // The region grows at its end onto the older lifetime's key, which the
+        // same insert grew from within.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 30, "code")])[..] else {
             unreachable!()
         };
 
@@ -2043,6 +2063,8 @@ mod tests {
             unreachable!()
         };
 
+        // Even an edit at its end does not make the reloaded query's node it.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
         let epoch = tracker.mint_epoch(&uri);
         let after = tracker
             .mint_named_batch_if_unshifted_for_incarnation(
@@ -2088,9 +2110,12 @@ mod tests {
             unreachable!()
         };
 
+        // The insert lands inside the longer region and at the end of the
+        // shorter one, which the tree then reaches to 25.
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
         let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 30, "code")]);
 
-        assert_eq!(after, [kept, lost]);
+        assert_eq!(after, [lost, kept]);
     }
 
     /// Two tracked regions at one start could each be the one that grew.
@@ -2100,6 +2125,11 @@ mod tests {
         let uri = test_uri("region_ambiguous_lost");
         tracker.open_incarnation(&uri, 1);
         let before = mint_regions(&tracker, &uri, &[(10, 20, "code"), (10, 22, "code")]);
+        // Inserts at both ends: each could have grown.
+        tracker.apply_input_edits(
+            &uri,
+            &[EditInfo::new(22, 22, 24), EditInfo::new(20, 20, 22)],
+        );
 
         let [after] = mint_regions(&tracker, &uri, &[(10, 30, "code")])[..] else {
             unreachable!()
@@ -2118,6 +2148,7 @@ mod tests {
         let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
             unreachable!()
         };
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
         let [other_kind] = mint_regions(&tracker, &uri, &[(10, 25, "other")])[..] else {
             unreachable!()
         };
@@ -2126,6 +2157,7 @@ mod tests {
         let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
             unreachable!()
         };
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
         let epoch = tracker.mint_epoch(&uri);
         let after = tracker
             .mint_named_batch_if_unshifted_for_incarnation(
@@ -2242,6 +2274,23 @@ mod tests {
         };
 
         assert_ne!(after, region);
+    }
+
+    /// An edit at a region's end lets it grow, not shrink: a shorter node at
+    /// its start (the block split where text was typed) is a new region.
+    #[test]
+    fn a_shorter_region_at_a_kept_start_does_not_take_its_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_shorter_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 15, "code")]);
+
+        assert_ne!(after, [region]);
     }
 
     /// A line inserted at a region's start can be a new region of its own
