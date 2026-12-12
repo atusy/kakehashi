@@ -1929,8 +1929,9 @@ mod tests {
         assert!(!after.contains(&region), "an ambiguous move mints anew");
     }
 
-    /// A region whose key the tree confirms keeps its id, and an old key the
-    /// tree lost does not take it over.
+    /// A region whose key the tree confirms keeps it, even when it could pair
+    /// with a new key at the same start; the region the tree lost takes the
+    /// new key instead.
     #[test]
     fn region_batch_prefers_the_exact_key_over_a_moved_one() {
         let tracker = NodeTracker::new();
@@ -1941,12 +1942,118 @@ mod tests {
             unreachable!()
         };
 
-        let [after] = mint_regions(&tracker, &uri, &[(10, 25, "code")])[..] else {
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 30, "code")]);
+
+        assert_eq!(after, [kept, lost]);
+    }
+
+    /// Two tracked regions at one start could each be the one that grew.
+    #[test]
+    fn region_batch_mints_anew_when_more_than_one_tracked_region_could_have_moved() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_ambiguous_lost");
+        tracker.open_incarnation(&uri, 1);
+        let before = mint_regions(&tracker, &uri, &[(10, 20, "code"), (10, 22, "code")]);
+
+        let [after] = mint_regions(&tracker, &uri, &[(10, 30, "code")])[..] else {
             unreachable!()
         };
 
-        assert_eq!(after, kept);
-        assert_ne!(after, lost);
+        assert!(!before.contains(&after));
+    }
+
+    /// The start alone is not the region: a node of another kind there, or a
+    /// region of another language, is a different one.
+    #[test]
+    fn region_batch_pairs_only_the_same_kind_and_layer() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_anchor_kind_layer");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        let [other_kind] = mint_regions(&tracker, &uri, &[(10, 25, "other")])[..] else {
+            unreachable!()
+        };
+        assert_ne!(other_kind, region, "another kind is another region");
+
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+        let epoch = tracker.mint_epoch(&uri);
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                epoch,
+                1,
+                REGION_BASE,
+                [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
+            )
+            .unwrap();
+        assert!(
+            !after.contains(&region),
+            "another language is another region"
+        );
+    }
+
+    /// An id from an older lifetime of the document is not this one's.
+    #[test]
+    fn region_batch_does_not_re_key_an_older_lifetimes_region() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_older_lifetime_lost");
+        let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_ne!(after, older);
+    }
+
+    /// Edits are applied in order, each in the coordinates the previous left:
+    /// an insert at the end then one at the start leave a key the tree
+    /// confirms after the re-key.
+    #[test]
+    fn region_keeps_its_id_across_several_edits_in_one_change() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_several_edits");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(
+            &uri,
+            &[EditInfo::new(20, 20, 25), EditInfo::new(10, 10, 13)],
+        );
+        let [after] = mint_regions(&tracker, &uri, &[(10, 28, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+    }
+
+    /// A whole-document change is applied as a reconstructed diff: text
+    /// appended at a region's end reaches it the same way as an insert.
+    #[test]
+    fn region_keeps_its_id_across_a_text_diff_that_grows_its_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_text_diff");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let old = "0123456789abcdefghij!";
+        let new = "0123456789abcdefghijXYZ!";
+        assert!(tracker.apply_text_diff(&uri, old, new).is_empty());
+        let [after] = mint_regions(&tracker, &uri, &[(10, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
     }
 
     /// Text typed at a region's start most often lands inside its content

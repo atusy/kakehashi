@@ -110,44 +110,6 @@ fn shutdown(client: &mut LspClient) {
     client.send_notification("exit", json!(null));
 }
 
-/// A line inserted where a fence's content ends (a line pasted above the
-/// closing fence, Vim's `O` on it) grows the content node at its end, which
-/// the edit alone reads as an edit after the node.
-#[test]
-fn e2e_line_inserted_above_the_closing_fence_leaves_one_virtual_document() {
-    let (mut client, _config_dir) = init_client();
-    let uri = "file:///test_reminted_region_insert.md";
-    client.send_notification(
-        "textDocument/didOpen",
-        json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": "markdown",
-                "version": 1,
-                "text": "# Title\n\n```lua\nlocal x = 1\n```\n"
-            }
-        }),
-    );
-    expect_single_document(&mut client, uri, (3, 6), "local x = 1\n");
-
-    client.send_notification(
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": uri, "version": 2 },
-            "contentChanges": [{
-                "range": {
-                    "start": { "line": 4, "character": 0 },
-                    "end": { "line": 4, "character": 0 }
-                },
-                "text": "local y = 2\n"
-            }]
-        }),
-    );
-
-    expect_single_document(&mut client, uri, (3, 6), "local x = 1\nlocal y = 2\n");
-    shutdown(&mut client);
-}
-
 /// A whole-document replacement that moves the fence into a list item: the
 /// text-diff prediction keeps the old region where no node is any more.
 #[test]
