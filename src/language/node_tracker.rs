@@ -103,6 +103,11 @@ struct UriEntries {
     /// comparison alone cannot: with two mid-pass edits, an entry minted
     /// between them is shifted by the second yet still missed the first).
     shift_gen: u64,
+    /// Settings generation of the last region batch this index accepted. A
+    /// moved region is re-keyed only by a batch of that same generation: a
+    /// replaced injection query can capture another node at a region's start
+    /// with no edit at all, and that node is not the region grown.
+    region_generation: Option<u64>,
     /// Collision-free discriminators for bridge injection alternatives. Kept
     /// with the URI lifecycle so document-controlled dynamic language names
     /// are reclaimed on close instead of accumulating process-wide.
@@ -1118,6 +1123,7 @@ impl NodeTracker {
             reverse: HashMap::with_capacity(entries.len()),
             latest_incarnation: entries.latest_incarnation,
             shift_gen: entries.shift_gen + 1,
+            region_generation: entries.region_generation,
             named_layers: std::mem::take(&mut entries.named_layers),
             next_named_layer: entries.next_named_layer,
             free_named_layers: std::mem::take(&mut entries.free_named_layers),
@@ -1468,18 +1474,21 @@ impl NodeTracker {
                 Some(PositionKey::new(start, end, kind, layer))
             })
             .collect::<Option<_>>()?;
-        if matches!(other_layers, OtherNamedLayers::Keep) {
+        let OtherNamedLayers::Retire { generation, .. } = other_layers else {
             return keys
                 .iter()
                 .map(|key| entry.get_or_insert(*key, incarnation))
                 .collect();
+        };
+        if entry.region_generation == Some(generation) {
+            entry.rekey_moved_regions(&keys, incarnation);
         }
-        entry.rekey_moved_regions(&keys, incarnation);
         let ids = keys
             .iter()
             .map(|key| entry.get_or_insert(*key, incarnation))
             .collect::<Option<Vec<_>>>()?;
         entry.retire_regions_outside(&keys);
+        entry.region_generation = Some(generation);
         Some(ids)
     }
 
