@@ -26,7 +26,8 @@
 //! - `open-documents` — advertises `hoverProvider`; answers hover on a
 //!   document it holds with a JSON string naming that document's text, every
 //!   URI it holds open, and how many times that document was opened
-//!   (`{"text": .., "open": [..], "opened": n}`). Used by
+//!   (`{"text": .., "open": [..], "opened": n}`). A change to a document it
+//!   does not hold is ignored, as a closed document stays closed. Used by
 //!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region keeps its
 //!   virtual document across an edit that leaves its start in place, and that
 //!   one an edit mints anew does not leave its old document open beside the
@@ -783,7 +784,11 @@ fn main() {
                         .and_then(|change| change.get("text"))
                         .and_then(Value::as_str),
                 ) {
-                    documents.insert(uri.to_string(), text.to_string());
+                    // `open-documents` reports what the server holds: a change
+                    // to a document it closed must not bring that one back.
+                    if mode != "open-documents" || documents.contains_key(uri) {
+                        documents.insert(uri.to_string(), text.to_string());
+                    }
                     // `diagnostics-push`: a follow-up push with an EMPTY list clears
                     // this source's contribution (#427).
                     if mode == "diagnostics-push" {
