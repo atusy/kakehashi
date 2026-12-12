@@ -271,13 +271,20 @@ impl UriEntries {
             else {
                 continue;
             };
-            let Some(tracked) = self.forward.remove(old) else {
-                continue;
-            };
-            self.forward.insert(*new, tracked);
-            if let Some(position) = self.reverse.get_mut(&tracked.ulid) {
-                position.key = *new;
+            // `old` comes from iterating `forward` and nothing removed it since.
+            let tracked = self.forward.remove(old).expect("a lost key is tracked");
+            // `new` is unmatched only for this lifetime: an older one's entry
+            // there is replaced, and its id must stop resolving.
+            if let Some(replaced) = self.forward.insert(*new, tracked) {
+                self.reverse.remove(&replaced.ulid);
             }
+            self.reverse.insert(
+                tracked.ulid,
+                TrackedPosition {
+                    key: *new,
+                    incarnation: tracked.incarnation,
+                },
+            );
         }
     }
 
