@@ -1871,6 +1871,60 @@ mod tests {
         assert_ne!(after, lost);
     }
 
+    /// Text typed at a region's start most often lands inside its content
+    /// node (the first column of a code block's first line), whose start does
+    /// not move. The edit alone cannot tell, so the region is kept at its
+    /// start for the batch to confirm against the tree.
+    #[test]
+    fn region_keeps_its_id_when_text_is_typed_at_its_start() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_typed_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let invalidated = tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+        let [after] = mint_regions(&tracker, &uri, &[(10, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert!(invalidated.is_empty(), "the edit alone does not end it");
+        assert_eq!(after, region, "the tree confirms the region");
+    }
+
+    /// When the typed text went before the node instead, the node starts
+    /// later and is not the same region: the tree overrules the prediction.
+    #[test]
+    fn region_typed_before_its_start_is_minted_anew() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_typed_before_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+        let [after] = mint_regions(&tracker, &uri, &[(13, 23, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_ne!(after, region);
+    }
+
+    /// Only regions wait for the tree: a node id a client holds still ends
+    /// when text is typed at its start (node-reference-protocol).
+    #[test]
+    fn host_node_typed_at_its_start_is_still_invalidated() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("host_typed_at_start");
+        let node = tracker.get_or_create(&uri, 10, 20, "word");
+
+        let invalidated = tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 13)]);
+
+        assert_eq!(invalidated, vec![node]);
+    }
+
     #[test]
     fn successful_named_batch_retires_obsolete_languages() {
         let tracker = NodeTracker::new();
