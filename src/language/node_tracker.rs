@@ -2200,19 +2200,27 @@ mod tests {
         );
     }
 
-    /// An id from an older lifetime of the document is not this one's.
+    /// A region an older lifetime of the document left at the same start is
+    /// not this lifetime's: it neither takes the id nor makes this lifetime's
+    /// grown region ambiguous. The current region is minted inline, so no
+    /// batch of this lifetime has retired the older key yet.
     #[test]
-    fn region_batch_does_not_re_key_an_older_lifetimes_region() {
+    fn region_batch_does_not_count_an_older_lifetimes_region() {
         let tracker = NodeTracker::new();
         let uri = test_uri("region_older_lifetime_lost");
         let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 20, "code")])[..] else {
             unreachable!()
         };
+        let region = tracker
+            .get_or_create_in_layer_for_incarnation(&uri, 10, 22, "code", REGION_BASE, 2)
+            .unwrap();
 
-        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 25, "code")])[..] else {
+        tracker.apply_input_edits(&uri, &[EditInfo::new(22, 22, 30)]);
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 30, "code")])[..] else {
             unreachable!()
         };
 
+        assert_eq!(after, region);
         assert_ne!(after, older);
     }
 
