@@ -326,18 +326,12 @@ impl CacheCoordinator {
                 // clobber state the newer text's own populate maintains). A
                 // refused clear aborts the pass (`None`): reporting a result
                 // while the old entries survive would leave them unreclaimed
-                // until another parse. A definitive absence also retires the
-                // region keys; an undetermined one leaves them to the pass
-                // that can look.
-                if parser_published {
-                    self.retire_all_regions(
-                        tracker,
-                        uri,
-                        entry_mint_epoch,
-                        incarnation,
-                        generation,
-                    )?;
-                }
+                // until another parse. The region keys stay: a reload removes
+                // the queries before installing them again, parser still
+                // published, so this can be a gap rather than an absence.
+                // Kept keys cannot be re-keyed after it, since a reload
+                // changes the generation the region batch re-keys under, and
+                // the next batch with a query retires whatever is gone.
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
