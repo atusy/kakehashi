@@ -1930,6 +1930,23 @@ mod tests {
         );
     }
 
+    /// A batch can name one region twice (two captures of one node); that is
+    /// still one region, not two candidates.
+    #[test]
+    fn region_batch_re_keys_a_region_it_names_twice() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_duplicate_key");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (10, 25, "code")]);
+
+        assert_eq!(after, [region, region]);
+    }
+
     /// Two current regions could each be the one that moved: neither takes
     /// the old id, so no region is handed another's document.
     #[test]
