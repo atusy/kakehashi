@@ -304,8 +304,8 @@ impl LanguageServerPool {
     /// Derived, not remembered: [`Self::close_invalidated_docs`] closes what an
     /// edit is known to end, but a region's identity across an edit is a
     /// prediction of where its node lands, and the reparsed tree decides. A
-    /// node that grew at its end, or one a whole-document replacement moved,
-    /// is minted under a new id while the old id stays tracked — no edit ever
+    /// node whose start text typed before it or a whole-document replacement
+    /// moved is minted under a new id while the old id stays tracked — no edit ever
     /// names it, so only asking every open document "does your region still
     /// exist?" finds it.
     ///
