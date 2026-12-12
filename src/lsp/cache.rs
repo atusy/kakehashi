@@ -22,6 +22,7 @@ use crate::analysis::{
 use crate::language::LanguageCoordinator;
 use crate::language::NodeTracker;
 use crate::language::injection::CacheableInjectionRegion;
+use crate::language::node_tracker::OtherNamedLayers;
 
 use super::semantic_request_tracker::SemanticRequestTracker;
 
@@ -427,12 +428,14 @@ impl CacheCoordinator {
                 uri,
                 entry_mint_epoch,
                 incarnation,
-                crate::language::node_tracker::OtherNamedLayers::Retire,
-                region_keys,
                 // A reload bumps the generation before and after it swaps the
                 // queries: a pass that read the old query must not re-key or
                 // retire the regions the reload's own pass minted.
-                || self.semantic_token_generation() == generation,
+                OtherNamedLayers::Retire {
+                    generation,
+                    live_generation: &|| self.semantic_token_generation(),
+                },
+                region_keys,
             )?;
 
             // Convert to CacheableInjectionRegion pairing each region with
@@ -647,9 +650,11 @@ impl CacheCoordinator {
                 uri,
                 entry_mint_epoch,
                 incarnation,
-                crate::language::node_tracker::OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire {
+                    generation,
+                    live_generation: &|| self.semantic_token_generation(),
+                },
                 std::iter::empty(),
-                || self.semantic_token_generation() == generation,
             )
             .map(drop)
     }

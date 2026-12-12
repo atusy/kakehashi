@@ -17,19 +17,29 @@ use ulid::Ulid;
 use url::Url;
 
 /// What a named batch does with the regions it does not name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OtherNamedLayers {
+#[derive(Clone, Copy)]
+pub(crate) enum OtherNamedLayers<'a> {
     /// Leave them alone: only look up or mint the ids of the named regions. A
     /// region the tree moved then gets a new id, because the batch cannot tell
     /// whether the old one is gone.
+    ///
+    /// The regions can be those of an older query: a reload after an installation
+    /// changes the queries, but not the text, so the latch does not refuse them.
+    /// At worst they leave ids that the next parse pass drops. A refusal could
+    /// cost a diagnostics pull that no parse would repeat.
     Keep,
-    /// The batch names every region of the current tree. Re-key the regions the
-    /// tree moved, and drop the layers of the languages it does not name with
-    /// their ids. Only for the parse pass, which derives the regions
-    /// anew for each tree. Anyone else can hold regions of an older query: a
-    /// reload after an installation changes the queries, but not the text, so the
-    /// latch does not refuse them.
-    Retire,
+    /// The batch names every region of the current tree: re-key the regions the
+    /// tree moved, and drop all others with their ids. Only for the parse pass,
+    /// which derives the regions anew for each tree.
+    ///
+    /// `generation` is the settings generation the pass read its injection query
+    /// under. `live_generation` is asked under the entry lock, after the latch,
+    /// and a batch whose generation is no longer live mints nothing (the latch
+    /// sees edits and closes, not a query reload). It must not touch the tracker.
+    Retire {
+        generation: u64,
+        live_generation: &'a dyn Fn() -> u64,
+    },
 }
 
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
@@ -1376,20 +1386,15 @@ impl NodeTracker {
     /// keys under the same parse-snapshot latch. A rejected stale batch leaves
     /// neither ULIDs nor dynamic-language reservations behind.
     ///
-    /// `keys` must be every region the current tree has: the batch re-keys
-    /// moved regions against them and retires every other region key.
-    /// `current` is asked under the entry lock, after the latch, whether the
-    /// pass still describes the current regions (the latch sees edits and
-    /// closes, not a query reload); a batch it rejects mints nothing. Like
-    /// `keys`, it must not touch this tracker.
+    /// `other_layers` says what happens to the regions that `keys` does not name.
+    /// `keys` must not touch this tracker.
     pub(crate) fn mint_named_batch_if_unshifted_for_incarnation<'a>(
         &self,
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        other_layers: OtherNamedLayers,
+        other_layers: OtherNamedLayers<'_>,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
-        current: impl FnOnce() -> bool,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
             return None;
@@ -1406,7 +1411,6 @@ impl NodeTracker {
                 incarnation,
                 other_layers,
                 keys,
-                current,
             );
         }
         let mut entry = self.entries.entry(uri.clone()).or_default();
@@ -1415,14 +1419,7 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(
-            &mut entry,
-            expected,
-            incarnation,
-            other_layers,
-            keys,
-            current,
-        )
+        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, other_layers, keys)
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1430,9 +1427,8 @@ impl NodeTracker {
         entry: &mut UriEntries,
         expected: (u64, u64),
         incarnation: u64,
-        other_layers: OtherNamedLayers,
+        other_layers: OtherNamedLayers<'_>,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
-        current: impl FnOnce() -> bool,
     ) -> Option<Vec<Ulid>> {
         // Every key below is a bridge region, which is what lets the batch
         // re-key and retire region keys by layer alone.
@@ -1440,11 +1436,19 @@ impl NodeTracker {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected || !current() {
+        if (entry.shift_gen, epoch) != expected {
+            return None;
+        }
+        if let OtherNamedLayers::Retire {
+            generation,
+            live_generation,
+        } = other_layers
+            && live_generation() != generation
+        {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        if other_layers == OtherNamedLayers::Retire {
+        if matches!(other_layers, OtherNamedLayers::Retire { .. }) {
             let active = keys
                 .iter()
                 .map(|(_, _, _, pattern, language)| (*pattern, *language))
@@ -1464,7 +1468,7 @@ impl NodeTracker {
                 Some(PositionKey::new(start, end, kind, layer))
             })
             .collect::<Option<_>>()?;
-        if other_layers == OtherNamedLayers::Keep {
+        if matches!(other_layers, OtherNamedLayers::Keep) {
             return keys
                 .iter()
                 .map(|key| entry.get_or_insert(*key, incarnation))
@@ -1855,9 +1859,11 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    OtherNamedLayers::Retire,
+                    OtherNamedLayers::Retire {
+                        generation: 0,
+                        live_generation: &|| 0
+                    },
                     [(0, 4, "word", 0, "javascript")],
-                    || true
                 )
                 .is_none()
         );
@@ -1892,10 +1898,12 @@ mod tests {
                 uri,
                 epoch,
                 incarnation,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire {
+                    generation: 0,
+                    live_generation: &|| 0,
+                },
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
-                || true,
             )
             .expect("an unshifted latch mints")
     }
@@ -1990,9 +1998,11 @@ mod tests {
             &uri,
             epoch,
             1,
-            OtherNamedLayers::Retire,
+            OtherNamedLayers::Retire {
+                generation: 1,
+                live_generation: &|| 0,
+            },
             [(30, 40, "code", 0, "lua")],
-            || false,
         );
 
         assert_eq!(stale, None);
@@ -2076,9 +2086,11 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire {
+                    generation: 0,
+                    live_generation: &|| 0,
+                },
                 [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
-                || true,
             )
             .unwrap();
         assert!(
@@ -2299,9 +2311,11 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire {
+                    generation: 0,
+                    live_generation: &|| 0,
+                },
                 [(0, 4, "word", 0, "old-language")],
-                || true,
             )
             .unwrap()[0];
 
@@ -2310,9 +2324,11 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire {
+                    generation: 0,
+                    live_generation: &|| 0,
+                },
                 [(0, 4, "word", 0, "new-language")],
-                || true,
             )
             .unwrap();
 
