@@ -1784,17 +1784,49 @@ mod tests {
         uri: &Url,
         keys: &[(usize, usize, &'static str)],
     ) -> Vec<Ulid> {
+        mint_regions_in(tracker, uri, 1, keys)
+    }
+
+    fn mint_regions_in(
+        tracker: &NodeTracker,
+        uri: &Url,
+        incarnation: u64,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
         let epoch = tracker.mint_epoch(uri);
         tracker
             .mint_named_batch_if_unshifted_for_incarnation(
                 uri,
                 epoch,
-                1,
+                incarnation,
                 REGION_BASE,
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
             )
             .expect("an unshifted latch mints")
+    }
+
+    /// A key an older lifetime still holds is replaced, not shared: its id
+    /// must stop resolving, or the two indices drift apart.
+    #[test]
+    fn region_rekey_onto_an_older_lifetimes_key_retires_that_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_rekey_older_lifetime");
+        let [older] = mint_regions_in(&tracker, &uri, 1, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+        let [region] = mint_regions_in(&tracker, &uri, 2, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        // The tree places the region on the older lifetime's key.
+        let [after] = mint_regions_in(&tracker, &uri, 2, &[(10, 25, "code")])[..] else {
+            unreachable!()
+        };
+
+        assert_eq!(after, region);
+        assert_eq!(tracker.lookup_node(&uri, &older), None);
+        assert_eq!(tracker.entries.get(&uri).unwrap().len(), 1);
     }
 
     /// An insert exactly at a region's end leaves its predicted key where it
