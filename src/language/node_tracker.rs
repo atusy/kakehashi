@@ -2200,6 +2200,33 @@ mod tests {
         );
     }
 
+    /// A batch an older lifetime of the document produced is refused before it
+    /// touches anything: its languages must not drop the newer lifetime's
+    /// region layers.
+    #[test]
+    fn region_batch_of_an_older_lifetime_changes_nothing() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_older_lifetime");
+        let [region] = mint_regions_in(&tracker, &uri, 2, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let refused = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            epoch,
+            1,
+            OtherNamedLayers::Retire {
+                generation: 0,
+                live_generation: &|| 0,
+            },
+            [(30, 40, "code", 0, "python")],
+        );
+
+        assert_eq!(refused, None);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
+    }
+
     /// A region an older lifetime of the document left at the same start is
     /// not this lifetime's: it neither takes the id nor makes this lifetime's
     /// grown region ambiguous. The current region is minted inline, so no
