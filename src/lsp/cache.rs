@@ -406,7 +406,6 @@ impl CacheCoordinator {
                 uri,
                 entry_mint_epoch,
                 incarnation,
-                crate::language::injection::REGION_IDENTITY_LAYER_BASE,
                 crate::language::node_tracker::OtherNamedLayers::Retire,
                 region_keys,
             )?;

@@ -1377,7 +1377,6 @@ impl NodeTracker {
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
@@ -1394,7 +1393,6 @@ impl NodeTracker {
                 &mut entry,
                 expected,
                 incarnation,
-                layer_base,
                 other_layers,
                 keys,
             );
@@ -1405,14 +1403,7 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(
-            &mut entry,
-            expected,
-            incarnation,
-            layer_base,
-            other_layers,
-            keys,
-        )
+        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, other_layers, keys)
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1420,19 +1411,18 @@ impl NodeTracker {
         entry: &mut UriEntries,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
+        // Every key below is a bridge region, which is what lets the batch
+        // re-key and retire region keys by layer alone.
+        let layer_base = crate::language::injection::REGION_IDENTITY_LAYER_BASE;
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
         if (entry.shift_gen, epoch) != expected {
             return None;
         }
-        // Every key below is a bridge region, which is what lets the batch
-        // re-key and retire region keys by layer alone.
-        debug_assert!(layer_base >= crate::language::injection::REGION_IDENTITY_LAYER_BASE);
         let keys: Vec<_> = keys.into_iter().collect();
         if other_layers == OtherNamedLayers::Retire {
             let active = keys
@@ -1841,7 +1831,6 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    usize::MAX / 2 + 1,
                     OtherNamedLayers::Retire,
                     [(0, 4, "word", 0, "javascript")],
                 )
@@ -1878,7 +1867,6 @@ mod tests {
                 uri,
                 epoch,
                 incarnation,
-                REGION_BASE,
                 OtherNamedLayers::Retire,
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
@@ -2013,7 +2001,6 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                REGION_BASE,
                 OtherNamedLayers::Retire,
                 [(10, 25, "code", 0, "python"), (30, 40, "code", 0, "lua")],
             )
@@ -2198,7 +2185,6 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "old-language")],
             )
@@ -2209,7 +2195,6 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "new-language")],
             )
