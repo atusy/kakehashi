@@ -24,8 +24,9 @@
 //!   the host bridge forwards the real client URI and returns the response
 //!   verbatim (host-document-bridge).
 //! - `open-documents` — advertises `hoverProvider`; answers hover on a
-//!   document it holds with a JSON string naming that document's text and
-//!   every URI it holds open (`{"text": .., "open": [..]}`). Used by
+//!   document it holds with a JSON string naming that document's text, every
+//!   URI it holds open, and how many times that document was opened
+//!   (`{"text": .., "open": [..], "opened": n}`). Used by
 //!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region keeps its
 //!   virtual document across an edit that leaves its start in place, and that
 //!   one an edit mints anew does not leave its old document open beside the
@@ -259,6 +260,9 @@ fn main() {
     let mut documents: HashMap<String, String> = HashMap::new();
     // `edit-until-synced` mode: the version each held document came with.
     let mut versions: HashMap<String, i64> = HashMap::new();
+    // `didOpen`s per URI over this process's life (`open-documents`): a
+    // close and reopen under one URI leaves the same open set behind.
+    let mut opens: HashMap<String, u64> = HashMap::new();
     // `workspace-folders` mode: every folder URI this server has been told
     // about, via `initialize` params and `workspace/didChangeWorkspaceFolders`.
     let mut workspace_folders: Vec<String> = Vec::new();
@@ -702,6 +706,7 @@ fn main() {
                         .and_then(Value::as_str),
                 ) {
                     documents.insert(uri.to_string(), text.to_string());
+                    *opens.entry(uri.to_string()).or_default() += 1;
                     // The `-reopen-delayed-` resolvers answer their parked
                     // reply on the reopened lifetime's own `didOpen`: the
                     // upstream has processed the close and the reopen by the
@@ -1040,11 +1045,12 @@ fn main() {
                     message
                         .pointer("/params/textDocument/uri")
                         .and_then(Value::as_str)
-                        .and_then(|uri| documents.get(uri))
-                        .map(|text| {
+                        .and_then(|uri| Some((documents.get(uri)?, opens.get(uri)?)))
+                        .map(|(text, opened)| {
                             let mut open: Vec<&String> = documents.keys().collect();
                             open.sort();
-                            json!({ "contents": json!({ "text": text, "open": open }).to_string() })
+                            let state = json!({ "text": text, "open": open, "opened": opened });
+                            json!({ "contents": state.to_string() })
                         })
                         .unwrap_or(Value::Null)
                 } else if mode.starts_with("will-save") {

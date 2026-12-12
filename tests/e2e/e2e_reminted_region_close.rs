@@ -59,7 +59,7 @@ fn downstream_state(
     client: &mut LspClient,
     uri: &str,
     position: (u32, u32),
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, u64)> {
     let response = client.send_request(
         "textDocument/hover",
         json!({
@@ -80,26 +80,27 @@ fn downstream_state(
         .iter()
         .filter_map(|uri| uri.as_str().map(str::to_string))
         .collect();
-    Some((text, open))
+    let opened = state.get("opened")?.as_u64()?;
+    Some((text, open, opened))
 }
 
 /// Wait until the server holds the region as `text` in its only open document,
-/// and return that document's URI.
+/// and return that document's URI and how many times it was opened.
 fn expect_single_document(
     client: &mut LspClient,
     uri: &str,
     position: (u32, u32),
     text: &str,
-) -> String {
+) -> (String, u64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = None;
     while Instant::now() < deadline {
         last = downstream_state(client, uri, position);
-        if let Some((held, open)) = &last
+        if let Some((held, open, opened)) = &last
             && held == text
             && let [only] = open.as_slice()
         {
-            return only.clone();
+            return (only.clone(), *opened);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -188,7 +189,10 @@ fn e2e_line_inserted_above_the_closing_fence_keeps_the_virtual_document() {
     insert(&mut client, uri, 2, (4, 0), "local y = 2\n");
 
     let after = expect_single_document(&mut client, uri, (3, 6), "local x = 1\nlocal y = 2\n");
-    assert_eq!(after, before, "the region must keep its virtual document");
+    assert_eq!(
+        after, before,
+        "the region must keep its virtual document, opened once (no close and reopen)"
+    );
     shutdown(&mut client);
 }
 
@@ -204,6 +208,9 @@ fn e2e_text_typed_at_the_start_of_the_first_content_line_keeps_the_virtual_docum
     insert(&mut client, uri, 2, (3, 0), "-- ");
 
     let after = expect_single_document(&mut client, uri, (3, 9), "-- local x = 1\n");
-    assert_eq!(after, before, "the region must keep its virtual document");
+    assert_eq!(
+        after, before,
+        "the region must keep its virtual document, opened once (no close and reopen)"
+    );
     shutdown(&mut client);
 }
