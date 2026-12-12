@@ -1471,7 +1471,13 @@ impl NodeTracker {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected || live_generation() != generation {
+        // Every way the batch can be refused is settled before it changes
+        // anything, layers included. (Running out of layer slots, half of
+        // `usize`, is the one refusal left after this point.)
+        if (entry.shift_gen, epoch) != expected
+            || live_generation() != generation
+            || incarnation < entry.latest_incarnation
+        {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
@@ -1480,11 +1486,6 @@ impl NodeTracker {
             .map(|(_, _, _, pattern, language)| (*pattern, *language))
             .collect();
         entry.reconcile_named_layers(&active, layer_base);
-        // Every way the batch can fail is settled before it re-keys, mints or
-        // retires anything, so a refused batch changes no region.
-        if incarnation < entry.latest_incarnation {
-            return None;
-        }
         let keys: Vec<PositionKey> = keys
             .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
