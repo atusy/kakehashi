@@ -227,25 +227,33 @@ impl UriEntries {
     fn rekey_moved_regions(&mut self, keys: &[PositionKey], incarnation: u64) {
         type Anchor = (usize, &'static str, usize);
         let anchor = |key: &PositionKey| (key.start_byte, key.kind, key.layer);
-        let batch: std::collections::HashSet<PositionKey> = keys.iter().copied().collect();
+        // Most passes re-key nothing: every key is already tracked, and this
+        // returns before allocating anything but the empty map.
         let mut unmatched: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
-        for key in &batch {
+        for key in keys {
             let tracked = self
                 .forward
                 .get(key)
                 .is_some_and(|tracked| tracked.incarnation == incarnation);
             if !tracked {
-                unmatched.entry(anchor(key)).or_default().push(*key);
+                let candidates = unmatched.entry(anchor(key)).or_default();
+                if !candidates.contains(key) {
+                    candidates.push(*key);
+                }
             }
         }
         if unmatched.is_empty() {
             return;
         }
+        let batch: std::collections::HashSet<&PositionKey> = keys.iter().collect();
         let mut lost: HashMap<Anchor, Vec<PositionKey>> = HashMap::new();
+        // `forward` also holds every host and syntax-tree node id: test the
+        // layer before hashing the key.
         for (key, tracked) in &self.forward {
-            if tracked.incarnation == incarnation
-                && !batch.contains(key)
+            if key.is_region()
+                && tracked.incarnation == incarnation
                 && unmatched.contains_key(&anchor(key))
+                && !batch.contains(key)
             {
                 lost.entry(anchor(key)).or_default().push(*key);
             }
