@@ -1944,6 +1944,25 @@ mod tests {
         assert_ne!(after, region);
     }
 
+    /// A line inserted at a region's start can be a new region of its own
+    /// (a duplicated comment line) that now holds that start while the
+    /// original moves down. The newcomer ends before the kept region's end,
+    /// so it is not the region the edit grew and must not take its id.
+    #[test]
+    fn a_new_region_at_a_kept_start_does_not_take_its_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_sibling_at_start");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(10, 10, 16)]);
+        let after = mint_regions(&tracker, &uri, &[(10, 15, "code"), (16, 26, "code")]);
+
+        assert!(!after.contains(&region), "{after:?} must be minted anew");
+    }
+
     /// Only regions wait for the tree: a node id a client holds still ends
     /// when text is typed at its start (node-reference-protocol).
     #[test]
