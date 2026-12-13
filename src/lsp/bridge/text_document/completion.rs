@@ -22,7 +22,7 @@ use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
-    response_has_jsonrpc_error, text_edit_safe_in_region,
+    response_has_jsonrpc_error, text_edit_safe_in_region, writes_text_on_protected_blank_row,
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
@@ -276,7 +276,8 @@ pub(super) fn transform_completion_item(
     // unprefixed/splitting lines — the same class the textEdit guard rejects —
     // and the transform has no range to check, so the newline itself is the
     // reject signal. All-zero (plain fenced) regions take multi-line
-    // insertions safely and stay exempt.
+    // insertions safely and stay exempt. A protected blank row takes no text
+    // at all.
     if item.text_edit.is_none() {
         let effective = item.insert_text.as_deref().unwrap_or(&item.label);
         if (effective.contains('\n') || effective.contains('\r'))
@@ -285,6 +286,17 @@ pub(super) fn transform_completion_item(
             return false;
         }
         if snippet_unsafe(effective, request_host_line) {
+            return false;
+        }
+        // On a protected blank row of a list item's fence the request
+        // position maps short of the item's indentation: any text inserted
+        // there, on one line or several, reads back dedented or ends the
+        // item — the rule a textEdit starting there is judged by. A resolve
+        // (`None`) has no row: its caller judges it against the unresolved
+        // item ([`resolved_fallback_keeps_blank_rows`]).
+        if request_host_line.is_some_and(|line| {
+            writes_text_on_protected_blank_row(offset, region_end, line, effective)
+        }) {
             return false;
         }
     }
@@ -313,6 +325,37 @@ pub(super) fn transform_completion_item(
         }
     }
     true
+}
+
+/// Whether `resolved`'s fallback insertion (insertText or label, applied at
+/// the cursor without a textEdit) keeps a list item's protected blank rows.
+///
+/// A resolve carries no request position, so the row
+/// [`transform_completion_item`] judges a fallback at is unknown here. A
+/// fallback the resolve leaves as it was is the text already judged at the
+/// request row — refusing it would only withhold the resolved
+/// documentation, as the client inserts the same text either way. Changed
+/// text is new at an unknown row: in a region with protected blank rows it
+/// must be blank, or the unresolved item is served instead.
+pub(super) fn resolved_fallback_keeps_blank_rows(
+    unresolved: &CompletionItem,
+    resolved: &CompletionItem,
+    offset: &RegionOffset,
+) -> bool {
+    let Some(text) = fallback_insertion(resolved) else {
+        return true;
+    };
+    fallback_insertion(unresolved) == Some(text)
+        || !offset.has_protected_blank_rows()
+        || crate::text::is_markdown_blank(text)
+}
+
+/// The text a client inserts for `item` without a textEdit: its insertText,
+/// or its label. `None` when a textEdit says what to insert.
+fn fallback_insertion(item: &CompletionItem) -> Option<&str> {
+    item.text_edit
+        .is_none()
+        .then(|| item.insert_text.as_deref().unwrap_or(&item.label))
 }
 
 /// Whether the host line carries region-adjacent host content an unprefixed
@@ -487,6 +530,14 @@ pub(crate) struct EnvelopeOffset {
     /// `None` for non-blockquote injections (backwards-compatible default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_column_offsets: Option<Vec<u32>>,
+    /// The virtual lines that discovery marked as protected blank rows of a
+    /// list item's fence (recording no prefix, or whitespace short of the
+    /// item's indentation; see
+    /// `language::injection::content::container_blank_rows`), carried so a
+    /// resolve judges edits as the original response was. Empty for most
+    /// regions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_blank_rows: Vec<u32>,
 }
 
 impl From<&RegionOffset> for EnvelopeOffset {
@@ -495,6 +546,7 @@ impl From<&RegionOffset> for EnvelopeOffset {
             line: o.line(),
             column: o.column_for_line(0),
             line_column_offsets: Some(o.columns().to_vec()),
+            protected_blank_rows: o.protected_blank_row_list(),
         }
     }
 }
@@ -502,7 +554,9 @@ impl From<&RegionOffset> for EnvelopeOffset {
 impl From<&EnvelopeOffset> for RegionOffset {
     fn from(o: &EnvelopeOffset) -> Self {
         match &o.line_column_offsets {
-            Some(columns) => Self::with_per_line_offsets(o.line, columns.clone()),
+            Some(columns) => {
+                Self::with_protected_blank_rows(o.line, columns.clone(), &o.protected_blank_rows)
+            }
             None => Self::new(o.line, o.column),
         }
     }
@@ -607,6 +661,7 @@ pub(super) fn envelope_host_item(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            protected_blank_rows: Vec::new(),
         },
         region_end: None,
         host_layer: true,
@@ -1275,7 +1330,8 @@ mod tests {
             EnvelopeOffset {
                 line: 3,
                 column: 4,
-                line_column_offsets: Some(vec![4])
+                line_column_offsets: Some(vec![4]),
+                protected_blank_rows: Vec::new(),
             }
         );
 
@@ -1622,12 +1678,28 @@ mod tests {
         assert_eq!(offset.line_column_offsets, None);
     }
 
+    /// A list item's fence marks its blank rows from the region's text; an
+    /// envelope carries them through the client, so the offset rebuilt at
+    /// resolve equals the live one and the resolve is not taken as stale.
+    #[test]
+    fn envelope_offset_round_trips_the_protected_blank_rows() {
+        let live = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        assert_eq!(live.protected_blank_row_list(), vec![1, 2]);
+
+        let json = serde_json::to_value(EnvelopeOffset::from(&live)).unwrap();
+        assert_eq!(json["protected_blank_rows"], json!([1, 2]));
+        let echoed: EnvelopeOffset = serde_json::from_value(json).unwrap();
+
+        assert_eq!(RegionOffset::from(&echoed), live);
+    }
+
     #[test]
     fn envelope_offset_round_trips_with_line_column_offsets() {
         let offset = EnvelopeOffset {
             line: 5,
             column: 2,
             line_column_offsets: Some(vec![2, 2, 2]),
+            protected_blank_rows: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         let deserialized: EnvelopeOffset =
@@ -1642,6 +1714,7 @@ mod tests {
             line: 5,
             column: 0,
             line_column_offsets: None,
+            protected_blank_rows: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         assert!(json.get("line_column_offsets").is_none());
@@ -1717,6 +1790,122 @@ mod tests {
             "an unsafe member drops the whole additionalTextEdits array \
              (halves of one operation must not apply separately)"
         );
+    }
+
+    #[test]
+    fn transform_drops_an_import_at_a_blank_row_of_a_list_item_fence() {
+        // A list item's fence ("- item\n\n  ```py\n  a = 1\n\n\n  ```\n"):
+        // its blank rows record no prefix, so an import inserted at one lands
+        // at host column 0 and ends the list item. The additional edits drop;
+        // the item and its own edit stay.
+        let offset = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        let region_end = Position::new(6, 0);
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": [
+                { "label": "item",
+                  "textEdit": { "range": { "start": { "line": 0, "character": 4 },
+                                           "end": { "line": 0, "character": 5 } },
+                                "newText": "2" },
+                  "additionalTextEdits": [
+                      { "range": { "start": { "line": 1, "character": 0 },
+                                   "end": { "line": 1, "character": 0 } },
+                        "newText": "import x\n" }
+                  ] }
+            ]
+        });
+
+        let list = transform_for_non_resolving_server(response, &offset, region_end, None).unwrap();
+
+        assert_eq!(list.items.len(), 1);
+        assert!(
+            list.items[0].additional_text_edits.is_none(),
+            "the import would end the list item"
+        );
+    }
+
+    /// No textEdit: the client inserts insertText, or the label, at the
+    /// request position. On a protected blank row of a list item's fence
+    /// ("- item\n\n  ```py\n  a = 1\n\n\n  ```\n", request on host row 4)
+    /// that is host column 0: any text there ends the list item, written as
+    /// insertText or as the label, on one line or several. Blank text still
+    /// applies; on a content row the same items stay.
+    #[test]
+    fn transform_drops_fallback_text_at_a_blank_row_of_a_list_item_fence() {
+        let offset = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        let region_end = Position::new(6, 0);
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": [
+                { "label": "insert-text", "insertText": "b = 2" },
+                { "label": "label-fallback" },
+                { "label": "multiline", "insertText": "if a:\n    b" },
+                { "label": "blank", "insertText": "  " }
+            ]
+        });
+        let labels = |host_line: u32| {
+            transform_for_non_resolving_server(
+                response.clone(),
+                &offset,
+                region_end,
+                Some(host_line),
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(labels(4), vec!["blank"]);
+        // On the content row the single-line items apply (the multi-line one
+        // drops there as it always did, before the next row's prefix).
+        assert_eq!(labels(3), vec!["insert-text", "label-fallback", "blank"]);
+    }
+
+    /// A resolve carries no request position. A fallback it leaves as it was
+    /// was judged at the request row and is served resolved; one it changes
+    /// is new text at an unknown row, refused in a region with protected
+    /// blank rows unless it is blank.
+    #[test]
+    fn a_resolved_fallback_is_judged_against_the_unresolved_one() {
+        let offset = RegionOffset::with_content(3, vec![2, 0, 0, 0], "a = 1\n\n\n");
+        let item =
+            |value: serde_json::Value| -> CompletionItem { serde_json::from_value(value).unwrap() };
+        let unresolved = item(json!({ "label": "b", "insertText": "b = 2" }));
+        let check = |resolved: serde_json::Value, offset: &RegionOffset| {
+            resolved_fallback_keeps_blank_rows(&unresolved, &item(resolved), offset)
+        };
+
+        // Only documentation added: served resolved.
+        assert!(check(
+            json!({ "label": "b", "insertText": "b = 2", "documentation": "doc" }),
+            &offset
+        ));
+        // The insertion changed: refused, so the unresolved item is served.
+        assert!(!check(
+            json!({ "label": "b", "insertText": "c = 3" }),
+            &offset
+        ));
+        // The client inserts the label when insertText is gone: compared as
+        // the text inserted, the same text is the same insertion.
+        assert!(!check(json!({ "label": "c" }), &offset));
+        assert!(check(json!({ "label": "b = 2" }), &offset));
+        // Blank text, or a region with no protected row, applies anywhere.
+        assert!(check(json!({ "label": "b", "insertText": "  " }), &offset));
+        let plain = RegionOffset::with_per_line_offsets(3, vec![2, 2, 2, 0]);
+        assert!(check(
+            json!({ "label": "b", "insertText": "c = 3" }),
+            &plain
+        ));
+        // A textEdit is judged by its range, not here.
+        assert!(check(
+            json!({ "label": "b", "textEdit": {
+                "range": { "start": { "line": 3, "character": 2 },
+                           "end": { "line": 3, "character": 2 } },
+                "newText": "c = 3" } }),
+            &offset
+        ));
     }
 
     #[test]

@@ -32,8 +32,8 @@ use super::super::protocol::{
     translate_host_range_to_virtual,
 };
 use super::completion::{
-    EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
-    transform_completion_item,
+    EnvelopeContext, KakehashiEnvelope, envelope_item_data, resolved_fallback_keeps_blank_rows,
+    strip_envelope, transform_completion_item,
 };
 use super::host::{HostDocument, sync_host_document};
 use crate::config::settings::WorkspaceSettings;
@@ -319,7 +319,9 @@ impl LanguageServerPool {
             .await
         {
             Some(mut resolved) => {
-                if transform_completion_item(&mut resolved, &offset, region_end, None) {
+                if transform_completion_item(&mut resolved, &offset, region_end, None)
+                    && resolved_fallback_keeps_blank_rows(&item, &resolved, &offset)
+                {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
                     // must use that same geometry rather than the producer's.
@@ -634,6 +636,7 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                protected_blank_rows: Vec::new(),
             },
             region_end: Some((9, 0)),
             host_layer: false,
@@ -959,7 +962,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                protected_blank_rows: Vec::new(),
             }
         );
     }
@@ -1027,6 +1031,7 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                protected_blank_rows: Vec::new(),
             },
             region_end: Some((9, 0)),
             host_layer: false,
@@ -1272,7 +1277,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                protected_blank_rows: Vec::new(),
             }
         );
     }
