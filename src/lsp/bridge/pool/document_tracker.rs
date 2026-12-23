@@ -715,13 +715,15 @@ impl DocumentTracker {
     ) {
         let uri_string = virtual_uri.to_uri_string();
         let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
-        // A respawn purge does not wait for the sender's transition, so it may
-        // have cleared this connection's records between the send and this
-        // record, and a replacement process may have opened the document again
-        // under the same key, starting over at `DID_OPEN_VERSION`. The purge
-        // drops the version entries before the records, so an entry that is
-        // missing or at another version means this send is not the last one the
-        // current process got: take the record back.
+        // A purge clears this connection's records before it waits for the
+        // sender's transition, so that may have happened between the send and
+        // this record. It drops the version entries first, so a missing entry
+        // means that the process this was sent to is gone: take the record
+        // back. No replacement has opened the document by now, because it is
+        // spawned only after that wait and senders hold the transition until
+        // this returns. Comparing the version, which starts over at
+        // `DID_OPEN_VERSION`, keeps a violation of that from vouching for text
+        // the replacement never received.
         let still_current = self
             .document_versions
             .lock()
@@ -1785,8 +1787,9 @@ mod tests {
         assert!(sent.is_text("local x = 3"));
     }
 
-    /// A send to a process that died can be recorded only after the document was
-    /// reopened under the same key. The new process never received that text.
+    /// The transition lock keeps a replacement process from opening the document
+    /// before an earlier send is recorded. Should that ever fail, the record must
+    /// not pass for text the new process received.
     #[tokio::test]
     async fn last_sent_does_not_vouch_for_a_send_from_before_a_respawn() {
         let tracker = DocumentTracker::new();
