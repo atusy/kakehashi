@@ -24,10 +24,10 @@
 //! the text the server computed its edit for. The edit is translated only if
 //! the text last sent to the process it came from equals the region's text in
 //! the snapshot that supplies the geometry (a replaced process can still send
-//! while it shuts down, and its successor's text does not count); otherwise it is rejected with
-//! `applied: false` (#1200). The *text* is compared, not the host revision: a
-//! host edit outside the region sends no `didChange` and must not cause a
-//! rejection.
+//! while it shuts down, and its successor's text does not count); otherwise it
+//! is rejected with `applied: false` (#1200). The *text* is compared, not the
+//! host revision: a host edit outside the region sends no `didChange` and must
+//! not cause a rejection.
 //!
 //! **Version check** (before the nulling): a downstream that versions a
 //! `TextDocumentEdit` for a VIRTUAL document pins the edit to the text it
@@ -250,8 +250,8 @@ impl ApplyEditTranslator {
     /// the downstream computed the edit against content the bridge has since
     /// replaced — its coordinates may be misplaced), AHEAD (newer: from before
     /// the document was closed and reopened, which restarts the versions, or
-    /// never announced at all), or there is no such text (see [`Self::last_sent`]). Only
-    /// an equal version proceeds.
+    /// never announced at all), or there is no such text (see
+    /// [`Self::last_sent`]). Only an equal version proceeds.
     ///
     /// Unversioned edits (`version: null`) and the `changes` map (which
     /// carries no versions) have nothing to validate here — the spec defines a

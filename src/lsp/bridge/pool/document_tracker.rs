@@ -109,16 +109,15 @@ impl VirtualUriObserver {
 
 /// Hash of a virtual document's extracted content, used to skip re-sending an
 /// unchanged `didChange` (#422) and to tell whether a server was last sent a given
-/// text. Mirrors the host path's fingerprint
-/// (`text_document/host.rs`).
+/// text. Mirrors the host path's fingerprint (`text_document/host.rs`).
 ///
 /// A 64-bit hash collision (two *different* contents hashing equal — astronomically
 /// unlikely for `DefaultHasher`) would make a genuinely changed region look unchanged
 /// and skip its re-sync: the downstream then analyzes stale content until a *later*
 /// edit happens to hash differently, and if no further edit occurs it stays stale.
 /// It would also let a server's edit computed for the one content be placed in the
-/// other ([`SentContent::is_text`]).
-/// This is the standard fingerprint-guard tradeoff, accepted for the collision odds.
+/// other ([`SentContent::is_text`]). This is the standard fingerprint-guard tradeoff,
+/// accepted for the collision odds.
 fn content_fingerprint(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
