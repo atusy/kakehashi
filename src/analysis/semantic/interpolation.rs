@@ -337,11 +337,11 @@ mod tests {
     )]
     #[case::opening_one_also_matched_alone(
         r#"
-        (expression_statement (array) @string)
+        (array) @string
         (true) @punctuation.special
-        (array (true) @punctuation.special (false) @punctuation.special)
+        (sequence_expression (true) @punctuation.special (false) @punctuation.special)
         "#,
-        "[[0, true, b, false, 1]]",
+        "[(true, b, false, 1)]",
         &["true, b, false"]
     )]
     #[case::special_string(
