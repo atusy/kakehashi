@@ -1,6 +1,7 @@
 mod delta;
 mod finalize;
 mod injection;
+mod interpolation;
 mod legend;
 mod parallel;
 pub(crate) use parallel::invalidate_thread_local_parser_caches;

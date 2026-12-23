@@ -178,12 +178,47 @@ semantic.rs::handle_semantic_tokens_full
         +-- retain(length > 0)
         +-- Stage 1: injection region exclusion for non-exact hosts
         +-- Add normalized fragments from preserved exact hosts
+        +-- apply_none_preprocessing (cut out interpolated code)
         +-- Stage 2: split_overlapping_tokens (sweep line)
         |     +-- merge_adjacent_fragments
         +-- Delta encoding -> SemanticTokensResult
 ```
 
 Note: The `exclusion_ranges` parameter in `collect_host_tokens` is still used for **nested injection exclusion** within `process_injection_sync` -- it prevents a parent injection from emitting tokens in regions covered by its child injections. This is distinct from the host-level exclusion in Stage 1.
+
+### Interpolated Code in Strings
+
+The unified principle leaves a parent token wherever no child token is. That is
+wrong for code interpolated into a string: its punctuation is unmapped by
+default and its spaces are never captured, so both would come out as `string`.
+
+Two kinds of holes are cut out of the enclosing tokens between Stage 1 and
+Stage 2 (`apply_none_preprocessing`):
+
+- **`@none` captures**, which nvim-treesitter used for this purpose until it
+  removed them in December 2026 because they have no effect in Neovim.
+- **Interpolations located from their delimiters.** Within a `@string` or
+  `@string.*` capture, the code reaches from the first to the last
+  `@punctuation.special` of a query match. If a match has only one, the code is
+  the node that the delimiter belongs to. If several matches share their first
+  delimiter, the shortest one counts, because a pattern over siblings also pairs
+  an opening delimiter with the closing ones of later interpolations.
+
+The rule relies on capture names and tree shape only, so it needs no knowledge of
+languages. It looks at names rather than mapped types because most users leave
+the punctuation unmapped. It works within one query run: delimiters in an
+injected language do not cut the string of its host. It also cannot help where a
+query captures the delimiters differently or the whole interpolation as a string.
+
+Rejected ways to locate interpolations:
+
+- *Let captures mapped to `""` block the tokens around them*: misses the spaces,
+  and changes `markup.*` and users' own `""` mappings.
+- *Cut out every child of a string that contains other captures*: some grammars
+  wrap literal text and code in a common child, so literal text is lost.
+- *Match node names or ship additional queries*: a list to maintain per language.
+- *Rewrite queries at install time*: misses queries that are already installed or
+  that users wrote.
 
 ### Multiline Token Handling
 

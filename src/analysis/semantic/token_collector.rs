@@ -4,6 +4,7 @@
 //! highlight query, including multiline token handling and byte-to-UTF16 conversion.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
@@ -11,6 +12,7 @@ use crate::language::query_directives::CaptureRange;
 use crate::text::position::Utf16LineIndex;
 use tree_sitter::{Node, Query, QueryCursor, StreamingIterator, Tree};
 
+use super::interpolation::{CaptureRole, Delimiters, Interpolation, InterpolationFinder};
 use super::legend::{CaptureResult, resolve_capture};
 
 /// Check whether an effective capture span is strictly contained within any
@@ -61,13 +63,14 @@ fn cached_line_index<'a>(
     cache[row].get_or_insert_with(|| Utf16LineIndex::new(line_text))
 }
 
+/// The priority of a pattern without `#set! priority`.
+const DEFAULT_PRIORITY: u32 = 100;
+
 /// Extract the `#set! priority N` value for a pattern, defaulting to 100.
 ///
 /// Only pattern-level settings (where `capture_id` is `None`) are considered.
 /// Per-capture priority (`capture_id: Some(_)`) is ignored — no shipped queries use it.
 fn parse_priority_for_pattern(query: &Query, pattern_index: usize) -> u32 {
-    const DEFAULT_PRIORITY: u32 = 100;
-
     for prop in query.property_settings(pattern_index) {
         if prop.key.as_ref() == "priority"
             && prop.capture_id.is_none()
@@ -352,7 +355,6 @@ struct TokenEmitter<'a> {
     content_start_line: usize,
     content_start_col: usize,
     supports_multiline: bool,
-    prefix_byte_widths: &'a [usize],
     /// Lazily-built byte->UTF-16 lookup per content line, shared across every
     /// range emitted. See `cached_line_index`.
     utf16_cache: Vec<Option<Utf16LineIndex>>,
@@ -361,14 +363,14 @@ struct TokenEmitter<'a> {
 
 impl TokenEmitter<'_> {
     /// Append `token` to `out`, positioned at `range`; a range over several
-    /// lines may become one token per line. `node` is where structural line
-    /// prefixes are looked up for such a range.
+    /// lines may become one token per line, starting after the byte widths that
+    /// `prefix_widths` gives for each.
     ///
     /// Returns `false` when cancelled, leaving `out` incomplete.
     fn emit(
         &mut self,
-        node: &Node,
         range: &CaptureRange,
+        prefix_widths: impl FnOnce() -> Vec<usize>,
         token: RawToken,
         work_items: &mut usize,
         out: &mut Vec<RawToken>,
@@ -414,10 +416,7 @@ impl TokenEmitter<'_> {
                 ..token
             });
         } else {
-            // Compute effective prefix widths: injection-level widths
-            // are passed in; HOST-level nodes detect structural prefix
-            // children to avoid spanning line-leading prefixes.
-            let prefix_widths = effective_prefix_widths(node, self.prefix_byte_widths);
+            let prefix_widths = prefix_widths();
 
             if self.supports_multiline && prefix_widths.is_empty() {
                 // Multiline token with client support AND no prefix widths:
@@ -574,14 +573,15 @@ pub(super) fn collect_host_tokens(
         content_start_line,
         content_start_col,
         supports_multiline,
-        prefix_byte_widths,
         utf16_cache: Vec::new(),
         cancel,
     };
 
     // A document repeats a few capture names many times, and resolving one
     // hashes it once per mapping layer.
-    let capture_kinds = vec![OnceCell::new(); query.capture_names().len()];
+    let captures = vec![OnceCell::new(); query.capture_names().len()];
+
+    let mut interpolations = InterpolationFinder::default();
 
     // Collect tokens from this document's highlight query
     let mut cursor = QueryCursor::new();
@@ -593,6 +593,7 @@ pub(super) fn collect_host_tokens(
         }
         let priority = parse_priority_for_pattern(query, m.pattern_index);
         let filtered_captures = crate::language::filter_captures(query, m, text);
+        let mut delimiters = None;
 
         for c in filtered_captures {
             if is_cancelled_periodically(cancel, &mut work_items) {
@@ -605,10 +606,15 @@ pub(super) fn collect_host_tokens(
             // Node byte length for specificity: smaller nodes win in sweep line
             let node_byte_len = node.end_byte() - node.start_byte();
 
-            let Some(kind) = capture_kinds[c.index as usize].get_or_init(|| {
+            let (role, kind) = captures[c.index as usize].get_or_init(|| {
                 let name = query.capture_names()[c.index as usize];
-                TokenKind::of_capture(resolve_capture(name, filetype, capture_mappings))
-            }) else {
+                let resolved = resolve_capture(name, filetype, capture_mappings);
+                (CaptureRole::of(name), TokenKind::of_capture(resolved))
+            });
+            if *role == CaptureRole::Delimiter {
+                delimiters = Some(Delimiters::extended(delimiters, node));
+            }
+            let Some(kind) = kind else {
                 continue;
             };
 
@@ -618,6 +624,10 @@ pub(super) fn collect_host_tokens(
                 exclusion_ranges,
             ) {
                 continue;
+            }
+
+            if *role == CaptureRole::String {
+                interpolations.add_string(node);
             }
 
             let token = RawToken {
@@ -630,9 +640,53 @@ pub(super) fn collect_host_tokens(
                 priority,
                 node_byte_len,
             };
-            if !emitter.emit(&node, &capture_range, token, &mut work_items, all_tokens) {
+            // Compute effective prefix widths: injection-level widths
+            // are passed in; HOST-level nodes detect structural prefix
+            // children to avoid spanning line-leading prefixes.
+            let prefix_widths = || effective_prefix_widths(&node, prefix_byte_widths);
+            if !emitter.emit(
+                &capture_range,
+                prefix_widths,
+                token,
+                &mut work_items,
+                all_tokens,
+            ) {
                 return false;
             }
+        }
+        if let Some(delimiters) = delimiters {
+            interpolations.add_delimiters(delimiters);
+        }
+    }
+
+    let Some(interpolations) = interpolations.find(cancel, &mut work_items) else {
+        return false;
+    };
+    let mut string_prefix_widths = HashMap::new();
+    for Interpolation { string, range } in interpolations {
+        if is_in_exclusion_range(range.start_byte..range.end_byte, exclusion_ranges) {
+            continue;
+        }
+        // Code is not string text, so treat it like an explicit `@none`.
+        let token = RawToken {
+            line: 0,
+            column: 0,
+            length: 0,
+            kind: TokenKind::NoneCapture,
+            depth,
+            pattern_index: 0,
+            priority: DEFAULT_PRIORITY,
+            node_byte_len: range.end_byte - range.start_byte,
+        };
+        // Lines have to start where those of the string token start.
+        let prefix_widths = || {
+            string_prefix_widths
+                .entry(string.id())
+                .or_insert_with(|| effective_prefix_widths(&string, prefix_byte_widths))
+                .clone()
+        };
+        if !emitter.emit(&range, prefix_widths, token, &mut work_items, all_tokens) {
+            return false;
         }
     }
 

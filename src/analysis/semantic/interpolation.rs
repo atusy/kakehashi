@@ -1,0 +1,367 @@
+//! Interpolated code inside strings, located from what a query captures.
+//!
+//! Queries capture a string as a whole, so its token also covers the
+//! punctuation and spaces of the code interpolated into it. Nothing marks that
+//! code as a whole, but queries do capture its delimiters as
+//! `@punctuation.special`, and those are enough to tell its extent. Capture
+//! names decide, not what the user maps them to.
+
+use std::cmp::Reverse;
+
+use crate::cancel::{CancelToken, is_cancelled_periodically};
+use crate::language::query_directives::CaptureRange;
+use tree_sitter::Node;
+
+/// What a capture tells about interpolations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaptureRole {
+    String,
+    Delimiter,
+    Other,
+}
+
+impl CaptureRole {
+    pub(super) fn of(capture_name: &str) -> Self {
+        if capture_name == "punctuation.special" {
+            Self::Delimiter
+        } else if capture_name == "string" || capture_name.starts_with("string.") {
+            Self::String
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// The delimiters that one query match captured, from the first to the last.
+#[derive(Clone, Copy)]
+pub(super) struct Delimiters<'tree> {
+    first: Node<'tree>,
+    last: Node<'tree>,
+}
+
+impl<'tree> Delimiters<'tree> {
+    /// Extend the delimiters seen so far in a match by its next one.
+    pub(super) fn extended(seen: Option<Self>, node: Node<'tree>) -> Self {
+        Self {
+            first: seen.map_or(node, |seen| seen.first),
+            last: node,
+        }
+    }
+
+    /// Where the delimited code extends to, delimiters included.
+    ///
+    /// Queries that match the delimiters one by one, or that have only an
+    /// opening one (`$name`), leave the extent to the node they belong to.
+    fn range(&self) -> Option<CaptureRange> {
+        if self.is_single() {
+            let node = self.first.parent()?;
+            Some(range_between(&node, &node))
+        } else {
+            Some(range_between(&self.first, &self.last))
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        self.first == self.last
+    }
+}
+
+fn range_between(first: &Node, last: &Node) -> CaptureRange {
+    CaptureRange {
+        start_byte: first.start_byte(),
+        end_byte: last.end_byte(),
+        start_point: first.start_position(),
+        end_point: last.end_position(),
+    }
+}
+
+/// Code interpolated into a string.
+pub(super) struct Interpolation<'tree> {
+    /// The innermost string around the code.
+    pub(super) string: Node<'tree>,
+    pub(super) range: CaptureRange,
+}
+
+/// Gathers the captures of one query run that locate interpolations.
+#[derive(Default)]
+pub(super) struct InterpolationFinder<'tree> {
+    strings: Vec<Node<'tree>>,
+    delimiters: Vec<Delimiters<'tree>>,
+}
+
+impl<'tree> InterpolationFinder<'tree> {
+    pub(super) fn add_string(&mut self, node: Node<'tree>) {
+        self.strings.push(node);
+    }
+
+    pub(super) fn add_delimiters(&mut self, delimiters: Delimiters<'tree>) {
+        self.delimiters.push(delimiters);
+    }
+
+    /// The interpolations lying strictly inside a string, in document order.
+    ///
+    /// Runs in one pass over the sorted captures: syntax nodes nest, so the
+    /// strings around a position form a stack. Returns `None` when cancelled.
+    pub(super) fn find(
+        mut self,
+        cancel: Option<&CancelToken>,
+        work_items: &mut usize,
+    ) -> Option<Vec<Interpolation<'tree>>> {
+        let mut found: Vec<Interpolation> = Vec::new();
+        if self.strings.is_empty() || self.delimiters.is_empty() {
+            return Some(found);
+        }
+        self.strings
+            .sort_unstable_by_key(|string| (string.start_byte(), Reverse(string.end_byte())));
+        // Matches that pair an opening delimiter with a later sibling's closing
+        // one come after the match with its own, so only the first one counts.
+        self.delimiters
+            .sort_by_key(|d| (d.first.start_byte(), d.last.end_byte()));
+
+        let mut strings = self.strings.into_iter().peekable();
+        let mut open_strings: Vec<Node> = Vec::new();
+        let mut open_ends: Vec<usize> = Vec::new();
+        let mut last_opening = None;
+        for delimiters in self.delimiters {
+            if is_cancelled_periodically(cancel, work_items) {
+                return None;
+            }
+            let opening = delimiters.first.byte_range();
+            if last_opening == Some(opening.start) {
+                continue;
+            }
+
+            while open_ends.pop_if(|end| *end < opening.end).is_some() {}
+            // The closing delimiter of a node already located from its opening one.
+            if delimiters.is_single() && open_ends.last() == Some(&opening.end) {
+                continue;
+            }
+
+            while let Some(string) = strings.next_if(|s| s.start_byte() <= opening.start) {
+                while open_strings
+                    .pop_if(|outer| outer.end_byte() <= string.start_byte())
+                    .is_some()
+                {}
+                open_strings.push(string);
+            }
+            while open_strings
+                .pop_if(|string| string.end_byte() < opening.end)
+                .is_some()
+            {}
+            let Some(&string) = open_strings
+                .iter()
+                .rfind(|string| string.byte_range().len() > opening.len())
+            else {
+                continue;
+            };
+
+            let Some(range) = delimiters.range() else {
+                continue;
+            };
+            // Delimiters of the string itself yield the whole string.
+            if range.start_byte >= string.start_byte()
+                && range.end_byte <= string.end_byte()
+                && range.end_byte - range.start_byte < string.byte_range().len()
+            {
+                last_opening = Some(opening.start);
+                open_ends.push(range.end_byte);
+                found.push(Interpolation { string, range });
+            }
+        }
+        Some(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::token_collector::{
+        RawToken, TokenKind, build_line_start_bytes, collect_host_tokens,
+    };
+    use crate::config::{CaptureMappings, QueryTypeMappings, WILDCARD_KEY};
+    use rstest::rstest;
+    use tree_sitter::{Language, Parser, Query};
+
+    fn collect(
+        language: &Language,
+        query: &str,
+        text: &str,
+        mappings: Option<&CaptureMappings>,
+        prefix_byte_widths: &[usize],
+    ) -> Vec<RawToken> {
+        let mut parser = Parser::new();
+        parser.set_language(language).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        let mut tokens = Vec::new();
+        assert!(collect_host_tokens(
+            text,
+            &tree,
+            &Query::new(language, query).unwrap(),
+            None,
+            mappings,
+            text,
+            &text.lines().collect::<Vec<_>>(),
+            &build_line_start_bytes(text),
+            0,
+            0,
+            false,
+            &[],
+            prefix_byte_widths,
+            None,
+            &mut tokens,
+        ));
+        tokens
+    }
+
+    /// The parts of an ASCII text that are cut out of the tokens around them.
+    fn cut<'a>(tokens: &[RawToken], text: &'a str) -> Vec<&'a str> {
+        let lines: Vec<_> = text.lines().collect();
+        tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::NoneCapture)
+            .map(|token| &lines[token.line][token.column..][..token.length])
+            .collect()
+    }
+
+    const EACH_DELIMITER: &str = r#"
+        (template_string) @string
+        (template_substitution ["${" "}"] @punctuation.special)
+    "#;
+    const BOTH_DELIMITERS: &str = r#"
+        (template_string) @string
+        (template_substitution "${" @punctuation.special "}" @punctuation.special)
+    "#;
+    /// Delimiters without a node of their own around the code: `true` opens,
+    /// `false` closes, and nothing keeps a match from pairing distant ones.
+    const SIBLING_DELIMITERS: &str = r#"
+        (array) @string
+        (array (true) @punctuation.special (identifier) (false) @punctuation.special)
+    "#;
+
+    #[rstest]
+    #[case::each_delimiter_matched_alone(EACH_DELIMITER, "`a ${ b } c ${ d }`", &["${ b }", "${ d }"])]
+    #[case::both_delimiters_in_one_match(BOTH_DELIMITERS, "`a ${ b } c ${ d }`", &["${ b }", "${ d }"])]
+    #[case::siblings(
+        SIBLING_DELIMITERS,
+        "[a, true, b, false, c, true, d, false, e]",
+        &["true, b, false", "true, d, false"]
+    )]
+    #[case::sibling_in_nested_string(
+        SIBLING_DELIMITERS,
+        "[true, b, [0, true, c, false], false, d]",
+        &["true, b, [0, true, c, false], false", "true, c, false"]
+    )]
+    #[case::other_enclosing_capture(
+        r#"
+        (template_string) @markup.raw
+        (template_substitution ["${" "}"] @punctuation.special)
+        "#,
+        "`a ${ b }`",
+        &[]
+    )]
+    #[case::delimiters_of_the_string_itself(
+        "(template_string \"`\" @punctuation.special) @string",
+        "`a ${ b }`",
+        &[]
+    )]
+    #[case::pair_of_delimiters_of_the_string_itself(
+        "(template_string \"`\" @punctuation.special \"`\" @punctuation.special) @string",
+        "`a ${ b }`",
+        &[]
+    )]
+    #[case::next_to_a_string(
+        r#"
+        (string) @string
+        (statement_block ["{" "}"] @punctuation.special)
+        "#,
+        "'a'; { b } 'c'",
+        &[]
+    )]
+    fn delimiters_locate_interpolations_inside_strings(
+        #[case] query: &str,
+        #[case] text: &str,
+        #[case] expected: &[&str],
+    ) {
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            query,
+            text,
+            None,
+            &[],
+        );
+
+        assert_eq!(cut(&tokens, text), expected);
+    }
+
+    #[rstest]
+    #[case::each_delimiter_matched_alone(EACH_DELIMITER)]
+    #[case::both_delimiters_in_one_match(BOTH_DELIMITERS)]
+    fn nested_interpolations_are_each_located_once(#[case] query: &str) {
+        let text = "`a ${ `b ${ c }` } d`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            query,
+            text,
+            None,
+            &[],
+        );
+
+        assert_eq!(cut(&tokens, text), ["${ `b ${ c }` }", "${ c }"]);
+    }
+
+    #[test]
+    fn opening_delimiter_alone_locates_the_node_it_belongs_to() {
+        let text = "echo \"a $b c\"";
+
+        let tokens = collect(
+            &tree_sitter_bash::LANGUAGE.into(),
+            r#"(string) @string (simple_expansion "$" @punctuation.special)"#,
+            text,
+            None,
+            &[],
+        );
+
+        assert_eq!(cut(&tokens, text), ["$b"]);
+    }
+
+    #[test]
+    fn mapping_of_the_captures_does_not_matter() {
+        let text = "`a ${ b }`";
+        let highlights = [("string", "comment"), ("punctuation.special", "")]
+            .map(|(name, mapped)| (name.to_owned(), mapped.to_owned()))
+            .into();
+        let mappings = CaptureMappings::from([(
+            WILDCARD_KEY.to_owned(),
+            QueryTypeMappings {
+                highlights: Some(highlights),
+            },
+        )]);
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            EACH_DELIMITER,
+            text,
+            Some(&mappings),
+            &[],
+        );
+
+        assert_eq!(cut(&tokens, text), ["${ b }"]);
+    }
+
+    #[rstest]
+    #[case::each_delimiter_matched_alone(EACH_DELIMITER)]
+    #[case::both_delimiters_in_one_match(BOTH_DELIMITERS)]
+    fn line_prefixes_are_not_part_of_an_interpolation(#[case] query: &str) {
+        let text = "`a ${ b +\n  c } d`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            query,
+            text,
+            None,
+            &[0, 2],
+        );
+
+        assert_eq!(cut(&tokens, text), ["${ b +", "c }"]);
+    }
+}

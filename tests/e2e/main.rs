@@ -72,6 +72,7 @@ mod e2e_resolve_reconnect;
 mod e2e_selection_range;
 mod e2e_semantic;
 mod e2e_semantic_blockquote;
+mod e2e_semantic_interpolation;
 mod e2e_semantic_tokens_refresh;
 mod e2e_shared_instance;
 mod e2e_stable_region_id;
