@@ -123,7 +123,7 @@ fn content_fingerprint(content: &str) -> u64 {
     hasher.finish()
 }
 
-/// What a connection last received for one virtual document: the content's
+/// What a connection was last sent for one virtual document: the content's
 /// [`content_fingerprint`], the version it was sent with, and the
 /// [`DocumentTracker::sync_sequence`] value stamped when that send was
 /// recorded. One record, so that a reader never pairs a version with the text
