@@ -623,14 +623,9 @@ impl DocumentTracker {
         if self.connection_generation(connection_key) != connection_generation {
             return None;
         }
-        // A pending claim means a didOpen is not confirmed as sent, so the
-        // record can only be left from an earlier lifetime of the document.
-        let opening = self
-            .open_claims
-            .contains_key(&(connection_key.clone(), virtual_uri.to_string()));
         // Closing a document takes it off this index first and drops the
         // record only after the didClose is queued.
-        (!opening && self.is_virtual_doc_open_on_connection(virtual_uri, connection_key))
+        self.is_virtual_doc_open_on_connection(virtual_uri, connection_key)
             .then_some(sent)
     }
 
@@ -1700,47 +1695,6 @@ mod tests {
             tracker.last_sent(&uri_string, &ConnectionKey::for_server("other"), 0),
             None,
             "another connection was sent nothing"
-        );
-    }
-
-    /// Purging a connection drops the version entries before the records and the
-    /// membership. A reopen claimed in between must not make a leftover record
-    /// pass for something the new lifetime was sent.
-    #[tokio::test]
-    async fn last_sent_rejects_a_reclaim_behind_a_leftover_record() {
-        let tracker = DocumentTracker::new();
-        let host_uri = Url::parse("file:///test/doc.md").unwrap();
-        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
-        let conn = ConnectionKey::for_server("lua");
-        let uri_string = virtual_uri.to_uri_string();
-        tracker
-            .register_opened_document(&host_uri, &virtual_uri, &conn)
-            .await;
-        tracker.record_opened_content(
-            &virtual_uri,
-            &conn,
-            "local x = 1",
-            tracker.connection_generation(&conn),
-        );
-
-        // The version entries go first in `purge_connection`. (A close takes
-        // the membership away before anything else.)
-        tracker
-            .document_versions
-            .lock()
-            .await
-            .get_mut(&conn)
-            .expect("connection tracked")
-            .remove(&uri_string);
-        assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
-        assert!(
-            tracker.is_virtual_doc_open_on_connection(&uri_string, &conn),
-            "precondition: the prior lifetime's membership is still visible"
-        );
-
-        assert_eq!(
-            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
-            None
         );
     }
 
