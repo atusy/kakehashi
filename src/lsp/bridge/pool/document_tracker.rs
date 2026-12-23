@@ -623,8 +623,8 @@ impl DocumentTracker {
         if self.connection_generation(connection_key) != connection_generation {
             return None;
         }
-        // Closing a document takes it off this index first and drops the
-        // record only after the didClose is queued.
+        // Closing a document drops its record only after the didClose is
+        // queued. An ordinary close takes it off this index before that.
         self.is_virtual_doc_open_on_connection(virtual_uri, connection_key)
             .then_some(sent)
     }
