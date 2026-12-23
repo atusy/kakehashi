@@ -816,7 +816,7 @@ impl DocumentTracker {
         self.sync_sequence.load(Ordering::SeqCst)
     }
 
-    /// Whether `connection` last received exactly `content` for `virtual_uri`,
+    /// Whether `connection` was last sent exactly `content` for `virtual_uri`,
     /// recorded no later than `sent_by` (a [`Self::sync_sequence`] read taken
     /// right before a request was enqueued on that connection). Then the
     /// connection answered that request against `content`. A later send, an
