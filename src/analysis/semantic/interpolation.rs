@@ -205,6 +205,7 @@ mod tests {
         text: &str,
         mappings: Option<&CaptureMappings>,
         prefix_byte_widths: &[usize],
+        exclusion_ranges: &[(usize, usize)],
     ) -> Vec<RawToken> {
         let mut parser = Parser::new();
         parser.set_language(language).unwrap();
@@ -222,7 +223,7 @@ mod tests {
             0,
             0,
             false,
-            &[],
+            exclusion_ranges,
             prefix_byte_widths,
             None,
             &mut tokens,
@@ -359,6 +360,7 @@ mod tests {
             text,
             None,
             &[],
+            &[],
         );
 
         assert_eq!(cut(&tokens, text), expected);
@@ -376,6 +378,7 @@ mod tests {
             text,
             None,
             &[],
+            &[],
         );
 
         assert_eq!(cut(&tokens, text), ["${ `b ${ c }` }", "${ c }"]);
@@ -391,9 +394,26 @@ mod tests {
             text,
             None,
             &[],
+            &[],
         );
 
         assert_eq!(cut(&tokens, text), ["$b"]);
+    }
+
+    #[test]
+    fn interpolation_in_an_injected_region_is_left_to_the_injection() {
+        let text = "`a ${ b } ${ c }`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            EACH_DELIMITER,
+            text,
+            None,
+            &[],
+            &[(2, 10)],
+        );
+
+        assert_eq!(cut(&tokens, text), ["${ c }"]);
     }
 
     #[test]
@@ -415,6 +435,7 @@ mod tests {
             text,
             Some(&mappings),
             &[],
+            &[],
         );
 
         assert_eq!(cut(&tokens, text), ["${ b }"]);
@@ -432,6 +453,7 @@ mod tests {
             text,
             None,
             &[0, 2],
+            &[],
         );
 
         assert_eq!(cut(&tokens, text), ["${ b +", "c }"]);
@@ -492,6 +514,7 @@ mod tests {
             SIBLING_DELIMITERS,
             text,
             None,
+            &[],
             &[],
         );
 
