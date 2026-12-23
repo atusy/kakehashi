@@ -14,16 +14,17 @@ Provides LSP semantic tokens based on Tree-sitter `highlights.scm` queries. Work
 - Keeps code interpolated into strings, such as `{ name }` in Python's `f"hello { name }"`, out of the `string` token
 
   Interpolated code is recognized by its delimiters: `@punctuation.special`
-  captures inside a `@string` or `@string.*` capture, whatever these are mapped
-  to. `@none` captures are cut out of the tokens around them as well. In both
-  cases:
-  - Text that no other capture covers gets no token, e.g. `-l` in the shell
-    string `"$(ls -l)"`.
-  - Format placeholders whose delimiters are captured the same way, e.g. Meson's
-    `@0@`, lose the `string` token too.
-  - Interpolations whose delimiters the query does not capture as
-    `@punctuation.special` stay `string`. Capture them that way, or the whole
-    interpolation as `@none`, in your own query to change that.
+  captures inside a `@string` or `@string.*` capture, whatever the punctuation is
+  mapped to.
+  - Format placeholders whose delimiters are captured the same way lose the
+    `string` token too, e.g. the `@` signs of Meson's `@0@`.
+  - Interpolations whose delimiters the query captures differently stay `string`.
+    Capture the delimiters as `@punctuation.special`, or the whole interpolation
+    as `@none`, in your own query to change that.
+
+  `@none` captures are cut out of the tokens around them as well. In either case,
+  text inside that gets no token from another capture has none, e.g. `:>10.2f` in
+  Python's `f"{price:>10.2f}"`.
 
 ### Selection Range
 
