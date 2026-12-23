@@ -3,6 +3,8 @@
 //! This module handles the collection of raw tokens from a single document's
 //! highlight query, including multiline token handling and byte-to-UTF16 conversion.
 
+use std::cell::OnceCell;
+
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
 use crate::language::query_directives::CaptureRange;
@@ -109,6 +111,20 @@ pub(crate) enum TokenKind {
 }
 
 impl TokenKind {
+    /// The kind of token a resolved capture is collected as, or `None` when
+    /// it is not collected.
+    fn of_capture(result: CaptureResult) -> Option<Self> {
+        match result {
+            CaptureResult::Suppressed => None,
+            CaptureResult::Mapped(token_type, modifiers) => {
+                Some(Self::Mapped(token_type, modifiers))
+            }
+            CaptureResult::MappedUnknown(name) => Some(Self::MappedUnknown(name)),
+            CaptureResult::Transparent => Some(Self::Transparent),
+            CaptureResult::NoneCapture => Some(Self::NoneCapture),
+        }
+    }
+
     /// Returns `true` for tokens that compete for winner selection in the sweep
     /// line. `MappedUnknown` competes (historical behavior) but is dropped at
     /// encode time, so it is included here.
@@ -563,6 +579,10 @@ pub(super) fn collect_host_tokens(
         cancel,
     };
 
+    // A document repeats a few capture names many times, and resolving one
+    // hashes it once per mapping layer.
+    let capture_kinds = vec![OnceCell::new(); query.capture_names().len()];
+
     // Collect tokens from this document's highlight query
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
@@ -585,16 +605,11 @@ pub(super) fn collect_host_tokens(
             // Node byte length for specificity: smaller nodes win in sweep line
             let node_byte_len = node.end_byte() - node.start_byte();
 
-            // Get the mapped capture name early to avoid repeated mapping
-            let capture_name = &query.capture_names()[c.index as usize];
-            let kind = match resolve_capture(capture_name, filetype, capture_mappings) {
-                CaptureResult::Suppressed => continue,
-                CaptureResult::Mapped(token_type, modifiers) => {
-                    TokenKind::Mapped(token_type, modifiers)
-                }
-                CaptureResult::MappedUnknown(name) => TokenKind::MappedUnknown(name),
-                CaptureResult::Transparent => TokenKind::Transparent,
-                CaptureResult::NoneCapture => TokenKind::NoneCapture,
+            let Some(kind) = capture_kinds[c.index as usize].get_or_init(|| {
+                let name = query.capture_names()[c.index as usize];
+                TokenKind::of_capture(resolve_capture(name, filetype, capture_mappings))
+            }) else {
+                continue;
             };
 
             // Skip captures that fall within a child injection region
@@ -609,7 +624,7 @@ pub(super) fn collect_host_tokens(
                 line: 0,
                 column: 0,
                 length: 0,
-                kind,
+                kind: kind.clone(),
                 depth,
                 pattern_index: m.pattern_index,
                 priority,
