@@ -2581,7 +2581,7 @@ impl LanguageServerPool {
     /// Record a virtual document as opened on `connection_key` with `content`,
     /// as a confirmed `didOpen` does.
     #[cfg(test)]
-    pub(super) async fn open_document_with_content_for_test(
+    pub(crate) async fn open_document_with_content_for_test(
         &self,
         host_uri: &Url,
         virtual_uri: &VirtualDocumentUri,
@@ -2601,14 +2601,14 @@ impl LanguageServerPool {
 
     /// Forget the documents of `connection_key`, as replacing its process does.
     #[cfg(test)]
-    pub(super) async fn replace_process_for_test(&self, connection_key: &ConnectionKey) {
+    pub(crate) async fn replace_process_for_test(&self, connection_key: &ConnectionKey) {
         self.document_tracker.purge_connection(connection_key).await;
     }
 
     /// Record `content` as sent to `connection_key`, as a confirmed
     /// `didChange` does; returns the version it was sent with.
     #[cfg(test)]
-    pub(super) async fn forward_content_for_test(
+    pub(crate) async fn forward_content_for_test(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,

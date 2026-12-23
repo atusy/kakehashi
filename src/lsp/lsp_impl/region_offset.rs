@@ -378,6 +378,7 @@ pub(super) mod test_support {
         /// Open the block on `connection` with its current text.
         pub(in crate::lsp::lsp_impl) async fn open_on(&self, connection: &ConnectionKey) {
             self.bridge
+                .pool()
                 .open_document_with_content_for_test(
                     &self.url,
                     &self.virtual_uri,
@@ -390,7 +391,10 @@ pub(super) mod test_support {
         /// Replace the process of `connection` by one that has the block open
         /// with its current text.
         pub(in crate::lsp::lsp_impl) async fn replace_process(&self, connection: &ConnectionKey) {
-            self.bridge.replace_process_for_test(connection).await;
+            self.bridge
+                .pool()
+                .replace_process_for_test(connection)
+                .await;
             self.open_on(connection).await;
         }
 
@@ -401,6 +405,7 @@ pub(super) mod test_support {
             connection: &ConnectionKey,
         ) -> Option<i32> {
             self.bridge
+                .pool()
                 .forward_content_for_test(&self.virtual_uri, connection, &self.content())
                 .await
         }

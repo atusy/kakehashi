@@ -681,44 +681,6 @@ impl BridgeCoordinator {
             .await
     }
 
-    /// Record a virtual document as opened on a connection with `content`, as
-    /// a confirmed `didOpen` does, without a real downstream connection.
-    #[cfg(test)]
-    pub(crate) async fn open_document_with_content_for_test(
-        &self,
-        host_uri: &Url,
-        virtual_uri: &crate::lsp::bridge::protocol::VirtualDocumentUri,
-        connection_key: &crate::lsp::bridge::pool::ConnectionKey,
-        content: &str,
-    ) {
-        self.pool
-            .open_document_with_content_for_test(host_uri, virtual_uri, connection_key, content)
-            .await
-    }
-
-    /// Forget the documents of a connection, as replacing its process does.
-    #[cfg(test)]
-    pub(crate) async fn replace_process_for_test(
-        &self,
-        connection_key: &crate::lsp::bridge::pool::ConnectionKey,
-    ) {
-        self.pool.replace_process_for_test(connection_key).await
-    }
-
-    /// Record `content` as sent to a connection, as a confirmed `didChange`
-    /// does; returns the version it was sent with.
-    #[cfg(test)]
-    pub(crate) async fn forward_content_for_test(
-        &self,
-        virtual_uri: &crate::lsp::bridge::protocol::VirtualDocumentUri,
-        connection_key: &crate::lsp::bridge::pool::ConnectionKey,
-        content: &str,
-    ) -> Option<i32> {
-        self.pool
-            .forward_content_for_test(virtual_uri, connection_key, content)
-            .await
-    }
-
     // ========================================
     // Config lookup (moved from Kakehashi)
     // ========================================

@@ -866,6 +866,7 @@ mod tests {
         let host_url = url::Url::parse("file:///project/doc.md").unwrap();
         let typed_uri = VirtualDocumentUri::new(&host_uri(), "lua", region_id);
         bridge
+            .pool()
             .open_document_with_content_for_test(&host_url, &typed_uri, connection, "text 1")
             .await;
         (bridge, typed_uri)
@@ -883,6 +884,7 @@ mod tests {
         for expected in [2, 3] {
             assert_eq!(
                 bridge
+                    .pool()
                     .forward_content_for_test(&typed_uri, &connection, &format!("text {expected}"))
                     .await,
                 Some(expected)
@@ -970,6 +972,7 @@ mod tests {
             bridge_with_open_document("01ARZ3NDEKTSV4RRFFQ69G5FAV", &connection).await;
         assert_eq!(
             bridge
+                .pool()
                 .forward_content_for_test(&typed_uri, &connection, "text 2")
                 .await,
             Some(2)
