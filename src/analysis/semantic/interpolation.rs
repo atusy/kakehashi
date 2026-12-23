@@ -281,6 +281,7 @@ mod tests {
     #[rstest]
     #[case::each_delimiter_matched_alone(EACH_DELIMITER, "`a ${ b } c ${ d }`", &["${ b }", "${ d }"])]
     #[case::both_delimiters_in_one_match(BOTH_DELIMITERS, "`a ${ b } c ${ d }`", &["${ b }", "${ d }"])]
+    #[case::after_a_nested_string(EACH_DELIMITER, "`${ `n` } ${ c }`", &["${ `n` }", "${ c }"])]
     #[case::siblings(
         SIBLING_DELIMITERS,
         "[a, true, b, false, c, true, d, false, e]",
