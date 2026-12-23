@@ -354,7 +354,7 @@ mod tests {
         (string) @string
         (statement_block ["{" "}"] @punctuation.special)
         "#,
-        "'a'; { b } 'c'",
+        "'longer than the block'; { b } 'c'",
         &[]
     )]
     fn delimiters_locate_interpolations_inside_strings(
