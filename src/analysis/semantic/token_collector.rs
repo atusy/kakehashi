@@ -664,6 +664,9 @@ pub(super) fn collect_host_tokens(
     };
     let mut string_prefix_widths = HashMap::new();
     for Interpolation { string, mut range } in interpolations {
+        if is_cancelled_periodically(cancel, &mut work_items) {
+            return false;
+        }
         if is_in_exclusion_range(range.start_byte..range.end_byte, exclusion_ranges) {
             continue;
         }

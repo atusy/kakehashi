@@ -179,6 +179,7 @@ mod tests {
     use super::super::token_collector::{
         RawToken, TokenKind, build_line_start_bytes, collect_host_tokens,
     };
+    use crate::cancel::CancelToken;
     use crate::config::{CaptureMappings, QueryTypeMappings, WILDCARD_KEY};
     use rstest::rstest;
     use tower_lsp_server::ls_types::SemanticTokensResult;
@@ -403,6 +404,50 @@ mod tests {
         );
 
         assert_eq!(cut(&tokens, text), ["${ b +", "c }"]);
+    }
+
+    #[test]
+    fn cancelled_collection_is_not_reported_as_complete() {
+        let text = format!("`{}`", "${ b }".repeat(200));
+        let language = tree_sitter_javascript::LANGUAGE.into();
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(&text, None).unwrap();
+        let query = Query::new(&language, EACH_DELIMITER).unwrap();
+
+        let collect = |cancel: &CancelToken| {
+            let mut tokens = Vec::new();
+            collect_host_tokens(
+                &text,
+                &tree,
+                &query,
+                None,
+                None,
+                &text,
+                &[&text],
+                &build_line_start_bytes(&text),
+                0,
+                0,
+                false,
+                &[],
+                &[],
+                Some(cancel),
+                &mut tokens,
+            )
+            .then_some(tokens.len())
+        };
+        let complete = collect(&CancelToken::default());
+        assert!(complete.is_some());
+
+        for polls in 1..100 {
+            let cancel = CancelToken::default();
+            cancel.cancel_after_polls(polls);
+            let collected = collect(&cancel);
+            assert!(
+                collected.is_none() || collected == complete,
+                "cancelled at poll {polls}"
+            );
+        }
     }
 
     /// `true` looks like a line prefix here, being a named node at the start of
