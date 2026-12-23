@@ -33,8 +33,9 @@
 //! `TextDocumentEdit` for a VIRTUAL document pins the edit to the text it
 //! computed against, in the bridge-local version space of the connection it
 //! arrived on. The version must be the one the last-sent text went out with.
-//! Version and text come from one record ([`SentContent`]), read once per
-//! document, so a `didChange` cannot land between the two checks.
+//! Both checks use one record ([`SentContent`]), read once per document, so the
+//! version and the text belong to the same send even if a `didChange` lands
+//! between them.
 //!
 //! What the message does not say cannot be checked. An unversioned edit
 //! computed for older text that arrives after the `didChange` was sent passes,
