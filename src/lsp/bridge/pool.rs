@@ -2657,7 +2657,7 @@ impl LanguageServerPool {
             sender
                 .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
                 .await?;
-            self.record_sent_content_fingerprint(virtual_uri, connection_key, content)
+            self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
                 .await;
         }
         Ok(())
@@ -3101,7 +3101,7 @@ impl LanguageServerPool {
         )
     }
 
-    /// Record `content`'s fingerprint as sent to this connection — call only after a
+    /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a
     /// confirmed-enqueued didChange (#422). Delegates to
     /// [`DocumentTracker::record_sent_content_fingerprint`].
     pub(super) async fn record_sent_content_fingerprint(
@@ -3109,9 +3109,10 @@ impl LanguageServerPool {
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) {
         self.document_tracker
-            .record_sent_content_fingerprint(virtual_uri, connection_key, content)
+            .record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
             .await
     }
 

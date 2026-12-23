@@ -176,6 +176,8 @@ pub(crate) enum UpstreamRequest {
     /// virtual-document URIs); the editor's success flag is relayed back.
     ShowDocument {
         params: tower_lsp_server::ls_types::ShowDocumentParams,
+        /// The `(server, root)` connection the request arrived on.
+        connection: ConnectionKey,
         reply: oneshot::Sender<bool>,
         cancel: ForwardedRequestCancel,
     },
@@ -4589,7 +4591,12 @@ mod tests {
         });
         handle_message(request, &router, "", &deps).await;
 
-        let UpstreamRequest::ShowDocument { params, reply, .. } = request_rx
+        let UpstreamRequest::ShowDocument {
+            params,
+            connection,
+            reply,
+            ..
+        } = request_rx
             .recv()
             .await
             .expect("should forward an UpstreamRequest")
@@ -4597,6 +4604,7 @@ mod tests {
             panic!("expected ShowDocument");
         };
         assert_eq!(params.uri.as_str(), virtual_uri);
+        assert_eq!(connection, ConnectionKey::for_server("test"));
 
         reply.send(true).expect("reply channel open");
 

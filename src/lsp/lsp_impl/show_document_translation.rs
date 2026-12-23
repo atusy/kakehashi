@@ -36,7 +36,9 @@ use url::Url;
 
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
-use crate::lsp::bridge::{BridgeCoordinator, RegionOffset, translate_virtual_range_to_host};
+use crate::lsp::bridge::{
+    BridgeCoordinator, ConnectionKey, RegionOffset, translate_virtual_range_to_host,
+};
 
 use super::region_offset::resolve_region_offset;
 
@@ -67,7 +69,11 @@ impl ShowDocumentTranslator {
     /// coordinates when the offset resolves); forward `params` unchanged only when
     /// the URI isn't a resolvable virtual document. See the module docs for the
     /// exact behavior.
-    pub(super) async fn translate(&self, mut params: ShowDocumentParams) -> ShowDocumentParams {
+    pub(super) async fn translate(
+        &self,
+        mut params: ShowDocumentParams,
+        _connection: &ConnectionKey,
+    ) -> ShowDocumentParams {
         // `external: true` is a browser/OS resource, never a virtual document.
         if params.external == Some(true) {
             return params;
@@ -147,6 +153,10 @@ mod tests {
         )
     }
 
+    fn test_connection() -> ConnectionKey {
+        ConnectionKey::for_server("lua_ls")
+    }
+
     fn params(uri: &str) -> ShowDocumentParams {
         ShowDocumentParams {
             uri: Uri::from_str(uri).unwrap(),
@@ -159,7 +169,9 @@ mod tests {
     #[tokio::test]
     async fn passes_through_non_virtual_uri_unchanged() {
         let original = params("file:///project/main.rs");
-        let out = translator().translate(original.clone()).await;
+        let out = translator()
+            .translate(original.clone(), &test_connection())
+            .await;
         assert_eq!(out, original);
     }
 
@@ -167,7 +179,9 @@ mod tests {
     async fn passes_through_external_resource_unchanged() {
         let mut original = params("https://example.com/");
         original.external = Some(true);
-        let out = translator().translate(original.clone()).await;
+        let out = translator()
+            .translate(original.clone(), &test_connection())
+            .await;
         assert_eq!(out, original);
     }
 
@@ -181,7 +195,9 @@ mod tests {
         assert!(VirtualDocumentUri::is_virtual_uri(&virtual_uri));
 
         let original = params(&virtual_uri);
-        let out = translator().translate(original.clone()).await;
+        let out = translator()
+            .translate(original.clone(), &test_connection())
+            .await;
         assert_eq!(out, original);
     }
 

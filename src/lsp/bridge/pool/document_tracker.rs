@@ -18,7 +18,7 @@ use crate::error::LockResultExt;
 use url::Url;
 
 use super::ConnectionKey;
-use crate::lsp::bridge::protocol::VirtualDocumentUri;
+use crate::lsp::bridge::protocol::{DID_OPEN_VERSION, VirtualDocumentUri};
 
 #[derive(Default)]
 struct VirtualUriProvenance {
@@ -124,11 +124,14 @@ fn content_fingerprint(content: &str) -> u64 {
 }
 
 /// What a connection last received for one virtual document: the content's
-/// [`content_fingerprint`] and the [`DocumentTracker::sync_sequence`] value
-/// stamped when that send was recorded.
+/// [`content_fingerprint`], the version it was sent with, and the
+/// [`DocumentTracker::sync_sequence`] value stamped when that send was
+/// recorded. One record, so that a reader never pairs a version with the text
+/// of another send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SentContent {
     fingerprint: u64,
+    version: i32,
     sequence: u64,
 }
 
@@ -339,7 +342,7 @@ impl DocumentTracker {
             {
                 return false;
             }
-            docs.insert(uri_string.clone(), 1);
+            docs.insert(uri_string.clone(), DID_OPEN_VERSION);
             self.open_claims
                 .insert(claim_key, Arc::new(tokio::sync::Notify::new()));
         }
@@ -524,7 +527,7 @@ impl DocumentTracker {
                     versions.get_mut(connection_key).expect("just inserted")
                 }
             };
-            docs.entry(uri_string.clone()).or_insert(1);
+            docs.entry(uri_string.clone()).or_insert(DID_OPEN_VERSION);
         }
 
         // Step 2: Update host_to_virtual (separate lock scope)
@@ -688,8 +691,8 @@ impl DocumentTracker {
         Some(version)
     }
 
-    /// Record the fingerprint of the content just **successfully enqueued** as a
-    /// `didChange` to this connection, so a later edit leaving the region's content
+    /// Record the fingerprint and `version` of the content just **successfully
+    /// enqueued** as a `didChange` to this connection, so a later edit leaving the region's content
     /// identical is skipped (#422). Call this only after the send returns `Queued` —
     /// recording before the send (or on a dropped send) would mark content the server
     /// never received, defeating the self-heal on the next edit.
@@ -698,9 +701,10 @@ impl DocumentTracker {
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
         // A respawn purge does not wait for the sender's transition, so it may
         // have cleared this connection's records between the send and this
         // record. It drops the version entries before the records, so a
@@ -753,7 +757,8 @@ impl DocumentTracker {
         expected_generation: u64,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        let sequence =
+            self.record_sent_content(&uri_string, connection_key, content, DID_OPEN_VERSION);
         if self.connection_generation(connection_key) != expected_generation {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
@@ -765,6 +770,7 @@ impl DocumentTracker {
         uri_string: &str,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) -> u64 {
         let fingerprint = content_fingerprint(content);
         let mut fingerprints = self
@@ -774,6 +780,7 @@ impl DocumentTracker {
         let sequence = self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let sent = SentContent {
             fingerprint,
+            version,
             sequence,
         };
         // Clone the connection key only when first inserting it (common path: the
@@ -1828,7 +1835,7 @@ mod tests {
             "first didChange sends and bumps the version"
         );
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", 2)
             .await;
         // Same content now recorded-as-sent → skip (no bump, no re-send).
         assert_eq!(
@@ -1864,7 +1871,7 @@ mod tests {
             .await;
 
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
         let sent_by = tracker.sync_sequence();
         assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by));
@@ -1874,7 +1881,7 @@ mod tests {
         );
 
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
         assert!(
             !tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by),
@@ -1893,7 +1900,7 @@ mod tests {
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
 
         // A change to new content is about to be sent; until its send is
@@ -1947,7 +1954,7 @@ mod tests {
         // A didChange was enqueued, then the purge ran before its record.
         tracker.purge_connection(&conn).await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2", 2)
             .await;
         assert!(
             !tracker.downstream_holds(&uri, "local x = 2", &conn, tracker.sync_sequence()),
@@ -1969,10 +1976,20 @@ mod tests {
                 .await;
         }
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &lagging, "local x = 1")
+            .record_sent_content_fingerprint(
+                &virtual_uri,
+                &lagging,
+                "local x = 1",
+                DID_OPEN_VERSION,
+            )
             .await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &current, "local x = 2")
+            .record_sent_content_fingerprint(
+                &virtual_uri,
+                &current,
+                "local x = 2",
+                DID_OPEN_VERSION,
+            )
             .await;
         let sent_by = tracker.sync_sequence();
 
