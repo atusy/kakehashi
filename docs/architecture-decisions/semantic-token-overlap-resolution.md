@@ -178,7 +178,7 @@ semantic.rs::handle_semantic_tokens_full
         +-- retain(length > 0)
         +-- Stage 1: injection region exclusion for non-exact hosts
         +-- Add normalized fragments from preserved exact hosts
-        +-- apply_none_preprocessing (cut out interpolated code)
+        +-- apply_none_preprocessing (cut out `@none` and interpolated code)
         +-- Stage 2: split_overlapping_tokens (sweep line)
         |     +-- merge_adjacent_fragments
         +-- Delta encoding -> SemanticTokensResult

@@ -109,7 +109,8 @@ pub(crate) enum TokenKind {
     MappedUnknown(Box<str>),
     /// Transparent breakpoint-only token — not emitted as a semantic token.
     Transparent,
-    /// `@none` capture — punches holes in parent tokens during pre-processing.
+    /// `@none` capture, or code interpolated into a string — punches holes in
+    /// parent tokens during pre-processing.
     NoneCapture,
 }
 
@@ -156,7 +157,8 @@ pub(crate) struct RawToken {
     /// Priority from `#set! priority N` directive (default 100).
     /// Higher values win during overlap resolution.
     pub priority: u32,
-    /// Byte length of the tree-sitter node that produced this token.
+    /// Byte length of the tree-sitter node that produced this token, or of the
+    /// located range for code interpolated into a string.
     ///
     /// Encodes node specificity (smaller nodes are more specific than larger
     /// ancestor nodes). Used in two places:

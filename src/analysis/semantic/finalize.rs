@@ -633,7 +633,8 @@ fn split_host_token_around_regions(
     fragments
 }
 
-/// Split parent tokens around `@none` regions (nvim-treesitter convention).
+/// Split parent tokens around `@none` regions (nvim-treesitter convention) and
+/// around code interpolated into strings, which is collected like `@none`.
 ///
 /// `@none` punches holes in parent highlighting (e.g., `(interpolation) @none`
 /// removes `@string` coverage from f-string interpolation slots). Tokens whose
