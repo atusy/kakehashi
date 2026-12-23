@@ -365,8 +365,8 @@ mod tests {
         (template_string) @string
         (template_substitution ["${" "}"] @punctuation.special @string.special)
         "#,
-        "`a ${ b }`",
-        &["${ b }"]
+        "`${ `n` } ${ b }`",
+        &["${ `n` }", "${ b }"]
     )]
     #[case::other_enclosing_capture(
         r#"
@@ -384,6 +384,14 @@ mod tests {
     #[case::pair_of_delimiters_of_the_string_itself(
         "(template_string \"`\" @punctuation.special \"`\" @punctuation.special) @string",
         "`a ${ b }`",
+        &[]
+    )]
+    #[case::pair_leaving_its_string(
+        r#"
+        (array) @string
+        (array (array (true) @punctuation.special) (false) @punctuation.special)
+        "#,
+        "[[longer, than, the, pair, true], b, false]",
         &[]
     )]
     #[case::next_to_a_string(
