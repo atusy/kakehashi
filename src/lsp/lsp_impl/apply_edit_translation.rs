@@ -579,7 +579,7 @@ mod tests {
         )
     }
 
-    /// The shapes a one-word replacement in a virtual document can take.
+    /// The shapes a one-character replacement in a virtual document can take.
     #[derive(Clone, Copy, Debug)]
     enum Shape {
         Versioned,
