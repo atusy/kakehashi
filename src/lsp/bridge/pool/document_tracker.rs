@@ -818,12 +818,16 @@ impl DocumentTracker {
         connection: &ConnectionKey,
         sent_by: u64,
     ) -> bool {
-        self.document_fingerprints
+        // Copied out so that `content` is hashed without holding the lock every
+        // connection's syncs share.
+        let sent = self
+            .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints")
             .get(connection)
             .and_then(|docs| docs.get(virtual_uri))
-            .is_some_and(|sent| sent.is_text(content) && sent.sequence <= sent_by)
+            .copied();
+        sent.is_some_and(|sent| sent.sequence <= sent_by && sent.is_text(content))
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
