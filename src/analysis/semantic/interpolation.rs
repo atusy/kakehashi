@@ -545,6 +545,22 @@ mod tests {
         assert_eq!(covered(tokens, text), ["`", "`", "`", "`"]);
     }
 
+    #[test]
+    fn token_of_the_interpolation_itself_is_kept() {
+        let text = "`a ${ b }`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            &format!("{EACH_DELIMITER} (template_substitution) @variable"),
+            text,
+            None,
+            &[],
+            &[],
+        );
+
+        assert_eq!(covered(tokens, text), ["`a ", "${ b }", "`"]);
+    }
+
     /// `true` looks like a line prefix here, being a named node at the start of
     /// a line, so the string token starts only after it.
     #[test]
