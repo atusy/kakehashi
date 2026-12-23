@@ -352,7 +352,7 @@ pub(super) mod test_support {
             );
             assert!(
                 invalidated.is_empty(),
-                "an edit that ends the region is refused for that reason alone"
+                "the test edit must keep the region alive, or a refusal would not come from the text check"
             );
             self.text.replace_range(range, replacement);
             self.documents.update_document(
