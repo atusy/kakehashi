@@ -132,8 +132,8 @@ impl<'tree> InterpolationFinder<'tree> {
             }
 
             while open_ends.pop_if(|end| *end < opening.end).is_some() {}
-            // The closing delimiter of a node already located from its opening one.
-            if delimiters.is_single() && open_ends.last() == Some(&opening.end) {
+            // A delimiter that closes an interpolation does not open another one.
+            if open_ends.last() == Some(&opening.end) {
                 continue;
             }
 
@@ -249,6 +249,11 @@ mod tests {
         SIBLING_DELIMITERS,
         "[true, b, [0, true, c, false], false, d]",
         &["true, b, [0, true, c, false], false", "true, c, false"]
+    )]
+    #[case::siblings_alike(
+        "(array) @string (array (null) @punctuation.special (null) @punctuation.special)",
+        "[a, null, b, null, c, null, d, null, e]",
+        &["null, b, null", "null, d, null"]
     )]
     #[case::other_enclosing_capture(
         r#"
