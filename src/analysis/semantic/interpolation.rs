@@ -174,8 +174,7 @@ impl<'tree> InterpolationFinder<'tree> {
                 continue;
             };
             // Delimiters of the string itself yield the whole string.
-            if range.start_byte >= string.start_byte()
-                && range.end_byte <= string.end_byte()
+            if range.end_byte <= string.end_byte()
                 && range.end_byte - range.start_byte < string.byte_range().len()
             {
                 last_opening = Some(opening.start);
