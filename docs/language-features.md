@@ -388,9 +388,8 @@ answered `applied: false` locally; it never reaches the editor and no action
 is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or
 whose document version is not the last one sent to it: its positions refer to
-other text. For a server without the current text, the selection of a
-`window/showDocument` request for the block is dropped instead of translated,
-unless the request is `external`; the request itself is still passed on.
+other text. When a `window/showDocument` request from a server without the
+current text is translated to the host document, its selection is dropped.
 
 Default combine strategy: `concatenated`, across servers and across the
 virt/host layers. Advertised only to clients with
