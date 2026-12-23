@@ -15,7 +15,7 @@ expression: snapshot_tokens
     "start": 6,
     "length": 1,
     "type": "variable",
-    "modifiers": 4
+    "modifiers": 0
   },
   {
     "line": 0,
@@ -43,7 +43,7 @@ expression: snapshot_tokens
     "start": 9,
     "length": 1,
     "type": "variable",
-    "modifiers": 4
+    "modifiers": 0
   },
   {
     "line": 2,
@@ -78,6 +78,6 @@ expression: snapshot_tokens
     "start": 7,
     "length": 1,
     "type": "variable",
-    "modifiers": 4
+    "modifiers": 0
   }
 ]
