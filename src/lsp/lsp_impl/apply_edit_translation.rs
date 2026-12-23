@@ -232,9 +232,9 @@ impl ApplyEditTranslator {
             .last_sent(virtual_uri, connection, connection_generation)
             .ok_or_else(|| {
                 format!(
-                    "kakehashi: virtual document {virtual_uri} is not open on this connection, or \
-                     an update of it has not been sent yet; the text the edit was computed \
-                     against cannot be confirmed"
+                    "kakehashi: virtual document {virtual_uri} is not open on this connection, an \
+                     update of it has not been sent yet, or the server process has been replaced; \
+                     the text the edit was computed against cannot be confirmed"
                 )
             })
     }
@@ -704,10 +704,14 @@ mod tests {
         host.replace_process(&connection).await;
 
         let translator = translator_for(&host);
-        translator
+        let reason = translator
             .translate(replace_char(&host, shape, 1, 6), &connection, 0)
             .await
             .expect_err("the edit was computed for text only the replaced process was sent");
+        assert!(
+            reason.contains("has been replaced"),
+            "reason should name the failure: {reason}"
+        );
         let translated = translator
             .translate(replace_char(&host, shape, 1, 5), &connection, 1)
             .await
