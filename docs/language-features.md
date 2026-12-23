@@ -385,7 +385,11 @@ requests pass through verbatim), and an untranslatable one — e.g. an unknown
 or stale region, a multi-region edit, a virtual-URI file operation, or a
 translated edit escaping the region or its per-line prefix floor — is
 answered `applied: false` locally; it never reaches the editor and no action
-is involved.
+is involved. The same answer goes to an edit from a server that has not been
+sent the block's current text yet (you typed in the block just before), or
+whose document version is not the last one sent to it: its positions refer to
+other text. A `window/showDocument` request in that state still opens the host
+document, but without its selection.
 
 Default combine strategy: `concatenated`, across servers and across the
 virt/host layers. Advertised only to clients with
@@ -764,8 +768,9 @@ target region from the edit itself, so a request touching exactly one live
 virtual URI is translated against that region even if it differs from the
 block that prompted the server's request (edits spanning multiple virtual
 URIs are rejected on cardinality grounds; single-target requests can still
-be rejected on the usual grounds — unknown/stale URI, virtual-URI file
-operation, region escape). Real-file and — for navigation/references/rename — host-URI
+be rejected on the usual grounds — unknown/stale URI, a block the requesting
+server does not have open or whose current text it was not sent, virtual-URI
+file operation, region escape). Real-file and — for navigation/references/rename — host-URI
 results pass through, while injection-layer code actions (and applyEdit
 requests that also touch a virtual document) constrain host-URI edits to
 the region.
