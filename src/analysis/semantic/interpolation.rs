@@ -425,6 +425,22 @@ mod tests {
     }
 
     #[test]
+    fn string_can_start_with_an_interpolation() {
+        let text = "echo $b/c";
+
+        let tokens = collect(
+            &tree_sitter_bash::LANGUAGE.into(),
+            r#"(concatenation) @string (simple_expansion "$" @punctuation.special)"#,
+            text,
+            None,
+            &[],
+            &[],
+        );
+
+        assert_eq!(cut(&tokens, text), ["$b"]);
+    }
+
+    #[test]
     fn mapping_of_the_captures_does_not_matter() {
         let text = "`a ${ b }`";
         let highlights = [("string", "comment"), ("punctuation.special", "")]
