@@ -25,7 +25,9 @@
 //! - the text last sent to the process the request came from differs from the
 //!   region's text in that parse: after a host edit, the parse is published
 //!   before the `didChange` goes downstream (#1200);
-//! - that process has been replaced, so nothing says any more what it was sent.
+//! - nothing says which text that process has: the document is not open on its
+//!   connection, an update of it is not recorded as sent, or the process has
+//!   been replaced.
 //!
 //! The request carries no version, so a selection computed for older text that
 //! arrives after the `didChange` was sent cannot be told apart and is
@@ -122,7 +124,7 @@ impl ShowDocumentTranslator {
                     log::debug!(
                         target: "kakehashi::bridge",
                         "dropped the selection of a window/showDocument in {}: its region does \
-                         not resolve, or the server was last sent other text",
+                         not resolve, or the server is not confirmed to have its current text",
                         params.uri.as_str()
                     );
                     params.selection = None;
