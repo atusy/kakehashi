@@ -113,10 +113,11 @@ impl<'tree> InterpolationFinder<'tree> {
         }
         self.strings
             .sort_unstable_by_key(|string| (string.start_byte(), Reverse(string.end_byte())));
-        // Matches that pair an opening delimiter with a later sibling's closing
-        // one come after the match with its own, so only the first one counts.
+        // Only the first match of an opening delimiter counts. Matches that pair
+        // it with a later sibling's closing one come after the match with its
+        // own, and a match of it alone, which spans the whole node, comes last.
         self.delimiters
-            .sort_by_key(|d| (d.first.start_byte(), d.last.end_byte()));
+            .sort_by_key(|d| (d.first.start_byte(), d.is_single(), d.last.end_byte()));
 
         let mut strings = self.strings.into_iter().peekable();
         let mut open_strings: Vec<Node> = Vec::new();
@@ -254,6 +255,15 @@ mod tests {
         "(array) @string (array (null) @punctuation.special (null) @punctuation.special)",
         "[a, null, b, null, c, null, d, null, e]",
         &["null, b, null", "null, d, null"]
+    )]
+    #[case::opening_one_also_matched_alone(
+        r#"
+        (expression_statement (array) @string)
+        (true) @punctuation.special
+        (array (true) @punctuation.special (false) @punctuation.special)
+        "#,
+        "[[0, true, b, false, 1]]",
+        &["true, b, false"]
     )]
     #[case::other_enclosing_capture(
         r#"
