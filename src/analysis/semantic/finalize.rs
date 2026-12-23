@@ -684,13 +684,14 @@ fn apply_none_preprocessing(
         if let Some(line_intervals) = none_intervals.get(&token.line) {
             // Find @none intervals that are within this token AND have
             // smaller node_byte_len (meaning @none is on a child node).
-            let dominated: Vec<(usize, usize)> = line_intervals
+            // Looking only at those that start inside the token matters on
+            // long lines, such as minified code, with many of both.
+            let token_end = token.column + token.length;
+            let first = line_intervals.partition_point(|(start, ..)| *start < token.column);
+            let dominated: Vec<(usize, usize)> = line_intervals[first..]
                 .iter()
-                .filter(|(start, end, none_len)| {
-                    *none_len < token.node_byte_len
-                        && *start >= token.column
-                        && *end <= token.column + token.length
-                })
+                .take_while(|(start, ..)| *start < token_end)
+                .filter(|(_, end, none_len)| *none_len < token.node_byte_len && *end <= token_end)
                 .map(|(start, end, _)| (*start, *end))
                 .collect();
 
