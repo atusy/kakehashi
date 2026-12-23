@@ -306,6 +306,22 @@ mod tests {
         "[[0, true, b, false, 1]]",
         &["true, b, false"]
     )]
+    #[case::special_string(
+        r#"
+        (template_string) @string.special
+        (template_substitution ["${" "}"] @punctuation.special)
+        "#,
+        "`a ${ b }`",
+        &["${ b }"]
+    )]
+    #[case::other_punctuation(
+        r#"
+        (template_string) @string
+        (template_substitution ["${" "}"] @punctuation.bracket)
+        "#,
+        "`a ${ b }`",
+        &[]
+    )]
     #[case::other_enclosing_capture(
         r#"
         (template_string) @markup.raw
