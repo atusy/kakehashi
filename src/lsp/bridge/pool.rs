@@ -49,7 +49,7 @@ pub(crate) struct CrashedConnection {
 }
 pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
 pub(in crate::lsp::bridge) use document_tracker::DocumentTracker;
-pub(crate) use document_tracker::{OpenedVirtualDoc, VirtualUriObserver};
+pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
 pub(crate) use execute::{NavigationAnswer, SendReceipt};
 pub(crate) use message_sender::{ConnectionHandleSender, MessageSender};
@@ -2001,17 +2001,14 @@ impl LanguageServerPool {
             .await
     }
 
-    /// The version currently tracked for a virtual document on one connection
-    /// (used by the inbound `workspace/applyEdit` version validation). See
-    /// [`DocumentTracker::document_version`].
-    pub(super) async fn virtual_document_version(
+    /// What a connection was last sent for a virtual document it has open. See
+    /// [`DocumentTracker::last_sent`].
+    pub(super) fn last_sent(
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
-    ) -> Option<i32> {
-        self.document_tracker
-            .document_version(virtual_uri, connection_key)
-            .await
+    ) -> Option<SentContent> {
+        self.document_tracker.last_sent(virtual_uri, connection_key)
     }
 
     /// Find ALL connections (`(server, root)` keys) that have opened a given
@@ -2577,6 +2574,44 @@ impl LanguageServerPool {
         self.document_tracker
             .register_opened_document(host_uri, virtual_uri, connection_key)
             .await
+    }
+
+    /// Record a virtual document as opened on `connection_key` with `content`,
+    /// as a confirmed `didOpen` does.
+    #[cfg(test)]
+    pub(super) async fn open_document_with_content_for_test(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) {
+        self.register_opened_document(host_uri, virtual_uri, connection_key)
+            .await;
+        let generation = self.document_tracker.connection_generation(connection_key);
+        self.document_tracker.record_opened_content(
+            virtual_uri,
+            connection_key,
+            content,
+            generation,
+        );
+    }
+
+    /// Record `content` as sent to `connection_key`, as a confirmed
+    /// `didChange` does; returns the version it was sent with.
+    #[cfg(test)]
+    pub(super) async fn forward_content_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) -> Option<i32> {
+        let version = self
+            .increment_version_if_content_changed(virtual_uri, connection_key, content)
+            .await?;
+        self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
+            .await;
+        Some(version)
     }
 
     /// Open or synchronize a virtual document from a revision-validated snapshot.

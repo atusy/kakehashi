@@ -2130,6 +2130,68 @@ mod tests {
         }
     }
 
+    /// A server-initiated edit is placed only if the text last forwarded for a
+    /// region equals the text its geometry is resolved with. The two are
+    /// extracted on different paths, so a difference for some kind of region
+    /// would refuse every edit there.
+    #[rstest::rstest]
+    #[case::plain("```lua\nlocal x\n```\n", "")]
+    #[case::blockquote("> ```lua\n> local x\n> print(x)\n> ```\n", "")]
+    #[case::offset("```lua\nlocal x\n```\n", "(#offset! @injection.content 0 2 0 0)")]
+    #[case::combined(
+        "```lua\nlocal x\n```\n\ntext\n\n```lua\nprint(x)\n```\n",
+        "(#set! injection.combined)"
+    )]
+    #[tokio::test]
+    async fn forwarded_content_equals_the_content_geometry_is_resolved_with(
+        #[case] text: &str,
+        #[case] directive: &str,
+    ) {
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            &format!(
+                "((fenced_code_block (code_fence_content) @injection.content) \
+                 (#set! injection.language \"lua\") {directive})"
+            ),
+        )
+        .expect("valid query");
+        server
+            .language
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), grammar.clone());
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).expect("load grammar");
+        let uri = Url::parse("file:///forwarded_content.md").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            text.to_string(),
+            Some("markdown".into()),
+            parser.parse(text, None),
+        );
+
+        let forwarded = server
+            .injection_coordinator()
+            .resolve_injection_data(&uri, "markdown")
+            .expect("parser and query present");
+        assert_eq!(forwarded.len(), 1);
+        let resolved = crate::lsp::lsp_impl::region_offset::resolve_region(
+            &server.documents,
+            &server.language,
+            &server.bridge,
+            &uri,
+            &forwarded[0].region_id,
+        )
+        .expect("the region resolves");
+        assert_eq!(resolved.virtual_content, forwarded[0].content);
+    }
+
     #[rstest::rstest]
     #[case::query_reload(true, false)]
     #[case::queue_backpressure(false, false)]

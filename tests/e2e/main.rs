@@ -73,6 +73,7 @@ mod e2e_selection_range;
 mod e2e_semantic;
 mod e2e_semantic_blockquote;
 mod e2e_semantic_tokens_refresh;
+mod e2e_server_edit_staleness;
 mod e2e_shared_instance;
 mod e2e_stable_region_id;
 mod e2e_synthetic_push_diagnostic;

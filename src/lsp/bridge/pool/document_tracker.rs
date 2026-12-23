@@ -129,10 +129,23 @@ fn content_fingerprint(content: &str) -> u64 {
 /// recorded. One record, so that a reader never pairs a version with the text
 /// of another send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SentContent {
+pub(crate) struct SentContent {
     fingerprint: u64,
     version: i32,
     sequence: u64,
+}
+
+impl SentContent {
+    /// The version the content was sent with.
+    pub(crate) fn version(&self) -> i32 {
+        self.version
+    }
+
+    /// Whether the content sent was exactly `content`, up to a collision of
+    /// [`content_fingerprint`].
+    pub(crate) fn is_text(&self, content: &str) -> bool {
+        self.fingerprint == content_fingerprint(content)
+    }
 }
 
 /// Represents an opened virtual document for tracking.
@@ -171,9 +184,9 @@ pub(crate) struct DocumentTracker {
     /// keeping per-root connections distinct.
     document_versions: Mutex<HashMap<ConnectionKey, HashMap<String, i32>>>,
     /// Map of connection key → (virtual document URI → fingerprint of the content
-    /// last sent to that connection, stamped with the [`Self::sync_sequence`] value
-    /// of that send so [`Self::downstream_holds`] can tell whether it preceded a
-    /// request). Lets the virt sync skip re-sending `didChange`
+    /// last sent to that connection, with the version it was sent with and stamped
+    /// with the [`Self::sync_sequence`] value of that send so
+    /// [`Self::downstream_holds`] can tell whether it preceded a request). Lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
     /// edit doesn't re-analyze every region and flicker (#422). An entry is recorded
@@ -571,60 +584,40 @@ impl DocumentTracker {
         None
     }
 
-    /// The version currently tracked for a virtual document on one connection
-    /// (didOpen = 1, each content-changing didChange bumps it). `None` when the
-    /// document is not tracked for this connection (never opened here, or
-    /// purged on respawn). This is the bridge's own revision counter, not a
-    /// delivery receipt: the bump happens before the didChange enqueue, so a
-    /// dropped notification (queue full) can leave the downstream one revision
-    /// behind the tracked value until the next content change re-syncs.
+    /// What `connection_key` was last sent for a virtual document it has open:
+    /// the version and the text of one send, read together so that no
+    /// `didChange` can land between them. `None` when the document is not open
+    /// on this connection, or when nothing confirms what the server has: an
+    /// update is on its way to the send queue, or it was dropped there. The
+    /// next sync sends again and restores the record.
     ///
-    /// Used by the inbound `workspace/applyEdit` validation: a downstream that
-    /// versions a `TextDocumentEdit` pins the edit to the content revision it
-    /// computed against, and the bridge rejects the edit when that revision is
-    /// no longer the tracked one.
+    /// It says what was *enqueued*, not what the server has read.
     ///
-    /// Gated on CONFIRMED opened state, not just the version map:
-    /// `try_claim_for_open` seeds the version at claim time, BEFORE the
-    /// didOpen reaches the FIFO, so reading the bare map would let a versioned
-    /// edit validate against a revision the downstream was never actually
-    /// given. The primary gate is the ABSENCE of a pending pre-send claim
-    /// (checked under the version lock — sound even against the close+reclaim
-    /// interleaving where the prior lifetime's reverse-index membership is
-    /// still visible); the reverse-index check on top is defense in depth.
-    pub(super) async fn document_version(
+    /// The record, not `document_versions`, is what a server-initiated edit is
+    /// checked against: that map is seeded before the `didOpen` and bumped
+    /// before the `didChange` is sent, so it can name a version the server
+    /// never received.
+    pub(super) fn last_sent(
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
-    ) -> Option<i32> {
-        let versions = self.document_versions.lock().await;
-        let version = versions.get(connection_key)?.get(virtual_uri).copied()?;
-        // A pending pre-send claim means the version just read was seeded by
-        // `try_claim_for_open` and its didOpen is NOT yet confirmed enqueued —
-        // fail closed. This gate (not the reverse index) is what defeats the
-        // close+reclaim interleaving: the remove paths (`untrack_document`,
-        // `purge_connection`) delete the version entry under this lock and
-        // clean the reverse index only AFTERWARDS, so a reclaim landing in
-        // that gap seeds a fresh version while the PRIOR lifetime's stale
-        // membership is still visible — but the reclaim's claim entry is
-        // visible too (inserted under this same lock, removed by
-        // `mark_open_sent` only once the didOpen is confirmed enqueued, at
-        // which point the seeded version IS the confirmed one), so the read
-        // still answers None.
-        if self
+    ) -> Option<SentContent> {
+        let sent = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get(connection_key)?
+            .get(virtual_uri)
+            .copied()?;
+        // A pending claim means a didOpen is not confirmed as sent, so the
+        // record can only be left from an earlier lifetime of the document.
+        let opening = self
             .open_claims
-            .contains_key(&(connection_key.clone(), virtual_uri.to_string()))
-        {
-            return None;
-        }
-        // Belt-and-suspenders on top of the claim gate: a version entry with
-        // neither a pending claim nor confirmed-open membership shouldn't
-        // exist, but if bookkeeping ever drifts, fail closed rather than
-        // vouch for it.
-        if !self.is_virtual_doc_open_on_connection(virtual_uri, connection_key) {
-            return None;
-        }
-        Some(version)
+            .contains_key(&(connection_key.clone(), virtual_uri.to_string()));
+        // Closing a document takes it off this index first and drops the
+        // record only after the didClose is queued.
+        (!opening && self.is_virtual_doc_open_on_connection(virtual_uri, connection_key))
+            .then_some(sent)
     }
 
     /// Like [`Self::increment_document_version`], but a no-op (`None`) when
@@ -817,13 +810,12 @@ impl DocumentTracker {
         connection: &ConnectionKey,
         sent_by: u64,
     ) -> bool {
-        let fingerprint = content_fingerprint(content);
         self.document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints")
             .get(connection)
             .and_then(|docs| docs.get(virtual_uri))
-            .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
+            .is_some_and(|sent| sent.is_text(content) && sent.sequence <= sent_by)
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1647,13 +1639,10 @@ mod tests {
         );
     }
 
-    /// `document_version` (the applyEdit validation read) must NOT see a
-    /// pre-send claim: the claim seeds the version map before the didOpen
-    /// reaches the FIFO, but the downstream was never given that revision, so
-    /// a versioned edit must not validate against it. Only a confirmed open
-    /// (reverse-index promotion) exposes the version.
+    /// A claim seeds the version before the didOpen is sent, so it must not
+    /// show as something the server was sent; the confirmed open does.
     #[tokio::test]
-    async fn document_version_hidden_until_open_confirmed() {
+    async fn last_sent_is_absent_until_the_open_is_recorded() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
         let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
@@ -1661,41 +1650,49 @@ mod tests {
         let uri_string = virtual_uri.to_uri_string();
 
         assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
-        assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            None,
-            "a pre-send claim must stay invisible to the applyEdit validation"
-        );
+        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
 
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+        let sent = tracker.last_sent(&uri_string, &conn).expect("recorded");
+        assert_eq!(sent.version(), DID_OPEN_VERSION);
+        assert!(sent.is_text("local x = 1"));
+        assert!(!sent.is_text("local x = 2"));
         assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            Some(1),
-            "a confirmed open exposes the didOpen version"
+            tracker.last_sent(&uri_string, &ConnectionKey::for_server("other")),
+            None,
+            "another connection was sent nothing"
         );
     }
 
-    /// The close+reclaim interleaving (CodeRabbit, PR #679): the remove paths
-    /// delete the version entry, then a reclaim seeds a fresh version + claim
-    /// BEFORE the prior lifetime's reverse-index membership is cleaned up.
-    /// Stale membership must not vouch for the unconfirmed reclaimed version —
-    /// the pending-claim gate answers None.
+    /// Closing drops the version entry before the record and the membership. A
+    /// reopen claimed in between must not make that leftover record pass for
+    /// something the new lifetime was sent.
     #[tokio::test]
-    async fn document_version_rejects_reclaim_behind_stale_membership() {
+    async fn last_sent_rejects_a_reclaim_behind_a_leftover_record() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
         let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
         let conn = ConnectionKey::for_server("lua");
         let uri_string = virtual_uri.to_uri_string();
-
-        // Confirmed open in the prior lifetime.
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
-        // First half of untrack/purge: the version entry is removed under the
-        // lock; reverse-index cleanup has NOT happened yet.
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+
+        // The first step of an untrack.
         tracker
             .document_versions
             .lock()
@@ -1703,22 +1700,72 @@ mod tests {
             .get_mut(&conn)
             .expect("connection tracked")
             .remove(&uri_string);
-        // A reclaim lands in the gap: fresh version 1 + pending claim, didOpen
-        // not yet confirmed enqueued.
-        assert!(
-            tracker.try_claim_for_open(&virtual_uri, &conn).await,
-            "reclaim must win the claim (version entry was removed)"
-        );
+        assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
         assert!(
             tracker.is_virtual_doc_open_on_connection(&uri_string, &conn),
-            "precondition: the prior lifetime's stale membership is still visible"
+            "precondition: the prior lifetime's membership is still visible"
         );
 
-        assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            None,
-            "stale membership must not vouch for the unconfirmed reclaimed version"
+        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
+    }
+
+    /// The version moves on before the didChange is sent. Between the two,
+    /// and for good when the send is dropped, nothing may be vouched for:
+    /// neither the old text nor the version that never went out.
+    #[tokio::test]
+    async fn last_sent_pairs_the_version_with_its_own_text() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("lua");
+        let uri_string = virtual_uri.to_uri_string();
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
         );
+
+        let dropped = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+            .await;
+        assert_eq!(dropped, Some(2));
+        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
+
+        let version = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 3")
+            .await
+            .expect("content changed");
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 3", version)
+            .await;
+        let sent = tracker.last_sent(&uri_string, &conn).expect("recorded");
+        assert_eq!(sent.version(), 3);
+        assert!(sent.is_text("local x = 3"));
+    }
+
+    /// A close takes the document off the connection before its record goes.
+    #[tokio::test]
+    async fn last_sent_is_absent_once_the_document_is_being_closed() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+
+        tracker.remove_host_virtual_docs(&host_uri).await;
+        assert_eq!(tracker.last_sent(&virtual_uri.to_uri_string(), &conn), None);
     }
 
     /// Test that unclaim_document removes the version entry.

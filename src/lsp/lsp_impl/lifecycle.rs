@@ -2029,10 +2029,11 @@ fn spawn_upstream_request(
                 // Translate virtual-document edits back to host coordinates
                 // before forwarding (#568). Unlike showDocument there is no
                 // safe degraded forward: an untranslatable edit (unknown/stale
-                // region, virtual-URI file ops, multi-region edit, or a
-                // versioned edit whose version no longer matches what the
-                // bridge tracks for `connection`) is answered `applied: false`
-                // locally with a failureReason, never sent to the editor. See
+                // region, virtual-URI file ops, multi-region edit, or an edit
+                // computed for text other than the current one, judged by
+                // what `connection` was last sent) is answered `applied:
+                // false` locally with a failureReason, never sent to the
+                // editor. See
                 // `ApplyEditTranslator::translate`.
                 // The editor answers `failedChange` as an index into the
                 // FORWARDED documentChanges array; the downstream interprets

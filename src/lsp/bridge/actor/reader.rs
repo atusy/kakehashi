@@ -190,11 +190,11 @@ pub(crate) enum UpstreamRequest {
     /// `applied: false` locally (#568).
     ApplyEdit {
         params: tower_lsp_server::ls_types::ApplyWorkspaceEditParams,
-        /// The `(server, root)` connection the request arrived on. Versioned
-        /// `TextDocumentEdit`s in the edit are validated against the version
-        /// the bridge tracks for that virtual document ON THIS CONNECTION
-        /// (each connection's didOpen starts its own counter), so the
-        /// translation must know which connection's version space applies.
+        /// The `(server, root)` connection the request arrived on. An edit of
+        /// a virtual document is checked against the text, and the version if
+        /// it has one, last sent for that document ON THIS CONNECTION (each
+        /// connection's didOpen starts its own counter and each is sent
+        /// updates on its own), so the translation must know which one.
         connection: ConnectionKey,
         reply: oneshot::Sender<tower_lsp_server::ls_types::ApplyWorkspaceEditResponse>,
         cancel: ForwardedRequestCancel,
