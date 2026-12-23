@@ -189,7 +189,11 @@ impl ApplyEditTranslator {
             ));
         };
         // The record the version was checked against, if there was one: a second
-        // read could pair the old version with newer text.
+        // read could pair the old version with newer text. It is read before the
+        // geometry and not checked again afterwards: the edit had already
+        // arrived, so it was not computed for a text sent later, and if the
+        // geometry belongs to this text, the edit is placed right even if
+        // another one was sent and undone in between.
         let sent = match validated.get(virtual_uri.as_str()) {
             Some(sent) => *sent,
             None => self.last_sent(virtual_uri, connection, connection_generation)?,
