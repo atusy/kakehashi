@@ -10,7 +10,7 @@ use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
 use crate::language::query_directives::CaptureRange;
 use crate::text::position::Utf16LineIndex;
-use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Node, Query, QueryCursor, StreamingIterator, Tree};
 
 use super::interpolation::{CaptureRole, Delimiters, Interpolation, InterpolationFinder};
 use super::legend::{CaptureResult, resolve_capture};
@@ -665,7 +665,7 @@ pub(super) fn collect_host_tokens(
         return false;
     };
     let mut string_prefix_widths = HashMap::new();
-    for Interpolation { string, mut range } in interpolations {
+    for Interpolation { string, range } in interpolations {
         if is_cancelled_periodically(cancel, &mut work_items) {
             return false;
         }
@@ -683,26 +683,13 @@ pub(super) fn collect_host_tokens(
             priority: DEFAULT_PRIORITY,
             node_byte_len: range.end_byte - range.start_byte,
         };
-        // A cut reaching out of the string token on some line has no effect, so
-        // no line of it may start before the string token does there.
-        let string_row = string.start_position().row;
-        let prefix_widths = if range.end_point.row == string_row {
-            &[]
-        } else {
+        // Further lines have to start where those of the string token start.
+        let prefix_widths = || {
             string_prefix_widths
                 .entry(string.id())
                 .or_insert_with(|| effective_prefix_widths(&string, prefix_byte_widths))
-                .as_slice()
+                .clone()
         };
-        let row = range.start_point.row;
-        if row > string_row {
-            let line_start = Point::new(row, prefix_widths.get(row).copied().unwrap_or(0));
-            if range.end_point <= line_start {
-                continue;
-            }
-            range.start_point = range.start_point.max(line_start);
-        }
-        let prefix_widths = || prefix_widths.to_vec();
         if !emitter.emit(&range, prefix_widths, token, &mut work_items, all_tokens) {
             return false;
         }

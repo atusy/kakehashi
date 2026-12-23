@@ -560,21 +560,21 @@ mod tests {
         assert_eq!(covered(tokens, text), ["`a ", "${ b }", "`"]);
     }
 
-    /// `true` looks like a line prefix here, being a named node at the start of
-    /// a line, so the string token starts only after it.
+    /// The interpolation looks like a line prefix to the string, but not to the
+    /// statement.
     #[test]
-    fn delimiter_mistaken_for_a_line_prefix_does_not_keep_the_code_a_string() {
-        let text = "x = [a,\ntrue, b, false, c]";
+    fn interpolation_mistaken_for_a_line_prefix_is_cut_out_of_other_tokens() {
+        let text = "const s = `a\n${ b } c`";
 
         let tokens = collect(
             &tree_sitter_javascript::LANGUAGE.into(),
-            SIBLING_DELIMITERS,
+            &format!("{EACH_DELIMITER} (lexical_declaration) @comment"),
             text,
             None,
             &[],
             &[],
         );
 
-        assert_eq!(covered(tokens, text), ["[a,", ", c]"]);
+        assert_eq!(covered(tokens, text), ["const s = ", "`a", " c`"]);
     }
 }

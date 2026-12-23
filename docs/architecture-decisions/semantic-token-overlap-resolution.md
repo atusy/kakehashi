@@ -213,6 +213,11 @@ injected language are related to strings of that language only, not to those of
 its host. It also cannot help where a query captures the delimiters differently
 or the whole interpolation as a string.
 
+A cut has no effect on a token that it reaches out of. This happens, also with
+`@none`, if an interpolation starts a line and its opening delimiter is a named
+node, as in C#: the string token starts after the delimiter, which is mistaken
+for a line prefix.
+
 Rejected ways to locate interpolations:
 
 - *Let captures mapped to `""` block the tokens around them*: misses the spaces,
