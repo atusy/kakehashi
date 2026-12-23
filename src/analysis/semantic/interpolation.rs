@@ -503,6 +503,24 @@ mod tests {
         }
     }
 
+    /// Each `a` looks like a line prefix to the inner string, but not to the
+    /// outer one, which starts at the beginning of its line.
+    #[test]
+    fn lines_of_nested_interpolations_start_where_their_own_string_does() {
+        let text = "`\n${ `${\na }` }`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            EACH_DELIMITER,
+            text,
+            None,
+            &[],
+            &[],
+        );
+
+        assert_eq!(covered(tokens, text), ["`", "`", "`", "`"]);
+    }
+
     /// `true` looks like a line prefix here, being a named node at the start of
     /// a line, so the string token starts only after it.
     #[test]
