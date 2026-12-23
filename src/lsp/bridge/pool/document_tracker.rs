@@ -1701,9 +1701,9 @@ mod tests {
         );
     }
 
-    /// Closing drops the version entry before the record and the membership. A
-    /// reopen claimed in between must not make that leftover record pass for
-    /// something the new lifetime was sent.
+    /// Purging a connection drops the version entries before the records and the
+    /// membership. A reopen claimed in between must not make a leftover record
+    /// pass for something the new lifetime was sent.
     #[tokio::test]
     async fn last_sent_rejects_a_reclaim_behind_a_leftover_record() {
         let tracker = DocumentTracker::new();
@@ -1721,7 +1721,8 @@ mod tests {
             tracker.connection_generation(&conn),
         );
 
-        // The first step of an untrack.
+        // The version entries go first in `purge_connection`. (A close takes
+        // the membership away before anything else.)
         tracker
             .document_versions
             .lock()
