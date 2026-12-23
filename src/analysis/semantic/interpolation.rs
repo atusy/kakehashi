@@ -200,7 +200,11 @@ mod tests {
     use tower_lsp_server::ls_types::SemanticTokensResult;
     use tree_sitter::{Language, Parser, Query};
 
-    fn collect(
+    fn collect(language: &Language, query: &str, text: &str) -> Vec<RawToken> {
+        collect_with(language, query, text, None, &[], &[])
+    }
+
+    fn collect_with(
         language: &Language,
         query: &str,
         text: &str,
@@ -372,14 +376,7 @@ mod tests {
         #[case] text: &str,
         #[case] expected: &[&str],
     ) {
-        let tokens = collect(
-            &tree_sitter_javascript::LANGUAGE.into(),
-            query,
-            text,
-            None,
-            &[],
-            &[],
-        );
+        let tokens = collect(&tree_sitter_javascript::LANGUAGE.into(), query, text);
 
         assert_eq!(cut(&tokens, text), expected);
     }
@@ -390,30 +387,21 @@ mod tests {
     fn nested_interpolations_are_each_located_once(#[case] query: &str) {
         let text = "`a ${ `b ${ c }` } d`";
 
-        let tokens = collect(
-            &tree_sitter_javascript::LANGUAGE.into(),
-            query,
-            text,
-            None,
-            &[],
-            &[],
-        );
+        let tokens = collect(&tree_sitter_javascript::LANGUAGE.into(), query, text);
 
         assert_eq!(cut(&tokens, text), ["${ `b ${ c }` }", "${ c }"]);
     }
 
-    #[test]
-    fn opening_delimiter_alone_locates_the_node_it_belongs_to() {
-        let text = "echo \"a $b c\"";
+    #[rstest]
+    #[case::inside_a_string("(string) @string", "echo \"a $b c\"")]
+    #[case::at_the_start_of_a_string("(concatenation) @string", "echo $b/c")]
+    fn opening_delimiter_alone_locates_the_node_it_belongs_to(
+        #[case] string: &str,
+        #[case] text: &str,
+    ) {
+        let query = format!(r#"{string} (simple_expansion "$" @punctuation.special)"#);
 
-        let tokens = collect(
-            &tree_sitter_bash::LANGUAGE.into(),
-            r#"(string) @string (simple_expansion "$" @punctuation.special)"#,
-            text,
-            None,
-            &[],
-            &[],
-        );
+        let tokens = collect(&tree_sitter_bash::LANGUAGE.into(), &query, text);
 
         assert_eq!(cut(&tokens, text), ["$b"]);
     }
@@ -422,7 +410,7 @@ mod tests {
     fn interpolation_in_an_injected_region_is_left_to_the_injection() {
         let text = "`a ${ b } ${ c }`";
 
-        let tokens = collect(
+        let tokens = collect_with(
             &tree_sitter_javascript::LANGUAGE.into(),
             EACH_DELIMITER,
             text,
@@ -432,22 +420,6 @@ mod tests {
         );
 
         assert_eq!(cut(&tokens, text), ["${ c }"]);
-    }
-
-    #[test]
-    fn string_can_start_with_an_interpolation() {
-        let text = "echo $b/c";
-
-        let tokens = collect(
-            &tree_sitter_bash::LANGUAGE.into(),
-            r#"(concatenation) @string (simple_expansion "$" @punctuation.special)"#,
-            text,
-            None,
-            &[],
-            &[],
-        );
-
-        assert_eq!(cut(&tokens, text), ["$b"]);
     }
 
     #[test]
@@ -463,7 +435,7 @@ mod tests {
             },
         )]);
 
-        let tokens = collect(
+        let tokens = collect_with(
             &tree_sitter_javascript::LANGUAGE.into(),
             EACH_DELIMITER,
             text,
@@ -481,7 +453,7 @@ mod tests {
     fn line_prefixes_are_not_part_of_an_interpolation(#[case] query: &str) {
         let text = "`a ${ b +\n  c } d`";
 
-        let tokens = collect(
+        let tokens = collect_with(
             &tree_sitter_javascript::LANGUAGE.into(),
             query,
             text,
@@ -547,9 +519,6 @@ mod tests {
             &tree_sitter_javascript::LANGUAGE.into(),
             EACH_DELIMITER,
             text,
-            None,
-            &[],
-            &[],
         );
 
         assert_eq!(covered(tokens, text), ["`", "`", "`", "`"]);
@@ -563,9 +532,6 @@ mod tests {
             &tree_sitter_javascript::LANGUAGE.into(),
             &format!("{EACH_DELIMITER} (template_substitution) @variable"),
             text,
-            None,
-            &[],
-            &[],
         );
 
         assert_eq!(covered(tokens, text), ["`a ", "${ b }", "`"]);
@@ -581,9 +547,6 @@ mod tests {
             &tree_sitter_javascript::LANGUAGE.into(),
             &format!("{EACH_DELIMITER} (lexical_declaration) @comment"),
             text,
-            None,
-            &[],
-            &[],
         );
 
         assert_eq!(covered(tokens, text), ["const s = ", "`a", " c`"]);
