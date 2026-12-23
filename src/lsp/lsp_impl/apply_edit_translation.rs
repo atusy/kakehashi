@@ -246,9 +246,9 @@ impl ApplyEditTranslator {
     ///
     /// `Err` (→ `applied: false`) when the supplied version is STALE (older:
     /// the downstream computed the edit against content the bridge has since
-    /// replaced — its coordinates may be misplaced), AHEAD (newer: a revision
-    /// the bridge never announced on this connection — bookkeeping is broken,
-    /// fail closed), or there is no such text (see [`Self::last_sent`]). Only
+    /// replaced — its coordinates may be misplaced), AHEAD (newer: from before
+    /// the document was closed and reopened, which restarts the versions, or
+    /// never announced at all), or there is no such text (see [`Self::last_sent`]). Only
     /// an equal version proceeds.
     ///
     /// Unversioned edits (`version: null`) and the `changes` map (which
@@ -298,19 +298,19 @@ impl ApplyEditTranslator {
         let mut validated = HashMap::new();
         for (uri, version) in versions_by_uri {
             let sent = self.last_sent(uri, connection, connection_generation)?;
-            let tracked = sent.version();
-            if version != tracked {
-                return Err(if version < tracked {
+            let current = sent.version();
+            if version != current {
+                return Err(if version < current {
                     format!(
                         "kakehashi: the edit was computed against version {version} of \
-                         the virtual document, but the bridge's tracked version is now \
-                         {tracked}; applying it could misplace the edit"
+                         the virtual document, but the text last sent has version \
+                         {current}; applying it could misplace the edit"
                     )
                 } else {
                     format!(
                         "kakehashi: the edit claims version {version} of the virtual \
-                         document, but the bridge has only tracked up to version \
-                         {tracked}; the edit cannot be validated"
+                         document, but the text last sent has version {current}; the \
+                         edit cannot be validated"
                     )
                 });
             }
@@ -874,7 +874,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_stale_virtual_document_version() {
         // The downstream computed the edit against version 2, but the bridge's
-        // tracked version advanced to 3 (a content-changing didChange): the
+        // last-sent version advanced to 3 (a content-changing didChange): the
         // edit's coordinates target replaced content and applying it could
         // misplace the edit. Reject with applied:false, never strip-and-apply.
         let connection = test_connection();
@@ -900,16 +900,16 @@ mod tests {
             .await
             .expect_err("a stale versioned edit must be rejected");
         assert!(
-            reason.contains("version 2") && reason.contains("tracked version is now 3"),
+            reason.contains("version 2") && reason.contains("last sent has version 3"),
             "reason should name both versions: {reason}"
         );
     }
 
     #[tokio::test]
-    async fn rejects_virtual_document_version_ahead_of_tracked() {
-        // A version the bridge never announced on this connection (tracked is
-        // 1, the edit claims 5): bookkeeping is broken somewhere — fail closed
-        // rather than un-version and apply.
+    async fn rejects_virtual_document_version_ahead_of_the_last_sent() {
+        // The document was reopened, which restarts the versions, and the edit
+        // was computed before that (or claims a version never announced): fail
+        // closed rather than un-version and apply.
         let connection = test_connection();
         let (bridge, typed_uri) =
             bridge_with_open_document("01ARZ3NDEKTSV4RRFFQ69G5FAV", &connection).await;
@@ -923,9 +923,9 @@ mod tests {
         let reason = translator_with_bridge(bridge)
             .translate(params, &connection, 0)
             .await
-            .expect_err("a version ahead of the tracked one must be rejected");
+            .expect_err("a version ahead of the last-sent one must be rejected");
         assert!(
-            reason.contains("version 5") && reason.contains("tracked up to version 1"),
+            reason.contains("version 5") && reason.contains("last sent has version 1"),
             "reason should name both versions: {reason}"
         );
     }
