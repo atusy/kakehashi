@@ -207,10 +207,11 @@ Stage 2 (`apply_none_preprocessing`):
   one.
 
 The rule relies on capture names and tree shape only, so it needs no knowledge of
-languages. It looks at names rather than mapped types because most users leave
-the punctuation unmapped. It works within one query run: delimiters in an
-injected language do not cut the string of its host. It also cannot help where a
-query captures the delimiters differently or the whole interpolation as a string.
+languages. It looks at names rather than mapped types because the punctuation is
+mapped to nothing by default. It works within one query run: delimiters in an
+injected language are related to strings of that language only, not to those of
+its host. It also cannot help where a query captures the delimiters differently
+or the whole interpolation as a string.
 
 Rejected ways to locate interpolations:
 
