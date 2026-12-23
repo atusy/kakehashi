@@ -10,7 +10,7 @@ use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lsp_polling::poll_until;
 use crate::helpers::lua_bridge::shutdown_client;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MARKDOWN_URI: &str = "file:///test_server_edit_staleness.md";
 
@@ -19,6 +19,8 @@ const MARKDOWN_URI: &str = "file:///test_server_edit_staleness.md";
 /// by a time that grows with this number; that is what the test needs, and
 /// injecting a delay would only imitate it.
 const LEADING_BLOCKS: usize = 300;
+
+const EDIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn markdown() -> (String, u64) {
     let mut text = String::new();
@@ -70,11 +72,12 @@ fn execute(command: &str) -> Value {
     json!({ "command": command, "arguments": [] })
 }
 
-/// The next edit that reached the editor, answered as applied:
-/// `(new text, start line, start character)`.
-fn next_forwarded_edit(client: &mut LspClient) -> (String, u64, u64) {
+/// The next edit that reached the editor before `deadline`, answered as
+/// applied: `(new text, start line, start character)`.
+fn next_forwarded_edit(client: &mut LspClient, deadline: Instant) -> (String, u64, u64) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     let (id, params) = client
-        .wait_for_server_request("workspace/applyEdit", Duration::from_secs(20))
+        .wait_for_server_request("workspace/applyEdit", remaining)
         .expect("the server's edits reach the editor");
     client.send_response(id, json!({ "applied": true }));
     let change = &params["edit"]["documentChanges"][0];
@@ -105,7 +108,7 @@ fn e2e_apply_edit_computed_before_a_host_edit_is_not_placed_in_the_new_text() {
 
     let editing = client.send_request_async("workspace/executeCommand", execute("mock.edit"));
     assert_eq!(
-        next_forwarded_edit(&mut client),
+        next_forwarded_edit(&mut client, Instant::now() + EDIT_TIMEOUT),
         ("stale".to_string(), edited_line, 15),
         "before the host edit, the server's edit is current and is forwarded"
     );
@@ -124,8 +127,11 @@ fn e2e_apply_edit_computed_before_a_host_edit_is_not_placed_in_the_new_text() {
         }),
     );
 
+    // One deadline for the whole wait: were the `didChange` never sent, the
+    // edit for the old text would stay current and be forwarded forever.
+    let deadline = Instant::now() + EDIT_TIMEOUT;
     loop {
-        let (new_text, line, character) = next_forwarded_edit(&mut client);
+        let (new_text, line, character) = next_forwarded_edit(&mut client, deadline);
         if new_text == "fresh" {
             assert_eq!(
                 (line, character),
