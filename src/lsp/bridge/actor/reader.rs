@@ -303,10 +303,10 @@ pub(crate) struct ServerRequestDeps {
     /// Process opt-in copied at connection creation; explicit for isolated tests.
     pub(crate) experimental_enabled: bool,
     pub(crate) server_name: Option<String>,
-    /// The `(server, root)` key of this connection, carried on forwarded
-    /// `workspace/applyEdit` and `window/showDocument` requests so the
-    /// translation can check their positions against what THIS connection was
-    /// last sent for the virtual document.
+    /// The `(server, root)` key of this connection. Among other uses, it is
+    /// carried on forwarded `workspace/applyEdit` and `window/showDocument`
+    /// requests so the translation can check their positions against what THIS
+    /// connection was last sent for the virtual document.
     pub(crate) connection_key: ConnectionKey,
     /// The document generation of `connection_key` when this process was
     /// spawned. A replacement reuses the key under a newer generation, so the

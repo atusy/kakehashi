@@ -4463,8 +4463,6 @@ impl LanguageServerPool {
             ServerRequestDeps {
                 experimental_enabled: crate::experimental::enabled(),
                 server_name: Some(server_name.to_string()),
-                // Edits and selections the server sends are checked against
-                // what this connection was last sent.
                 connection_key: connection_key.clone(),
                 // Every purge that bumps it retires the process and runs under
                 // the `connections` lock held here, so it stays this process's
