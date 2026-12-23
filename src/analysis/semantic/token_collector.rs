@@ -663,7 +663,7 @@ pub(super) fn collect_host_tokens(
         }
     }
 
-    let Some(interpolations) = interpolations.find(cancel, &mut work_items) else {
+    let Some(interpolations) = interpolations.find(text, cancel, &mut work_items) else {
         return false;
     };
     let mut string_prefix_widths: HashMap<_, Rc<[usize]>> = HashMap::new();

@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::cancel::{CancelToken, is_cancelled_periodically};
 use crate::language::query_directives::CaptureRange;
@@ -53,12 +54,14 @@ impl<'tree> Delimiters<'tree> {
     /// Where the delimited code extends to, delimiters included.
     ///
     /// Queries that match the delimiters one by one, or that have only an
-    /// opening one (`$name`), leave the extent to the node they belong to.
+    /// opening one (`$name`), leave the extent to the node that it opens.
     /// `string` is an ancestor of the first delimiter.
-    fn range(&self, string: Node<'tree>) -> Option<CaptureRange> {
+    fn range(&self, string: Node<'tree>, text: &str) -> Option<CaptureRange> {
         if self.is_single() {
             let node = parent_within(string, self.first)?;
-            Some(range_between(&node, &node))
+            let is_opened = node.start_byte() == self.first.start_byte()
+                && node.end_byte() > self.first.end_byte();
+            (is_opened && !has_text_of_its_own(&node, text)).then(|| range_between(&node, &node))
         } else {
             Some(range_between(&self.first, &self.last))
         }
@@ -80,6 +83,25 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
         }
         parent = child;
     }
+}
+
+/// Whether `node` has text other than whitespace that belongs to none of its
+/// children. All of the code in an interpolation does, but the text of a string
+/// often has no node, so a node with such text is a part of a string.
+fn has_text_of_its_own(node: &Node, text: &str) -> bool {
+    let is_blank = |range: Range<usize>| {
+        text.as_bytes()
+            .get(range)
+            .is_none_or(|bytes| bytes.trim_ascii().is_empty())
+    };
+    let mut end = node.start_byte();
+    for child in node.children(&mut node.walk()) {
+        if !is_blank(end..child.start_byte()) {
+            return true;
+        }
+        end = child.end_byte();
+    }
+    !is_blank(end..node.end_byte())
 }
 
 fn range_between(first: &Node, last: &Node) -> CaptureRange {
@@ -121,6 +143,7 @@ impl<'tree> InterpolationFinder<'tree> {
     /// strings around a position form a stack. Returns `None` when cancelled.
     pub(super) fn find(
         mut self,
+        text: &str,
         cancel: Option<&CancelToken>,
         work_items: &mut usize,
     ) -> Option<Vec<Interpolation<'tree>>> {
@@ -172,7 +195,7 @@ impl<'tree> InterpolationFinder<'tree> {
                 continue;
             };
 
-            let Some(range) = delimiters.range(string) else {
+            let Some(range) = delimiters.range(string, text) else {
                 continue;
             };
             // Delimiters of the string itself yield the whole string.
@@ -404,6 +427,24 @@ mod tests {
         let tokens = collect(&tree_sitter_bash::LANGUAGE.into(), &query, text);
 
         assert_eq!(cut(&tokens, text), ["$b"]);
+    }
+
+    /// The node of a lone delimiter is not always an interpolation. As in CMake's
+    /// `"^(a|b)$"`, it can hold the text of the string, which has no node.
+    #[rstest]
+    #[case::next_to_text("(format_specifier \":\" @punctuation.special)", "f'{x:>10}'")]
+    #[case::between_text_and_code("(format_specifier \":\" @punctuation.special)", "f'{x:>10{y}}'")]
+    #[case::not_opening("(argument_list \",\" @punctuation.special)", "(f(a, b), c)")]
+    #[case::nothing_opened("(pass_statement \"pass\" @punctuation.special)", "if a: pass")]
+    fn lone_delimiter_outside_of_an_interpolation_locates_none(
+        #[case] delimiter: &str,
+        #[case] text: &str,
+    ) {
+        let query = format!("(module) @string {delimiter}");
+
+        let tokens = collect(&tree_sitter_python::LANGUAGE.into(), &query, text);
+
+        assert_eq!(cut(&tokens, text), [""; 0]);
     }
 
     #[test]

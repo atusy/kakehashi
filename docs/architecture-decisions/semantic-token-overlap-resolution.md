@@ -200,7 +200,9 @@ Stage 2 (`apply_none_preprocessing`):
 - **Interpolations located from their delimiters.** Within a `@string` or
   `@string.*` capture, the code reaches from the first to the last
   `@punctuation.special` of a query match. If a match has only one, the code is
-  the node that the delimiter belongs to. If several matches share their first
+  the node that the delimiter opens, unless this node has text that belongs to
+  none of its children. That is text of the string, as around the bare `$` in
+  CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If several matches share their first
   delimiter, the shortest one counts, because a pattern over siblings also pairs
   an opening delimiter with the closing ones of later interpolations. For the
   same reason, a delimiter that closes an interpolation does not open another
