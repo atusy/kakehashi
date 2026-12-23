@@ -718,9 +718,9 @@ impl DocumentTracker {
         // means that the process this was sent to is gone: take the record
         // back. No replacement has opened the document by now, because it is
         // spawned only after that wait and senders hold the transition until
-        // this returns. Comparing the version, which starts over at
-        // `DID_OPEN_VERSION`, keeps a violation of that from vouching for text
-        // the replacement never received.
+        // this returns. Comparing the version as well is only a partial
+        // safeguard should that ever be violated: it catches a replacement that
+        // is at another version, not one that has counted up to the same.
         let still_current = self
             .document_versions
             .lock()
@@ -1744,8 +1744,9 @@ mod tests {
     }
 
     /// The transition lock keeps a replacement process from opening the document
-    /// before an earlier send is recorded. Should that ever fail, the record must
-    /// not pass for text the new process received.
+    /// before an earlier send is recorded. Should that ever fail, a record with
+    /// another version than the replacement is at must not pass for text it was
+    /// sent.
     #[tokio::test]
     async fn last_sent_does_not_vouch_for_a_send_from_before_a_respawn() {
         let tracker = DocumentTracker::new();
