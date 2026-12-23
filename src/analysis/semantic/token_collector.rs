@@ -5,6 +5,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
@@ -369,10 +370,10 @@ impl TokenEmitter<'_> {
     /// `prefix_widths` gives for each.
     ///
     /// Returns `false` when cancelled, leaving `out` incomplete.
-    fn emit(
+    fn emit<W: AsRef<[usize]>>(
         &mut self,
         range: &CaptureRange,
-        prefix_widths: impl FnOnce() -> Vec<usize>,
+        prefix_widths: impl FnOnce() -> W,
         token: RawToken,
         work_items: &mut usize,
         out: &mut Vec<RawToken>,
@@ -419,6 +420,7 @@ impl TokenEmitter<'_> {
             });
         } else {
             let prefix_widths = prefix_widths();
+            let prefix_widths = prefix_widths.as_ref();
 
             if self.supports_multiline && prefix_widths.is_empty() {
                 // Multiline token with client support AND no prefix widths:
@@ -452,7 +454,7 @@ impl TokenEmitter<'_> {
                         end_pos,
                         self.content_start_col,
                         content_line_len,
-                        &prefix_widths,
+                        prefix_widths,
                     );
 
                     let line_index = cached_line_index(&mut self.utf16_cache, row, line_text);
@@ -496,7 +498,7 @@ impl TokenEmitter<'_> {
                         end_pos,
                         self.content_start_col,
                         content_line_len,
-                        &prefix_widths,
+                        prefix_widths,
                     );
 
                     let line_index = cached_line_index(&mut self.utf16_cache, row, host_line_text);
@@ -664,7 +666,7 @@ pub(super) fn collect_host_tokens(
     let Some(interpolations) = interpolations.find(cancel, &mut work_items) else {
         return false;
     };
-    let mut string_prefix_widths = HashMap::new();
+    let mut string_prefix_widths: HashMap<_, Rc<[usize]>> = HashMap::new();
     for Interpolation { string, range } in interpolations {
         if is_cancelled_periodically(cancel, &mut work_items) {
             return false;
@@ -687,7 +689,7 @@ pub(super) fn collect_host_tokens(
         let prefix_widths = || {
             string_prefix_widths
                 .entry(string.id())
-                .or_insert_with(|| effective_prefix_widths(&string, prefix_byte_widths))
+                .or_insert_with(|| Rc::from(effective_prefix_widths(&string, prefix_byte_widths)))
                 .clone()
         };
         if !emitter.emit(&range, prefix_widths, token, &mut work_items, all_tokens) {
