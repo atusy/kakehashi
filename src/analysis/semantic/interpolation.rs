@@ -7,6 +7,7 @@
 //! names decide, not what the user maps them to.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use crate::cancel::{CancelToken, is_cancelled_periodically};
 use crate::language::query_directives::CaptureRange;
@@ -135,7 +136,7 @@ impl<'tree> InterpolationFinder<'tree> {
 
         let mut strings = self.strings.into_iter().peekable();
         let mut open_strings: Vec<Node> = Vec::new();
-        let mut open_ends: Vec<usize> = Vec::new();
+        let mut closing_ends = HashSet::new();
         let mut last_opening = None;
         for delimiters in self.delimiters {
             if is_cancelled_periodically(cancel, work_items) {
@@ -146,9 +147,8 @@ impl<'tree> InterpolationFinder<'tree> {
                 continue;
             }
 
-            while open_ends.pop_if(|end| *end < opening.end).is_some() {}
             // A delimiter that closes an interpolation does not open another one.
-            if open_ends.last() == Some(&opening.end) {
+            if closing_ends.contains(&opening.end) {
                 continue;
             }
 
@@ -178,7 +178,7 @@ impl<'tree> InterpolationFinder<'tree> {
                 && range.end_byte - range.start_byte < string.byte_range().len()
             {
                 last_opening = Some(opening.start);
-                open_ends.push(range.end_byte);
+                closing_ends.insert(range.end_byte);
                 found.push(Interpolation { string, range });
             }
         }
@@ -296,6 +296,15 @@ mod tests {
         "(array) @string (array (null) @punctuation.special (null) @punctuation.special)",
         "[a, null, b, null, c, null, d, null, e]",
         &["null, b, null", "null, d, null"]
+    )]
+    #[case::overlapping_siblings(
+        r#"
+        (array) @string
+        (array (null) @punctuation.special (null) @punctuation.special)
+        (array (true) @punctuation.special (true) @punctuation.special)
+        "#,
+        "[0, null, 1, true, 2, null, 3, true, 4, null, 5]",
+        &["null, 1, true, 2, null", "true, 2, null, 3, true"]
     )]
     #[case::opening_one_also_matched_alone(
         r#"
