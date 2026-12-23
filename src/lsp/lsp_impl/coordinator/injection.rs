@@ -2131,9 +2131,9 @@ mod tests {
     }
 
     /// A server-initiated edit is placed only if the text last forwarded for a
-    /// region equals the text its geometry is resolved with. The two are
-    /// extracted on different paths, so a difference for some kind of region
-    /// would refuse every edit there.
+    /// region equals the text its geometry is resolved with. They are extracted
+    /// on different paths, so a difference for some kind of region would refuse
+    /// every edit there.
     #[rstest::rstest]
     #[case::plain("```lua\nlocal x\n```\n", "")]
     #[case::blockquote("> ```lua\n> local x\n> print(x)\n> ```\n", "")]
@@ -2169,11 +2169,12 @@ mod tests {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&grammar).expect("load grammar");
         let uri = Url::parse("file:///forwarded_content.md").unwrap();
-        server.documents.insert(
+        let tree = parser.parse(text, None).expect("parse markdown");
+        let incarnation = server.documents.insert(
             uri.clone(),
             text.to_string(),
             Some("markdown".into()),
-            parser.parse(text, None),
+            Some(tree.clone()),
         );
 
         let forwarded = server
@@ -2190,6 +2191,29 @@ mod tests {
         )
         .expect("the region resolves");
         assert_eq!(resolved.virtual_content, forwarded[0].content);
+
+        // The above had no published regions and extracted the text on demand.
+        // Normally the parse pass has done it and its text is forwarded.
+        let tracker = server.bridge.node_tracker_arc();
+        let published = server
+            .cache
+            .populate_injections(
+                &uri,
+                text,
+                &tree,
+                "markdown",
+                &server.language,
+                &tracker,
+                tracker.mint_epoch(&uri),
+                incarnation,
+                true,
+            )
+            .expect("current pass populates")
+            .regions
+            .expect("bridge regions were requested");
+        assert_eq!(published.bridge.len(), 1);
+        assert_eq!(published.bridge[0].region_id, forwarded[0].region_id);
+        assert_eq!(published.bridge[0].content, resolved.virtual_content);
     }
 
     #[rstest::rstest]
