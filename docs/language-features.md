@@ -389,7 +389,8 @@ is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or
 whose document version is not the last one sent to it: its positions refer to
 other text. A `window/showDocument` request from a server without the current
-text still opens the host document, but without its selection.
+text still opens the host document, but without its selection, as long as the
+block is open on some server; otherwise its virtual URI is passed on unchanged.
 
 Default combine strategy: `concatenated`, across servers and across the
 virt/host layers. Advertised only to clients with
