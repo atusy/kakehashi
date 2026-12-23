@@ -118,7 +118,15 @@ impl ShowDocumentTranslator {
                 // No offset the selection can be trusted with: drop it — it
                 // would point at the wrong place — but still open the host
                 // document below.
-                None => params.selection = None,
+                None => {
+                    log::debug!(
+                        target: "kakehashi::bridge",
+                        "dropped the selection of a window/showDocument in {}: its region does \
+                         not resolve, or the server was last sent other text",
+                        params.uri.as_str()
+                    );
+                    params.selection = None;
+                }
             }
         }
         params.uri = host_uri;
