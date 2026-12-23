@@ -2135,17 +2135,23 @@ mod tests {
     /// on different paths, so a difference for some kind of region would refuse
     /// every edit there.
     #[rstest::rstest]
-    #[case::plain("```lua\nlocal x\n```\n", "")]
-    #[case::blockquote("> ```lua\n> local x\n> print(x)\n> ```\n", "")]
-    #[case::offset("```lua\nlocal x\n```\n", "(#offset! @injection.content 0 2 0 0)")]
+    #[case::plain("```lua\nlocal x\n```\n", "", "local x\n")]
+    #[case::blockquote("> ```lua\n> local x\n> print(x)\n> ```\n", "", "local x\nprint(x)\n")]
+    #[case::offset(
+        "```lua\nlocal x\n```\n",
+        "(#offset! @injection.content 0 2 0 0)",
+        "cal x\n"
+    )]
     #[case::combined(
         "```lua\nlocal x\n```\n\ntext\n\n```lua\nprint(x)\n```\n",
-        "(#set! injection.combined)"
+        "(#set! injection.combined)",
+        "local x\n\n\n\n\n\nprint(x)\n"
     )]
     #[tokio::test]
     async fn forwarded_content_equals_the_content_geometry_is_resolved_with(
         #[case] text: &str,
         #[case] directive: &str,
+        #[case] expected: &str,
     ) {
         let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
         let server = service.inner();
@@ -2182,6 +2188,7 @@ mod tests {
             .resolve_injection_data(&uri, "markdown")
             .expect("parser and query present");
         assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].content, expected);
         let resolved = crate::lsp::lsp_impl::region_offset::resolve_region(
             &server.documents,
             &server.language,
