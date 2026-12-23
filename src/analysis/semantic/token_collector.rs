@@ -5,7 +5,6 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
@@ -666,7 +665,7 @@ pub(super) fn collect_host_tokens(
     let Some(interpolations) = interpolations.find(text, cancel, &mut work_items) else {
         return false;
     };
-    let mut string_prefix_widths: HashMap<_, Rc<[usize]>> = HashMap::new();
+    let mut string_prefix_widths = HashMap::new();
     for Interpolation { string, range } in interpolations {
         if is_cancelled_periodically(cancel, &mut work_items) {
             return false;
@@ -685,14 +684,19 @@ pub(super) fn collect_host_tokens(
             priority: DEFAULT_PRIORITY,
             node_byte_len: range.end_byte - range.start_byte,
         };
-        // Further lines have to start where those of the string token start.
-        let prefix_widths = || {
-            string_prefix_widths
-                .entry(string.id())
-                .or_insert_with(|| Rc::from(effective_prefix_widths(&string, prefix_byte_widths)))
-                .clone()
-        };
-        if !emitter.emit(&range, prefix_widths, token, &mut work_items, all_tokens) {
+        let emitted = emitter.emit(
+            &range,
+            // Further lines have to start where those of the string token start.
+            || {
+                string_prefix_widths
+                    .entry(string.id())
+                    .or_insert_with(|| effective_prefix_widths(&string, prefix_byte_widths))
+            },
+            token,
+            &mut work_items,
+            all_tokens,
+        );
+        if !emitted {
             return false;
         }
     }
