@@ -186,7 +186,9 @@ pub(crate) struct DocumentTracker {
     /// Map of connection key → (virtual document URI → fingerprint of the content
     /// last sent to that connection, with the version it was sent with and stamped
     /// with the [`Self::sync_sequence`] value of that send so
-    /// [`Self::downstream_holds`] can tell whether it preceded a request). Lets the virt sync skip re-sending `didChange`
+    /// [`Self::downstream_holds`] can tell whether it preceded a request).
+    /// [`Self::last_sent`] reads it to check server-initiated edits. It also
+    /// lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
     /// edit doesn't re-analyze every region and flicker (#422). An entry is recorded
@@ -685,10 +687,13 @@ impl DocumentTracker {
     }
 
     /// Record the fingerprint and `version` of the content just **successfully
-    /// enqueued** as a `didChange` to this connection, so a later edit leaving the region's content
-    /// identical is skipped (#422). Call this only after the send returns `Queued` —
-    /// recording before the send (or on a dropped send) would mark content the server
-    /// never received, defeating the self-heal on the next edit.
+    /// enqueued** as a `didChange` to this connection, so a later edit leaving
+    /// the region's content identical is skipped (#422) and a server-initiated
+    /// edit can be checked against it ([`Self::last_sent`]). `version` is the
+    /// one the notification carried. Call this only after the send returns
+    /// `Queued` — recording before the send (or on a dropped send) would mark
+    /// content the server never received, defeating the self-heal on the next
+    /// edit.
     pub(super) async fn record_sent_content_fingerprint(
         &self,
         virtual_uri: &VirtualDocumentUri,
@@ -700,16 +705,19 @@ impl DocumentTracker {
         let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
         // A respawn purge does not wait for the sender's transition, so it may
         // have cleared this connection's records between the send and this
-        // record. It drops the version entries before the records, so a
-        // missing entry means the purge came first: take the record back
-        // rather than leave it under a key a replacement process reuses.
-        let still_open = self
+        // record, and a replacement process may have opened the document again
+        // under the same key, starting over at `DID_OPEN_VERSION`. The purge
+        // drops the version entries before the records, so an entry that is
+        // missing or at another version means this send is not the last one the
+        // current process got: take the record back.
+        let still_current = self
             .document_versions
             .lock()
             .await
             .get(connection_key)
-            .is_some_and(|docs| docs.contains_key(&uri_string));
-        if !still_open {
+            .and_then(|docs| docs.get(&uri_string))
+            .is_some_and(|current| *current == version);
+        if !still_current {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
     }
@@ -1745,6 +1753,39 @@ mod tests {
         let sent = tracker.last_sent(&uri_string, &conn).expect("recorded");
         assert_eq!(sent.version(), 3);
         assert!(sent.is_text("local x = 3"));
+    }
+
+    /// A send to a process that died can be recorded only after the document was
+    /// reopened under the same key. The new process never received that text.
+    #[tokio::test]
+    async fn last_sent_does_not_vouch_for_a_send_from_before_a_respawn() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        let version = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+            .await
+            .expect("content changed");
+
+        tracker.purge_connection(&conn).await;
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2", version)
+            .await;
+
+        assert_eq!(tracker.last_sent(&virtual_uri.to_uri_string(), &conn), None);
     }
 
     /// A close takes the document off the connection before its record goes.
