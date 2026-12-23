@@ -4,7 +4,8 @@
 //! punctuation and spaces of the code interpolated into it. Nothing marks that
 //! code as a whole, but queries do capture its delimiters as
 //! `@punctuation.special`, and those are enough to tell its extent. Capture
-//! names decide, not what the user maps them to.
+//! names decide, not what the user maps them to, except that strings mapped to
+//! nothing are not collected in the first place.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -113,7 +114,8 @@ impl<'tree> InterpolationFinder<'tree> {
         self.delimiters.push(delimiters);
     }
 
-    /// The interpolations lying strictly inside a string, in document order.
+    /// The interpolations lying strictly inside a string, ordered by their first
+    /// delimiters.
     ///
     /// Runs in one pass over the sorted captures: syntax nodes nest, so the
     /// strings around a position form a stack. Returns `None` when cancelled.
@@ -449,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn mapping_of_the_captures_does_not_matter() {
+    fn mapping_to_other_types_does_not_matter() {
         let text = "`a ${ b }`";
         let highlights = [("string", "comment"), ("punctuation.special", "")]
             .map(|(name, mapped)| (name.to_owned(), mapped.to_owned()))
@@ -535,7 +537,7 @@ mod tests {
         }
     }
 
-    /// Each `a` looks like a line prefix to the inner string, but not to the
+    /// The `a` looks like a line prefix to the inner string, but not to the
     /// outer one, which starts at the beginning of its line.
     #[test]
     fn lines_of_nested_interpolations_start_where_their_own_string_does() {
