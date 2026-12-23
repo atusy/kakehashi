@@ -45,7 +45,10 @@ fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
         json!({
             "processId": std::process::id(),
             "rootUri": null,
-            "capabilities": { "workspace": { "applyEdit": true } },
+            "capabilities": { "workspace": {
+                "applyEdit": true,
+                "workspaceEdit": { "documentChanges": true }
+            } },
             "workspaceFolders": null,
             "initializationOptions": { "languageServers": {
                 "mock-edit": {
