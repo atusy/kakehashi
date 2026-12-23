@@ -2870,8 +2870,9 @@ impl LanguageServerPool {
                 // existed to compare against (#422). Recorded here, before the
                 // transition is released, so a didChange serialized behind it
                 // records its newer content afterwards, and a cancelled caller
-                // cannot skip it. A respawn purge does not wait for this
-                // transition, so the record is taken back if one came first.
+                // cannot skip it. A respawn purge clears the records before it
+                // waits for this transition, so the record is taken back if
+                // that came first.
                 tracker.record_opened_content(
                     &promotion_virtual_uri,
                     &promotion_connection_key,

@@ -753,8 +753,8 @@ impl DocumentTracker {
 
     /// Record a `didOpen`'s content like [`Self::record_sent_content_fingerprint`],
     /// unless the connection was purged since the open was confirmed for
-    /// `expected_generation`. The purge does not wait for the open, so its
-    /// clearing of this connection's records may come first; a record left
+    /// `expected_generation`. The purge clears this connection's records before
+    /// it waits for the open to finish, so that may come first; a record left
     /// after it would vouch, under a key a replacement process reuses, for a
     /// document that process never received. A purge bumps the generation
     /// before it clears the records, so either it clears this record or the
