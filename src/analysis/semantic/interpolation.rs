@@ -323,6 +323,14 @@ mod tests {
         "`a ${ b }`",
         &[]
     )]
+    #[case::delimiters_are_strings_too(
+        r#"
+        (template_string) @string
+        (template_substitution ["${" "}"] @punctuation.special @string.special)
+        "#,
+        "`a ${ b }`",
+        &["${ b }"]
+    )]
     #[case::other_enclosing_capture(
         r#"
         (template_string) @markup.raw
