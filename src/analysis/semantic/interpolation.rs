@@ -175,11 +175,13 @@ impl<'tree> InterpolationFinder<'tree> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::finalize::finalize_tokens_cancellable;
     use super::super::token_collector::{
         RawToken, TokenKind, build_line_start_bytes, collect_host_tokens,
     };
     use crate::config::{CaptureMappings, QueryTypeMappings, WILDCARD_KEY};
     use rstest::rstest;
+    use tower_lsp_server::ls_types::SemanticTokensResult;
     use tree_sitter::{Language, Parser, Query};
 
     fn collect(
@@ -220,6 +222,29 @@ mod tests {
             .iter()
             .filter(|token| token.kind == TokenKind::NoneCapture)
             .map(|token| &lines[token.line][token.column..][..token.length])
+            .collect()
+    }
+
+    /// The parts of an ASCII text that the final tokens cover.
+    fn covered(tokens: Vec<RawToken>, text: &str) -> Vec<&str> {
+        let lines: Vec<_> = text.lines().collect();
+        let Some(SemanticTokensResult::Tokens(tokens)) =
+            finalize_tokens_cancellable(tokens, &[], &lines, None)
+        else {
+            return Vec::new();
+        };
+        let (mut line, mut start) = (0, 0);
+        tokens
+            .data
+            .iter()
+            .map(|token| {
+                if token.delta_line > 0 {
+                    line += token.delta_line as usize;
+                    start = 0;
+                }
+                start += token.delta_start as usize;
+                &lines[line][start..][..token.length as usize]
+            })
             .collect()
     }
 
@@ -378,5 +403,22 @@ mod tests {
         );
 
         assert_eq!(cut(&tokens, text), ["${ b +", "c }"]);
+    }
+
+    /// `true` looks like a line prefix here, being a named node at the start of
+    /// a line, so the string token starts only after it.
+    #[test]
+    fn delimiter_mistaken_for_a_line_prefix_does_not_keep_the_code_a_string() {
+        let text = "x = [a,\ntrue, b, false, c]";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            SIBLING_DELIMITERS,
+            text,
+            None,
+            &[],
+        );
+
+        assert_eq!(covered(tokens, text), ["[a,", ", c]"]);
     }
 }
