@@ -181,7 +181,8 @@ pub(crate) enum UpstreamRequest {
         /// in a virtual document refers to the text last sent for it on THIS
         /// connection.
         connection: ConnectionKey,
-        /// Which of the processes that use `connection` in turn sent it.
+        /// Identifies the process that sent it: a replacement reuses
+        /// `connection` under a newer generation.
         connection_generation: u64,
         reply: oneshot::Sender<bool>,
         cancel: ForwardedRequestCancel,
@@ -201,9 +202,9 @@ pub(crate) enum UpstreamRequest {
         /// connection's didOpen starts its own counter and each is sent
         /// updates on its own), so the translation must know which one.
         connection: ConnectionKey,
-        /// Which of the processes that use `connection` in turn sent it. One
-        /// being replaced keeps its reader until it has shut down, and was sent
-        /// other text than its successor.
+        /// Identifies the process that sent it: a replacement reuses
+        /// `connection` under a newer generation. The old process keeps its
+        /// reader until it has shut down, and may have been sent other text.
         connection_generation: u64,
         reply: oneshot::Sender<tower_lsp_server::ls_types::ApplyWorkspaceEditResponse>,
         cancel: ForwardedRequestCancel,

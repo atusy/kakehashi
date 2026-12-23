@@ -80,9 +80,9 @@ impl ShowDocumentTranslator {
     /// coordinates when the offset resolves); forward `params` unchanged only when
     /// the URI isn't a resolvable virtual document. `connection` is the
     /// `(server, root)` key of the downstream connection the request arrived
-    /// on, and `connection_generation` tells which of the processes that use it
-    /// in turn; the selection refers to the text of that one. See the module
-    /// docs for the exact behavior.
+    /// on, and `connection_generation` identifies the process that sent it,
+    /// because a replacement reuses the key; the selection refers to the text
+    /// of that process. See the module docs for the exact behavior.
     pub(super) async fn translate(
         &self,
         mut params: ShowDocumentParams,

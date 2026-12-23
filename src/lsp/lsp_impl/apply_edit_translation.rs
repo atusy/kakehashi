@@ -130,11 +130,12 @@ impl ApplyEditTranslator {
     /// edit touches no virtual URIs, forward `params` with the bridge-local
     /// `TextDocumentEdit.version`s nulled and no-op virtual entries removed
     /// (otherwise unchanged). `connection` is the `(server, root)` key of the
-    /// downstream connection the request arrived on, and `connection_generation` tells which of the processes that use it
-    /// in turn — an edit of a virtual document is checked against what that
-    /// process was last sent for it. `Err` carries the `failureReason` for a
-    /// local `applied: false` answer — the edit must not reach the editor. See
-    /// the module docs for the exact behavior.
+    /// downstream connection the request arrived on, and
+    /// `connection_generation` identifies the process that sent it, because a
+    /// replacement reuses the key. An edit of a virtual document is checked
+    /// against what that process was last sent for it. `Err` carries the
+    /// `failureReason` for a local `applied: false` answer — the edit must not
+    /// reach the editor. See the module docs for the exact behavior.
     pub(super) async fn translate(
         &self,
         mut params: ApplyWorkspaceEditParams,
