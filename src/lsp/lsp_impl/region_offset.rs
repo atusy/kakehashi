@@ -17,6 +17,12 @@
 //! lifetime (incarnation) gate every resolve shares, and the revision gate
 //! the code action resolve adds, live here too.
 //!
+//! The live parse can be ahead of the text a downstream server has, because
+//! the `didChange` goes out after the parse is published. A caller mapping
+//! positions the server chose by itself must therefore compare the region's
+//! text, which [`resolve_region`] returns with the geometry, with what that
+//! server was last sent (`BridgeCoordinator::last_sent`).
+//!
 //! [`ShowDocumentTranslator`]: super::show_document_translation::ShowDocumentTranslator
 //! [`ApplyEditTranslator`]: super::apply_edit_translation::ApplyEditTranslator
 

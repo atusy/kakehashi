@@ -172,11 +172,14 @@ pub(crate) enum UpstreamRequest {
         reply: oneshot::Sender<Option<tower_lsp_server::ls_types::MessageActionItem>>,
         cancel: ForwardedRequestCancel,
     },
-    /// Forward a `window/showDocument` (URI passed through verbatim, including
-    /// virtual-document URIs); the editor's success flag is relayed back.
+    /// Forward a `window/showDocument`; the editor's success flag is relayed
+    /// back. The forwarding loop translates a virtual-document URI and
+    /// selection back to the host document before the editor sees them.
     ShowDocument {
         params: tower_lsp_server::ls_types::ShowDocumentParams,
-        /// The `(server, root)` connection the request arrived on.
+        /// The `(server, root)` connection the request arrived on: a selection
+        /// in a virtual document refers to the text last sent for it on THIS
+        /// connection.
         connection: ConnectionKey,
         reply: oneshot::Sender<bool>,
         cancel: ForwardedRequestCancel,
@@ -294,9 +297,9 @@ pub(crate) struct ServerRequestDeps {
     pub(crate) experimental_enabled: bool,
     pub(crate) server_name: Option<String>,
     /// The `(server, root)` key of this connection, carried on forwarded
-    /// `workspace/applyEdit` requests so the translation can validate
-    /// downstream-supplied `TextDocumentEdit.version`s against the version the
-    /// bridge tracks for the virtual document on THIS connection.
+    /// `workspace/applyEdit` and `window/showDocument` requests so the
+    /// translation can check their positions against what THIS connection was
+    /// last sent for the virtual document.
     pub(crate) connection_key: ConnectionKey,
     /// Live downstream slots available to `kakehashi/bridge/peer*` handlers.
     pub(crate) peer_directory: Arc<peer::PeerDirectory>,
