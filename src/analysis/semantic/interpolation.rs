@@ -52,9 +52,10 @@ impl<'tree> Delimiters<'tree> {
     ///
     /// Queries that match the delimiters one by one, or that have only an
     /// opening one (`$name`), leave the extent to the node they belong to.
-    fn range(&self) -> Option<CaptureRange> {
+    /// `string` is an ancestor of the first delimiter.
+    fn range(&self, string: Node<'tree>) -> Option<CaptureRange> {
         if self.is_single() {
-            let node = self.first.parent()?;
+            let node = parent_within(string, self.first)?;
             Some(range_between(&node, &node))
         } else {
             Some(range_between(&self.first, &self.last))
@@ -63,6 +64,19 @@ impl<'tree> Delimiters<'tree> {
 
     fn is_single(&self) -> bool {
         self.first == self.last
+    }
+}
+
+/// The parent of `node`, looked up from its ancestor `within`, because
+/// [`Node::parent`] searches the tree from its root each time.
+fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'tree>> {
+    let mut parent = within;
+    loop {
+        let child = parent.child_with_descendant(node)?;
+        if child == node {
+            return Some(parent);
+        }
+        parent = child;
     }
 }
 
@@ -156,7 +170,7 @@ impl<'tree> InterpolationFinder<'tree> {
                 continue;
             };
 
-            let Some(range) = delimiters.range() else {
+            let Some(range) = delimiters.range(string) else {
                 continue;
             };
             // Delimiters of the string itself yield the whole string.
