@@ -1972,8 +1972,8 @@ fn spawn_upstream_request(
                 // document before forwarding, so the editor opens the real file
                 // (#403). For a resolvable virtual URI the host URI is always
                 // used (selection translated, or dropped if the offset can't be
-                // rebuilt or belongs to text the server was not sent); only a non-virtual/unresolvable URI is forwarded
-                // unchanged. See `ShowDocumentTranslator::translate`.
+                // rebuilt or belongs to text the server was not sent); only a
+                // non-virtual/unresolvable URI is forwarded unchanged. See `ShowDocumentTranslator::translate`.
                 let params = match &translators {
                     Some(translators) => {
                         translators
