@@ -2007,8 +2007,10 @@ impl LanguageServerPool {
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
+        connection_generation: u64,
     ) -> Option<SentContent> {
-        self.document_tracker.last_sent(virtual_uri, connection_key)
+        self.document_tracker
+            .last_sent(virtual_uri, connection_key, connection_generation)
     }
 
     /// Find ALL connections (`(server, root)` keys) that have opened a given
@@ -2595,6 +2597,12 @@ impl LanguageServerPool {
             content,
             generation,
         );
+    }
+
+    /// Forget the documents of `connection_key`, as replacing its process does.
+    #[cfg(test)]
+    pub(super) async fn replace_process_for_test(&self, connection_key: &ConnectionKey) {
+        self.document_tracker.purge_connection(connection_key).await;
     }
 
     /// Record `content` as sent to `connection_key`, as a confirmed
@@ -4457,6 +4465,10 @@ impl LanguageServerPool {
                 // The applyEdit version validation scopes downstream-supplied
                 // versions to this connection's version space (PR-L).
                 connection_key: connection_key.clone(),
+                // Every purge that bumps it retires the process and runs under
+                // the `connections` lock held here, so it stays this process's
+                // own for as long as the process is current.
+                connection_generation: self.document_connection_generation(&connection_key),
                 peer_directory: Arc::clone(&self.peer_directory),
                 response_tx: tx.clone(),
                 dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -7122,6 +7134,59 @@ mod tests {
         .expect("the handshake must queue consolidation");
         pool.consolidate_shared_instance("lua").await;
         assert!(!pool.holds_connection(&fallback).await);
+    }
+
+    /// A request must name the process it came from: the generation its
+    /// documents are opened under, which the purge of the previous process set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_respawned_server_sends_requests_under_its_own_generation() {
+        let pool = LanguageServerPool::new();
+        let frame = |message: serde_json::Value| {
+            let body = message.to_string();
+            format!("Content-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let output = frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} }
+        })) + &frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "window/showDocument",
+            "params": { "uri": "file:///x.lua" }
+        }));
+        let config = crate::config::settings::BridgeServerConfig {
+            cmd: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "printf %s \"$1\"; cat >/dev/null".into(),
+                "sh".into(),
+                output,
+            ]),
+            ..devnull_config()
+        };
+        let key = pool.connection_key("lua", &config, None);
+        pool.insert_connection(create_handle_with_key(ConnectionState::Failed, key.clone()).await)
+            .await;
+        let mut upstream = pool.take_upstream_request_rx().unwrap();
+
+        pool.get_or_create_connection_wait_ready("lua", &config, None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let generation = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let UpstreamRequest::ShowDocument {
+                    connection,
+                    connection_generation,
+                    ..
+                } = upstream.recv().await.expect("channel open")
+                {
+                    assert_eq!(connection, key);
+                    break connection_generation;
+                }
+            }
+        })
+        .await
+        .expect("the request must be forwarded");
+        assert_eq!(generation, 1, "the previous process was generation 0");
+        assert_eq!(generation, pool.document_connection_generation(&key));
     }
 
     #[cfg(unix)]

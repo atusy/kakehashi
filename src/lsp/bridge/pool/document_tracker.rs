@@ -593,6 +593,11 @@ impl DocumentTracker {
     /// update is on its way to the send queue, or it was dropped there. The
     /// next sync sends again and restores the record.
     ///
+    /// `connection_generation` is the [`Self::connection_generation`] the asking
+    /// process was spawned under. `None` when it is no longer the current one:
+    /// a replacement reuses the key, and its record says nothing about the text
+    /// of the process it replaced, which can still send while it shuts down.
+    ///
     /// It says what was *enqueued*, not what the server has read.
     ///
     /// The record, not `document_versions`, is what a server-initiated edit is
@@ -603,6 +608,7 @@ impl DocumentTracker {
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
+        connection_generation: u64,
     ) -> Option<SentContent> {
         let sent = self
             .document_fingerprints
@@ -611,6 +617,12 @@ impl DocumentTracker {
             .get(connection_key)?
             .get(virtual_uri)
             .copied()?;
+        // Checked after the read: a purge bumps the generation before it clears
+        // the records, so an unchanged one means that the record just read was
+        // not left by a successor of the process asked about.
+        if self.connection_generation(connection_key) != connection_generation {
+            return None;
+        }
         // A pending claim means a didOpen is not confirmed as sent, so the
         // record can only be left from an earlier lifetime of the document.
         let opening = self
@@ -1662,7 +1674,10 @@ mod tests {
         let uri_string = virtual_uri.to_uri_string();
 
         assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
-        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
+        assert_eq!(
+            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
+            None
+        );
 
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
@@ -1673,12 +1688,14 @@ mod tests {
             "local x = 1",
             tracker.connection_generation(&conn),
         );
-        let sent = tracker.last_sent(&uri_string, &conn).expect("recorded");
+        let sent = tracker
+            .last_sent(&uri_string, &conn, tracker.connection_generation(&conn))
+            .expect("recorded");
         assert_eq!(sent.version(), DID_OPEN_VERSION);
         assert!(sent.is_text("local x = 1"));
         assert!(!sent.is_text("local x = 2"));
         assert_eq!(
-            tracker.last_sent(&uri_string, &ConnectionKey::for_server("other")),
+            tracker.last_sent(&uri_string, &ConnectionKey::for_server("other"), 0),
             None,
             "another connection was sent nothing"
         );
@@ -1718,7 +1735,10 @@ mod tests {
             "precondition: the prior lifetime's membership is still visible"
         );
 
-        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
+        assert_eq!(
+            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
+            None
+        );
     }
 
     /// The version moves on before the didChange is sent. Between the two,
@@ -1745,7 +1765,10 @@ mod tests {
             .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
             .await;
         assert_eq!(dropped, Some(2));
-        assert_eq!(tracker.last_sent(&uri_string, &conn), None);
+        assert_eq!(
+            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
+            None
+        );
 
         let version = tracker
             .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 3")
@@ -1754,7 +1777,9 @@ mod tests {
         tracker
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 3", version)
             .await;
-        let sent = tracker.last_sent(&uri_string, &conn).expect("recorded");
+        let sent = tracker
+            .last_sent(&uri_string, &conn, tracker.connection_generation(&conn))
+            .expect("recorded");
         assert_eq!(sent.version(), 3);
         assert!(sent.is_text("local x = 3"));
     }
@@ -1789,7 +1814,14 @@ mod tests {
             .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2", version)
             .await;
 
-        assert_eq!(tracker.last_sent(&virtual_uri.to_uri_string(), &conn), None);
+        assert_eq!(
+            tracker.last_sent(
+                &virtual_uri.to_uri_string(),
+                &conn,
+                tracker.connection_generation(&conn)
+            ),
+            None
+        );
     }
 
     /// A close takes the document off the connection before its record goes.
@@ -1810,7 +1842,14 @@ mod tests {
         );
 
         tracker.remove_host_virtual_docs(&host_uri).await;
-        assert_eq!(tracker.last_sent(&virtual_uri.to_uri_string(), &conn), None);
+        assert_eq!(
+            tracker.last_sent(
+                &virtual_uri.to_uri_string(),
+                &conn,
+                tracker.connection_generation(&conn)
+            ),
+            None
+        );
     }
 
     /// Test that unclaim_document removes the version entry.

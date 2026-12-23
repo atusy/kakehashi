@@ -117,6 +117,7 @@ pub(in crate::lsp::bridge) fn handle(
         .send(UpstreamRequest::ApplyEdit {
             params,
             connection: deps.connection_key.clone(),
+            connection_generation: deps.connection_generation,
             reply: reply_tx,
             cancel,
         })

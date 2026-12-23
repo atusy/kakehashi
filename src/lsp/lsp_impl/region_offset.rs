@@ -387,6 +387,13 @@ pub(super) mod test_support {
                 .await;
         }
 
+        /// Replace the process of `connection` by one that has the block open
+        /// with its current text.
+        pub(in crate::lsp::lsp_impl) async fn replace_process(&self, connection: &ConnectionKey) {
+            self.bridge.replace_process_for_test(connection).await;
+            self.open_on(connection).await;
+        }
+
         /// Forward the block's current text to `connection`; returns the
         /// version sent, `None` when the text is unchanged.
         pub(in crate::lsp::lsp_impl) async fn forward_to(

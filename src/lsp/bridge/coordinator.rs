@@ -364,8 +364,10 @@ impl BridgeCoordinator {
         &self,
         virtual_uri: &str,
         connection_key: &crate::lsp::bridge::pool::ConnectionKey,
+        connection_generation: u64,
     ) -> Option<crate::lsp::bridge::SentContent> {
-        self.pool.last_sent(virtual_uri, connection_key)
+        self.pool
+            .last_sent(virtual_uri, connection_key, connection_generation)
     }
 
     /// Access the underlying node tracker.
@@ -692,6 +694,15 @@ impl BridgeCoordinator {
         self.pool
             .open_document_with_content_for_test(host_uri, virtual_uri, connection_key, content)
             .await
+    }
+
+    /// Forget the documents of a connection, as replacing its process does.
+    #[cfg(test)]
+    pub(crate) async fn replace_process_for_test(
+        &self,
+        connection_key: &crate::lsp::bridge::pool::ConnectionKey,
+    ) {
+        self.pool.replace_process_for_test(connection_key).await
     }
 
     /// Record `content` as sent to a connection, as a confirmed `didChange`
