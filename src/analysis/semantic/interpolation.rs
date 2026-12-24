@@ -99,7 +99,8 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
 /// Whether `delimiter`, which starts `node`, is text because the next child of
 /// `node` begins with `next`, another delimiter of its kind, as in CMake's
 /// `"$${name}"`, `"$ ${name}"` or `"$$"`. Both are code if they open nested nodes
-/// of one kind, as in `${${name}}` in properties files.
+/// of one kind, as in `${${name}}` in properties files, even if the inner one has
+/// no code yet, as in an unfinished `"$$"` in Fish.
 fn is_literal_before(delimiter: Node, next: Node, node: Node) -> bool {
     next.kind_id() == delimiter.kind_id()
         && node
@@ -512,6 +513,7 @@ mod tests {
     #[case::two_literal_ones("[``]", &[])]
     #[case::nested_nodes_of_one_kind("[((a))]", &["((a))"])]
     #[case::nested_with_a_node_between("[((a).b)]", &["((a).b)"])]
+    #[case::nested_without_code("function* f() { [yield yield] }", &["yield yield"])]
     #[case::one_after_another("[(a)(b)]", &["(a)", "(b)"])]
     #[case::code_before_the_next("[(a, (b) => c)]", &["(a, (b) => c)"])]
     #[case::next_of_another_kind("[([a])]", &["([a])"])]
@@ -521,7 +523,7 @@ mod tests {
     ) {
         let tokens = collect(
             &tree_sitter_javascript::LANGUAGE.into(),
-            r#"(array) @string ["(" "[" "`"] @punctuation.special"#,
+            r#"(array) @string ["(" "[" "`" "yield"] @punctuation.special"#,
             text,
         );
 
