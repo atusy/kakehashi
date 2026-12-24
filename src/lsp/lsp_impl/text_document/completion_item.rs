@@ -9,7 +9,7 @@ use tower_lsp_server::ls_types::CompletionItem;
 use url::Url;
 
 use super::super::Kakehashi;
-use crate::lsp::bridge::{CompletionResolveDocument, HostRevision, RegionOffset};
+use crate::lsp::bridge::{CompletionResolveDocument, HostRevision, RegionOffset, UpstreamId};
 use crate::lsp::bridge::{KakehashiEnvelope, extract_envelope};
 use crate::lsp::current_upstream_id;
 use crate::lsp::lsp_impl::region_offset::{resolve_region, resolved_region_geometry};
@@ -38,127 +38,24 @@ impl Kakehashi {
         // toggling `host_layer` on a virt envelope. It is not a security
         // boundary (the envelope round-trips through unprotected client `data`)
         // — it guards against accidental bypass, and the host path fails soft.
-        let envelope = extract_envelope(&params);
-        if let Some(envelope) = &envelope {
-            let Ok(uri) = Url::parse(&envelope.host_uri) else {
-                return Ok(params);
-            };
-            // Refuse an old lifetime before connection acquisition or a parse
-            // wait on the reopened document. Rechecked under the edit lock.
-            if !self.host_incarnation_is_current(&uri, envelope.incarnation) {
-                return Ok(params);
-            }
+        let Some(envelope) = extract_envelope(&params) else {
+            return Ok(params);
+        };
+        let Ok(host_uri) = Url::parse(&envelope.host_uri) else {
+            return Ok(params);
+        };
+        // Refuse an old lifetime before connection acquisition or a parse
+        // wait on the reopened document. Rechecked under the edit lock.
+        if !self.host_incarnation_is_current(&host_uri, envelope.incarnation) {
+            return Ok(params);
         }
-        let unresolved = envelope.as_ref().map(|_| params.clone());
-        let settings = self.settings_manager.load_settings();
-        let pool = self.bridge.pool_arc();
         let upstream_id = current_upstream_id();
         let (cancel_rx, _cancel_guard) = self.subscribe_cancel(upstream_id.as_ref());
         let _sweep = crate::lsp::lsp_impl::bridge_context::UpstreamRegistrySweepGuard::new(
-            std::sync::Arc::clone(&pool),
+            self.bridge.pool_arc(),
             upstream_id.clone(),
         );
-        let resolve = async {
-            let mut revision_then = None;
-            // Polled only after the origin connection is ready. Do not hold an
-            // edit lock during a handshake, parse wait, or downstream reply.
-            let document = async {
-                let envelope = envelope.as_ref()?;
-                let host_url = Url::parse(&envelope.host_uri).ok()?;
-                if !self.host_incarnation_is_current(&host_url, envelope.incarnation) {
-                    return None;
-                }
-                if !envelope.is_host_layer() {
-                    self.wait_for_resolve_parse(&host_url).await;
-                }
-                let edit_lock = self.documents.edit_lock(&host_url);
-                let edit_guard = std::sync::Arc::clone(&edit_lock).lock_owned().await;
-                let prepared = (|| {
-                    if !self.host_incarnation_is_current(&host_url, envelope.incarnation) {
-                        return None;
-                    }
-                    let (host_text, incarnation, content_version) = {
-                        let doc = self.documents.get(&host_url)?;
-                        (doc.text_arc(), doc.incarnation(), doc.content_version())
-                    };
-                    if Some(incarnation) != envelope.incarnation {
-                        return None;
-                    }
-                    let (language_id, text, geometry) = if envelope.is_host_layer() {
-                        (self.document_language(&host_url)?, host_text, None)
-                    } else {
-                        let region = resolve_region(
-                            &self.documents,
-                            &self.language,
-                            &self.bridge,
-                            &host_url,
-                            &envelope.region_id,
-                        )?;
-                        let text = std::sync::Arc::from(region.virtual_content.as_str());
-                        let (offset, end, contiguous, language) = resolved_region_geometry(region);
-                        if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
-                            return None;
-                        }
-                        (language, text, Some((offset, end)))
-                    };
-                    Some((
-                        language_id,
-                        text,
-                        geometry,
-                        HostRevision {
-                            incarnation,
-                            content_version,
-                        },
-                    ))
-                })();
-                let Some((language_id, text, geometry, revision)) = prepared else {
-                    drop(edit_guard);
-                    self.documents
-                        .remove_edit_lock_if_unshared(&host_url, &edit_lock);
-                    return None;
-                };
-                revision_then = Some(revision.content_version);
-                Some(CompletionResolveDocument {
-                    host_uri: host_url,
-                    language_id,
-                    text,
-                    geometry,
-                    revision,
-                    edit_guard,
-                })
-            };
-            let resolved = pool
-                .dispatch_completion_resolve(params, &settings, upstream_id, document)
-                .await;
-            // Edits after enqueue are allowed to proceed, but their older
-            // reply must not surface coordinates for the superseded text.
-            if let (Some(envelope), Some(unresolved)) = (envelope.as_ref(), unresolved) {
-                let Ok(host_url) = Url::parse(&envelope.host_uri) else {
-                    return unresolved;
-                };
-                if !self.host_incarnation_is_current(&host_url, envelope.incarnation) {
-                    log::debug!(
-                        target: "kakehashi::bridge",
-                        "completionItem/resolve: {} was reopened while resolving; returning item unresolved",
-                        envelope.host_uri
-                    );
-                    return unresolved;
-                }
-                let revision_now = self
-                    .documents
-                    .get(&host_url)
-                    .map(|document| document.content_version());
-                if revision_now != revision_then {
-                    log::debug!(
-                        target: "kakehashi::bridge",
-                        "completionItem/resolve: {} was edited while resolving; returning item unresolved",
-                        envelope.host_uri
-                    );
-                    return unresolved;
-                }
-            }
-            resolved
-        };
+        let resolve = self.attempt_completion_resolve(params, &envelope, &host_uri, upstream_id);
         match cancel_rx {
             Some(rx) => tokio::select! {
                 biased;
@@ -167,6 +64,125 @@ impl Kakehashi {
             },
             None => Ok(resolve.await),
         }
+    }
+
+    /// Resolve `params` on its origin server against the document as it is
+    /// now. The item comes back unresolved when the document changed before
+    /// the reply arrived.
+    async fn attempt_completion_resolve(
+        &self,
+        params: CompletionItem,
+        envelope: &KakehashiEnvelope,
+        host_uri: &Url,
+        upstream_id: Option<UpstreamId>,
+    ) -> CompletionItem {
+        let unresolved = params.clone();
+        let settings = self.settings_manager.load_settings();
+        let mut revision_then = None;
+        // Polled only after the origin connection is ready. Do not hold an
+        // edit lock during a handshake, parse wait, or downstream reply.
+        let document = async {
+            let document = self.capture_resolve_document(envelope, host_uri).await?;
+            revision_then = Some(document.revision.content_version);
+            Some(document)
+        };
+        let resolved = self
+            .bridge
+            .pool()
+            .dispatch_completion_resolve(params, &settings, upstream_id, document)
+            .await;
+        // Edits after enqueue are allowed to proceed, but their older
+        // reply must not surface coordinates for the superseded text.
+        if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
+            log::debug!(
+                target: "kakehashi::bridge",
+                "completionItem/resolve: {host_uri} was reopened while resolving; returning item unresolved"
+            );
+            return unresolved;
+        }
+        let revision_now = self
+            .documents
+            .get(host_uri)
+            .map(|document| document.content_version());
+        if revision_now != revision_then {
+            log::debug!(
+                target: "kakehashi::bridge",
+                "completionItem/resolve: {host_uri} was edited while resolving; returning item unresolved"
+            );
+            return unresolved;
+        }
+        resolved
+    }
+
+    /// Capture the current text of the item's document, and for a virtual item
+    /// the current geometry of its region, under the document's edit lock,
+    /// which the result keeps. `None` when the item no longer belongs to the
+    /// document as it is now.
+    async fn capture_resolve_document(
+        &self,
+        envelope: &KakehashiEnvelope,
+        host_uri: &Url,
+    ) -> Option<CompletionResolveDocument> {
+        if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
+            return None;
+        }
+        if !envelope.is_host_layer() {
+            self.wait_for_resolve_parse(host_uri).await;
+        }
+        let edit_lock = self.documents.edit_lock(host_uri);
+        let edit_guard = std::sync::Arc::clone(&edit_lock).lock_owned().await;
+        let prepared = (|| {
+            if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
+                return None;
+            }
+            let (host_text, incarnation, content_version) = {
+                let doc = self.documents.get(host_uri)?;
+                (doc.text_arc(), doc.incarnation(), doc.content_version())
+            };
+            if Some(incarnation) != envelope.incarnation {
+                return None;
+            }
+            let (language_id, text, geometry) = if envelope.is_host_layer() {
+                (self.document_language(host_uri)?, host_text, None)
+            } else {
+                let region = resolve_region(
+                    &self.documents,
+                    &self.language,
+                    &self.bridge,
+                    host_uri,
+                    &envelope.region_id,
+                )?;
+                let text = std::sync::Arc::from(region.virtual_content.as_str());
+                let (offset, end, contiguous, language) = resolved_region_geometry(region);
+                if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
+                    return None;
+                }
+                (language, text, Some((offset, end)))
+            };
+            Some((
+                language_id,
+                text,
+                geometry,
+                HostRevision {
+                    incarnation,
+                    content_version,
+                },
+            ))
+        })();
+        let Some((language_id, text, geometry, revision)) = prepared else {
+            drop(edit_guard);
+            self.documents
+                .remove_edit_lock_if_unshared(host_uri, &edit_lock);
+            return None;
+        };
+        Some(CompletionResolveDocument {
+            host_uri: host_uri.clone(),
+            language_id,
+            text,
+            geometry,
+            revision,
+            edit_guard,
+        })
     }
 }
 
