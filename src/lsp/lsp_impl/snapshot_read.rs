@@ -146,6 +146,25 @@ impl Kakehashi {
     }
 }
 
+/// The tracker's mint epoch, if `uri` is still at this revision.
+///
+/// The document's guard covers both reads, and an edit shifts the nodes and
+/// bumps the version under that same guard. Coordinates of the revision can
+/// therefore be minted under the returned epoch; a later edit changes it and
+/// the mint is refused. Reading the two apart could pair the version from
+/// before an edit with the epoch from after it.
+pub(crate) fn mint_epoch_at_revision(
+    documents: &crate::document::DocumentStore,
+    tracker: &crate::language::NodeTracker,
+    uri: &Url,
+    incarnation: u64,
+    content_version: u64,
+) -> Option<(u64, u64)> {
+    let document = documents.get(uri)?;
+    (document.incarnation() == incarnation && document.content_version() == content_version)
+        .then(|| tracker.mint_epoch(uri))
+}
+
 /// The body of [`Kakehashi::wait_for_current_snapshot`], over a bare
 /// [`DocumentStore`].
 ///
@@ -207,6 +226,45 @@ pub(crate) async fn wait_for_current_snapshot_in(
 mod tests {
     use super::*;
     use tower_lsp_server::LspService;
+
+    #[test]
+    fn mint_epoch_is_not_paired_with_a_half_applied_edit() {
+        let documents = Arc::new(crate::document::DocumentStore::new());
+        let tracker = Arc::new(crate::language::NodeTracker::new());
+        let uri = Url::parse("file:///mint-epoch.rs").unwrap();
+        let incarnation = documents.insert(uri.clone(), "old".into(), None, None);
+        let at_revision =
+            |version| mint_epoch_at_revision(&documents, &tracker, &uri, incarnation, version);
+        assert!(at_revision(0).is_some());
+
+        // Read from another thread right after the nodes moved, when the
+        // version is still the old one.
+        let (shifted_tx, shifted_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn({
+            let (documents, tracker, uri) = (documents.clone(), tracker.clone(), uri.clone());
+            move || {
+                shifted_rx.recv().unwrap();
+                mint_epoch_at_revision(&documents, &tracker, &uri, incarnation, 0)
+            }
+        });
+        documents
+            .apply_edit(&uri, "xold".into(), &[], || {
+                tracker.apply_input_edits(
+                    &uri,
+                    &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
+                );
+                shifted_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            })
+            .expect("the document is open");
+
+        assert_eq!(reader.join().unwrap(), None);
+        assert!(at_revision(1).is_some());
+        assert!(
+            mint_epoch_at_revision(&documents, &tracker, &uri, incarnation + 1, 1).is_none(),
+            "another lifetime of the document"
+        );
+    }
 
     fn server_with_doc(uri: &Url, text: &str) -> (LspService<Kakehashi>, u64) {
         let (service, _socket) = LspService::new(Kakehashi::new);

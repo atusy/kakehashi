@@ -53,6 +53,7 @@ use crate::language::query_exec::execute_query;
 use crate::language::query_loader::{QueryLoadError, QueryLoader};
 use crate::language::registry::LanguageRegistry;
 use crate::lsp::lsp_impl::kakehashi::node::injection_stack::walk_document_layers;
+use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
 use crate::lsp::lsp_impl::{Kakehashi, uri_to_url};
 use crate::text::PositionMapper;
 
@@ -1356,39 +1357,16 @@ impl Kakehashi {
         let snapshot_for_layers = std::sync::Arc::clone(&snapshot);
         let walk_cancel = cancel_token.clone();
         let inner_cancel = cancel_token.clone();
-        // Mint latch + currency gate, taken atomically UNDER the document's
-        // edit lock (populate's discipline, see
-        // `populate_injections_on_pool`): `did_change` shifts the tracker
-        // BEFORE it bumps `content_version` under this same lock, so a
-        // lock-free latch + version check could observe the intermediate
-        // state — latch matching the already-shifted tracker, version not
-        // yet bumped — and let the walk's per-layer batches mint
-        // old-snapshot coordinates as correct-at-birth. Under the lock the
-        // pair is atomic; an edit (or close) landing after the lock drops
-        // fails the per-layer batch latch instead, degrading that layer to
-        // the read-only fallback. Taken before the pool dispatch: an edit
-        // during the queue wait now refuses the batches rather than
-        // flipping the gate, the same read-only outcome; the sweep it
-        // permits stays bounded by the single-flight winner guard (see the
-        // sweep note in `execute_captures_walk`).
-        let (entry_mint_epoch, mint_into_tracker) = {
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let latch = tracker.mint_epoch(&uri);
-            let latest = self.documents.latest_snapshot(&uri);
-            let current = latest.as_ref().is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == parsed_version
-            });
-            if latest.is_none() {
-                // Reclaim the lock entry edit_lock() materialized for a
-                // closed document (identity+share-checked — see
-                // `remove_edit_lock_if_unshared`).
-                self.documents
-                    .remove_edit_lock_if_unshared(&uri, &edit_lock);
-            }
-            (latch, current)
-        };
+        // An edit (or close) landing after this read fails the per-layer batch
+        // latch, degrading that layer to the read-only fallback. Taken before
+        // the pool dispatch: an edit during the queue wait then refuses the
+        // batches, the same read-only outcome; the sweep it permits stays
+        // bounded by the single-flight winner guard (see the sweep note in
+        // `execute_captures_walk`).
+        let epoch_at_revision =
+            mint_epoch_at_revision(&self.documents, &tracker, &uri, incarnation, parsed_version);
+        let mint_into_tracker = epoch_at_revision.is_some();
+        let entry_mint_epoch = epoch_at_revision.unwrap_or_else(|| tracker.mint_epoch(&uri));
         let walk_future = self
             .compute_pool
             .run(Some(cancel_token.clone()), move || {

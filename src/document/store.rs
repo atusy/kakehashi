@@ -240,45 +240,29 @@ impl DocumentStore {
 
     /// Apply a `didChange`'s new text and log its edits for the **incremental
     /// parse seed** — the per-document-parse-scheduler flip's edit path.
+    /// `None`, without calling `shift_nodes`, when the document is not open.
     ///
-    /// The version bump marks the published tree stale. The watermark entry is
-    /// ensured and the `edits` are logged for the off-ingress `reparse_latest`'s
-    /// incremental seed. With no `edits` (full-text
-    /// sync) seeding is forbidden until a fresh tree is published (#348).
-    /// Coalesced edits accumulate in the log (see [`Document::apply_edit`]).
+    /// The version bump marks the published tree stale, and the `edits` are
+    /// logged for the off-ingress `reparse_latest`'s incremental seed. With no
+    /// `edits` (full-text sync) seeding is forbidden until a fresh tree is
+    /// published (#348). Coalesced edits accumulate in the log (see
+    /// [`Document::apply_edit`]).
     ///
-    /// Called under the per-URI edit lock with the document known to exist; the
-    /// `Vacant` branch (a reordered notification for an unopened URI) inserts a
-    /// tree-less document to mirror the prior `update_document` behavior.
-    pub(crate) fn apply_edit(&self, uri: &Url, text: String, edits: &[InputEdit]) {
-        // Hot path (a live document being edited): `get_mut` borrows the key, so no
-        // `Url` clone per keystroke. Only a miss falls back to `entry` (owned key),
-        // which also re-checks for a document a concurrent open inserted between the
-        // `get_mut` and here — mirroring `ParseScheduler::schedule` and the atomicity
-        // of the prior `update_document`. The `RefMut` / entry is dropped before the
-        // watermark update below (a separate map), keeping the
-        // `documents` shard lock held no longer than `update_document` did.
-        let incarnation = if let Some(mut doc) = self.documents.get_mut(uri) {
-            doc.apply_edit(text, edits);
-            doc.incarnation()
-        } else {
-            match self.documents.entry(uri.clone()) {
-                Entry::Occupied(mut entry) => {
-                    let doc = entry.get_mut();
-                    doc.apply_edit(text, edits);
-                    doc.incarnation()
-                }
-                Entry::Vacant(entry) => {
-                    // Reordered edit registering an unopened URI: a fresh
-                    // lifetime → fresh incarnation (mirrors `update_document`).
-                    let incarnation = self.next_incarnation();
-                    entry.insert(Document::new(text, incarnation));
-                    incarnation
-                }
-            }
-        };
-        // Keep the "live document ⟺ watermark entry" invariant (see `update_document`).
-        self.ensure_watermark_entry(uri, incarnation);
+    /// `shift_nodes` moves the tracked nodes. It runs under the document's
+    /// guard, so a reader that holds [`get`](Self::get) sees either both the
+    /// old version and the old positions, or both the new ones. The guard is
+    /// taken before the tracker's locks, never the other way round.
+    pub(crate) fn apply_edit<R>(
+        &self,
+        uri: &Url,
+        text: String,
+        edits: &[InputEdit],
+        shift_nodes: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut doc = self.documents.get_mut(uri)?;
+        let shifted = shift_nodes();
+        doc.apply_edit(text, edits);
+        Some(shifted)
     }
 
     /// Return the per-document `didChange` serialization lock, creating it on
@@ -860,10 +844,10 @@ mod tests {
         type Supersede = fn(&DocumentStore, &Url);
         let causes: [(&str, Supersede); 4] = [
             ("edit", |store, uri| {
-                store.apply_edit(uri, "# new\n".to_string(), &[])
+                store.apply_edit(uri, "# new\n".to_string(), &[], || ()).unwrap()
             }),
             ("edit back to the same text", |store, uri| {
-                store.apply_edit(uri, "# doc\n".to_string(), &[])
+                store.apply_edit(uri, "# doc\n".to_string(), &[], || ()).unwrap()
             }),
             ("reload", |store, _| {
                 store.invalidate_all_parses();
@@ -2012,7 +1996,7 @@ mod tests {
         let before = store.get(&uri).unwrap().incarnation();
 
         // An edit is the same lifetime — the incarnation must not move.
-        store.apply_edit(&uri, "xy".to_string(), &[]);
+        store.apply_edit(&uri, "xy".to_string(), &[], || ());
         let after = store.get(&uri).unwrap().incarnation();
 
         assert_eq!(
@@ -2175,7 +2159,7 @@ mod tests {
         // An edit is the same lifetime: `ensure_watermark_entry` must hit its
         // matching-incarnation fast path and leave the live ticket untouched (a
         // reset to 0 would prematurely release readers gated behind ticket 7).
-        store.apply_edit(&uri, "xy".to_string(), &[]);
+        store.apply_edit(&uri, "xy".to_string(), &[], || ());
         assert_eq!(
             watermark_of(&store, &uri),
             Some(7),

@@ -53,8 +53,6 @@ impl TextIngress {
         } else {
             edits.iter().map(EditInfo::from).collect()
         };
-        let invalidated = self.bridge.apply_input_edits(uri, &node_edits);
-
         // The content-version bump makes the published snapshot non-current:
         // current-only readers see no tree until the reparse lands (#342/#374),
         // while `latest_snapshot` readers keep serving the stale-but-consistent
@@ -62,7 +60,9 @@ impl TextIngress {
         // the off-ingress reparse can replay them onto the published tree and
         // parse incrementally. A full-text sync (`edits` empty) forbids seeding
         // and parses from scratch (#348).
-        self.documents.apply_edit(uri, text, &edits);
+        let invalidated = self.documents.apply_edit(uri, text, &edits, || {
+            self.bridge.apply_input_edits(uri, &node_edits)
+        })?;
         Some(AppliedEdit { invalidated })
     }
 }

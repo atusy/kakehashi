@@ -3658,7 +3658,7 @@ mod tests {
         );
         server
             .documents
-            .apply_edit(&uri, "```lua\nlocal xy\n```\n".to_string(), &[]);
+            .apply_edit(&uri, "```lua\nlocal xy\n```\n".to_string(), &[], || ());
         assert_eq!(
             superseded(&contexts),
             [

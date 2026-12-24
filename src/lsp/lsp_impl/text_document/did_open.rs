@@ -2632,7 +2632,7 @@ print("hello")
         };
         server
             .documents
-            .apply_edit(&uri, after.to_string(), &[edit]);
+            .apply_edit(&uri, after.to_string(), &[edit], || ());
         assert!(server.documents.get(&uri).unwrap().tree().is_none());
 
         server
