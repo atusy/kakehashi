@@ -1837,12 +1837,13 @@ mod tests {
                 } else {
                     store.update_document(uri.clone(), "ab".into(), None);
                 }
+                let before = store.latest_snapshot(&uri).unwrap().slot.snapshot.unwrap();
 
                 let (held, content_version) =
                     held_after_treeless_parse(&store, &uri, incarnation, overtaken);
 
                 assert!(
-                    held.parsed_version < content_version,
+                    Arc::ptr_eq(&held, &before) && held.parsed_version < content_version,
                     "second_reload={second_reload}"
                 );
             }
