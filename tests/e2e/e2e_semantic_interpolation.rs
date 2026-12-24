@@ -7,6 +7,7 @@
 
 use crate::helpers::lsp_client::LspClient;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
 
 fn init_client(initialization_options: Value) -> LspClient {
     let mut client = LspClient::new();
@@ -30,6 +31,24 @@ fn init_client(initialization_options: Value) -> LspClient {
     );
     client.send_notification("initialized", json!({}));
     client
+}
+
+/// A client that highlights a language with a query of the test. Keep the returned
+/// query file while the client is in use.
+fn init_client_with_query(language: &str, query: &str) -> (LspClient, NamedTempFile) {
+    let file = tempfile::Builder::new()
+        .suffix(".scm")
+        .tempfile()
+        .expect("create query file");
+    std::fs::write(file.path(), query).expect("write query file");
+    let client = init_client(json!({
+        "languages": {
+            language: {
+                "queries": [{ "path": file.path(), "kind": "highlights" }]
+            }
+        }
+    }));
+    (client, file)
 }
 
 /// The parts of a one-line ASCII document covered by `string` tokens.
@@ -102,12 +121,8 @@ fn javascript_template_substitution_is_not_string() {
 /// is located by `@none`, by its delimiters, or by both.
 #[test]
 fn query_with_none_keeps_punching_and_gets_delimited_interpolations() {
-    let query = tempfile::Builder::new()
-        .suffix(".scm")
-        .tempfile()
-        .expect("create query file");
-    std::fs::write(
-        query.path(),
+    let (mut client, _query) = init_client_with_query(
+        "python",
         r#"
         (string) @string
         (interpolation expression: (identifier)) @none
@@ -117,15 +132,7 @@ fn query_with_none_keeps_punching_and_gets_delimited_interpolations() {
           expression: [(identifier) (attribute)]
           "}" @punctuation.special)
         "#,
-    )
-    .expect("write query file");
-    let mut client = init_client(json!({
-        "languages": {
-            "python": {
-                "queries": [{ "path": query.path(), "kind": "highlights" }]
-            }
-        }
-    }));
+    );
 
     assert_eq!(
         string_parts(
