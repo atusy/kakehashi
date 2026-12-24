@@ -617,10 +617,11 @@ where
                 match self.sequencer.edit_barrier(&uri) {
                     None => Box::pin(inner_fut),
                     Some(barrier) => {
-                        // Not in the future: it is first polled when one of the
-                        // server's request slots is free. Each batch of requests
-                        // behind a stuck edit would then wait for the full limit
-                        // after the batch before it.
+                        // Taken here and not inside the returned future, because
+                        // that is first polled when one of the server's request
+                        // slots is free. Each batch of requests behind a stuck
+                        // edit would then wait for the full limit after the batch
+                        // before it.
                         let deadline = Instant::now() + EDIT_WAIT_LIMIT;
                         Box::pin(async move {
                             if timeout_at(deadline, barrier.wait()).await.is_err() {
