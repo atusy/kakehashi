@@ -123,9 +123,10 @@ pub(crate) fn relay_to_aggregator(
 }
 
 /// Tears down a request's client-progress routing when dropped — i.e. when the
-/// dispatch call returns. It first deregisters the bridge tokens (so a late
-/// downstream `$/progress` no longer routes), then **synthesizes the terminal
-/// `End`** if the aggregator relayed a `Begin` but never an `End` — guaranteeing
+/// dispatch call, or a multi-region walk, returns. It first deregisters the
+/// bridge tokens (so a late downstream `$/progress` no longer routes), then
+/// **emits the terminal `End`** if the aggregator relayed a `Begin` but never an
+/// `End`: the winner's own if it was held, else a synthetic one — guaranteeing
 /// the editor's indicator is closed even when the downstream's own `End` raced
 /// the response or never came (ls-bridge-client-progress pairing invariant).
 pub(crate) struct ClientProgressDeregisterGuard {
@@ -162,7 +163,7 @@ impl Drop for ClientProgressDeregisterGuard {
         // notification before its response — and the response is what completes
         // fan-in and drops this guard (ls-bridge-message-ordering).
         self.registry.deregister(&self.tokens);
-        // Enqueue the synthetic terminal `End` **while still holding the aggregator
+        // Enqueue the terminal `End` **while still holding the aggregator
         // lock**, so it is ordered strictly before/after any concurrent reader's
         // relay (which also enqueues under the lock) — never interleaved. Combined
         // with `take_terminal_end` marking the lifecycle ended, no relay can escape

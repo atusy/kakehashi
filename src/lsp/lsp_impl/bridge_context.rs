@@ -253,7 +253,7 @@ pub(crate) struct PositionRequestContext {
 
 /// Document context plus a range.
 ///
-/// Used by range-based handlers (inlay_hint, color_presentation).
+/// Used by range-based handlers (inlay_hint, code_action, color_presentation).
 pub(crate) struct RangeRequestContext {
     /// The document-level context.
     pub(crate) document: DocumentRequestContext,
@@ -1830,9 +1830,9 @@ impl Kakehashi {
     /// at (0,0), outside any injection. Unconfigured injections (e.g.
     /// `markdown_inline`) contribute nothing but never shadow a configured region
     /// further down. A range spanning several injection fences yields one context
-    /// per fence, and the caller merges their results into one menu (#628
-    /// multi-region). The common case (a range within a single fence) returns
-    /// exactly one context.
+    /// per fence, and the caller merges their results (#628 multi-region). A
+    /// range within a single fence returns at most one, unless injections
+    /// overlap there.
     pub(crate) async fn resolve_bridge_contexts_for_all_overlapping_regions(
         &self,
         lsp_uri: &Uri,
@@ -1886,9 +1886,9 @@ impl Kakehashi {
             return Vec::new();
         };
         // Only the regions the range can touch are materialized (virtual
-        // content, offsets, region id): a visible-range request over a
-        // document with many injections pays for the few it covers. The exact
-        // per-region intersection is still `clamp_range_to_region` below.
+        // content, offsets, region id), though the injection query still runs
+        // over the whole document. The exact per-region intersection is
+        // `clamp_range_to_region` below.
         let host_bytes = mapper.position_to_byte_clamped(range.start)
             ..mapper.position_to_byte_clamped(range.end);
         let regions = crate::language::InjectionResolver::resolve_intersecting(

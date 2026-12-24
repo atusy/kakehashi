@@ -150,7 +150,7 @@ impl Kakehashi {
         range: Range,
         client_progress_token: Option<NumberOrString>,
     ) -> Result<Option<Vec<InlayHint>>> {
-        // Read before the preamble snapshots the document, so the stamp can
+        // Read before the region scan snapshots the document, so the stamp can
         // only be older than the content the hints were computed on, never
         // newer: an edit landing in between makes every hint of this
         // response fail soft on resolve until the editor's next request,
@@ -198,10 +198,12 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        // Every region shares this request's upstream id, so one cancel
-        // subscription covers the whole walk; the per-region dispatches get
-        // none of their own. Registry cleanup is left to the layer race's
-        // request-wide sweep, as the host layer shares the id.
+        // Every region shares this request's upstream id, so the per-region
+        // dispatches get no cancel subscription of their own. The one here is
+        // usually refused, as the layer race already holds it for the whole
+        // request and drops this future on cancel; it keeps the walk
+        // cancellable when driven outside the race. Registry cleanup is left
+        // to that race's sweep, as the host layer shares the id.
         let (cancel_rx, _cancel_guard) =
             self.subscribe_cancel(first.document.upstream_request_id.as_ref());
 
@@ -258,9 +260,10 @@ impl Kakehashi {
             },
             None => merge_region_results(walk.await, |hint: &InlayHint| hint.position),
         };
-        // Every region settled (or the walk was cancelled and dropped them):
-        // end the editor's progress now, before the no-result log, in the
-        // order a single dispatch tears its own guard down.
+        // Every region settled: end the editor's progress now, before the
+        // no-result log, in the order a single dispatch tears its own guard
+        // down. When the layer race drops this future instead, the guard's
+        // drop ends the progress.
         drop(progress_guard);
 
         result
@@ -520,12 +523,15 @@ fn clip_to_region_text(
 /// Any region that answered makes the merge an answer, with every answering
 /// region's hints. Only when none answered does it report no result (once,
 /// counting every region's errors), so a request over several regions logs
-/// as one request. A single region's result passes through unchanged.
+/// as one request; next to an answer, a region's errors are only in the
+/// server log, where the fan-in wrote them. When a single region answered,
+/// its hints keep the server's order.
 ///
 /// When several regions answered, the hints are stably sorted by `position`:
 /// regions come in document order of their starts, but overlapping
 /// same-depth regions interleave, so appending alone would not keep the
-/// hints in document order. Hints at one position keep their arrival order.
+/// hints in document order. Hints at one position keep the order of their
+/// regions, then of the server's answer.
 fn merge_region_results<T, K: Ord>(
     results: Vec<FanInResult<Option<Vec<T>>>>,
     position: impl Fn(&T) -> K,
@@ -608,8 +614,7 @@ mod tests {
         format!("{result:?}")
     }
 
-    /// One region's result passes through as it is, so a range inside a
-    /// single region answers exactly as it did before regions were merged.
+    /// One region's result passes through as it is.
     #[test]
     fn merge_region_results_passes_a_single_region_through() {
         for single in [
@@ -687,8 +692,7 @@ mod tests {
         assert!(items.is_sorted(), "{items:?}");
     }
 
-    /// A single region's hints keep the server's own order, even unsorted,
-    /// as they did before regions were merged.
+    /// A single region's hints keep the server's own order, even unsorted.
     #[test]
     fn merge_region_results_leaves_a_single_regions_order_alone() {
         let merged = merge_region_results(
@@ -738,9 +742,9 @@ mod tests {
         character: 0,
     };
 
-    /// `> ```lua` / `> local x = 1` / `> ````: content at host line 1, and
-    /// the virtual document's empty last line maps to the closing line with
-    /// offset 0, so its end is host (2,0), before the closing `> `.
+    /// A quoted fence whose one content line is host line 1. The virtual
+    /// document's empty last line maps to the closing-fence line with offset
+    /// 0, so its end is host (2,0), before the closing `> `.
     fn blockquoted() -> (
         crate::lsp::bridge::RegionOffset,
         tower_lsp_server::ls_types::Position,

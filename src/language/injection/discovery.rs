@@ -1330,9 +1330,9 @@ impl InjectionResolver {
     /// zero-length span at a region's edge still reaches it).
     ///
     /// The filter runs on the raw captures, before any virtual content,
-    /// offset table or region id is built, so a range request over a
-    /// document with many injections pays only for the ones it touches. It
-    /// is a superset filter: each capture is tested by the union of its node
+    /// offset table or region id is built, so only the regions it touches are
+    /// materialized; collecting the captures still covers the whole document.
+    /// It is a superset filter: each capture is tested by the union of its node
     /// and effective (`#offset!`) spans, and a combined group by the union of
     /// all its members, which is the span its one document covers, so a span
     /// inside a gap between members still selects the group. Callers apply
