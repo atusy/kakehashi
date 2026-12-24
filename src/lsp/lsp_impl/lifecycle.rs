@@ -1629,8 +1629,8 @@ fn spawn_upstream_request(
                     // Whether this connection ended up holding everything current
                     // state says it should. Cleared by an APPLICABLE host that
                     // failed to open, and by a host this pass could not look at
-                    // (parse unsettled, language still publishing, tree-less
-                    // placeholder) whose applicability is therefore unknown — a
+                    // (parse unsettled, language still publishing, parse without
+                    // a tree) whose applicability is therefore unknown — a
                     // host that supplies nothing for this connection is not a
                     // failed repair, it is not this connection's document.
                     // Counting those would report failure on essentially every
@@ -1825,9 +1825,9 @@ fn spawn_upstream_request(
                         };
                         let Some(injections) = injections else {
                             // The document could not be looked at: its
-                            // language is still publishing, or a reload
-                            // placeholder left it tree-less while its
-                            // replacement parse is queued. Not "nothing to
+                            // language is still publishing, its parse ended
+                            // without a tree, or a reload landed after the
+                            // wait for its parse. Not "nothing to
                             // repair" — report the connection incomplete; a
                             // parse that lands re-opens eagerly. (A document
                             // that stays tree-less has no regions to route
