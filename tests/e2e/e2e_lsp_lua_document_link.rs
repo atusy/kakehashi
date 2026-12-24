@@ -1103,3 +1103,31 @@ fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discard
 
     shutdown_client(&mut client);
 }
+
+/// An editor can hand back a link whose stamp is gone or has another type.
+/// Nothing then says which text it was made for, so it is not resolved.
+#[test]
+fn e2e_virtual_document_link_without_a_usable_stamp_stays_unresolved() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
+
+    let mut without = link.clone();
+    without["data"]["kakehashi"]
+        .as_object_mut()
+        .expect("envelope")
+        .remove("text_stamp")
+        .expect("the link must carry a stamp");
+    let mut number = link.clone();
+    number["data"]["kakehashi"]["text_stamp"] = json!(1);
+    for item in [without, number] {
+        let response = client.send_request("documentLink/resolve", item.clone());
+        assert_eq!(response["result"], item, "{response}");
+    }
+
+    let response = client.send_request("documentLink/resolve", link);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "the untouched link must still resolve: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
