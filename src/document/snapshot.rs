@@ -30,10 +30,10 @@ pub(crate) const CLOSED_INCARNATION: u64 = u64::MAX;
 ///
 /// `tree: Option` makes a **resolved-but-tree-less** outcome representable,
 /// distinct from the pre-first-parse `None` slot: it advances
-/// `parsed_version` and releases first-parse waiters to their
+/// `parsed_version` and releases waiting readers to their
 /// empty/`null`/`ContentModified` fallbacks.
 ///
-/// It arises two ways, and readers must handle both:
+/// A snapshot has no tree in two cases, and readers must handle both:
 /// - **No usable tree reached the publish.** No parser installed, the install
 ///   failed, or `ParseCoordinator::parse_with_pool` yielded nothing — a
 ///   `PARSE_TIMEOUT` abort, a panicking work unit, reload/retry exhaustion, or
