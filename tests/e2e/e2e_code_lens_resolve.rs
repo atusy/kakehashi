@@ -797,7 +797,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_edit_that_moved_the_region_is_di
             ]
         }),
     );
-    let response = client.receive_response_for_id_public(request_id);
+    let response = client.receive_released_response_for_id(request_id);
     assert_eq!(
         response["result"], lens,
         "a reply that lands after the region moved must leave the lens unresolved: {response}"
@@ -912,7 +912,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_equal_length_edit_is_discarded()
     );
     // The mock answers the parked resolve on the block's didChange.
     replace_one_character(&mut client, 3, 10, "2");
-    let response = client.receive_response_for_id_public(request_id);
+    let response = client.receive_released_response_for_id(request_id);
     assert_eq!(
         response["result"], lens,
         "a reply that lands after the block's text changed must leave the lens unresolved: {response}"
