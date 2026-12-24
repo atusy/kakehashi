@@ -2762,7 +2762,9 @@ impl LanguageServerPool {
             .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
             .await?
         {
-            // The document stopped being tracked in between.
+            // A close takes a document off the index before it waits for the
+            // transition. The recorded text then no longer counts as held,
+            // yet there is nothing new to send.
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 format!(
@@ -9029,25 +9031,20 @@ mod tests {
         assert_eq!(rule.request("A", Superseded).await, sent(&[OPEN_A]));
     }
 
-    /// `None` for the new version means "unchanged" to a forward pass. Here the
-    /// text is known to differ, so it must not pass for a server that was
-    /// brought up to date.
+    /// To a forward pass, nothing to send means that the server is up to date.
+    /// Here it must not: the document's `didClose` is about to be queued.
     #[tokio::test]
-    async fn a_request_fails_when_its_text_could_not_be_sent() {
+    async fn a_request_fails_when_its_document_is_being_closed() {
         let mut rule = RequestTextRule::new(4).await;
         rule.make_server_hold("A").await;
-        rule.pool
-            .document_tracker
-            .lock_document_versions_for_test()
-            .await
-            .clear();
+        rule.pool.remove_host_virtual_docs(&rule.host_uri).await;
         let generation = rule.pool.document_connection_generation(&rule.key);
         let outcome = rule
             .pool
             .bring_open_document_to_request_text(
                 &mut rule.sender,
                 &rule.virtual_uri,
-                &RequestText::new("B".to_owned(), CancelToken::default()),
+                &RequestText::new("A".to_owned(), CancelToken::default()),
                 &rule.key,
                 generation,
             )
