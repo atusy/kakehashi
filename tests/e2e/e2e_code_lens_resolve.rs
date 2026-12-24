@@ -749,22 +749,52 @@ fn e2e_virtual_code_lens_resolve_reply_after_a_reopen_is_discarded() {
 #[test]
 fn e2e_virtual_code_lens_resolve_reply_after_an_edit_that_moved_the_region_is_discarded() {
     let (mut client, _config_dir) = init_client_with_mode("code-lens-delayed-resolve");
-    open_markdown(&mut client);
-    let lens = code_lens_with_retry(&mut client).remove(0);
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
+        }}),
+    );
+    let lens = code_lenses_until(
+        &mut client,
+        MARKDOWN_URI,
+        |lenses| lenses.len() == 2,
+        "a lens of each block",
+    )
+    .remove(0);
+    assert_eq!(lens["range"]["start"]["line"], 3, "the first block's lens");
 
     let request_id = client.send_request_async("codeLens/resolve", lens.clone());
     assert!(
         client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
         "resolve must reach the downstream before the edit"
     );
-    // A line inserted above the fence moves the region; the fence content
-    // changes too, so the downstream receives the virtual didChange that
-    // releases its parked reply.
+    // The line inserted above moves the first block without changing its text.
+    // The second block does change, so the downstream receives the virtual
+    // didChange that releases its parked reply.
     client.send_notification(
         "textDocument/didChange",
         json!({
             "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
-            "contentChanges": [{ "text": "# Test\n\nmoved\n\n```lua\nlocal x = 12\n```\n" }]
+            "contentChanges": [
+                {
+                    "range": {
+                        "start": { "line": 7, "character": 10 },
+                        "end": { "line": 7, "character": 11 }
+                    },
+                    "text": "2"
+                },
+                {
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "text": "moved\n"
+                }
+            ]
         }),
     );
     let response = client.receive_response_for_id_public(request_id);

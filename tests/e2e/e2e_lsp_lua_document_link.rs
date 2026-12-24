@@ -919,10 +919,13 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
             "uri": uri,
             "languageId": "markdown",
             "version": 1,
-            "text": "```lua\nlocal x = 1\n```\n"
+            "text": "```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
         }}),
     );
-    let link = document_links_with_retry(&mut client, uri).remove(0);
+    let link = document_links_with_retry(&mut client, uri)
+        .into_iter()
+        .find(|link| link["range"]["start"]["line"] == 1)
+        .expect("a link of the first block");
 
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
@@ -932,14 +935,29 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
         ),
         "resolve must reach the downstream before the edit"
     );
-    // A line inserted above the fence moves the region; the fence content
-    // changes too, so the downstream receives the virtual didChange that
-    // releases its parked reply.
+    // The line inserted above moves the first block without changing its text.
+    // The second block does change, so the downstream receives the virtual
+    // didChange that releases its parked reply.
     client.send_notification(
         "textDocument/didChange",
         json!({
             "textDocument": { "uri": uri, "version": 2 },
-            "contentChanges": [{ "text": "moved\n\n```lua\nlocal x = 12\n```\n" }]
+            "contentChanges": [
+                {
+                    "range": {
+                        "start": { "line": 5, "character": 10 },
+                        "end": { "line": 5, "character": 11 }
+                    },
+                    "text": "2"
+                },
+                {
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "text": "moved\n"
+                }
+            ]
         }),
     );
     let response = client.receive_response_for_id_public(request_id);
