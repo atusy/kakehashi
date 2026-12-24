@@ -318,7 +318,8 @@ in progress, even when the document revision still matches.
 
 ### Undeterminable parses fail soft
 
-A parse that ended without a tree publishes a tree-less snapshot whose
+A parse that ended without a tree, with no older tree published, leaves a
+tree-less snapshot whose
 `parsed_version` equals the content version, so the parse wait alone classifies
 it as settled. The sweep does not use that currency as proof of an empty
 injection set: `bridge_injections` reports an undeterminable result for it, and
@@ -329,10 +330,11 @@ that does not land within its budget.
 Commands observing this incomplete result fail soft. Once the sender drops,
 the registry retires that completed barrier when a waiter observes it; a
 permanently tree-less document therefore does not leave that barrier blocking
-all later commands. A subsequent parse re-opens its regions eagerly. A tree-less
-snapshot still cannot distinguish a pending parse from a document that will
-never produce a tree, so the conservative failure remains an availability
-trade-off. It is not evidence that the downstream already holds its documents.
+all later commands. A subsequent parse re-opens its regions eagerly. A current
+tree-less snapshot may still gain a tree when an install finishes, or may belong
+to a document that will never produce one, so the conservative failure remains
+an availability trade-off. It is not evidence that the downstream already holds
+its documents.
 
 ### Required opens use revision-validated content
 

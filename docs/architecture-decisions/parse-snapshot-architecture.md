@@ -108,17 +108,21 @@ remain until their callers migrate. The contracts are distinct:
   — the *published* tree, which after a `didChange` is the stale one; the
   current-tree question adds `parsed_version == content_version`
   (`Document::has_current_tree`, `snapshot_has_tree` in the injection coordinator). A
-  **resolved-but-tree-less** outcome — a parse that completed with no usable tree
-  (no parser installed, install failed, or no usable tree reached the publish —
-  see `ParseSnapshot`), distinct from the pre-first-parse `None` — is
-  `resolved && !has_tree`; it advances `parsed_version` and releases waiting
-  readers (who then fall through to their empty / `null` / `ContentModified`
-  paths), which the old boolean `has_tree` could not express.
-- A settings or grammar reload (`Document::invalidate_parse`) takes two versions:
-  it publishes a tree-less placeholder at the first and leaves the document at
-  the second. Readers therefore need no knowledge of a reload. The placeholder
-  trails the document, so each reader treats it as it treats an edit whose
-  reparse is pending. No parse ever reads the placeholder's version, so the
+  **resolved-but-tree-less** outcome — no usable tree for this text (no parser
+  installed, install failed or still running, or no usable tree reached the
+  publish — see `ParseSnapshot`), distinct from the pre-first-parse `None` — is
+  `resolved && !has_tree` at the document's version; it advances
+  `parsed_version` and releases waiting readers (who then fall through to their
+  empty / `null` / `ContentModified` paths), which the old boolean `has_tree`
+  could not express.
+- A reload that invalidates the open documents (`Document::invalidate_parse`; the
+  reload after an install does not) takes two versions: it publishes a tree-less
+  placeholder at the first and leaves the document at the second. The placeholder
+  trails the document, so a reader needs no case of its own for it and treats it
+  as it treats an edit whose reparse is pending. What a reader does have to know
+  is that a reload retires languages loaded on demand: one that looks its language
+  up before it waits finds none until the reparse has loaded it again. No parse
+  ever reads the placeholder's version, so the
   equal-version arm below cannot attach a tree parsed before the reload, and the
   reparse replaces the placeholder whether or not it produces a tree. Stamping
   the placeholder at the document's own version made it look like a finished
@@ -817,7 +821,7 @@ protocol-appropriate `null`); `formatting`, `rangeFormatting`, and
 verbs share the treatment as well as the `textDocument/formatting`
 configuration key); a reparse that ends without a tree publishes that outcome
 for the version it read (`publish_treeless_parse`) unless an older tree is still
-published, so after a reload no reader waits for longer than the reparse takes;
+published, so after a reload the wait ends when the reparse does;
 and **every** reader inline-parse fallback is
 removed — `get_tree_with_wait`, `wait_for_epoch`, and the on-demand parse in
 `ensure_document_parsed` are gone, closing the resurrection vector.
