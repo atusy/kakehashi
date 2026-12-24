@@ -732,6 +732,40 @@ async fn reload_between_the_load_and_the_parse_of_an_open_keeps_the_language() {
     client.abort();
 }
 
+/// The load of an opened document can overlap a whole reload. What it found then
+/// is outdated, and the reload's own reparse still needs the stored language.
+#[test]
+fn reload_during_the_load_of_an_open_keeps_the_language() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let settings = search_path_settings(search_path.path());
+        let _ = server.language.load_settings(&settings);
+        let uri = Url::parse("file:///settings-reload/opening.lua").unwrap();
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            "local x = 1\n".into(),
+            Some("lua".into()),
+            None,
+        );
+
+        let parse = server.parse_coordinator();
+        let mut open =
+            std::pin::pin!(parse.parse_document(uri.clone(), Some("lua"), None, Some(incarnation)));
+        assert!(futures::poll!(open.as_mut()).is_pending());
+        let _ = server.language.load_settings(&settings);
+        server.documents.invalidate_all_parses();
+        drop(release);
+        open.await;
+
+        let document = server.documents.get(&uri).unwrap();
+        assert_eq!(document.language_id(), Some("lua"));
+        drop(document);
+        client.abort();
+    });
+}
+
 /// A configured language derived from a discovered one registers on every
 /// language reload and announces a refresh when it does; an identical reload
 /// must not run that registration at all.

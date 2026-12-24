@@ -752,13 +752,6 @@ impl ParseCoordinator {
         ticket: Option<u64>,
         expected_incarnation: Option<u64>,
     ) -> Option<ParseLineage> {
-        // A settings reload since `didOpen` loaded the language has retired it.
-        // Without a language this parse would record "none" over the label the
-        // client gave, and the reload's own reparse could not load it either.
-        let mut events = load_document_language(&self.language, &self.documents, &uri)
-            .await
-            .events;
-
         // Read the text the registering didOpen already stored (a refcount bump, not
         // a copy), together with the open lifetime's **incarnation**. A missing
         // document stops **without** touching the watermark: the
@@ -768,7 +761,7 @@ impl ParseCoordinator {
         // wakes its readers (they fall back). Unreachable while this parse is inline on
         // the writer ticket (a `didClose` is gated behind the open); the guard is for
         // the off-ingress open flip (#6), where a `didClose`/reopen can race it.
-        let Some((text, incarnation, content_version, version_cancel)) =
+        let (text, incarnation, content_version, version_cancel) =
             self.documents.get(&uri).and_then(|doc| {
                 if expected_incarnation.is_some_and(|expected| doc.incarnation() != expected) {
                     return None;
@@ -779,11 +772,17 @@ impl ParseCoordinator {
                     doc.content_version(),
                     doc.version_cancel_token(),
                 ))
-            })
-        else {
-            self.notifier().log_language_events(&events).await;
-            return None;
-        };
+            })?;
+
+        // A settings reload since `didOpen` loaded the language has retired it.
+        // Without a language this parse would record "none" over the label the
+        // client gave, and the reload's own reparse could not load it either.
+        // Load after the read above: if another reload invalidates the document
+        // during this load, the version read there is outdated, and nothing is
+        // recorded.
+        let mut events = load_document_language(&self.language, &self.documents, &uri)
+            .await
+            .events;
 
         // Publish the watermark on whichever path resolves the parse below, but
         // **only if this lifetime is still current**: a close + reopen re-seeds the
