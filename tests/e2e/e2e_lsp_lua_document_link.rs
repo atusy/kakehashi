@@ -981,6 +981,18 @@ fn open_block_with_link(
     mode: &str,
     event_dir: Option<&std::path::Path>,
 ) -> (LspClient, tempfile::TempDir, Value) {
+    let text = "# Test\n\n```lua\nlocal x = 1\n```\n";
+    let (client, config_dir, mut links) = open_blocks_with_links(mode, event_dir, text, 1);
+    (client, config_dir, links.remove(0))
+}
+
+/// Open `text`, which has `blocks` lua blocks, and return their links.
+fn open_blocks_with_links(
+    mode: &str,
+    event_dir: Option<&std::path::Path>,
+    text: &str,
+    blocks: usize,
+) -> (LspClient, tempfile::TempDir, Vec<Value>) {
     let (mut client, config_dir) = init_mock_document_link_client(mode, "lua", false, event_dir);
     client.send_notification(
         "textDocument/didOpen",
@@ -988,11 +1000,11 @@ fn open_block_with_link(
             "uri": EDITED_LINK_URI,
             "languageId": "markdown",
             "version": 1,
-            "text": "# Test\n\n```lua\nlocal x = 1\n```\n"
+            "text": text
         }}),
     );
-    let link = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
-    (client, config_dir, link)
+    let links = document_links_until(&mut client, EDITED_LINK_URI, blocks);
+    (client, config_dir, links)
 }
 
 /// Replace the character at `character` of host line `line` by `text`, which
@@ -1132,6 +1144,39 @@ fn e2e_virtual_document_link_without_a_usable_stamp_stays_unresolved() {
         response["result"]["tooltip"], "mock resolved:link-1",
         "the untouched link must still resolve: {response}"
     );
+
+    shutdown_client(&mut client);
+}
+
+/// An edit of another block while the downstream is still answering says
+/// nothing about this link, so its answer must arrive.
+#[test]
+fn e2e_virtual_document_link_resolve_reply_after_an_edit_of_another_block_is_kept() {
+    let (mut client, _config_dir, mut links) = open_blocks_with_links(
+        "document-link-delayed-resolve",
+        None,
+        "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n",
+        2,
+    );
+    let link = links.remove(0);
+    assert_eq!(link["range"]["start"]["line"], 3, "the first block's link");
+
+    let request_id = client.send_request_async("documentLink/resolve", link.clone());
+    assert!(
+        client.wait_for_log_message(
+            "document-link-resolve-started",
+            std::time::Duration::from_secs(10)
+        ),
+        "resolve must reach the downstream before the edit"
+    );
+    // The mock answers the parked resolve on the second block's didChange.
+    replace_one_character(&mut client, 7, 10, "2");
+    let response = client.receive_response_for_id_public(request_id);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "the link's own block is unchanged, so the answer must arrive: {response}"
+    );
+    assert_eq!(response["result"]["range"], link["range"]);
 
     shutdown_client(&mut client);
 }

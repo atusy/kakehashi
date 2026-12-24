@@ -992,3 +992,43 @@ fn e2e_virtual_code_lens_stays_unresolved_after_a_line_is_added_to_its_block() {
 
     shutdown(&mut client);
 }
+
+/// An edit of another block while the downstream is still answering says
+/// nothing about this lens, so its answer must arrive.
+#[test]
+fn e2e_virtual_code_lens_resolve_reply_after_an_edit_of_another_block_is_kept() {
+    let (mut client, _config_dir) = init_client_with_mode("code-lens-delayed-resolve");
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
+        }}),
+    );
+    let lens = code_lenses_until(
+        &mut client,
+        MARKDOWN_URI,
+        |lenses| lenses.len() == 2,
+        "a lens of each block",
+    )
+    .remove(0);
+    assert_eq!(lens["range"]["start"]["line"], 3, "the first block's lens");
+
+    let request_id = client.send_request_async("codeLens/resolve", lens.clone());
+    assert!(
+        client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
+        "resolve must reach the downstream before the edit"
+    );
+    // The mock answers the parked resolve on the second block's didChange.
+    replace_one_character(&mut client, 7, 10, "2");
+    let response = client.receive_response_for_id_public(request_id);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "the lens's own block is unchanged, so the answer must arrive: {response}"
+    );
+    assert_eq!(response["result"]["range"], lens["range"]);
+
+    shutdown(&mut client);
+}
