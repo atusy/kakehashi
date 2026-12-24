@@ -38,6 +38,7 @@ mod pool;
 pub(crate) use pool::{HostLanguageAdmission, INIT_TIMEOUT_SECS};
 mod progress_registry;
 mod protocol;
+mod request_text;
 mod root_markers;
 mod telemetry;
 #[cfg(test)]
@@ -89,6 +90,7 @@ pub(crate) use protocol::translate_virtual_range_to_host;
 pub(crate) use protocol::workspace_edit_has_effect;
 pub(crate) use protocol::workspace_edit_preserves_line_prefixes;
 pub(crate) use protocol::workspace_edit_within_region;
+pub(crate) use request_text::RequestText;
 pub(crate) use text_document::completion_item::CompletionResolveDocument;
 pub(crate) use text_document::host::HostResolveSnapshot;
 pub(crate) use text_document::host::{HostDocument, HostTextReader, normalize_host_goto_result};
@@ -117,6 +119,7 @@ mod tests {
     use super::pool::test_helpers::{is_lua_ls_available, lua_ls_config};
     use super::pool::{LanguageServerPool, UpstreamId};
     use super::protocol::RegionOffset;
+    use super::request_text::RequestText;
     use tower_lsp_server::ls_types::Position;
     use url::Url;
 
@@ -151,7 +154,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                virtual_content,
+                &RequestText::detached(virtual_content),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -190,7 +193,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                virtual_content,
+                &RequestText::detached(virtual_content),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -221,7 +224,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                virtual_content,
+                &RequestText::detached(virtual_content),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;

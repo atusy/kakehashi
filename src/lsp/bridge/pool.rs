@@ -203,6 +203,7 @@ use super::actor::{
     UpstreamNotification, UpstreamRequest, spawn_reader_task_for_server,
 };
 use super::connection::AsyncBridgeConnection;
+use super::request_text::RequestText;
 
 /// Upstream request ID carrying both numeric and string variants, since LSP
 /// defines `id: integer | string` (LSP 3.17 `CancelParams`). Both must be
@@ -2669,6 +2670,20 @@ impl LanguageServerPool {
             connection_key,
         )
         .await
+    }
+
+    /// Make the server hold the document a request is about, ahead of that
+    /// request.
+    pub(crate) async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
+        &self,
+        sender: &mut S,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+        text: &RequestText,
+        connection_key: &ConnectionKey,
+    ) -> io::Result<()> {
+        self.ensure_document_opened(sender, host_uri, virtual_uri, text, connection_key)
+            .await
     }
 
     /// Called with the document transition lock held so the repair cannot race
@@ -7724,7 +7739,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -7748,7 +7763,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -7800,7 +7815,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -7834,7 +7849,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(2)), // upstream_request_id
             )
             .await;
@@ -7877,7 +7892,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -7913,7 +7928,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('world')",
+                &RequestText::detached("print('world')"),
                 Some(UpstreamId::Number(2)), // upstream_request_id
             )
             .await;
@@ -8218,7 +8233,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)),
             )
             .await;
@@ -8284,7 +8299,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(3, 0), // single-line region at line 3, virtual line = 0
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)),
             )
             .await;
@@ -8303,7 +8318,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_1,
                 RegionOffset::new(7, 0), // single-line region at line 7, virtual line = 0
-                "print('world')",
+                &RequestText::detached("print('world')"),
                 Some(UpstreamId::Number(2)),
             )
             .await;
@@ -8369,7 +8384,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)),
             )
             .await;
@@ -8423,7 +8438,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)),
             )
             .await;
@@ -9766,7 +9781,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;
@@ -9790,7 +9805,7 @@ mod tests {
                 "lua",
                 "region-0",
                 RegionOffset::new(3, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(UpstreamId::Number(1)), // upstream_request_id
             )
             .await;

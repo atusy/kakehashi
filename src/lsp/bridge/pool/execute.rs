@@ -15,6 +15,7 @@ use url::Url;
 use super::{
     ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool, UpstreamId,
 };
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, host_position_within_region_bounds,
@@ -146,7 +147,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         build_request: impl FnOnce(&VirtualDocumentUri, RequestId) -> JsonRpcRequest<P>,
         transform_response: impl FnOnce(serde_json::Value, &BridgeResponseContext<'_>) -> T,
@@ -182,7 +183,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: Option<u64>,
         build_request: impl FnOnce(&VirtualDocumentUri, RequestId) -> JsonRpcRequest<P>,
@@ -288,7 +289,7 @@ impl LanguageServerPool {
 
             // Send didOpen notification only if document hasn't been opened yet
             if let Err(e) = self
-                .ensure_document_opened(
+                .ensure_document_holds_request_text(
                     &mut ConnectionHandleSender(&handle),
                     host_uri,
                     &virtual_uri,
@@ -376,7 +377,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         host_position: Position,
         region_end: Position,
@@ -413,7 +414,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: u64,
         host_position: Position,
@@ -448,7 +449,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: Option<u64>,
         host_position: Position,
@@ -571,7 +572,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 &RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(upstream_id),
                 None,
                 |_, request_id| {
@@ -807,7 +808,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -866,7 +867,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(10, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -921,7 +922,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(10, 4),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -964,7 +965,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;

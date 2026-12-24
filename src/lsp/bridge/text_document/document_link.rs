@@ -12,6 +12,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{
     ENVELOPE_KEY, nests_reserved_key, should_envelope, wrap_envelope,
 };
@@ -160,7 +161,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
     ) -> io::Result<Option<Vec<DocumentLink>>> {
         let host_incarnation = self.current_host_incarnation(host_uri);

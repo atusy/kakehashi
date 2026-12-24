@@ -51,8 +51,8 @@ use crate::lsp::aggregation::server::{
     dispatch_preferred_with_tokens, mint_region_progress_source,
 };
 use crate::lsp::bridge::{
-    ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, ResolvedServerConfig,
-    UpstreamId, VirtualDocumentUri, translate_virtual_range_to_host,
+    ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, RequestText,
+    ResolvedServerConfig, UpstreamId, VirtualDocumentUri, translate_virtual_range_to_host,
 };
 use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
 use crate::lsp::lsp_impl::text_document::{
@@ -1218,7 +1218,7 @@ async fn dispatch_concatenated_formatting(
                             &injection_language,
                             &scratch_id,
                             RegionOffset::new(0, 0),
-                            &current_text,
+                            &RequestText::detached(current_text.as_str()),
                             options,
                             upstream_id,
                             // Concatenated formatting pipeline (serial over scratch
@@ -1244,7 +1244,7 @@ async fn dispatch_concatenated_formatting(
                                     &injection_language,
                                     &scratch_id,
                                     RegionOffset::new(0, 0),
-                                    &current_text,
+                                    &RequestText::detached(current_text.as_str()),
                                     whole_region,
                                     options,
                                     upstream_id,

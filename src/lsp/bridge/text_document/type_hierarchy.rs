@@ -23,6 +23,7 @@ use super::super::protocol::{
 use super::completion::EnvelopeOffset;
 use crate::config::settings::BridgeServerConfig;
 use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 
 impl LanguageServerPool {
@@ -37,7 +38,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         incarnation: u64,
         content_version: u64,
         upstream_request_id: Option<UpstreamId>,

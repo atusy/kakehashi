@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::error::LockResultExt;
+use crate::lsp::bridge::RequestText;
 use tower_lsp_server::ls_types::{Diagnostic, DocumentDiagnosticReport};
 use url::Url;
 
@@ -47,7 +48,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
     ) -> io::Result<Vec<Diagnostic>> {
         let (host_generation, request_sequence) = self.begin_diagnostic_pull(host_uri);

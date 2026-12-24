@@ -12,6 +12,7 @@ use crate::lsp::bridge::NavigationAnswer;
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use tower_lsp_server::ls_types::{Location, Position, Uri};
 use url::Url;
 
@@ -39,7 +40,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         include_declaration: bool,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<tower_lsp_server::ls_types::NumberOrString>,

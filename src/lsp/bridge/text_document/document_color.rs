@@ -10,6 +10,7 @@
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use tower_lsp_server::ls_types::ColorInformation;
 use url::Url;
 
@@ -35,7 +36,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
     ) -> io::Result<Vec<ColorInformation>> {
         let handle = self

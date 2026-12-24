@@ -47,6 +47,7 @@ use super::completion::EnvelopeOffset;
 use super::host::{HostResolveContext, HostResolveReader};
 use crate::config::settings::{BridgeServerConfig, WorkspaceSettings};
 use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::{
     ENVELOPE_KEY, nests_reserved_key, should_envelope, wrap_envelope,
@@ -214,7 +215,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<NumberOrString>,
     ) -> io::Result<Option<Vec<CodeLens>>> {
