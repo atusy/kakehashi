@@ -96,7 +96,8 @@ impl Kakehashi {
             }
         };
 
-        // The parse ended without a tree, so there are no selection ranges.
+        // The parse ended without a tree, or an install released the waiting
+        // readers before the parse: there is nothing to select in.
         if snapshot.tree.is_none() {
             return Ok(None);
         }

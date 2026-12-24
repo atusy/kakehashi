@@ -350,7 +350,8 @@ impl InjectionCoordinator {
         };
         let Some(tree) = snapshot.tree.clone() else {
             // No tree under a published parser: the parse of this text ended
-            // without one. The document could not be looked at.
+            // without one, or an install released the waiting readers before
+            // the parse. The document could not be looked at.
             return None;
         };
         let text = std::sync::Arc::clone(&snapshot.text);
@@ -1377,8 +1378,8 @@ impl InjectionCoordinator {
     /// Whether `uri`'s published snapshot is current and carries a tree. The
     /// stored language of a document without one may predate the reload that
     /// invalidated it: `invalidate_parse` keeps it until the replacement parse
-    /// lands, and a parse that ends without a tree keeps it too. So a screen
-    /// must not trust a rejection based on it.
+    /// lands, and a reparse that ends without a tree keeps it too. So a
+    /// screen must not trust a rejection based on it.
     pub(crate) fn snapshot_has_tree(&self, uri: &Url) -> bool {
         self.documents.latest_snapshot(uri).is_some_and(|view| {
             view.slot.snapshot.as_ref().is_some_and(|snapshot| {

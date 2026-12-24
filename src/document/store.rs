@@ -533,11 +533,12 @@ impl DocumentStore {
     }
 
     /// Release parked first-parse waiters when a parse pass gives up without
-    /// producing anything to publish: auto-install failed, or the reparse
-    /// after an install found no language, parser or tree. The reparse after an
-    /// edit or a reload uses [`Self::publish_treeless_parse`] instead. Publishes a resolved-but-tree-less snapshot at the EXPECTED
-    /// lifetime's current (text, version), which advances it out of bootstrap so the
-    /// generous first-parse backstop is bounded by the give-up instead of
+    /// producing anything to publish: auto-install failed or is still running,
+    /// or the reparse after an install found no language, parser or tree. The
+    /// reparse after an edit or a reload uses [`Self::publish_treeless_parse`]
+    /// instead. Publishes a resolved-but-tree-less snapshot at the EXPECTED
+    /// lifetime's current (text, version), which advances it out of bootstrap
+    /// so the generous first-parse backstop is bounded by the give-up instead of
     /// burning in full on every request. Gated on the lifetime still being
     /// at bootstrap: once any snapshot exists no first-parse waiter is
     /// parked, and a tree-less publish would only downgrade serve-stale

@@ -35,9 +35,10 @@ pub(crate) const CLOSED_INCARNATION: u64 = u64::MAX;
 ///
 /// A snapshot has no tree in two cases, and readers must handle both:
 /// - **No usable tree reached the publish.** No parser installed, the install
-///   failed, or `ParseCoordinator::parse_with_pool` yielded nothing — a
-///   `PARSE_TIMEOUT` abort, a panicking work unit, reload/retry exhaustion, or
-///   a tree the await backstop or a stale parser generation discarded.
+///   failed or is still running and released the waiting readers, or
+///   `ParseCoordinator::parse_with_pool` yielded nothing — a `PARSE_TIMEOUT`
+///   abort, a panicking work unit, reload/retry exhaustion, or a tree the await
+///   backstop or a stale parser generation discarded.
 /// - **A placeholder that is not a parse result at all.**
 ///   `Document::invalidate_parse` publishes one on a settings/grammar reload,
 ///   at a version older than the document's, so it reads as trailing, like the
