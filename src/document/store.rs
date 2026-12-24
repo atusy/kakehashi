@@ -572,6 +572,11 @@ impl DocumentStore {
     /// change injection resolution without publishing a new snapshot) — the
     /// caller then resolves inline against the live tree, exactly as before
     /// (parse-snapshot ADR §3, never discover twice).
+    ///
+    /// These can be newer than a snapshot the caller took before. Do not
+    /// resolve that snapshot again to make them match: region identities are
+    /// looked up by position in the node tracker, which follows the live text,
+    /// so an outdated snapshot can get the identity of another block.
     pub(crate) fn current_resolved_regions(
         &self,
         uri: &Url,

@@ -23,10 +23,12 @@ pub(crate) struct RequestText {
 }
 
 impl RequestText {
-    /// `superseded` must have been taken together with the snapshot `text` was
-    /// read from (`DocumentSnapshot::superseded`), or looked up for that
-    /// snapshot's revision (`DocumentStore::superseded_token`). The document's
-    /// token of a later moment would vouch for text it does not belong to.
+    /// `superseded` must not be newer than `text`: take it together with the
+    /// snapshot (`DocumentSnapshot::superseded`), or look it up for the
+    /// snapshot's revision (`DocumentStore::superseded_token`). A newer token
+    /// would vouch for text it does not belong to. An older one is safe. What
+    /// made the text newer has cancelled it, so at worst a request is refused
+    /// that could have been sent.
     pub(crate) fn new(text: String, superseded: CancelToken) -> Self {
         Self {
             fingerprint: content_fingerprint(&text),
