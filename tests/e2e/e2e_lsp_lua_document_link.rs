@@ -931,6 +931,7 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
     let link = document_links_until(&mut client, uri, 2).remove(0);
     assert_eq!(link["range"]["start"]["line"], 1, "the first block's link");
 
+    let asked = std::time::Instant::now();
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
         client.wait_for_log_message(
@@ -964,7 +965,7 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
             ]
         }),
     );
-    let response = client.receive_released_response_for_id(request_id);
+    let response = client.receive_released_response_for_id(request_id, asked);
     assert_eq!(
         response["result"], link,
         "a reply that lands after the region moved must leave the link unresolved: {response}"
@@ -1101,6 +1102,7 @@ fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discard
     let (mut client, _config_dir, link) =
         open_block_with_link("document-link-delayed-resolve", None);
 
+    let asked = std::time::Instant::now();
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
         client.wait_for_log_message(
@@ -1111,7 +1113,7 @@ fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discard
     );
     // The mock answers the parked resolve on the block's didChange.
     replace_one_character(&mut client, 3, 10, "2");
-    let response = client.receive_released_response_for_id(request_id);
+    let response = client.receive_released_response_for_id(request_id, asked);
     assert_eq!(
         response["result"], link,
         "a reply that lands after the block's text changed must leave the link unresolved: {response}"

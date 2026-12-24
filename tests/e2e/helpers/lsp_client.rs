@@ -626,11 +626,17 @@ impl LspClient {
     /// server to send. kakehashi gives a silent server 30 s and then answers a
     /// resolve with the unresolved item, just as it does for a refused reply, so
     /// a late response would not show that a reply was there to refuse.
-    pub(crate) fn receive_released_response_for_id(&mut self, expected_id: i64) -> Value {
-        let start = Instant::now();
+    ///
+    /// `asked` must be taken before the request was sent: kakehashi's clock
+    /// starts after that, so whatever the test does in between cannot hide it.
+    pub(crate) fn receive_released_response_for_id(
+        &mut self,
+        expected_id: i64,
+        asked: Instant,
+    ) -> Value {
         let response = self.receive_response_for_id(expected_id);
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            asked.elapsed() < Duration::from_secs(20),
             "the downstream server did not reply: {response}"
         );
         response

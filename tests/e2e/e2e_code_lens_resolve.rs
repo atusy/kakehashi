@@ -767,6 +767,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_edit_that_moved_the_region_is_di
     .remove(0);
     assert_eq!(lens["range"]["start"]["line"], 3, "the first block's lens");
 
+    let asked = std::time::Instant::now();
     let request_id = client.send_request_async("codeLens/resolve", lens.clone());
     assert!(
         client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
@@ -797,7 +798,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_edit_that_moved_the_region_is_di
             ]
         }),
     );
-    let response = client.receive_released_response_for_id(request_id);
+    let response = client.receive_released_response_for_id(request_id, asked);
     assert_eq!(
         response["result"], lens,
         "a reply that lands after the region moved must leave the lens unresolved: {response}"
@@ -905,6 +906,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_equal_length_edit_is_discarded()
     open_markdown(&mut client);
     let lens = code_lens_with_retry(&mut client).remove(0);
 
+    let asked = std::time::Instant::now();
     let request_id = client.send_request_async("codeLens/resolve", lens.clone());
     assert!(
         client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
@@ -912,7 +914,7 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_equal_length_edit_is_discarded()
     );
     // The mock answers the parked resolve on the block's didChange.
     replace_one_character(&mut client, 3, 10, "2");
-    let response = client.receive_released_response_for_id(request_id);
+    let response = client.receive_released_response_for_id(request_id, asked);
     assert_eq!(
         response["result"], lens,
         "a reply that lands after the block's text changed must leave the lens unresolved: {response}"
