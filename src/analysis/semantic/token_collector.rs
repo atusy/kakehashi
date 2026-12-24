@@ -4,7 +4,6 @@
 //! highlight query, including multiline token handling and byte-to-UTF16 conversion.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
 
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
@@ -665,7 +664,8 @@ pub(super) fn collect_host_tokens(
     let Some(interpolations) = interpolations.find(text, cancel, &mut work_items) else {
         return false;
     };
-    let mut string_prefix_widths = HashMap::new();
+    // The strings around the current interpolation, with their prefix widths.
+    let mut open_strings: Vec<(Node, Vec<usize>)> = Vec::new();
     for Interpolation { string, range } in interpolations {
         if is_cancelled_periodically(cancel, &mut work_items) {
             return false;
@@ -688,9 +688,16 @@ pub(super) fn collect_host_tokens(
             &range,
             // Further lines have to start where those of the string token start.
             || {
-                string_prefix_widths
-                    .entry(string.id())
-                    .or_insert_with(|| effective_prefix_widths(&string, prefix_byte_widths))
+                // The widths go by line of the document, so keeping those of
+                // every string would take memory quadratic in the length of the document.
+                open_strings.retain(|(open, _)| open.end_byte() > range.start_byte);
+                let known = open_strings.iter().position(|(open, _)| *open == string);
+                let index = known.unwrap_or_else(|| {
+                    let widths = effective_prefix_widths(&string, prefix_byte_widths);
+                    open_strings.push((string, widths));
+                    open_strings.len() - 1
+                });
+                &open_strings[index].1
             },
             token,
             &mut work_items,
