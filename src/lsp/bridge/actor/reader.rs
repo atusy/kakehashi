@@ -4027,7 +4027,7 @@ mod tests {
         let router = Arc::new(ResponseRouter::new());
 
         // Register a request (simulating pending going 0->1)
-        let _rx = router.register(RequestId::new(1)).unwrap();
+        let rx = router.register(RequestId::new(1)).unwrap();
         assert_eq!(router.pending_count(), 1);
 
         // Spawn reader with short liveness timeout
@@ -4040,8 +4040,18 @@ mod tests {
         // Notify the reader to start the timer
         handle.notify_liveness_start(1);
 
-        // Wait for timeout to fire
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The timeout fails the request; the limit only keeps a timer that
+        // never starts from hanging the test.
+        let response = tokio::time::timeout(Duration::from_secs(30), rx)
+            .await
+            .expect("the liveness timer should fire")
+            .expect("channel should not be closed");
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("liveness timeout")),
+            "the request should fail because of the timeout: {response}"
+        );
 
         // After timeout, pending requests should be failed
         // (router.fail_all is called on timeout)
@@ -4352,12 +4362,12 @@ mod tests {
         handle.notify_liveness_start(1);
 
         // Wait for both receivers to get error responses
-        let result1 = tokio::time::timeout(Duration::from_millis(200), rx1)
+        let result1 = tokio::time::timeout(Duration::from_secs(30), rx1)
             .await
             .expect("should not timeout on receiver")
             .expect("channel should not be closed");
 
-        let result2 = tokio::time::timeout(Duration::from_millis(200), rx2)
+        let result2 = tokio::time::timeout(Duration::from_secs(30), rx2)
             .await
             .expect("should not timeout on receiver")
             .expect("channel should not be closed");
