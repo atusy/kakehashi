@@ -387,13 +387,15 @@ Requests for the host document itself follow host-document-bridge.
 
 The rule compares texts inside the bridge. It does not cover:
 
-- **A request that overtakes its own edit.** An edit waits while something else
-  works on the same document under its edit lock, and a request the client sent
-  after the edit can run first. It then reads the previous text, which is still
-  current, and is answered for it. There are two known ways to get there: a key
-  that arrives before the previous edit has been forwarded, such as a held key in
-  a document with hundreds of blocks; and, rarely, a key that arrives just when
-  the debounced diagnostics for the previous edit start. This concerns hover,
+- **A request that overtakes its own edit.** An edit waits for the document
+  notifications before it and while something else works on the document under its
+  edit lock, and a request the client sent after the edit can run first. It then
+  reads the previous text, which is still current, and is answered for it. Known
+  ways to get there include a key that arrives before the previous edit has been
+  forwarded, such as a held key in a document with hundreds of blocks; a key right
+  after a save, whose handling includes a wait for the parse; and, rarely, a key
+  that arrives just when the debounced diagnostics for the previous edit start or
+  publish. This concerns hover,
   completion, signature help, on-type formatting and the other requests that are
   not ordered behind edits on arrival. Range formatting and diagnostic pulls, for
   example, are.
