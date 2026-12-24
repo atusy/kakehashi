@@ -28,7 +28,7 @@ pub(crate) struct HostRevision {
 /// was made for, so that a resolve can refuse the item once that text changed.
 ///
 /// Not the document revision, which code action and inlay hint carry: it moves
-/// with every edit anywhere in the document, and these items stay on screen
+/// with every edit anywhere in the document, and these items can stay on screen
 /// while the user types outside their block.
 ///
 /// Not a number: the envelope travels through the editor as JSON, and an editor
@@ -92,7 +92,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn block_text_stamp_survives_an_editor_that_reads_numbers_as_doubles() {
+    fn block_text_stamp_is_a_string_that_differs_between_texts() {
         let stamp = block_text_stamp("hello");
         assert_eq!(stamp, "a430d84680aabd0b");
         assert_ne!(stamp, block_text_stamp("jello"));

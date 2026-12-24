@@ -46,10 +46,10 @@ const RESOLVE_PARSE_WAIT: std::time::Duration = std::time::Duration::from_millis
 impl Kakehashi {
     /// Whether the host document is still at the text revision a resolve
     /// envelope was minted at. A same-shape edit inside a region keeps its
-    /// geometry, so the region gates admit it, yet the downstream's lazily
-    /// materialized fields were computed against the previous text; the
-    /// revision stamp is what refuses that. Envelopes without a stamp (a
-    /// mangled echo) fail closed.
+    /// geometry, so comparing the geometry alone admits it, yet the
+    /// downstream's lazily materialized fields were computed against the
+    /// previous text; the revision stamp is what refuses that. Envelopes
+    /// without a stamp (a mangled echo) fail closed.
     pub(super) fn document_revision_is_current(
         &self,
         host_url: &Url,
@@ -104,11 +104,12 @@ impl Kakehashi {
     /// envelope was minted from, so regions under those directives (markdown
     /// frontmatter, blockquote prose) compare equal while unchanged.
     ///
-    /// The offset alone admits an edit that keeps every line and column in
-    /// place, such as a word replaced by one of equal length, so the text is
-    /// compared as well ([`block_text_stamp`]). An edit outside the region
-    /// that does not move it changes neither. An envelope without a stamp (a
-    /// mangled echo) fails closed.
+    /// The offset alone admits every edit that leaves the region's start and
+    /// its line prefixes in place, such as a changed word or, without prefixes,
+    /// an added line, so the text is compared as well ([`block_text_stamp`]).
+    /// An edit outside the region that neither moves it nor changes its extent
+    /// changes neither. An envelope without a stamp (a mangled echo) fails
+    /// closed.
     ///
     /// The code-lens and document-link gates ask exactly this question and
     /// share this one answer, so they cannot drift. Completion, code action

@@ -136,9 +136,9 @@ Partially implemented:
   Code lens and document link carry a stamp of their block's text instead of
   the document revision, and only on the virtual layer. The revision would
   refuse them after every edit anywhere in the document, although lenses and
-  links stay on screen while the user types outside their block. The text
-  refuses them after an edit of the block that keeps its lines and columns in
-  place, which the geometry admits. For a virtual item the region is rebuilt
+  links can stay on screen while the user types outside their block. The text
+  stamp refuses them after any edit of the block; the geometry alone admits one
+  that leaves the block's start and line prefixes in place. For a virtual item the region is rebuilt
   and compared again after the reply. A host item has no block: its only text
   is the whole document, so it carries no stamp, re-checks the lifetime, and is
   resolved against the current text, which the resolve sends first.
