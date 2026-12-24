@@ -79,10 +79,10 @@ pub(crate) struct OpenRevision<'a> {
     pub(crate) read: &'a (dyn Fn() -> Option<super::super::HostRevision> + Send + Sync),
 }
 
-struct LifecycleCleanup<'a> {
-    pool: &'a LanguageServerPool,
-    host_uri: &'a url::Url,
-    lifecycle: &'a Arc<tokio::sync::RwLock<()>>,
+pub(super) struct LifecycleCleanup<'a> {
+    pub(super) pool: &'a LanguageServerPool,
+    pub(super) host_uri: &'a url::Url,
+    pub(super) lifecycle: &'a Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Drop for LifecycleCleanup<'_> {

@@ -120,8 +120,15 @@ Partially implemented:
   existing host sync or virtual content fingerprint/version tracking, and
   releases it before waiting for the reply. This closes the deferred-forwarding
   window in #1053 without adding a second revision watermark. A failed sync
-  suppresses the resolve. A contended lifecycle lock returns the item unresolved
-  instead of parking edits behind reconciliation. Successful virtual replies
+  suppresses the resolve. When the lifecycle lock is contended, the document is
+  being opened, closed, or reopened on a server, typically because that server
+  was just replaced. The resolve must not wait for that while it holds the edit
+  lock, which would park edits behind reconciliation. It releases the edit
+  lock, waits for the lifecycle change, and starts over: it acquires the
+  connection again and captures the text, revision, and region anew. These
+  waits share the budget that requests already have for a re-open after a
+  respawn (`REOPEN_WAIT`, 2 seconds); once it is used up, the item is returned
+  unresolved. Successful virtual replies
   carry the geometry used to translate their edits, so a repeated resolve can
   reverse that translation correctly. Every host-layer producer (completion,
   codeAction, codeLens, documentLink, inlayHint) stamps its items with the

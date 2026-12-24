@@ -9,7 +9,9 @@ use tower_lsp_server::ls_types::CompletionItem;
 use url::Url;
 
 use super::super::Kakehashi;
-use crate::lsp::bridge::{CompletionResolveDocument, HostRevision, RegionOffset, UpstreamId};
+use crate::lsp::bridge::{
+    CompletionResolveDocument, HostRevision, LifecycleBusy, REOPEN_WAIT, RegionOffset, UpstreamId,
+};
 use crate::lsp::bridge::{KakehashiEnvelope, extract_envelope};
 use crate::lsp::current_upstream_id;
 use crate::lsp::lsp_impl::region_offset::{resolve_region, resolved_region_geometry};
@@ -55,7 +57,8 @@ impl Kakehashi {
             self.bridge.pool_arc(),
             upstream_id.clone(),
         );
-        let resolve = self.attempt_completion_resolve(params, &envelope, &host_uri, upstream_id);
+        let resolve =
+            self.resolve_completion_once_settled(params, &envelope, &host_uri, upstream_id);
         match cancel_rx {
             Some(rx) => tokio::select! {
                 biased;
@@ -63,6 +66,55 @@ impl Kakehashi {
                 item = resolve => Ok(item),
             },
             None => Ok(resolve.await),
+        }
+    }
+
+    /// Resolve `params`, starting over when the document is just being opened,
+    /// closed or reopened on a server. Everything the attempt read or checked
+    /// may have changed by then (the text, the region, the connection), so
+    /// nothing of it is carried over.
+    ///
+    /// The usual case is a replaced server whose documents are being opened
+    /// again, and requests already wait up to `REOPEN_WAIT` for that. It
+    /// bounds the waits of all attempts together: the lock can also be held
+    /// for a whole server start, or be queued for behind a slow reply, and
+    /// the item is usable without its details.
+    async fn resolve_completion_once_settled(
+        &self,
+        params: CompletionItem,
+        envelope: &KakehashiEnvelope,
+        host_uri: &Url,
+        upstream_id: Option<UpstreamId>,
+    ) -> CompletionItem {
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match self
+                .attempt_completion_resolve(params.clone(), envelope, host_uri, upstream_id.clone())
+                .await
+            {
+                Ok(item) => return item,
+                Err(LifecycleBusy) => {
+                    let start = tokio::time::Instant::now();
+                    let settled = tokio::time::timeout(
+                        REOPEN_WAIT.saturating_sub(waited),
+                        self.bridge.pool().wait_for_host_lifecycle(host_uri),
+                    )
+                    .await;
+                    waited += start.elapsed();
+                    if settled.is_err() {
+                        log::debug!(
+                            target: "kakehashi::bridge",
+                            "completionItem/resolve: {host_uri} was still being opened or closed after {waited:?}; returning item unresolved"
+                        );
+                        return params;
+                    }
+                    // As before the first attempt: no connection for a
+                    // document that was closed in the meantime.
+                    if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
+                        return params;
+                    }
+                }
+            }
         }
     }
 
@@ -75,7 +127,7 @@ impl Kakehashi {
         envelope: &KakehashiEnvelope,
         host_uri: &Url,
         upstream_id: Option<UpstreamId>,
-    ) -> CompletionItem {
+    ) -> std::result::Result<CompletionItem, LifecycleBusy> {
         let unresolved = params.clone();
         let settings = self.settings_manager.load_settings();
         let mut revision_then = None;
@@ -90,7 +142,7 @@ impl Kakehashi {
             .bridge
             .pool()
             .dispatch_completion_resolve(params, &settings, upstream_id, document)
-            .await;
+            .await?;
         // Edits after enqueue are allowed to proceed, but their older
         // reply must not surface coordinates for the superseded text.
         if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
@@ -98,7 +150,7 @@ impl Kakehashi {
                 target: "kakehashi::bridge",
                 "completionItem/resolve: {host_uri} was reopened while resolving; returning item unresolved"
             );
-            return unresolved;
+            return Ok(unresolved);
         }
         let revision_now = self
             .documents
@@ -109,9 +161,9 @@ impl Kakehashi {
                 target: "kakehashi::bridge",
                 "completionItem/resolve: {host_uri} was edited while resolving; returning item unresolved"
             );
-            return unresolved;
+            return Ok(unresolved);
         }
-        resolved
+        Ok(resolved)
     }
 
     /// Capture the current text of the item's document, and for a virtual item
@@ -208,6 +260,8 @@ fn completion_geometry_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use {crate::lsp::bridge::ConnectionHandle, std::sync::Arc};
 
     fn envelope(region_id: &str) -> KakehashiEnvelope {
         serde_json::from_value(serde_json::json!({
@@ -248,5 +302,330 @@ mod tests {
             completion_geometry_matches(&region, &grown, true, "lua"),
             "a blockquoted region that grew is still the region the item was produced for"
         );
+    }
+
+    /// An open document with one HTML region, a server that has the document
+    /// and the region open, and a completion item that server produced.
+    #[cfg(unix)]
+    struct Served {
+        service: tower_lsp_server::LspService<Kakehashi>,
+        uri: Url,
+        incarnation: u64,
+        item: CompletionItem,
+        origin: Arc<ConnectionHandle>,
+    }
+
+    #[cfg(unix)]
+    const TEXT: &str = r#"fn main() { let content = "<div>"; }"#;
+
+    #[cfg(unix)]
+    impl Served {
+        async fn new(host_layer: bool) -> Self {
+            use crate::config::WorkspaceSettings;
+            use crate::lsp::bridge::{HostDocument, VirtualDocumentUri};
+            use futures::StreamExt;
+
+            let (service, socket) = tower_lsp_server::LspService::new(Kakehashi::new);
+            tokio::spawn(socket.for_each(|_| std::future::ready(())));
+            let server = service.inner();
+            let grammar: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+            let query = tree_sitter::Query::new(
+                &grammar,
+                r#"((string_literal (string_content) @injection.content)
+                    (#set! injection.language "html"))"#,
+            )
+            .expect("valid injection query");
+            server
+                .language
+                .language_registry_for_parallel()
+                .register("rust".into(), grammar);
+            server
+                .language
+                .query_store()
+                .insert_injection_query("rust".into(), Arc::new(query));
+            let config: crate::config::settings::BridgeServerConfig =
+                serde_json::from_value(serde_json::json!({
+                    "cmd": ["sh", "-c", "cat >/dev/null"],
+                    "languages": ["rust", "html"],
+                    "workspaceMarkers": []
+                }))
+                .expect("valid server config");
+            server.settings_manager.apply_settings(WorkspaceSettings {
+                auto_install: false,
+                language_servers: std::collections::HashMap::from([(
+                    "test".to_string(),
+                    config.clone(),
+                )]),
+                ..Default::default()
+            });
+
+            let uri = Url::parse("file:///resolve-lifecycle.rs").expect("valid uri");
+            let incarnation =
+                server
+                    .documents
+                    .insert(uri.clone(), TEXT.into(), Some("rust".into()), None);
+            publish_parse(server, &uri, TEXT);
+            let pool = server.bridge.pool();
+            pool.open_host_incarnation(&uri, incarnation).await;
+            let origin = resolving_connection().await;
+            pool.insert_connection(Arc::clone(&origin)).await;
+
+            let (_, Some(regions)) = server
+                .injection_coordinator()
+                .bridge_injections(&uri)
+                .expect("the document is parsed")
+            else {
+                panic!("the document has a region")
+            };
+            let region_id = regions[0].region_id.as_str();
+            let uri_lsp = crate::lsp::lsp_impl::url_to_uri(&uri).expect("valid uri");
+            // Only the record that the region is open matters here.
+            let (mut wire, _sent) = tokio::sync::mpsc::channel(8);
+            pool.ensure_document_opened(
+                &mut wire,
+                &uri,
+                &VirtualDocumentUri::new(&uri_lsp, "html", region_id),
+                "<div>",
+                origin.key(),
+            )
+            .await
+            .expect("the region opens");
+            pool.eager_open_host_document(
+                "test",
+                &config,
+                &HostDocument {
+                    uri: &uri,
+                    language_id: "rust",
+                    text: TEXT,
+                    revision: Some(HostRevision {
+                        incarnation,
+                        content_version: 0,
+                    }),
+                },
+                None,
+            )
+            .await;
+            assert!(pool.is_host_document_opened(&uri, "test").await);
+
+            let (line, column) = (0, TEXT.find("<div>").expect("region text"));
+            let envelope = serde_json::json!({
+                "origin": "test",
+                "injection_language": if host_layer { "" } else { "html" },
+                "incarnation": incarnation,
+                "host_uri": uri.as_str(),
+                "region_id": if host_layer { "" } else { region_id },
+                "inner": null,
+                "offset": { "line": line, "column": column, "line_column_offsets": [column] },
+                "region_end": [line, column + "<div>".len()],
+                "host_layer": host_layer
+            });
+            Self {
+                item: CompletionItem {
+                    label: "item".into(),
+                    data: Some(serde_json::json!({ "kakehashi": envelope })),
+                    ..Default::default()
+                },
+                service,
+                uri,
+                incarnation,
+                origin,
+            }
+        }
+
+        fn server(&self) -> &Kakehashi {
+            self.service.inner()
+        }
+
+        fn lifecycle(&self) -> Arc<tokio::sync::RwLock<()>> {
+            self.server().bridge.pool().host_lifecycle_lock(&self.uri)
+        }
+
+        /// Drive `resolve` until it waits for the lifecycle lock, which then
+        /// has one more reference than the `held` ones.
+        async fn until_waiting(
+            &self,
+            resolve: &mut (impl Future<Output = Result<CompletionItem>> + Unpin),
+            held: usize,
+        ) {
+            loop {
+                tokio::select! {
+                    biased;
+                    item = &mut *resolve => panic!("resolve must wait for the lock: {item:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+                // This count includes the reference it is taken through.
+                if Arc::strong_count(&self.lifecycle()) > held + 1 {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn publish_parse(server: &Kakehashi, uri: &Url, text: &str) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("the grammar loads");
+        let document = server.documents.get(uri).expect("the document is open");
+        assert!(
+            document.publish_snapshot(&Arc::new(crate::document::snapshot::ParseSnapshot {
+                text: Arc::from(text),
+                tree: parser.parse(text, None),
+                language: Some("rust".into()),
+                parsed_version: document.content_version(),
+                incarnation: document.incarnation(),
+                injection_regions: None,
+                regions: None,
+                layer_trees: Arc::new(std::sync::OnceLock::new()),
+            }))
+        );
+    }
+
+    #[cfg(unix)]
+    async fn resolving_connection() -> Arc<ConnectionHandle> {
+        use tower_lsp_server::ls_types::{CompletionOptions, ServerCapabilities};
+        crate::lsp::bridge::test_helpers::create_ready_handle_with_capabilities(
+            crate::lsp::bridge::ConnectionKey::for_server("test"),
+            ServerCapabilities {
+                completion_provider: Some(CompletionOptions {
+                    resolve_provider: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// While a resolve waits for a lifecycle change, the document can be
+    /// edited and its server replaced. The resolve then has to use the new
+    /// text and the new connection: a reply for the old text is refused, and
+    /// one from the old connection never comes.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::host_item(true)]
+    #[case::virtual_item(false)]
+    #[tokio::test]
+    async fn resolve_starts_over_after_a_lifecycle_change(#[case] host_layer: bool) {
+        let served = Served::new(host_layer).await;
+        let server = served.server();
+        let lifecycle = served.lifecycle();
+        let change = lifecycle.write().await;
+        let mut resolve = Box::pin(server.completion_resolve_impl(served.item.clone()));
+        served.until_waiting(&mut resolve, 2).await;
+
+        assert!(
+            server.documents.edit_lock(&served.uri).try_lock().is_ok(),
+            "an edit must not wait for the resolve"
+        );
+        let edited = format!("{TEXT}\n// edited");
+        server
+            .documents
+            .update_document(served.uri.clone(), edited.clone(), None);
+        publish_parse(server, &served.uri, &edited);
+        let replacement = resolving_connection().await;
+        server
+            .bridge
+            .pool()
+            .insert_connection(Arc::clone(&replacement))
+            .await;
+        drop(change);
+
+        let request = loop {
+            tokio::select! {
+                biased;
+                item = &mut resolve => panic!("the request must be sent: {item:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            if let [id] = replacement.router().pending_ids()[..] {
+                break id;
+            }
+        };
+        assert_eq!(served.origin.router().pending_count(), 0);
+        assert!(
+            lifecycle.try_write().is_ok(),
+            "a close must not wait for the reply"
+        );
+        let _ = replacement.router().route(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request.as_i64(),
+            "result": { "label": "item", "detail": "resolved" }
+        }));
+        let item = resolve.await.expect("resolve never fails by itself");
+        assert_eq!(item.detail.as_deref(), Some("resolved"));
+    }
+
+    /// The close finds the lock still in use by the waiting resolve, so the
+    /// resolve has to remove it.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::host_item(true)]
+    #[case::virtual_item(false)]
+    #[tokio::test]
+    async fn resolve_gives_up_when_the_document_closes_meanwhile(#[case] host_layer: bool) {
+        let served = Served::new(host_layer).await;
+        let server = served.server();
+        let pool = server.bridge.pool();
+        // Keeps the close waiting, and with it the resolve behind it.
+        let request = served.lifecycle().read_owned().await;
+        let mut close = Box::pin(pool.close_host_incarnation(&served.uri, served.incarnation));
+        assert!(futures::poll!(&mut close).is_pending());
+        let mut resolve = Box::pin(server.completion_resolve_impl(served.item.clone()));
+        served.until_waiting(&mut resolve, 3).await;
+
+        drop(request);
+        close.await;
+        let item = resolve.await.expect("resolve never fails by itself");
+
+        assert_eq!(item, served.item);
+        assert_eq!(served.origin.router().pending_count(), 0);
+        assert!(pool.existing_host_lifecycle_lock(&served.uri).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn resolve_returns_the_item_unresolved_when_the_change_takes_too_long() {
+        let served = Served::new(true).await;
+        let lifecycle = served.lifecycle();
+        let _change = lifecycle.write().await;
+        let start = tokio::time::Instant::now();
+
+        let item = served
+            .server()
+            .completion_resolve_impl(served.item.clone())
+            .await
+            .expect("resolve never fails by itself");
+
+        assert_eq!(item, served.item);
+        assert!(start.elapsed() >= REOPEN_WAIT);
+        assert!(start.elapsed() < REOPEN_WAIT * 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_can_be_cancelled_while_it_waits() {
+        let served = Served::new(true).await;
+        let server = served.server();
+        let lifecycle = served.lifecycle();
+        let _change = lifecycle.write().await;
+        let mut resolve = Box::pin(crate::lsp::request_id::CURRENT_REQUEST_ID.scope(
+            Some(tower_lsp_server::jsonrpc::Id::Number(77)),
+            server.completion_resolve_impl(served.item.clone()),
+        ));
+        served.until_waiting(&mut resolve, 2).await;
+
+        server
+            .bridge
+            .cancel_forwarder()
+            .forward_cancel(UpstreamId::Number(77))
+            .expect("the cancel is forwarded");
+
+        let error = resolve.await.expect_err("a cancelled request fails");
+        assert_eq!(
+            error.code,
+            tower_lsp_server::jsonrpc::Error::request_cancelled().code
+        );
+        assert_eq!(Arc::strong_count(&lifecycle), 2, "the wait must be over");
     }
 }
