@@ -5344,7 +5344,7 @@ impl LanguageServerPool {
     ///
     /// Callers MUST call `unregister_upstream_request` per request on completion
     /// (success, error, or timeout) — typically after `wait_for_response()` or
-    /// in `ensure_document_opened()` error cleanup — to avoid leaking entries.
+    /// in the cleanup after a failed send — to avoid leaking entries.
     ///
     /// The exact producing handle is retained (weakly) alongside the count so
     /// cancellation targets can be captured synchronously, before tower-lsp's

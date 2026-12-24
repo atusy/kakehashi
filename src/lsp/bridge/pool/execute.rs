@@ -359,8 +359,8 @@ impl LanguageServerPool {
     /// start line but *before* its start column (e.g. the cursor is on the
     /// markdown fence backticks or inside a blockquote `> ` prefix), or *past*
     /// the region's end-of-content (a caret inside a trailing child the query
-    /// excluded). The bound is snapshot-scoped — see the comment at the guard
-    /// below for the in-flight-edit window it does not cover — and checked by
+    /// excluded). The bound is that of the text the request was made for, which
+    /// is also the text the server is asked about, and is checked by
     /// [`host_position_within_region_bounds`].
     ///
     /// Translating an out-of-region position would silently mistranslate it

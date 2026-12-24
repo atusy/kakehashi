@@ -316,7 +316,7 @@ fn dirty_bystanders(client: &mut LspClient, count: usize) {
 /// open through a request instead of waiting for the eager fan-out to show up
 /// in the wire log.
 ///
-/// The request path calls `ensure_document_opened` before it queues the
+/// The request path opens the document before it queues the
 /// request, on the same connection FIFO, so a codeAction that comes back with
 /// actions is proof that this incarnation already received the `didOpen` — no
 /// budget racing a background task that a loaded machine can starve past any

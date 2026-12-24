@@ -104,8 +104,7 @@ impl LanguageServerPool {
     /// The scratch URI is addressed directly (by URI + host) rather than looked
     /// up via the `host_to_virtual` ULID scan that
     /// [`close_invalidated_docs`](Self::close_invalidated_docs) uses. But it IS
-    /// registered under its host document: `ensure_document_opened` calls
-    /// `register_opened_document`, which inserts the scratch URI into
+    /// registered under its host document: opening it inserts the scratch URI into
     /// `host_to_virtual` (alongside `document_versions`, `opened_documents`, and
     /// the reverse index). `untrack_document` alone does NOT remove the
     /// `host_to_virtual` entry, so we must also call `unregister_virtual_doc` —
@@ -154,7 +153,7 @@ impl LanguageServerPool {
             return;
         }
         // `untrack_document` does not touch `host_to_virtual`, so remove the
-        // registration added by `ensure_document_opened` explicitly.
+        // registration added by opening the document explicitly.
         self.unregister_virtual_doc(host_uri, scratch_uri).await;
         self.untrack_document(scratch_uri, connection_key).await;
         drop(transition_guard);
@@ -464,8 +463,8 @@ mod tests {
 
     /// `close_scratch_document` removes the scratch URI from `host_to_virtual`.
     ///
-    /// `ensure_document_opened` registers every virtual URI (scratch included)
-    /// in `host_to_virtual` via `register_opened_document`. `untrack_document`
+    /// Opening a document registers its virtual URI (scratch included) in
+    /// `host_to_virtual`. `untrack_document`
     /// alone does not clear that map, so without the extra `unregister_virtual_doc`
     /// the scratch URI would linger under its host until the host doc closes —
     /// where it would receive a redundant second didClose. This guards that the
@@ -477,7 +476,7 @@ mod tests {
         let scratch_uri =
             VirtualDocumentUri::new(&url_to_uri(&host_uri), "python", "REGION-scratch-0");
 
-        // Same path ensure_document_opened takes: register under the host.
+        // As opening the document does: register it under the host.
         pool.register_opened_document(&host_uri, &scratch_uri, &ConnectionKey::for_server("black"))
             .await;
         assert_eq!(
@@ -658,7 +657,7 @@ mod tests {
         let scratch_uri =
             VirtualDocumentUri::new(&url_to_uri(&host_uri), "python", "REGION-scratch-0");
 
-        // Canonical region document already open downstream (the bug trigger).
+        // Canonical region document already open downstream.
         pool.register_opened_document(
             &host_uri,
             &canonical_uri,
