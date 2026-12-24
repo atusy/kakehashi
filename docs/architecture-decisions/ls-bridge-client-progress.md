@@ -251,15 +251,13 @@ teardown. Coverage spans the **single-region** methods (`references`, the goto
 family) and the **multi-region** methods (`documentSymbol`, `formatting`,
 `rangeFormatting`, `codeLens`, `inlayHint` — whole-document except
 `rangeFormatting` and `inlayHint`, which are range-scoped). The multi-region
-methods fan out over several injection regions and so share **one** request-level aggregator and teardown
-guard, joined by the **winner-token rule** (the first source to relay a `Begin`
-owns the lifecycle), instead of a per-dispatch aggregator. Over several
-regions, `inlayHint` also holds the winner's own `End` and relays it at
-teardown, once every region settled, so a fast region cannot close the
-editor's progress while another is in flight; the other multi-region methods
-relay the winner's `End` as it arrives. `codeAction` asks its regions one after
-another and hands the token only to the first, so its progress ends with that
-region. (`documentColor` is
+methods fan out over several injection regions and so share **one**
+request-level aggregator and teardown guard, joined by the **winner-token rule**
+(the first source to relay a `Begin` owns the lifecycle), instead of a
+per-dispatch aggregator. The winner's own `End` is relayed as it arrives, so it
+can close the editor's progress while other regions are still in flight (#1173).
+`codeAction` asks its regions one after another and hands the token only to the
+first, so its progress ends with that region. (`documentColor` is
 not yet wired — it still passes no client token.) Per-method plumbing and
 remaining capability-advertisement gaps are tracked under #437/#447/#457.
 

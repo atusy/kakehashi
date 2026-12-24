@@ -90,11 +90,10 @@
 //!   URI and position, so a test can observe the virtual document a region
 //!   maps to.
 //! - `inlay-hint-progress` — like `inlay-hint-resolve`, but an inlay hint
-//!   request with a work-done token reports progress on it, or, for a document
-//!   containing `slow`, is held until the next request without a token. Logs
-//!   `inlay-hint-progress-sent` after the progress, `inlay-hint-parked:<id>`
-//!   when it holds a request, and `inlay-hint-cancelled:<id>` for each
-//!   `$/cancelRequest`.
+//!   request with a work-done token reports progress on it, without an End, or,
+//!   for a document containing `slow`, is held (after a `window/logMessage`
+//!   `inlay-hint-parked:<id>`) until the next request without a token. Logs
+//!   `inlay-hint-cancelled:<id>` for each `$/cancelRequest`.
 //! - `inlay-hint-escaping-resolve` — like `inlay-hint-resolve`, but the resolve
 //!   reply's accept edit ends on line 5, past any one-line region.
 //! - `document-link-no-resolve-plain-data` /
@@ -2160,8 +2159,8 @@ fn main() {
                 // sends that only after closing and reopening the host, so
                 // the reply lands after the reopen was processed upstream.
                 // `inlay-hint-progress`: a request carrying a work-done token
-                // either reports progress on it (Begin, Report, then its own
-                // End) and answers, or, for a document containing
+                // either reports progress on it (Begin, then Report, never an
+                // End of its own) and answers, or, for a document containing
                 // `slow`, is parked unanswered until the next request WITHOUT
                 // a token releases it. Token-carrying requests never release
                 // it: they are the parked request's own siblings, which can
@@ -2202,19 +2201,6 @@ fn main() {
                             "token": token,
                             "value": { "kind": "report", "message": "fast region working" }
                         }),
-                    );
-                    notify(
-                        &mut writer,
-                        "$/progress",
-                        json!({
-                            "token": token,
-                            "value": { "kind": "end", "message": "fast region done" }
-                        }),
-                    );
-                    notify(
-                        &mut writer,
-                        "window/logMessage",
-                        json!({ "type": 3, "message": "inlay-hint-progress-sent" }),
                     );
                 }
                 let result = message

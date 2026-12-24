@@ -1355,8 +1355,8 @@ const HELD_REGION_TEXT: &str =
 /// Open the two-fence document whose first fence the `inlay-hint-progress`
 /// mock holds, warm both regions, and send a whole-document request carrying
 /// the editor's work-done token. Returns the request id once the server holds
-/// the slow region's request, the fast region's server sent all its progress,
-/// and a quiet window showed no End and no answer.
+/// the slow region's request, the fast region's Begin and Report reached the
+/// editor, and a quiet window showed no End and no answer.
 fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<String>) {
     client.send_notification(
         "textDocument/didOpen",
@@ -1383,18 +1383,13 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
     );
     let mut kinds = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let (mut parked, mut sent) = (false, false);
-    while !(parked && sent && kinds.iter().any(|kind| kind == "report")) {
+    let mut parked = false;
+    while !parked || !kinds.iter().any(|kind| kind == "report") {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let message = client.receive_any_message(remaining).unwrap_or_else(|| {
             panic!("the fast region must report while the other is held: {kinds:?}, held: {parked}")
         });
         parked |= parked_inlay_hint_request(&message).is_some();
-        // Follows the server's own End on the same pipe, so the bridge has
-        // read that End too.
-        sent |= message["params"]["message"]
-            .as_str()
-            .is_some_and(|text| text.contains("inlay-hint-progress-sent"));
         assert_ne!(
             message["id"],
             json!(id),
@@ -1402,9 +1397,8 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
         );
         record_progress(&message, &mut kinds);
     }
-    // The fast region's answer follows its own End on the same pipe. A
-    // lifecycle that relayed that End, or that was tied to that region, would
-    // end now, while the other region is held.
+    // The fast region has reported; its answer follows on the same pipe. A
+    // lifecycle tied to that region would end now, while the other is held.
     let quiet_until = std::time::Instant::now() + std::time::Duration::from_millis(700);
     loop {
         let remaining = quiet_until.saturating_duration_since(std::time::Instant::now());
@@ -1439,14 +1433,12 @@ fn parked_inlay_hint_request(message: &Value) -> Option<String> {
 
 fn record_progress(message: &Value, kinds: &mut Vec<String>) {
     if message["method"] == "$/progress" && message["params"]["token"] == PROGRESS_TOKEN {
-        let value = &message["params"]["value"];
-        let kind = value["kind"].as_str().expect("progress kind");
-        // An End records its message, so a test can tell the server's own End
-        // (relayed late) from a synthetic one.
-        kinds.push(match value["message"].as_str() {
-            Some(text) if kind == "end" => format!("end:{text}"),
-            _ => kind.to_string(),
-        });
+        kinds.push(
+            message["params"]["value"]["kind"]
+                .as_str()
+                .expect("progress kind")
+                .to_string(),
+        );
     }
 }
 
@@ -1462,10 +1454,7 @@ fn finish_held_progress_request(
     let mut response = None;
     let mut pending: Vec<i64> = also.to_vec();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while response.is_none()
-        || !pending.is_empty()
-        || !kinds.iter().any(|kind| kind.starts_with("end"))
-    {
+    while response.is_none() || !pending.is_empty() || !kinds.iter().any(|kind| kind == "end") {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let message = client.receive_any_message(remaining).unwrap_or_else(|| {
             panic!("no answer or no End: {kinds:?} {response:?} pending {pending:?}")
@@ -1493,9 +1482,9 @@ fn finish_held_progress_request(
 }
 
 /// The editor's work-done progress is one lifecycle for the whole request:
-/// the region that reports first owns it, and its End, even the server's own,
-/// reaches the editor only after the last region settles, not when the first
-/// one does.
+/// the region that reports first owns it, and when its server sends no End,
+/// the bridge's comes only after the last region settles, not when that
+/// region does. (An End from the server closes the progress at once, #1173.)
 #[test]
 fn e2e_inlay_hint_work_done_progress_ends_after_the_last_region() {
     let (mut client, _config_dir) =
@@ -1522,11 +1511,7 @@ fn e2e_inlay_hint_work_done_progress_ends_after_the_last_region() {
         Some(2),
         "{response}"
     );
-    assert_eq!(
-        kinds,
-        ["begin", "report", "end:fast region done"],
-        "the fast region's own End is relayed once the held region settled"
-    );
+    assert_eq!(kinds, ["begin", "report", "end"]);
 
     shutdown_client(&mut client);
 }
@@ -1543,7 +1528,7 @@ fn e2e_inlay_hint_work_done_progress_ends_on_cancel() {
     client.send_notification("$/cancelRequest", json!({ "id": id }));
     let response = finish_held_progress_request(&mut client, id, &[], &mut kinds);
     assert_eq!(response["error"]["code"], -32800, "{response}");
-    assert_eq!(kinds, ["begin", "report", "end:fast region done"]);
+    assert_eq!(kinds, ["begin", "report", "end"]);
 
     shutdown_client(&mut client);
 }
