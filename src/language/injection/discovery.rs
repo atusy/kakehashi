@@ -3100,6 +3100,101 @@ mod tests {
         assert!(resolved[0].contiguous);
     }
 
+    /// Listing resolves every block of a document at once, from regions the
+    /// parse prepared if it can; resolving an item later rebuilds its block by
+    /// id. An item is refused when the two texts differ, so they must agree for
+    /// a block nobody edited.
+    #[rstest]
+    #[case::fence("```lua\nlocal x = 1\n```\n", 1)]
+    #[case::crlf("```lua\r\nlocal x = 1\r\nlocal y = 2\r\n```\r\n", 1)]
+    #[case::blockquote("> ```lua\n> local x = 1\n> local y = 2\n> ```\n", 1)]
+    #[case::list("- item\n\n  ```lua\n  local x = 1\n  local y = 2\n  ```\n", 1)]
+    #[case::frontmatter("---\ntitle: x\n---\n\n# heading\n", 1)]
+    #[case::combined("```py\na = 1\n```\n\n> ```py\n> b = 2\n> ```\n", 1)]
+    #[case::several("```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 2\n```\n", 2)]
+    fn a_block_has_the_same_text_when_listed_and_when_rebuilt_by_id(
+        #[case] text: &str,
+        #[case] blocks: usize,
+    ) {
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let mut parser = Parser::new();
+        parser.set_language(&language).expect("set md language");
+        let tree = parser.parse(text, None).expect("parse markdown");
+        let query = Query::new(
+            &language,
+            r#"
+                ((fenced_code_block
+                   (info_string (language) @injection.language)
+                   (code_fence_content) @injection.content)
+                 (#eq? @injection.language "lua"))
+                ((fenced_code_block
+                   (info_string (language) @injection.language)
+                   (code_fence_content) @injection.content)
+                 (#eq? @injection.language "py")
+                 (#set! injection.combined))
+                ((minus_metadata) @injection.content
+                 (#set! injection.language "yaml")
+                 (#set! injection.include-children)
+                 (#offset! @injection.content 1 0 -1 0))
+            "#,
+        )
+        .expect("valid query");
+        let coordinator = test_coordinator();
+        let tracker = NodeTracker::new();
+        let uri = test_uri("listed_and_rebuilt");
+
+        let listed =
+            InjectionResolver::resolve_all(&coordinator, &tracker, &uri, &tree, text, &query, 0);
+        assert_eq!(listed.len(), blocks);
+
+        let regions = collect_all_injections(&tree.root_node(), text, Some(&query)).unwrap();
+        let cacheable: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                let id = InjectionResolver::calculate_region_id(&tracker, &uri, region, 0)
+                    .expect("tracked region");
+                CacheableInjectionRegion::from_region_info(
+                    region,
+                    &id.to_string(),
+                    text,
+                    &LoneCarriageReturns::new(text),
+                )
+            })
+            .collect();
+        let prepared = InjectionResolver::resolve_from_prebuilt_cancellable(
+            &coordinator,
+            &regions,
+            &cacheable,
+            text,
+            None,
+        )
+        .expect("not cancelled");
+
+        let ids: Vec<&str> = listed.iter().map(|r| r.region.region_id.as_str()).collect();
+        let rebuilt = InjectionResolver::resolve_by_region_ids(
+            &coordinator,
+            &tracker,
+            &uri,
+            &tree,
+            text,
+            &query,
+            &ids,
+            0,
+        );
+
+        let content =
+            |r: &ResolvedInjection| (r.region.region_id.clone(), r.virtual_content.clone());
+        let expected: Vec<_> = listed.iter().map(content).collect();
+        assert_eq!(prepared.iter().map(content).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            rebuilt
+                .iter()
+                .map(|r| content(r.as_ref().expect("rebuilt by id")))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     #[test]
     fn combined_patterns_preserve_runtime_offsets() {
         let mut parser = create_rust_parser();
