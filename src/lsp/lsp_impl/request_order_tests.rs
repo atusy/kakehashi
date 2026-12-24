@@ -15,11 +15,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::result::Result;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tower::Service;
-use tower_lsp_server::LspService;
-use tower_lsp_server::jsonrpc::{Request, Response};
+use tower_lsp_server::jsonrpc::{ErrorCode, Request, Response, Result as LspResult};
+use tower_lsp_server::{LanguageServer, LspService};
 
 const URI: &str = "file:///request-order/edited.rs";
 const OTHER_URI: &str = "file:///request-order/other.rs";
@@ -383,4 +384,75 @@ async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
     drop(held);
     let (_, seen) = tokio::join!(edit, text(request));
     assert_eq!(seen, "new");
+}
+
+/// The editor gets the answer for a cancelled request once the wait is over.
+/// tower-lsp knows the request by then only if the gate passed it on before
+/// the wait, so this goes through its service instead of [`Handlers`].
+#[tokio::test]
+async fn a_request_cancelled_while_it_waits_is_never_run() {
+    struct Server {
+        apply: Arc<tokio::sync::Notify>,
+        hovered: Arc<AtomicBool>,
+    }
+    impl LanguageServer for Server {
+        async fn initialize(&self, _: InitializeParams) -> LspResult<InitializeResult> {
+            Ok(InitializeResult::default())
+        }
+        async fn shutdown(&self) -> LspResult<()> {
+            Ok(())
+        }
+        async fn did_change(&self, _: DidChangeTextDocumentParams) {
+            self.apply.notified().await;
+        }
+        async fn hover(&self, _: HoverParams) -> LspResult<Option<Hover>> {
+            self.hovered.store(true, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+    let (apply, hovered) = (Arc::default(), Arc::default());
+    let (service, _socket) = LspService::new(|_| Server {
+        apply: Arc::clone(&apply),
+        hovered: Arc::clone(&hovered),
+    });
+    let mut gate = IngressOrderGate::new(service);
+    let mut send = |method: &'static str, id: Option<i64>, params: Value| {
+        let message = Request::build(method).params(params);
+        gate.call(match id {
+            Some(id) => message.id(id).finish(),
+            None => message.finish(),
+        })
+    };
+    send("initialize", Some(1), json!({ "capabilities": {} }))
+        .await
+        .unwrap();
+    let mut edit = send(
+        "textDocument/didChange",
+        None,
+        json!({
+            "textDocument": { "uri": URI, "version": 2 },
+            "contentChanges": [{ "text": "new" }]
+        }),
+    );
+    let mut hover = send(
+        "textDocument/hover",
+        Some(2),
+        json!({
+            "textDocument": { "uri": URI },
+            "position": { "line": 0, "character": 0 }
+        }),
+    );
+    assert!((&mut edit).now_or_never().is_none());
+    assert!((&mut hover).now_or_never().is_none());
+
+    send("$/cancelRequest", None, json!({ "id": 2 }))
+        .await
+        .unwrap();
+    apply.notify_one();
+    edit.await.unwrap();
+    let response = hover.await.unwrap().expect("a request is answered");
+
+    let error = response.error().expect("the request was cancelled");
+    assert_eq!(error.code, ErrorCode::RequestCancelled);
+    assert!(!hovered.load(Ordering::Relaxed));
 }
