@@ -1180,3 +1180,24 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_of_another_block_is_kep
 
     shutdown_client(&mut client);
 }
+
+/// A link listed after an edit carries the stamp of the new text, so it must
+/// resolve.
+#[test]
+fn e2e_virtual_document_link_listed_after_an_edit_of_its_block_resolves() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
+
+    replace_one_character(&mut client, 3, 10, "2");
+    let relisted = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"],
+        link["data"]["kakehashi"]["text_stamp"]
+    );
+    let response = client.send_request("documentLink/resolve", relisted);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "a link listed after the edit must resolve: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
