@@ -373,9 +373,10 @@ closed since the request read it.
 - The first row holds however old the request is. An edit in another block, or
   one that was undone, does not cost it its answer.
 - A request that fails here counts as a failure of that one server. Another
-  server or layer can still answer. It is not reported as an empty result, which
-  would mean "no problems" for diagnostics and "already formatted" for
-  formatting.
+  server or layer can still answer, and the bridge does not take the failure for
+  that server's empty answer. The client cannot always tell the two apart: with no
+  other answer, a hover is `null`, and a diagnostic pull reports without that
+  block's items until the next pull.
 - A server gets at most one more `didChange` per edit and block than without the
   rule, and only when a request asks for an edit whose forwarding would have been
   skipped in favor of a newer one.
