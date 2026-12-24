@@ -289,7 +289,9 @@ forwarded, if the host is still at the saved version. A pass whose sends
 could not all be queued, or whose regions could not be looked at (a reload
 in progress), is retried with backoff, a bounded number of times. A
 request opening a document lazily opens the newer of its own text and the
-latest the lifecycle pass recorded.
+latest the lifecycle pass recorded for the same virtual text. Where that
+pass recorded another virtual text, a request made for the host's current
+text opens its own, and an outdated one opens nothing.
 
 ## Invariants
 
@@ -325,12 +327,15 @@ latest the lifecycle pass recorded.
   unprepared document waits only while its server still holds a prepared
   text, right after its pair lost its peer. The check and the request's
   enqueue cannot be separated by a recorded send. The request must not send
-  a text to a document its server already has open — it could overtake a
-  newer text the lifecycle pass already sent; it only opens one not open
-  there (see Lifecycle). `completionItem/resolve` is the one exception: it
-  syncs its document's text before resolving, under the host's edit lock
-  so no newer text can be sent meanwhile, and only for an unprepared
-  document: never over a prepared text or a document held for its peer.
+  a prepared text to a document its server already has open — it could
+  overtake a newer text the lifecycle pass already sent; it only opens one
+  not open there (see Lifecycle), and not with a text known to be old.
+  Text as is can go out ahead of a request or of a
+  `completionItem/resolve`, but only for an unprepared document: never over
+  a prepared text or a document held for its peer. Which request may send
+  it is ls-bridge-message-ordering's rule (Requests and Document Text); a
+  resolve syncs its document's text under the host's edit lock, so no newer
+  text can be sent meanwhile.
 - **A push follows the text its connection held when kakehashi read it.**
   The push is stamped as it is read, before it waits to be published.
   Where preparation is involved (by the rule above), it is placed through
