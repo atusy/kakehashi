@@ -37,6 +37,7 @@ jobs:
       - run: "cargo test --features e2e --test e2e e2e_type_hierarchy::"
       - run: "cargo test --features e2e --test e2e e2e_bridge_peer::"
       - run: "cargo test --features e2e --test e2e e2e_reminted_region_close::"
+      - run: "cargo test --features e2e --test e2e e2e_request_text::"
 
   resolve-e2e:
     name: Resolve E2E
