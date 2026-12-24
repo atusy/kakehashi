@@ -506,6 +506,7 @@ mod tests {
     #[case::literal_and_space_before_an_interpolation("[( (a) => b)]", &["(a)"])]
     #[case::two_literal_ones("[``]", &[])]
     #[case::nested_nodes_of_one_kind("[((a))]", &["((a))"])]
+    #[case::nested_with_a_node_between("[((a).b)]", &["((a).b)"])]
     #[case::one_after_another("[(a)(b)]", &["(a)", "(b)"])]
     #[case::code_before_the_next("[(a, (b) => c)]", &["(a, (b) => c)"])]
     #[case::next_of_another_kind("[([a])]", &["([a])"])]
