@@ -1283,14 +1283,6 @@ impl BridgeCoordinator {
         self.node_tracker.apply_input_edits(uri, edits)
     }
 
-    /// Apply text diff to update region positions.
-    ///
-    /// Used when InputEdits are not available (full document sync).
-    /// Returns ULIDs that were invalidated.
-    pub(crate) fn apply_text_diff(&self, uri: &Url, old_text: &str, new_text: &str) -> Vec<Ulid> {
-        self.node_tracker.apply_text_diff(uri, old_text, new_text)
-    }
-
     /// Remove all tracked regions for a document.
     ///
     /// Called on didClose to remove the closing incarnation while preserving

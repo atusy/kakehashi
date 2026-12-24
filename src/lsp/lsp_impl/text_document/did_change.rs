@@ -3,8 +3,6 @@
 use tower_lsp_server::ls_types::DidChangeTextDocumentParams;
 
 use super::super::{Kakehashi, uri_to_url};
-use crate::language::node_tracker::EditInfo;
-use crate::lsp::text_sync::apply_content_changes_with_edits;
 
 impl Kakehashi {
     pub(crate) async fn did_change_impl(&self, params: DidChangeTextDocumentParams) {
@@ -43,71 +41,21 @@ impl Kakehashi {
             .log_trace(format!("[DID_CHANGE] START uri={}", uri))
             .await;
 
-        // Retrieve the stored document's current text (the base for the diff). The
-        // language is re-detected by the off-ingress reparse from the stored
-        // `language_id`, so it is not needed here.
-        let old_text = {
-            let doc = self.documents.get(&uri);
-            match doc {
-                // `text_arc()` is a refcount bump, not a full copy of the pre-edit
-                // text — cheap on every keystroke (#498).
-                Some(d) => d.text_arc(),
-                None => {
-                    self.notifier()
-                        .log_warning("Document not found for change event")
-                        .await;
-                    // We created an edit-lock entry above for a document that
-                    // doesn't exist (a stray/reordered notification). Drop it so
-                    // the map can't grow unboundedly from such notifications.
-                    self.documents
-                        .remove_edit_lock_if_unshared(&uri, &edit_lock);
-                    return;
-                }
-            }
-        };
-
-        // Apply content changes and build tree-sitter edits
-        let (text, edits) = apply_content_changes_with_edits(&old_text, params.content_changes);
-
-        // lazy-node-identity-tracking: Apply START-priority invalidation to node tracker.
-        // Use InputEdits directly for precise invalidation when available,
-        // fall back to diff-based approach for full document sync.
-        //
-        // This must be called AFTER content changes are applied (so we have new
-        // text) but BEFORE the version bump stales the tree and the off-ingress
-        // reparse is scheduled (so node-position sync happens against the
-        // pre-edit state).
-        let invalidated_ulids = if edits.is_empty() {
-            // Full document sync: no InputEdits available, reconstruct from diff
-            self.bridge.apply_text_diff(&uri, &old_text, &text)
-        } else {
-            // Incremental sync: use InputEdits directly (precise, no over-invalidation)
-            let edit_infos: Vec<EditInfo> = edits.iter().map(EditInfo::from).collect();
-            self.bridge.apply_input_edits(&uri, &edit_infos)
-        };
-
-        // No pre-edit injection-token-cache invalidation: the cache is
-        // content-addressed, so an edited region simply misses under its new
-        // content hash and the old entry is swept by the reparse's populate.
-
-        // Apply the edit to the store synchronously, here under the edit lock
-        // (per-document-parse-scheduler ADR). The content-version bump makes the
-        // published snapshot non-current, so `Document::tree` / `snapshot()` read
-        // as absent until the reparse lands: a virt/native reader sees *no* tree
-        // (empty fallback) rather than a stale one that predates this edit —
-        // turning the #342/#374 stale-tree race into benign emptiness — while
-        // `latest_snapshot` readers keep serving the stale-but-consistent
-        // snapshot. The document exists (checked above) and the edit lock
-        // serializes didClose, so this update is in-place, not a resurrection.
-        //
-        // The pre-edit tree is NOT discarded: `edits` are logged so the off-ingress
-        // reparse's incremental seed (`Document::incremental_seed`, read only by
-        // `reparse_latest`, never by readers) can replay them onto the published
-        // tree, so a single edit reparses incrementally rather than from scratch.
-        // A full-text sync (`edits` empty) forbids seeding and parses from
-        // scratch (#348).
         let ticket = crate::lsp::current_writer_ticket();
-        self.documents.apply_edit(&uri, text, &edits);
+        let Some(applied) = self
+            .text_ingress()
+            .apply_change(&uri, params.content_changes)
+        else {
+            self.notifier()
+                .log_warning("Document not found for change event")
+                .await;
+            // We created an edit-lock entry above for a document that
+            // doesn't exist (a stray/reordered notification). Drop it so
+            // the map can't grow unboundedly from such notifications.
+            self.documents
+                .remove_edit_lock_if_unshared(&uri, &edit_lock);
+            return;
+        };
         // The requests behind this edit can read the document now; the rest of
         // this handler does not change its text.
         crate::lsp::mark_current_edit_applied();
@@ -134,7 +82,7 @@ impl Kakehashi {
         // can forward a later edit's content before an earlier edit's close
         // completes, the two never act on the same downstream document.
         self.injection_coordinator()
-            .close_invalidated_virtual_docs(&uri, &invalidated_ulids)
+            .close_invalidated_virtual_docs(&uri, &applied.invalidated)
             .await;
 
         // Schedule the OFF-INGRESS reparse: this replaces the inline parse_document,

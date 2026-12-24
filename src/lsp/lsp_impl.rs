@@ -13,6 +13,7 @@ mod reparse_loop;
 mod show_document_translation;
 mod snapshot_read;
 pub(crate) mod text_document;
+mod text_ingress;
 mod whole_document;
 mod workspace;
 
@@ -985,6 +986,10 @@ impl Kakehashi {
     /// See [`reparse_loop::ReparseLoop::schedule`].
     pub(crate) fn schedule_reparse(&self, uri: Url, ticket: Option<u64>) {
         std::sync::Arc::new(self.reparse_loop()).schedule(uri, ticket);
+    }
+
+    pub(super) fn text_ingress(&self) -> text_ingress::TextIngress {
+        text_ingress::TextIngress::new(self)
     }
 
     pub(super) fn reparse_loop(&self) -> reparse_loop::ReparseLoop {
