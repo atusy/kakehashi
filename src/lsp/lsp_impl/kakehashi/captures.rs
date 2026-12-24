@@ -47,7 +47,7 @@ use tower_lsp_server::jsonrpc::{Error as JsonRpcError, Result};
 use tower_lsp_server::ls_types::{Range, TextDocumentIdentifier, Uri};
 use url::Url;
 
-use crate::analysis::next_result_id;
+use crate::analysis::{SemanticSnapshotIdentity, next_result_id};
 use crate::error::LockResultExt;
 use crate::language::query_exec::execute_query;
 use crate::language::query_loader::{QueryLoadError, QueryLoader};
@@ -290,6 +290,15 @@ fn claim_walk_flight(
             }
         }
     }
+}
+
+/// How a request for a whole-document walk goes on.
+enum WalkStart<'a> {
+    /// The walk was already done; this is its memo.
+    Done(Option<WalkArrays>),
+    Walk(WalkFlightGuard<'a>),
+    Join(std::sync::Arc<CapturesWalkFlight>),
+    Obsolete,
 }
 
 /// Winner-side handle of the single-flight captures walk: holds the
@@ -754,26 +763,6 @@ pub enum CapturesDeltaResponse {
 }
 
 impl Kakehashi {
-    fn captures_snapshot_is_current(
-        &self,
-        uri: &Url,
-        incarnation: u64,
-        parsed_version: u64,
-        generation: u64,
-        edit_lock: &std::sync::Arc<tokio::sync::Mutex<()>>,
-    ) -> bool {
-        let latest = self.documents.latest_snapshot(uri);
-        let current = self.cache.semantic_token_generation() == generation
-            && latest.as_ref().is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == parsed_version
-            });
-        if latest.is_none() {
-            self.documents.remove_edit_lock_if_unshared(uri, edit_lock);
-        }
-        current
-    }
-
     pub(in crate::lsp::lsp_impl) fn cancel_captures_walks_for_document(&self, uri: &Url) {
         self.captures_walk_inflight.retain(|key, flight| {
             if key.0 == *uri {
@@ -817,10 +806,7 @@ impl Kakehashi {
         // delta lie about its baseline. `null` is the protocol's re-sync
         // signal; the client re-requests and converges once the reparse lands
         // (ADR §3).
-        if !self
-            .store_lineage(c, params.kind, params.injection, result_id)
-            .await
-        {
+        if !self.store_lineage(c, params.kind, params.injection, result_id) {
             return Ok(None);
         }
         Ok(Some(response))
@@ -830,10 +816,9 @@ impl Kakehashi {
     /// (or closed-and-reopened) or its text moved past the computed snapshot
     /// while the request was in flight. Returns whether the lineage landed.
     ///
-    /// Four guards, with document lifetime/version checks under the per-URI
-    /// edit lock that `didClose` holds while it removes the document and clears
-    /// the lineages. An edit does not take it; the version check covers edits:
-    /// - liveness: a close that won the lock first leaves the document gone,
+    /// Four guards, checked in one step with the insert (see
+    /// [`if_snapshot_is_current`](Self::if_snapshot_is_current)):
+    /// - liveness: a close that came first leaves the document gone,
     ///   so the check skips the insert; an insert that won first is cleared by
     ///   the close's cache cleanup, which runs after the removal;
     /// - incarnation: a close **followed by a fast reopen** makes the URI look
@@ -850,7 +835,7 @@ impl Kakehashi {
     ///   resolve→delivery window.
     /// - generation: a settings/query reload can change captures without an
     ///   edit, so a lineage computed under the prior generation is rejected.
-    async fn store_lineage(
+    fn store_lineage(
         &self,
         computed: ComputedCaptures,
         kind: String,
@@ -858,19 +843,16 @@ impl Kakehashi {
         result_id: String,
     ) -> bool {
         let uri = computed.uri;
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _guard = edit_lock.lock().await;
-        // A single `documents` lookup reads liveness, the current incarnation,
-        // and the current content_version atomically under one shard read lock.
-        let still_current = self.documents.get(&uri).is_some_and(|doc| {
-            doc.incarnation() == computed.incarnation
-                && doc.content_version() == computed.entry_content_version
-        }) && self.cache.semantic_token_generation() == computed.generation;
-        if still_current {
-            let mut entry = self.captures_cache.entry((uri, kind)).or_default();
+        let entry_snapshot = SemanticSnapshotIdentity {
+            parsed_version: computed.entry_content_version,
+            incarnation: computed.incarnation,
+            generation: computed.generation,
+        };
+        self.if_snapshot_is_current(&uri, entry_snapshot, || {
+            let mut entry = self.captures_cache.entry((uri.clone(), kind)).or_default();
             entry[usize::from(injection)] = Some((result_id, computed.matches));
-        }
-        still_current
+        })
+        .is_some()
     }
 
     /// Handler for `kakehashi/captures/full/delta`.
@@ -1003,7 +985,7 @@ impl Kakehashi {
         // (text moved past the computed snapshot, or close/reopen) answers
         // `null` — the client re-acquires via `full` (its baseline slot may
         // have been superseded by the failed rotation's circumstances anyway).
-        if !self.store_lineage(c, key.1, injection, result_id).await {
+        if !self.store_lineage(c, key.1, injection, result_id) {
             return Ok(None);
         }
         Ok(Some(response))
@@ -1180,6 +1162,11 @@ impl Kakehashi {
         // Token generation for the kind-query compile cache — the same
         // reload discipline the token caches use.
         let generation = self.cache.semantic_token_generation();
+        let identity = SemanticSnapshotIdentity {
+            parsed_version: snapshot.parsed_version,
+            incarnation,
+            generation,
+        };
 
         // Walk-result memo (full mode only — range results depend on the
         // viewport): a typing client sends captures/full AND full/delta per
@@ -1216,37 +1203,58 @@ impl Kakehashi {
                 parsed_version: snapshot.parsed_version,
             };
             loop {
-                // Memo lookup and flight election share didClose's
-                // per-document edit lock. Without this gate, a delayed loser
-                // could wake after its fresher successor removed the marker,
-                // reclaim the vacant flight with an old tag, and resurrect an
-                // obsolete memo after a close. The currency check refuses a tag
-                // that an edit made old.
-                let edit_lock = self.documents.edit_lock(&uri);
-                let edit_guard = edit_lock.lock().await;
-                let current = self.captures_snapshot_is_current(
-                    &uri,
-                    incarnation,
-                    snapshot.parsed_version,
-                    generation,
-                    &edit_lock,
-                );
-                if !current {
-                    drop(edit_guard);
-                    return Ok(None);
-                }
-                if let Some(hit) = self.captures_walk_cache.get(&key)
-                    && hit.parsed_version == snapshot.parsed_version
-                    && hit.incarnation == incarnation
-                    && hit.generation == generation
-                {
+                // Memo lookup and flight election are one step for edits and
+                // didClose. Without this gate, a delayed loser could wake after
+                // its fresher successor removed the marker, reclaim the vacant
+                // flight with an old tag, and resurrect an obsolete memo after
+                // close or edit.
+                let start = self.if_snapshot_is_current(&uri, identity, || {
+                    let memo = || {
+                        let hit = self.captures_walk_cache.get(&key)?;
+                        (hit.parsed_version == snapshot.parsed_version
+                            && hit.incarnation == incarnation
+                            && hit.generation == generation)
+                            .then(|| hit.result.clone())
+                    };
+                    if let Some(result) = memo() {
+                        return WalkStart::Done(result);
+                    }
+                    match claim_walk_flight(
+                        &self.captures_walk_inflight,
+                        &key,
+                        walk_tag,
+                        cancel_token.clone(),
+                    ) {
+                        WalkFlightClaim::Winner(flight) => {
+                            let mut guard = WalkFlightGuard {
+                                map: &self.captures_walk_inflight,
+                                key: key.clone(),
+                                flight,
+                                cancel_on_drop: true,
+                            };
+                            // A prior winner can store its memo and remove its
+                            // marker between the memo read and our claim.
+                            // Re-check after claiming so this successor does not
+                            // repeat an already-completed identical walk.
+                            match memo() {
+                                Some(result) => {
+                                    guard.complete();
+                                    WalkStart::Done(result)
+                                }
+                                None => WalkStart::Walk(guard),
+                            }
+                        }
+                        WalkFlightClaim::Join(flight) => WalkStart::Join(flight),
+                        WalkFlightClaim::Obsolete => WalkStart::Obsolete,
+                    }
+                });
+                let flight = match start {
+                    None | Some(WalkStart::Obsolete) => return Ok(None),
                     // A negative entry (`None`) serves the protocol `null`
                     // without a walk — no kind file for this snapshot +
                     // generation, see `CachedCapturesWalk::result`.
-                    return Ok(hit
-                        .result
-                        .clone()
-                        .map(|(matches, skipped)| ComputedCaptures {
+                    Some(WalkStart::Done(result)) => {
+                        return Ok(result.map(|(matches, skipped)| ComputedCaptures {
                             uri,
                             incarnation,
                             generation,
@@ -1254,56 +1262,12 @@ impl Kakehashi {
                             matches,
                             skipped,
                         }));
-                }
-                let claim = claim_walk_flight(
-                    &self.captures_walk_inflight,
-                    &key,
-                    walk_tag,
-                    cancel_token.clone(),
-                );
-                let flight = match claim {
-                    WalkFlightClaim::Winner(flight) => {
-                        flight_guard = Some(WalkFlightGuard {
-                            map: &self.captures_walk_inflight,
-                            key: key.clone(),
-                            flight,
-                            cancel_on_drop: true,
-                        });
-                        // A prior winner can store its memo and remove its
-                        // marker between the loop's memo read and our claim.
-                        // Re-check after claiming so this successor does not
-                        // repeat an already-completed identical walk.
-                        if let Some(hit) = self.captures_walk_cache.get(&key)
-                            && hit.parsed_version == snapshot.parsed_version
-                            && hit.incarnation == incarnation
-                            && hit.generation == generation
-                        {
-                            let result = hit.result.clone();
-                            drop(hit);
-                            flight_guard
-                                .as_mut()
-                                .expect("winner guard was just installed")
-                                .complete();
-                            return Ok(result.map(|(matches, skipped)| ComputedCaptures {
-                                uri,
-                                incarnation,
-                                generation,
-                                entry_content_version,
-                                matches,
-                                skipped,
-                            }));
-                        }
-                        drop(edit_guard);
+                    }
+                    Some(WalkStart::Walk(guard)) => {
+                        flight_guard = Some(guard);
                         break;
                     }
-                    WalkFlightClaim::Join(flight) => {
-                        drop(edit_guard);
-                        flight
-                    }
-                    WalkFlightClaim::Obsolete => {
-                        drop(edit_guard);
-                        return Ok(None);
-                    }
+                    Some(WalkStart::Join(flight)) => flight,
                 };
                 // Register interest BEFORE re-validating the marker: enable()
                 // makes a notify_waiters() between here and the await visible,
@@ -1494,53 +1458,46 @@ impl Kakehashi {
         let result = walked
             .map(|(matches, skipped)| (std::sync::Arc::new(matches), std::sync::Arc::new(skipped)));
         if let Some(key) = walk_key {
-            // Serialize the final currency check and memo installation with
-            // didClose. This prevents a close from clearing the memo
-            // between our check and insert, then having this old winner recreate
-            // state for the dead document lifetime.
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let current = self.captures_snapshot_is_current(
-                &uri,
-                incarnation,
-                snapshot.parsed_version,
-                generation,
-                &edit_lock,
-            );
-            if !current {
+            // The final currency check and the memo installation are one step
+            // for didChange/didClose. This prevents a close from clearing the
+            // memo between our check and insert, then having this old winner
+            // recreate state for the dead document lifetime.
+            let stored = self.if_snapshot_is_current(&uri, identity, || {
+                if let Some((scopes, unresolved)) = scopes {
+                    // Keep reload publication out of the final generation check
+                    // and retirement, just as the document guard excludes
+                    // didChange.
+                    let pool = self
+                        .parser_pool
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if !walk_cancel.is_cancelled()
+                        && !pool.reload_in_progress()
+                        && self.cache.semantic_token_generation() == generation
+                    {
+                        self.bridge.node_tracker().retain_tree_scopes(
+                            &uri,
+                            entry_mint_epoch,
+                            incarnation,
+                            &scopes,
+                            &unresolved,
+                            generation,
+                        );
+                    }
+                }
+                self.captures_walk_cache.insert(
+                    key,
+                    CachedCapturesWalk {
+                        parsed_version: snapshot.parsed_version,
+                        incarnation,
+                        generation,
+                        result: result.clone(),
+                    },
+                );
+            });
+            if stored.is_none() {
                 return Ok(None);
             }
-            if let Some((scopes, unresolved)) = scopes {
-                // Keep reload publication out of the final generation check
-                // and retirement. An edit is not kept out: it changes the mint
-                // epoch, and the retirement is then refused.
-                let pool = self
-                    .parser_pool
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if !walk_cancel.is_cancelled()
-                    && !pool.reload_in_progress()
-                    && self.cache.semantic_token_generation() == generation
-                {
-                    self.bridge.node_tracker().retain_tree_scopes(
-                        &uri,
-                        entry_mint_epoch,
-                        incarnation,
-                        &scopes,
-                        &unresolved,
-                        generation,
-                    );
-                }
-            }
-            self.captures_walk_cache.insert(
-                key,
-                CachedCapturesWalk {
-                    parsed_version: snapshot.parsed_version,
-                    incarnation,
-                    generation,
-                    result: result.clone(),
-                },
-            );
             if let Some(guard) = flight_guard.as_mut() {
                 guard.complete();
             }
@@ -2852,6 +2809,62 @@ mod tests {
         );
     }
 
+    /// A pass that sends to language servers, or a close, can hold the lock for long.
+    #[tokio::test]
+    async fn captures_do_not_wait_for_the_side_effects_of_the_document() {
+        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///captures_beside_side_effects.rs").unwrap();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".to_string(), tree_sitter_rust::LANGUAGE.into());
+        server.documents.insert(
+            uri.clone(),
+            "fn main() {}".to_string(),
+            Some("rust".to_string()),
+            None,
+        );
+        server
+            .parse_coordinator()
+            .parse_document(uri.clone(), Some("rust"), None, None)
+            .await;
+        let edit_lock = server.documents.edit_lock(&uri);
+        let _side_effect = edit_lock.lock().await;
+        let walk = || {
+            server.kakehashi_captures_full(CapturesFullParams {
+                text_document: TextDocumentIdentifier {
+                    uri: crate::lsp::lsp_impl::url_to_uri(&uri).unwrap(),
+                },
+                kind: "side-effects".to_string(),
+                injection: false,
+            })
+        };
+
+        let asked = async {
+            walk().await.unwrap();
+            let key = (uri.clone(), "side-effects".to_string(), false);
+            let mut memo = server
+                .captures_walk_cache
+                .get_mut(&key)
+                .expect("the walk is stored");
+            // There is no query of this kind. Give the walk a result, so that the
+            // next answer has a lineage to store.
+            memo.result = Some((Arc::new(vec![json!("match")]), Arc::new(Vec::new())));
+            drop(memo);
+            let answer = walk().await.unwrap().expect("served from the memo");
+            assert_eq!(*answer.matches, [json!("match")]);
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), asked)
+            .await
+            .expect("captures only depend on the text");
+        assert!(
+            server
+                .captures_cache
+                .contains_key(&(uri.clone(), "side-effects".to_string()))
+        );
+    }
+
     #[tokio::test]
     async fn captures_lineage_rejects_pre_reload_generation() {
         let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
@@ -2866,22 +2879,19 @@ mod tests {
         let generation = service.inner().cache.semantic_token_generation();
         service.inner().cache.bump_semantic_token_generation();
 
-        let landed = service
-            .inner()
-            .store_lineage(
-                ComputedCaptures {
-                    uri: uri.clone(),
-                    incarnation: view.slot.current_incarnation,
-                    generation,
-                    entry_content_version: view.content_version,
-                    matches: std::sync::Arc::new(Vec::new()),
-                    skipped: std::sync::Arc::new(Vec::new()),
-                },
-                "highlights".to_string(),
-                false,
-                "old-generation".to_string(),
-            )
-            .await;
+        let landed = service.inner().store_lineage(
+            ComputedCaptures {
+                uri: uri.clone(),
+                incarnation: view.slot.current_incarnation,
+                generation,
+                entry_content_version: view.content_version,
+                matches: std::sync::Arc::new(Vec::new()),
+                skipped: std::sync::Arc::new(Vec::new()),
+            },
+            "highlights".to_string(),
+            false,
+            "old-generation".to_string(),
+        );
 
         assert!(!landed);
         assert!(
@@ -2890,55 +2900,6 @@ mod tests {
                 .captures_cache
                 .get(&(uri, "highlights".to_string()))
                 .is_none()
-        );
-    }
-
-    #[test]
-    fn captures_currency_failure_keeps_open_document_edit_lock() {
-        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
-        let uri = Url::parse("file:///captures-open-lock.rs").unwrap();
-        service.inner().documents.insert(
-            uri.clone(),
-            "fn main() {}".to_string(),
-            Some("rust".to_string()),
-            None,
-        );
-        let view = service.inner().documents.latest_snapshot(&uri).unwrap();
-        let edit_lock = service.inner().documents.edit_lock(&uri);
-
-        assert!(!service.inner().captures_snapshot_is_current(
-            &uri,
-            view.slot.current_incarnation,
-            view.content_version,
-            service.inner().cache.semantic_token_generation() + 1,
-            &edit_lock,
-        ));
-
-        let next = service.inner().documents.edit_lock(&uri);
-        assert!(
-            std::sync::Arc::ptr_eq(&edit_lock, &next),
-            "an open lifetime must keep one stable edit lock"
-        );
-    }
-
-    #[test]
-    fn captures_currency_failure_reclaims_closed_document_edit_lock() {
-        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
-        let uri = Url::parse("file:///captures-closed-lock.rs").unwrap();
-        let edit_lock = service.inner().documents.edit_lock(&uri);
-
-        assert!(!service.inner().captures_snapshot_is_current(
-            &uri,
-            1,
-            0,
-            service.inner().cache.semantic_token_generation(),
-            &edit_lock,
-        ));
-
-        let next = service.inner().documents.edit_lock(&uri);
-        assert!(
-            !std::sync::Arc::ptr_eq(&edit_lock, &next),
-            "a closed lifetime must not leave its materialized edit lock registered"
         );
     }
 

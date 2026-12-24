@@ -627,8 +627,8 @@ pub struct Kakehashi {
     /// holding `(resultId, matches as wire JSON)`. Deltas carry no `injection`
     /// parameter: `previousResultId` selects its mode by matching a slot, so a
     /// host-only client and an injection client sharing a document never
-    /// clobber each other's mode. Entries are dropped on `didClose` (the
-    /// insert sites serialize with close via the per-URI edit lock); a stale
+    /// clobber each other's mode. Entries are dropped on `didClose` (an
+    /// insert is one step with a check that the document is open); a stale
     /// `resultId` falls back to a full response only when a single mode slot
     /// is live (unambiguous), otherwise `null`.
     #[allow(clippy::type_complexity)]

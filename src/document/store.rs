@@ -12,12 +12,14 @@ use url::Url;
 pub struct DocumentStore {
     documents: DashMap<Url, Document>,
     /// Per-document lock for the work around the text: opening and closing a
-    /// lifetime, sending to language servers, and storing results that a close
-    /// must be able to clear. Different documents run concurrently.
+    /// lifetime, sending to language servers, and publishing diagnostics.
+    /// Different documents run concurrently.
     ///
     /// It does **not** protect the text. The ingress gate changes that as the
     /// messages arrive, without this lock, so its holders can see the version
     /// move on at any time. Only starting and ending a lifetime needs the lock.
+    /// Nor is it needed to store a result for a text: see
+    /// [`if_current`](Self::if_current).
     edit_locks: DashMap<Url, Arc<Mutex<()>>>,
     /// Source of the process-wide-unique **open incarnation** stamped onto every
     /// [`Document`] this store constructs (see [`Document::incarnation`] and

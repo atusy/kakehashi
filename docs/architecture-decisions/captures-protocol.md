@@ -140,7 +140,7 @@ Unlike `kakehashi/node`'s `boolean | number` selector, there is no layer *indexi
 - if the id is stale but **exactly one** mode slot is live, returns a full `CapturesResult` computed under that mode (the LSP "server may always answer a delta with a full" convention, with the mode unambiguous);
 - otherwise — no lineage at all (never `full`ed, dropped by `didClose`, server restart), or a stale id while **both** mode slots are live — returns **`null`**. This deliberately deviates from semanticTokens' always-full fallback: with the mode inherited rather than carried, answering would mean *guessing* the client's `injection` intent, and a host-only guess would silently serve an injection client the wrong layer set. Universal `null` ("re-acquire") routes the client back to `full`, which carries the flag.
 
-Lineage inserts are serialized with `didClose`'s document removal through the per-URI edit lock, so a request in flight across a close cannot resurrect lineage for a closed document.
+A lineage is inserted in one step with a check that the document is still open at the captured version, under the guard of its store entry, and `didClose` clears lineages after it removed the document. So a request in flight across a close cannot resurrect lineage for a closed document.
 
 Unlike token deltas, match deltas need no line-count safety guard: each match carries **absolute** ranges, so equal JSON means an identical match regardless of what changed elsewhere. Note the diff is positional, not identity-based — and intentionally so: a surviving node whose range shifted *must* appear in the edit (the client needs the new range), which `(id, range)` JSON equality gives for free.
 

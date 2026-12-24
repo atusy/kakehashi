@@ -25,6 +25,7 @@ use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{Position, TextDocumentIdentifier};
 use url::Url;
 
+use crate::analysis::SemanticSnapshotIdentity;
 use crate::language::loader::static_node_kind;
 use crate::lsp::lsp_impl::kakehashi::node::injection_stack::injection_stack_at;
 use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
@@ -405,36 +406,31 @@ impl Kakehashi {
             return Ok(Value::Null);
         };
         if let Some((scopes, unresolved)) = scopes {
-            // Match captures' retirement discipline: the parser pool's lock keeps
-            // query publication out before pruning. An edit changes the mint
-            // epoch, and the pruning is then refused.
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let current = self.documents.latest_snapshot(&uri).is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == snapshot.parsed_version
+            // Match captures' retirement discipline: neither an edit nor query
+            // publication may supersede the complete geometry before pruning.
+            let snapshot = SemanticSnapshotIdentity {
+                parsed_version: snapshot.parsed_version,
+                incarnation,
+                generation,
+            };
+            self.if_snapshot_is_current(&uri, snapshot, || {
+                let pool = self
+                    .parser_pool
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !pool.reload_in_progress()
+                    && self.cache.semantic_token_generation() == generation
+                {
+                    self.bridge.node_tracker().retain_tree_scopes(
+                        &uri,
+                        mint_epoch,
+                        incarnation,
+                        &scopes,
+                        &unresolved,
+                        generation,
+                    );
+                }
             });
-            let pool = self
-                .parser_pool
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if current
-                && !pool.reload_in_progress()
-                && self.cache.semantic_token_generation() == generation
-            {
-                self.bridge.node_tracker().retain_tree_scopes(
-                    &uri,
-                    mint_epoch,
-                    incarnation,
-                    &scopes,
-                    &unresolved,
-                    generation,
-                );
-            }
-            if self.documents.get(&uri).is_none() {
-                self.documents
-                    .remove_edit_lock_if_unshared(&uri, &edit_lock);
-            }
         }
         Ok(result)
     }

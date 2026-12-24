@@ -23,13 +23,14 @@ impl Kakehashi {
         if let Some(incarnation) = closing_incarnation {
             self.bridge.close_host_incarnation(uri, incarnation).await;
         }
-        // Captures lineage and walk memos are installed under this same lock,
-        // so a store that won first is cleared while one arriving later sees
-        // the document gone and refuses to install obsolete state.
+        // Results are stored in one step with a check that the document is still
+        // open, see `DocumentStore::if_current`. Clearing after the removal
+        // therefore leaves nothing behind: a store came first and is cleared, or
+        // finds the document gone.
+        self.documents.remove_preserving_edit_lock(uri);
         self.captures_cache.retain(|key, _| key.0 != *uri);
         self.captures_walk_cache.retain(|key, _| key.0 != *uri);
         self.cancel_captures_walks_for_document(uri);
-        self.documents.remove_preserving_edit_lock(uri);
         self.cache.remove_document(uri);
         // The match cache uses insert-then-verify. Clearing after document
         // removal ensures a straggler either inserted before this clear or
@@ -114,6 +115,38 @@ mod tests {
     use tower_lsp_server::LspService;
     use tower_lsp_server::ls_types::{DidOpenTextDocumentParams, TextDocumentItem};
     use url::Url;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_clears_captures_that_are_stored_meanwhile() {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let service = Arc::new(service);
+        let server = service.inner();
+        let uri = Url::parse("file:///test/captures-stored-during-close").unwrap();
+        server
+            .documents
+            .insert(uri.clone(), "text".to_string(), None, None);
+        let incarnation = server.documents.get(&uri).unwrap().incarnation();
+
+        let close = tokio::task::block_in_place(|| {
+            server.documents.if_current(&uri, incarnation, 0, || {
+                let close = tokio::spawn({
+                    let (service, uri) = (Arc::clone(&service), uri.clone());
+                    async move { service.inner().clear_document_state_on_close(&uri).await }
+                });
+                // The close goes as far as it can before the result is stored.
+                std::thread::sleep(Duration::from_millis(100));
+                server
+                    .captures_cache
+                    .entry((uri.clone(), "highlights".to_string()))
+                    .or_default()[0] = Some(("result".to_string(), Arc::new(Vec::new())));
+                close
+            })
+        });
+        let closed = close.expect("the document is open").await.unwrap();
+
+        assert_eq!(closed, Some(incarnation));
+        assert!(server.captures_cache.is_empty(), "nothing may stay behind");
+    }
 
     #[tokio::test]
     async fn fast_reopen_waits_for_complete_did_close_cleanup() {
