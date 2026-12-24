@@ -5780,6 +5780,7 @@ mod reopen_order_tests {
         Absent,
         Settled,
         InvalidationPlaceholder,
+        ParseWithoutTree,
     }
 
     /// Exercise the actual producer for both success and incomplete results.
@@ -5789,6 +5790,7 @@ mod reopen_order_tests {
     #[case::no_documents(ReopenHost::Absent, true)]
     #[case::settled_host(ReopenHost::Settled, true)]
     #[case::invalidation_placeholder(ReopenHost::InvalidationPlaceholder, false)]
+    #[case::parse_without_tree(ReopenHost::ParseWithoutTree, false)]
     #[tokio::test]
     async fn reopen_reports_whether_documents_could_be_resolved(
         #[case] host: ReopenHost,
@@ -5801,8 +5803,8 @@ mod reopen_order_tests {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
         // Let injections reach the retired server. Otherwise configuration
-        // alone proves the placeholder irrelevant, and the sweep correctly
-        // skips it before the tree-less snapshot is examined.
+        // alone proves the document irrelevant, and the sweep correctly skips
+        // it before it waits for the parse or examines the snapshot.
         server
             .settings_manager
             .apply_settings(crate::config::WorkspaceSettings {
@@ -5830,7 +5832,7 @@ mod reopen_order_tests {
             let mut parser = tree_sitter::Parser::new();
             parser.set_language(&language).unwrap();
             let text = "fn main() {}";
-            server.documents.insert(
+            let incarnation = server.documents.insert(
                 uri.clone(),
                 text.into(),
                 Some("rust".into()),
@@ -5838,6 +5840,14 @@ mod reopen_order_tests {
             );
             assert!(server.injection_coordinator().snapshot_is_current(&uri));
             match host {
+                ReopenHost::ParseWithoutTree => {
+                    server.documents.invalidate_all_parses();
+                    let live = server.documents.get(&uri).unwrap().content_version();
+                    server
+                        .documents
+                        .publish_treeless_parse(&uri, incarnation, live);
+                    assert!(server.injection_coordinator().snapshot_is_current(&uri));
+                }
                 ReopenHost::InvalidationPlaceholder => {
                     server.documents.invalidate_all_parses();
                     assert!(!server.injection_coordinator().snapshot_is_current(&uri));
@@ -5877,9 +5887,9 @@ mod reopen_order_tests {
             Some(context),
         );
         // Await the producer's own signal, including the false result for a
-        // placeholder whose reparse never lands. No test-supplied completion
-        // can mask a sweep that accidentally treats the missing tree as zero
-        // regions.
+        // placeholder whose reparse never lands and for a parse that ended
+        // without a tree. No test-supplied completion can mask a sweep that
+        // accidentally treats the missing tree as zero regions.
         tokio::time::timeout(std::time::Duration::from_secs(15), completion.changed())
             .await
             .expect("reopen task must finish")
