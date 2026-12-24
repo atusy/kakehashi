@@ -3,11 +3,12 @@
 //! The first test drives `textDocument/inlayHint` for a Lua block in Markdown
 //! through a real lua-language-server (skipped when it is not in PATH) and
 //! checks the request succeeds, with any hints inside the block's host
-//! lines. The other tests drive
-//! `inlayHint/resolve` through the mock server's `inlay-hint-*` modes (see
-//! `tests/bin/mock_formatter.rs`) and between them cover both the injection
-//! and host layers: routing back to the exact producer, coordinate reversal,
-//! freshness gates, cancellation, and the edit guard.
+//! lines. The other tests use the mock server's `inlay-hint-*` modes (see
+//! `tests/bin/mock_formatter.rs`). For `inlayHint/resolve` they cover, in both
+//! the injection and host layers, routing back to the exact producer,
+//! coordinate reversal, freshness gates, cancellation, and the edit guard. For
+//! `textDocument/inlayHint` they cover ranges over several regions: which
+//! regions are asked, with which range, and one progress for all of them.
 //!
 //! Run with: `cargo test --features e2e --test e2e e2e_lsp_lua_inlay_hint::`
 
@@ -1215,7 +1216,6 @@ fn e2e_inlay_hint_range_starting_before_regions_covers_every_intersected_region(
     // A range that only touches a region's edge reaches no region: one
     // ending exactly where the first fence's content starts (3,0), and one
     // starting exactly where it ends (4,0) and stopping before the second.
-    // Main asked no region for either.
     for (start, end) in [(0, 3), (4, 9)] {
         let response = client.send_request(
             "textDocument/inlayHint",
@@ -1536,9 +1536,8 @@ fn e2e_inlay_hint_work_done_progress_ends_on_cancel() {
 }
 
 /// A range wholly inside the stripped `> ` prefix of a blockquoted fence
-/// line covers no embedded text, so no region is asked (as for a range that
-/// starts there on a single-region request). A range from the prefix into
-/// the line's text is asked from where the text starts.
+/// line covers no embedded text, so no region is asked. A range from the
+/// prefix into the line's text is asked from where the text starts.
 #[test]
 fn e2e_inlay_hint_range_inside_a_stripped_prefix_asks_no_region() {
     let (mut client, _config_dir) =
