@@ -401,6 +401,7 @@ mod tests {
         "[[longer, than, the, pair, true], b, false]",
         &[]
     )]
+    #[case::adjacent(EACH_DELIMITER, "`${ a }${ b }`", &["${ a }", "${ b }"])]
     #[case::inside_a_located_interpolation(
         r#"
         (template_string) @string
