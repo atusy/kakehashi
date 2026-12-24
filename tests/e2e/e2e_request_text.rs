@@ -24,12 +24,7 @@ const LEADING_BLOCKS: usize = 300;
 
 const KEYS: usize = 5;
 
-/// Pause after a key's `didChange`s went out. The pass that sent them still
-/// holds the document's edit lock for a moment; a next key would wait for it
-/// while its own hover, which waits for nothing, is answered on the text
-/// before that key. The debounced diagnostics take the lock as well, 500 ms
-/// after a key, so keep away from that too. That is a different race from the
-/// one tested here.
+/// Pause after a key's `didChange`s went out, for one too many to arrive.
 const KEY_PAUSE: Duration = Duration::from_millis(200);
 
 /// An editor typing digits at the end of the last two blocks, `target` and
@@ -117,8 +112,8 @@ impl Typing {
         );
     }
 
-    /// Edit both blocks, right behind it send the request, and return its
-    /// response.
+    /// Edit both blocks, send the request as soon as the edit is applied, and
+    /// return its response. The `didChange`s are still on their way then.
     ///
     /// The edits stay clear of the blocks' first bytes: an edit there gives
     /// the region a new identity, and its new document is opened with the new
@@ -140,6 +135,7 @@ impl Typing {
                 "contentChanges": changes
             }),
         );
+        wait_until_edit_is_applied(&mut self.client);
         self.client.send_request(method, params)
     }
 
@@ -184,6 +180,20 @@ impl Typing {
         );
         shutdown_client(&mut self.client);
     }
+}
+
+/// Return once the last `didChange` has been applied. `prepareRename` waits
+/// for the edits before it, which a hover does not: one sent right behind an
+/// edit can still be answered on the text before that edit. That is a
+/// different race from the one tested here.
+fn wait_until_edit_is_applied(client: &mut LspClient) {
+    client.send_request(
+        "textDocument/prepareRename",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI },
+            "position": { "line": 0, "character": 0 }
+        }),
+    );
 }
 
 fn wire_log(config_dir: &tempfile::TempDir) -> PathBuf {
