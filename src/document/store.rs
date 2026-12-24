@@ -772,7 +772,7 @@ impl DocumentStore {
                     let detected = snapshot.language.clone();
                     // Read before the publish, under the same guard: the held
                     // snapshot is what this publish upgrades, if anything.
-                    let fills_placeholder = has_tree
+                    let fills_treeless = has_tree
                         && evicted.as_ref().is_some_and(|held| {
                             held.parsed_version == version
                                 && held.incarnation == incarnation
@@ -802,7 +802,7 @@ impl DocumentStore {
                     ParseInstall {
                         current,
                         published,
-                        tree_upgrade: published && fills_placeholder,
+                        tree_upgrade: published && fills_treeless,
                         host_language_changed,
                     }
                 });
@@ -1503,11 +1503,11 @@ mod tests {
     }
 
     /// A reparse's refresh gate needs to know whether its publish upgraded
-    /// a tree-less placeholder of the same version (the client may have
-    /// been served empty against it). The install reports that from under
-    /// the entry guard: true for the tree landing over the placeholder,
-    /// false for a fresh version and for the regions upgrade of a version
-    /// that already had its tree.
+    /// a tree-less result of the same version (the client may have been
+    /// served empty against it). The install reports that from under the
+    /// entry guard: true for the tree landing over that result, false for a
+    /// fresh version and for the regions upgrade of a version that already had
+    /// its tree.
     #[test]
     fn install_parse_reports_the_tree_upgrade_it_made() {
         let store = DocumentStore::new();
@@ -1525,12 +1525,12 @@ mod tests {
         };
         let tree = markdown_tree(text);
 
-        let placeholder = store.install_parse(
+        let tree_less = store.install_parse(
             &uri,
             LanguageCheck::Expect(Some("markdown")),
             parse_snapshot(&expected_text, None, content_version, incarnation),
         );
-        assert!(placeholder.published && !placeholder.tree_upgrade);
+        assert!(tree_less.published && !tree_less.tree_upgrade);
         let filled = store.install_parse(
             &uri,
             LanguageCheck::Expect(Some("markdown")),
@@ -1543,7 +1543,7 @@ mod tests {
         );
         assert!(
             filled.published && filled.tree_upgrade,
-            "the tree landing over the placeholder is the upgrade the refresh gate asks about"
+            "the tree landing over the tree-less result is the upgrade the refresh gate asks about"
         );
         let first = store.latest_snapshot(&uri).unwrap().slot.snapshot.unwrap();
         assert!(store.complete_parse(

@@ -191,7 +191,7 @@ async fn semantic_tokens_requested_during_the_reload_are_answered() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn semantic_tokens_range_asks_for_a_refresh_after_the_reload() {
+async fn semantic_tokens_range_registers_interest_when_a_reload_rejects_it() {
     let uri = Url::parse("file:///range_tokens_reload.rs").unwrap();
     let service = reloading_server(&uri);
     let server = service.inner();
