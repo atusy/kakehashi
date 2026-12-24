@@ -91,24 +91,33 @@ fn a_settings_change_never_answers_as_if_the_document_had_no_tree() {
     let mut client = LspClient::new();
     open_lua_document(&mut client, &"local x = 1\n".repeat(500));
 
+    // A request that waits for the reparse uses up the reload, so each kind of
+    // request gets reloads of its own.
     for round in 1..=5 {
-        push_setting(&mut client, round);
+        push_setting(&mut client, 2 * round);
+        for _ in 0..20 {
+            let tokens = client.send_request(
+                "textDocument/semanticTokens/full",
+                json!({ "textDocument": { "uri": URI } }),
+            );
+            // `null` tells the client that the reload overtook the request.
+            assert!(
+                tokens["error"]["code"] == CONTENT_MODIFIED
+                    || (tokens["error"].is_null() && tokens["result"].is_null())
+                    || tokens["result"]["data"]
+                        .as_array()
+                        .is_some_and(|data| !data.is_empty()),
+                "highlighting should not go away, round {round}: {tokens}"
+            );
+        }
+
+        push_setting(&mut client, 2 * round + 1);
         for _ in 0..20 {
             let selection =
                 client.send_request("textDocument/selectionRange", selection_range_params());
             assert!(
                 selection["result"].is_array() || selection["error"]["code"] == CONTENT_MODIFIED,
                 "selectionRange should wait for the reparse, round {round}: {selection}"
-            );
-            let tokens = client.send_request(
-                "textDocument/semanticTokens/full",
-                json!({ "textDocument": { "uri": URI } }),
-            );
-            assert!(
-                tokens["result"]["data"]
-                    .as_array()
-                    .is_none_or(|data| !data.is_empty()),
-                "highlighting should not go away, round {round}: {tokens}"
             );
         }
     }
