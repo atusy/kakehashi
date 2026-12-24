@@ -107,6 +107,8 @@ impl Editor {
         for uri in uris {
             editor.open(uri, "old").await.unwrap();
         }
+        // The limit of a wait must not run out because the machine is slow.
+        tokio::time::pause();
         editor
     }
 
@@ -235,7 +237,6 @@ async fn a_request_runs_on_the_old_text_when_the_edit_stays_blocked() {
     let mut edit = editor.edit(URI, "new");
     let mut request = editor.hover(URI);
 
-    tokio::time::pause();
     poll(&mut edit);
     poll(&mut request);
     tokio::time::advance(Duration::from_millis(199)).await;
@@ -247,6 +248,21 @@ async fn a_request_runs_on_the_old_text_when_the_edit_stays_blocked() {
     );
 
     assert_eq!(text(request).await, "old");
+}
+
+/// The server polls a limited number of messages at a time. A request that had to
+/// queue for that must not wait for the full limit after its turn has come.
+#[tokio::test]
+async fn the_limit_counts_from_the_arrival_of_the_request() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let _held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+    poll(&mut edit);
+
+    tokio::time::advance(Duration::from_millis(201)).await;
+
+    assert!(poll(&mut request), "the limit starts with the first poll");
 }
 
 #[tokio::test]
@@ -372,7 +388,6 @@ async fn applying_the_edit_wakes_the_request() {
     let mut edit = editor.edit(URI, "new");
     let mut request = tokio_test::task::spawn(editor.hover(URI));
     poll(&mut edit);
-    tokio::time::pause();
     assert!(request.poll().is_pending());
     drop(held);
     edit.await.unwrap();
@@ -436,8 +451,6 @@ async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
         editor.edit(URI, "newer"),
     ];
     let mut request = editor.hover(URI);
-    // The request's limit must not run out while the messages are dealt with.
-    tokio::time::pause();
     for message in &mut queued {
         poll(message);
     }
@@ -452,7 +465,6 @@ async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
         message.await.unwrap();
     }
     assert_eq!(text(request).await, "newer");
-    tokio::time::resume();
 
     // Reopened after the close is done.
     editor.close(URI).await.unwrap();
@@ -500,6 +512,7 @@ async fn a_request_cancelled_while_it_waits_is_never_run() {
         apply: Arc::clone(&apply),
         hovered: Arc::clone(&hovered),
     });
+    tokio::time::pause();
     let mut gate = IngressOrderGate::new(service);
     let mut send = |method: &'static str, id: Option<i64>, params: Value| {
         let message = Request::build(method).params(params);

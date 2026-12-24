@@ -63,14 +63,15 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 use tower::Service;
 use tower_lsp_server::jsonrpc::{Request, Response};
 
 use crate::error::LockResultExt;
 use crate::lsp::bridge::envelope::ENVELOPE_KEY;
 
-/// How long a request waits for the edit in front of it. Past that, it runs on
-/// the text there is, as it would without the wait.
+/// How long after its arrival a request waits for the edit in front of it. Past
+/// that, it runs on the text there is, as it would without the wait.
 ///
 /// An edit is normally applied within microseconds, or within tens of
 /// milliseconds behind the pass that forwards the previous edit. The limit is for
@@ -615,17 +616,23 @@ where
                 // that an edit arriving later is not waited for.
                 match self.sequencer.edit_barrier(&uri) {
                     None => Box::pin(inner_fut),
-                    Some(barrier) => Box::pin(async move {
-                        let waited = tokio::time::timeout(EDIT_WAIT_LIMIT, barrier.wait()).await;
-                        if waited.is_err() {
-                            log::debug!(
-                                target: "kakehashi::ingress",
-                                "a request for {uri} runs before the edit in front of it, \
-                                 which was not applied within {EDIT_WAIT_LIMIT:?}"
-                            );
-                        }
-                        inner_fut.await
-                    }),
+                    Some(barrier) => {
+                        // Not in the future: it is first polled when one of the
+                        // server's request slots is free. Each batch of requests
+                        // behind a stuck edit would then wait for the full limit
+                        // after the batch before it.
+                        let deadline = Instant::now() + EDIT_WAIT_LIMIT;
+                        Box::pin(async move {
+                            if timeout_at(deadline, barrier.wait()).await.is_err() {
+                                log::debug!(
+                                    target: "kakehashi::ingress",
+                                    "a request for {uri} runs before the edit in front of it, \
+                                     which was not applied within {EDIT_WAIT_LIMIT:?}"
+                                );
+                            }
+                            inner_fut.await
+                        })
+                    }
                 }
             }
         }
