@@ -299,7 +299,8 @@ Shows inline hints (types, parameter names) for every embedded block the
 requested range overlaps, so a visible-range or whole-document request that
 starts in host text still covers the blocks inside it. Hints of several blocks
 are merged in document order; when only one block has hints, they keep its
-server's order. Under the `preferred` layer walk with the default `virt`-first
+server's order. A block combined from separate pieces of the document gets no
+hints. Under the `preferred` layer walk with the default `virt`-first
 layer `priorities`, a `bridge._self` host server's hints show only when no
 embedded block in the range produced any: once an embedded block returns hints,
 the host server's hints are not shown (combining both layers is tracked in
@@ -307,8 +308,8 @@ the host server's hints are not shown (combining both layers is tracked in
 `virt`, the reverse holds: non-empty host hints replace the embedded blocks'.
 
 A hint whose accept-time text edits would corrupt the host document around the
-embedded block is served without them (the edits drop as one atomic set). Label-part commands are re-keyed so `workspace/executeCommand`
-routes them back to the producing server (the re-keyed names are not
+embedded block is served without them (the edits drop as one atomic set).
+Label-part commands are re-keyed so `workspace/executeCommand` routes them back to the producing server (the re-keyed names are not
 registered, so a client that only dispatches registered command ids shows the
 part without running its command, as for bridged code actions), and a label
 part whose location points into another embedded block keeps its text but

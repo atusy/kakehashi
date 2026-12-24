@@ -257,7 +257,9 @@ owns the lifecycle), instead of a per-dispatch aggregator. Over several
 regions, `inlayHint` also holds the winner's own `End` and relays it at
 teardown, once every region settled, so a fast region cannot close the
 editor's progress while another is in flight; the other multi-region methods
-relay the winner's `End` as it arrives. (`documentColor` is
+relay the winner's `End` as it arrives. `codeAction` asks its regions one after
+another and hands the token only to the first, so its progress ends with that
+region. (`documentColor` is
 not yet wired — it still passes no client token.) Per-method plumbing and
 remaining capability-advertisement gaps are tracked under #437/#447/#457.
 
