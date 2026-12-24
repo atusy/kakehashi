@@ -94,10 +94,10 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
     }
 }
 
-/// Whether `delimiter`, which starts `node`, is text because it comes directly
-/// before `next`, another delimiter of its kind, as in CMake's `"$${name}"` or
-/// `"$$"`. Both are code if they open nested nodes of one kind, as in `${${name}}`
-/// in properties files.
+/// Whether `delimiter`, which starts `node`, is text because the next child of
+/// `node` begins with `next`, another delimiter of its kind, as in CMake's
+/// `"$${name}"`, `"$ ${name}"` or `"$$"`. Both are code if they open nested nodes
+/// of one kind, as in `${${name}}` in properties files.
 fn is_literal_before(delimiter: Node, next: Node, node: Node) -> bool {
     next.kind_id() == delimiter.kind_id()
         && node
