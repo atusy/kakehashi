@@ -89,6 +89,10 @@
 //!   `MOCK_LSP_CANCEL_DIR` and answers `textDocument/hover` with the requested
 //!   URI and position, so a test can observe the virtual document a region
 //!   maps to.
+//! - `inlay-hint-progress` — like `inlay-hint-resolve`, but an inlay hint
+//!   request with a work-done token reports progress on it, or, for a document
+//!   containing `slow`, is held (after a `window/logMessage`
+//!   `inlay-hint-parked:<id>`) until the next request without a token.
 //! - `inlay-hint-escaping-resolve` — like `inlay-hint-resolve`, but the resolve
 //!   reply's accept edit ends on line 5, past any one-line region.
 //! - `document-link-no-resolve-plain-data` /
@@ -2237,6 +2241,12 @@ fn main() {
                     })
                     .unwrap_or(Value::Null);
                 if parks {
+                    let held = id.as_ref().map(ToString::to_string).unwrap_or_default();
+                    notify(
+                        &mut writer,
+                        "window/logMessage",
+                        json!({ "type": 3, "message": format!("inlay-hint-parked:{held}") }),
+                    );
                     pending_inlay_resolve = Some((id, result));
                 } else {
                     respond(&mut writer, id, result);

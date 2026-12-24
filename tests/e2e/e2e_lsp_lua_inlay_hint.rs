@@ -1334,14 +1334,16 @@ fn e2e_inlay_hint_work_done_progress_spans_every_region() {
 }
 
 const PROGRESS_TOKEN: &str = "editor-inlay-progress";
+/// The held fence comes first: regions asked one after another would never
+/// reach the fast one, so its progress also proves that they are asked at once.
 const HELD_REGION_TEXT: &str =
-    "# Test\n\n```lua\nlocal x = 1\n```\n\ntext\n\n```lua\nlocal slow = 2\n```\n";
+    "# Test\n\n```lua\nlocal slow = 2\n```\n\ntext\n\n```lua\nlocal x = 1\n```\n";
 
-/// Open the two-fence document whose second fence the `inlay-hint-progress`
+/// Open the two-fence document whose first fence the `inlay-hint-progress`
 /// mock holds, warm both regions, and send a whole-document request carrying
-/// the editor's work-done token. Returns the request id once the fast
-/// region's Begin and Report reached the editor and a quiet window showed no
-/// End and no answer while the held region is still in flight.
+/// the editor's work-done token. Returns the request id once the server holds
+/// the slow region's request, the fast region's Begin and Report reached the
+/// editor, and a quiet window showed no End and no answer.
 fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<String>) {
     client.send_notification(
         "textDocument/didOpen",
@@ -1368,11 +1370,13 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
     );
     let mut kinds = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !kinds.iter().any(|kind| kind == "report") {
+    let mut parked = false;
+    while !parked || !kinds.iter().any(|kind| kind == "report") {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let message = client
-            .receive_any_message(remaining)
-            .expect("the fast region's progress must reach the editor");
+        let message = client.receive_any_message(remaining).unwrap_or_else(|| {
+            panic!("the fast region must report while the other is held: {kinds:?}, held: {parked}")
+        });
+        parked |= parked_inlay_hint_request(&message).is_some();
         assert_ne!(
             message["id"],
             json!(id),
@@ -1405,6 +1409,14 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
         "progress must stay open while a region is still in flight"
     );
     (id, kinds)
+}
+
+/// The downstream request id in the `inlay-hint-progress` mock's log message
+/// that it holds a request.
+fn parked_inlay_hint_request(message: &Value) -> Option<String> {
+    let text = message["params"]["message"].as_str()?;
+    let (_, id) = text.split_once("inlay-hint-parked:")?;
+    Some(id.to_string())
 }
 
 fn record_progress(message: &Value, kinds: &mut Vec<String>) {
@@ -1466,7 +1478,8 @@ fn e2e_inlay_hint_work_done_progress_ends_after_the_last_region() {
     let uri = "file:///test_inlay_hint_progress_held.md";
     let (id, mut kinds) = start_held_progress_request(&mut client, uri);
 
-    // Any later inlay hint request releases the held region's answer.
+    // An inlay hint request without a work-done token releases the held
+    // region's answer.
     let release = client.send_request_async(
         "textDocument/inlayHint",
         json!({
