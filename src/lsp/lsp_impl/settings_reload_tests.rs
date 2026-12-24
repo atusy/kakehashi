@@ -397,6 +397,8 @@ async fn identical_reload_tracks_edits_to_a_discovered_language_query() {
         .apply_raw_settings(RawWorkspaceSettings::default(), settings)
         .await;
     assert_full_reload_work(&edited, &uri);
+    // The reload retired the language, and no request loads it here.
+    wait_for_tree(server, &uri).await;
     client.abort();
 }
 
