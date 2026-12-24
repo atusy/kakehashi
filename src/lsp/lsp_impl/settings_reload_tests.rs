@@ -446,13 +446,18 @@ async fn identical_reload_reparses_when_a_missing_parser_appeared() {
     client.abort();
 }
 
-/// Only one load of a missing language runs per settings load, so whoever runs
-/// it has to say why highlighting is gone; a later `didOpen` cannot.
+/// A missing language is looked for once per settings load, and everyone after
+/// that gets the remembered failure without a message. So whoever runs the
+/// load has to say why highlighting is gone.
 #[rstest::rstest]
-#[case::reparse(false)]
-#[case::selection_range(true)]
+#[case::reparse(false, false)]
+#[case::reparse_of_a_closed_document(false, true)]
+#[case::selection_range(true, false)]
 #[tokio::test]
-async fn a_language_missing_after_a_reload_is_reported(#[case] selection_range: bool) {
+async fn a_language_missing_after_a_reload_is_reported(
+    #[case] selection_range: bool,
+    #[case] close_during_load: bool,
+) {
     use futures::StreamExt;
     let search_path = tempfile::tempdir().unwrap();
     let (service, socket) = LspService::new(Kakehashi::new);
@@ -480,7 +485,13 @@ async fn a_language_missing_after_a_reload_is_reported(#[case] selection_range: 
             };
             let _ = server.selection_range_impl(params).await;
         } else {
-            server.parse_coordinator().reparse_latest(&uri, None).await;
+            let parse = server.parse_coordinator();
+            let mut reparse = std::pin::pin!(parse.reparse_latest(&uri, None));
+            if close_during_load {
+                assert!(futures::poll!(reparse.as_mut()).is_pending());
+                server.documents.remove(&uri);
+            }
+            reparse.await;
         }
         std::future::pending::<()>().await
     };

@@ -768,7 +768,7 @@ impl ParseCoordinator {
         // wakes its readers (they fall back). Unreachable while this parse is inline on
         // the writer ticket (a `didClose` is gated behind the open); the guard is for
         // the off-ingress open flip (#6), where a `didClose`/reopen can race it.
-        let (text, incarnation, content_version, version_cancel) =
+        let Some((text, incarnation, content_version, version_cancel)) =
             self.documents.get(&uri).and_then(|doc| {
                 if expected_incarnation.is_some_and(|expected| doc.incarnation() != expected) {
                     return None;
@@ -779,7 +779,11 @@ impl ParseCoordinator {
                     doc.content_version(),
                     doc.version_cancel_token(),
                 ))
-            })?;
+            })
+        else {
+            self.notifier().log_language_events(&events).await;
+            return None;
+        };
 
         // Publish the watermark on whichever path resolves the parse below, but
         // **only if this lifetime is still current**: a close + reopen re-seeds the
@@ -1169,6 +1173,7 @@ impl ParseCoordinator {
                 .get(uri)
                 .filter(|doc| doc.incarnation() == opened)
             else {
+                self.notifier().log_language_events(&events).await;
                 return;
             };
             // `text_arc()` is a refcount bump, not a full copy of the document text
