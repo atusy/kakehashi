@@ -92,7 +92,8 @@
 //! - `inlay-hint-progress` — like `inlay-hint-resolve`, but an inlay hint
 //!   request with a work-done token reports progress on it, or, for a document
 //!   containing `slow`, is held (after a `window/logMessage`
-//!   `inlay-hint-parked:<id>`) until the next request without a token.
+//!   `inlay-hint-parked:<id>`) until the next request without a token. Logs
+//!   `inlay-hint-cancelled:<id>` for each `$/cancelRequest`.
 //! - `inlay-hint-escaping-resolve` — like `inlay-hint-resolve`, but the resolve
 //!   reply's accept edit ends on line 5, past any one-line region.
 //! - `document-link-no-resolve-plain-data` /
@@ -934,6 +935,15 @@ fn main() {
             }
             "$/cancelRequest" => {
                 record_mock_event(&mode, "cancel", &message);
+                if mode == "inlay-hint-progress"
+                    && let Some(cancelled) = message.pointer("/params/id")
+                {
+                    notify(
+                        &mut writer,
+                        "window/logMessage",
+                        json!({ "type": 3, "message": format!("inlay-hint-cancelled:{cancelled}") }),
+                    );
+                }
             }
             "textDocument/willSaveWaitUntil" => {
                 // `will-save-slow` stalls past kakehashi's 5s save budget so the

@@ -1693,3 +1693,57 @@ fn e2e_inlay_hint_range_over_an_empty_region_asks_no_region() {
 
     shutdown_client(&mut client);
 }
+
+/// Every region has its own downstream request, and a cancel by the editor
+/// reaches each of them.
+#[test]
+fn e2e_inlay_hint_cancel_reaches_the_request_of_every_region() {
+    let (mut client, _config_dir) =
+        init_mock_inlay_hint_client("inlay-hint-progress", "lua", false, None);
+    let uri = "file:///test_inlay_hint_cancel_all.md";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": uri,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "```lua\nlocal slow = 1\n```\n\n```lua\nlocal slow = 2\n```\n\n```lua\nlocal slow = 3\n```\n"
+        }}),
+    );
+    for line in [1, 5, 9] {
+        inlay_hints_with_retry(&mut client, uri, line, line + 1);
+    }
+    let id = client.send_request_async(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 11, "character": 0 }
+            },
+            "workDoneToken": PROGRESS_TOKEN
+        }),
+    );
+    let logged = |client: &mut LspClient, marker: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut ids = std::collections::BTreeSet::new();
+        while ids.len() < 3 {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let message = client
+                .receive_any_message(remaining)
+                .unwrap_or_else(|| panic!("only {ids:?} were {marker}"));
+            if let Some((_, id)) = message["params"]["message"]
+                .as_str()
+                .and_then(|text| text.split_once(marker))
+            {
+                ids.insert(id.to_string());
+            }
+        }
+        ids
+    };
+    let parked = logged(&mut client, "inlay-hint-parked:");
+    client.send_notification("$/cancelRequest", json!({ "id": id }));
+    assert_eq!(logged(&mut client, "inlay-hint-cancelled:"), parked);
+
+    shutdown_client(&mut client);
+}
