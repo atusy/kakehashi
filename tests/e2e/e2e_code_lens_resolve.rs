@@ -864,7 +864,7 @@ fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_bloc
     shutdown(&mut client);
 }
 
-/// Lenses stay on screen while the user types somewhere else, so an edit
+/// Lenses can stay on screen while the user types somewhere else, so an edit
 /// outside the block must not keep its lens from being resolved.
 #[test]
 fn e2e_virtual_code_lens_resolves_after_an_edit_outside_its_block() {

@@ -1051,7 +1051,7 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
     shutdown_client(&mut client);
 }
 
-/// Links stay on screen while the user types somewhere else, so an edit
+/// Links can stay on screen while the user types somewhere else, so an edit
 /// outside the block must not keep its link from being resolved.
 #[test]
 fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
