@@ -1788,13 +1788,9 @@ async fn serve_lsp() {
     // Wrap service with RequestIdCapture to:
     // 1. Capture upstream request IDs (for ls-bridge-server-pool-coordination bridge requests)
     // 2. Forward $/cancelRequest notifications to downstream servers
+    let text_ingress = service.inner().text_ingress();
     let service = kakehashi::lsp::ProtocolResponsePatch::new(service);
     let service = RequestIdCapture::with_cancel_forwarder(service, cancel_forwarder);
-
-    // Outermost: assign per-document sequence tickets in wire order so
-    // didChange/didClose apply strictly ordered and requests about a document
-    // wait for the edits before them, some only for a limited time (#342).
-    let service = IngressOrderGate::new(service);
 
     // Lift tower-lsp's default 4-message `buffer_unordered` cap: editors fire
     // bursts of concurrent requests per keystroke (Neovim: semanticTokens +
@@ -1814,8 +1810,15 @@ async fn serve_lsp() {
     // admission slot. Sized for
     // the worst observed per-keystroke
     // burst (≈10 concurrent reader parks per document) across several
-    // documents, with headroom.
+    // documents, with headroom. The gate has to know the number, because it
+    // may start a message ahead of the transport only if there is a slot for it.
     const INGRESS_CONCURRENCY: usize = 64;
+
+    // Outermost: change the stored text as the messages arrive, so no request
+    // can miss an edit that preceded it on the wire, and assign per-document
+    // tickets that run the notification handlers in that order (#342).
+    let service = IngressOrderGate::new(service, text_ingress, INGRESS_CONCURRENCY);
+
     // Repair malformed inbound frames (e.g. didChange text cut in the middle
     // of a surrogate pair by chunking clients) before the codec sees them:
     // tokio-util's

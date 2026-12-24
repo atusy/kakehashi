@@ -1,15 +1,31 @@
-//! Applying a client's edits to the stored text.
+//! Changing the stored text in the order the client's messages arrive.
+//!
+//! The ingress gate calls this synchronously for every message, before any
+//! handler runs, so a request can never see a document without an edit that
+//! was sent before it. Handlers keep the work that has to wait for something.
+//! A handler that runs without the gate (one-shot CLI, unit tests) finds that
+//! nothing was done on arrival and does the same step itself.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use tower_lsp_server::ls_types::TextDocumentContentChangeEvent;
+use serde::Deserialize;
+use tokio::sync::watch;
+use tower_lsp_server::jsonrpc::Request;
+use tower_lsp_server::ls_types::{
+    DidChangeTextDocumentParams, TextDocumentContentChangeEvent, Uri,
+};
 use ulid::Ulid;
 use url::Url;
 
-use super::Kakehashi;
+use super::reparse_loop::ReparseLoop;
+use super::{Kakehashi, uri_to_url};
 use crate::document::DocumentStore;
+use crate::error::LockResultExt;
 use crate::language::node_tracker::{EditInfo, NodeTracker};
 use crate::lsp::bridge::BridgeCoordinator;
+use crate::lsp::debounced_diagnostics::DebouncedDiagnosticsManager;
+use crate::lsp::synthetic_diagnostics::SyntheticDiagnosticsManager;
 use crate::lsp::text_sync::apply_content_changes_with_edits;
 
 /// What an applied edit leaves to the `didChange` handler.
@@ -18,11 +34,124 @@ pub(crate) struct AppliedEdit {
     pub(crate) invalidated: Vec<Ulid>,
 }
 
-/// The synchronous half of `didChange`: everything that must change together
-/// with the text.
-pub(crate) struct TextIngress {
+/// The document as it was when its `didSave` arrived.
+#[derive(Clone)]
+pub(crate) struct SavedText {
+    pub(crate) text: Arc<str>,
+    pub(crate) incarnation: u64,
+    pub(crate) content_version: u64,
+}
+
+/// Filled once the message took effect; stays empty when the document was not
+/// open. The handler starts after that point, so it never has to wait for it.
+type Slot<T> = Arc<OnceLock<T>>;
+
+/// What the gate hands from a message's arrival to its handler.
+pub(crate) enum Arrival {
+    Open { _guard: PendingOpenGuard },
+    Change(Slot<AppliedEdit>),
+    Save(Slot<SavedText>),
+}
+
+tokio::task_local! {
+    static ARRIVAL: Arrival;
+}
+
+impl Arrival {
+    /// Run a handler with access to what happened when its message arrived.
+    pub(crate) async fn scope<F: Future>(self, handler: F) -> F::Output {
+        ARRIVAL.scope(self, handler).await
+    }
+}
+
+/// The edit behind the running `didChange`; `None` outside the gate.
+pub(crate) fn change_on_arrival() -> Option<Slot<AppliedEdit>> {
+    ARRIVAL
+        .try_with(|arrival| match arrival {
+            Arrival::Change(slot) => Some(Arc::clone(slot)),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
+/// The text behind the running `didSave`; `None` outside the gate.
+pub(crate) fn save_on_arrival() -> Option<Slot<SavedText>> {
+    ARRIVAL
+        .try_with(|arrival| match arrival {
+            Arrival::Save(slot) => Some(Arc::clone(slot)),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
+/// A message that arrived behind a `didOpen` whose text is not stored yet.
+enum Queued {
+    Change {
+        changes: Vec<TextDocumentContentChangeEvent>,
+        ticket: u64,
+        slot: Slot<AppliedEdit>,
+    },
+    Save(Slot<SavedText>),
+}
+
+struct PendingOpen {
+    ticket: u64,
+    queued: Vec<Queued>,
+    /// Dropped with the entry, which wakes the requests waiting for it.
+    stored: watch::Sender<()>,
+}
+
+/// The `didOpen`s that arrived but have not stored their text.
+///
+/// An open cannot store it on arrival: the previous lifetime of the document
+/// may still be closing, and that teardown awaits. Until then the open's text
+/// is not there to edit, so what follows it queues up here.
+#[derive(Default)]
+pub(crate) struct PendingOpens(Mutex<HashMap<Url, VecDeque<PendingOpen>>>);
+
+/// Removes a pending open whose handler ended without storing the text.
+pub(crate) struct PendingOpenGuard {
+    pending: Arc<PendingOpens>,
+    uri: Url,
+    ticket: u64,
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        let mut pending = self
+            .pending
+            .0
+            .lock()
+            .recover_poison("PendingOpenGuard::drop");
+        take_pending(&mut pending, &self.uri, self.ticket);
+    }
+}
+
+fn take_pending(
+    pending: &mut HashMap<Url, VecDeque<PendingOpen>>,
+    uri: &Url,
+    ticket: u64,
+) -> Option<PendingOpen> {
+    let opens = pending.get_mut(uri)?;
+    let index = opens.iter().position(|open| open.ticket == ticket)?;
+    let open = opens.remove(index);
+    if opens.is_empty() {
+        pending.remove(uri);
+    }
+    open
+}
+
+/// The synchronous half of the document notifications: everything that must
+/// change together with the text.
+pub struct TextIngress {
     documents: Arc<DocumentStore>,
     bridge: Arc<BridgeCoordinator>,
+    debounced_diagnostics: Arc<DebouncedDiagnosticsManager>,
+    synthetic_diagnostics: Arc<SyntheticDiagnosticsManager>,
+    reparse: Arc<ReparseLoop>,
+    pending: Arc<PendingOpens>,
 }
 
 impl TextIngress {
@@ -30,16 +159,166 @@ impl TextIngress {
         Self {
             documents: Arc::clone(&server.documents),
             bridge: Arc::clone(&server.bridge),
+            debounced_diagnostics: Arc::clone(&server.debounced_diagnostics),
+            synthetic_diagnostics: Arc::clone(&server.synthetic_diagnostics),
+            reparse: Arc::new(server.reparse_loop()),
+            pending: Arc::clone(&server.pending_opens),
         }
     }
 
-    /// Apply one `didChange` to the stored text and to the tracked nodes.
-    /// `None` when the document is not open.
+    /// Let a document notification take effect. `ticket` is its place among
+    /// the notifications of the document. `None` for a message that does not
+    /// concern the text, or one the server is going to reject.
+    pub(crate) fn arrive(&self, request: &Request, ticket: u64) -> Option<Arrival> {
+        match request.method() {
+            "textDocument/didOpen" => {
+                let uri = document_uri(request)?;
+                Some(Arrival::Open {
+                    _guard: self.expect_open(uri, ticket),
+                })
+            }
+            "textDocument/didChange" => {
+                // From the borrowed value: cloning it would copy a full text.
+                let params = DidChangeTextDocumentParams::deserialize(request.params()?).ok()?;
+                let uri = uri_to_url(&params.text_document.uri).ok()?;
+                let slot = Slot::default();
+                let queued = Queued::Change {
+                    changes: params.content_changes,
+                    ticket,
+                    slot: Arc::clone(&slot),
+                };
+                self.queue_or_run(&uri, queued);
+                Some(Arrival::Change(slot))
+            }
+            "textDocument/didSave" => {
+                let uri = document_uri(request)?;
+                let slot = Slot::default();
+                self.queue_or_run(&uri, Queued::Save(Arc::clone(&slot)));
+                Some(Arrival::Save(slot))
+            }
+            _ => None,
+        }
+    }
+
+    /// Wait until the text of a `didOpen` that arrived before `request` is
+    /// stored. `None` when there is none.
+    pub(crate) fn pending_open(&self, request: &Request) -> Option<watch::Receiver<()>> {
+        let pending = self
+            .pending
+            .0
+            .lock()
+            .recover_poison("TextIngress::pending_open");
+        if pending.is_empty() {
+            return None;
+        }
+        let open = pending.get(&document_uri(request)?)?.back()?;
+        Some(open.stored.subscribe())
+    }
+
+    fn expect_open(&self, uri: Url, ticket: u64) -> PendingOpenGuard {
+        self.pending
+            .0
+            .lock()
+            .recover_poison("TextIngress::expect_open")
+            .entry(uri.clone())
+            .or_default()
+            .push_back(PendingOpen {
+                ticket,
+                queued: Vec::new(),
+                stored: watch::Sender::new(()),
+            });
+        PendingOpenGuard {
+            pending: Arc::clone(&self.pending),
+            uri,
+            ticket,
+        }
+    }
+
+    fn queue_or_run(&self, uri: &Url, message: Queued) {
+        {
+            let mut pending = self
+                .pending
+                .0
+                .lock()
+                .recover_poison("TextIngress::queue_or_run");
+            if let Some(open) = pending.get_mut(uri).and_then(VecDeque::back_mut) {
+                open.queued.push(message);
+                return;
+            }
+        }
+        self.run(uri, message);
+    }
+
+    fn run(&self, uri: &Url, message: Queued) {
+        match message {
+            Queued::Change {
+                changes,
+                ticket,
+                slot,
+            } => {
+                if let Some(applied) = self.apply_change(uri, changes, Some(ticket)) {
+                    let _ = slot.set(applied);
+                }
+            }
+            Queued::Save(slot) => {
+                if let Some(saved) = self.current_text(uri) {
+                    let _ = slot.set(saved);
+                }
+            }
+        }
+    }
+
+    /// Store the text of a `didOpen` and let what arrived behind it take
+    /// effect. Returns the document's new incarnation. The caller holds the
+    /// document's edit lock, so the previous lifetime is torn down.
+    pub(crate) fn open(
+        &self,
+        uri: &Url,
+        text: String,
+        language_id: Option<String>,
+        ticket: Option<u64>,
+    ) -> u64 {
+        // Held to the end: a message arriving meanwhile must not get ahead of
+        // the queued ones.
+        let mut pending = self.pending.0.lock().recover_poison("TextIngress::open");
+        let incarnation = self.documents.insert(uri.clone(), text, language_id, None);
+        self.bridge.open_tracker_incarnation(uri, incarnation);
+        if let Some(open) = ticket.and_then(|ticket| take_pending(&mut pending, uri, ticket)) {
+            for message in open.queued {
+                self.run(uri, message);
+            }
+        }
+        incarnation
+    }
+
+    pub(crate) fn current_text(&self, uri: &Url) -> Option<SavedText> {
+        self.documents.get(uri).map(|document| SavedText {
+            text: document.text_arc(),
+            incarnation: document.incarnation(),
+            content_version: document.content_version(),
+        })
+    }
+
+    /// Apply one `didChange` to the stored text and to the tracked nodes, stop
+    /// the work it makes obsolete and schedule the reparse. `None` when the
+    /// document is not open.
+    ///
+    /// The edits of a document must come one after the other: the new text is
+    /// computed outside the document's guard, from the text read before.
     pub(crate) fn apply_change(
         &self,
         uri: &Url,
         changes: Vec<TextDocumentContentChangeEvent>,
+        ticket: Option<u64>,
     ) -> Option<AppliedEdit> {
+        // Stop both the timer body and any already-registered collection from
+        // the previous edit before advancing the document version.
+        self.debounced_diagnostics.cancel(uri);
+        // A save-triggered pull owns the exact saved incarnation/version. Abort
+        // it before changing the document so it cannot publish that old result
+        // after this edit. The later post-parse debounce installs the replacement.
+        self.synthetic_diagnostics.remove_document(uri);
+
         // `text_arc()` is a refcount bump, not a full copy of the pre-edit
         // text — cheap on every keystroke (#498).
         let old_text = self.documents.get(uri)?.text_arc();
@@ -53,6 +332,7 @@ impl TextIngress {
         } else {
             edits.iter().map(EditInfo::from).collect()
         };
+
         // The content-version bump makes the published snapshot non-current:
         // current-only readers see no tree until the reparse lands (#342/#374),
         // while `latest_snapshot` readers keep serving the stale-but-consistent
@@ -61,8 +341,221 @@ impl TextIngress {
         // parse incrementally. A full-text sync (`edits` empty) forbids seeding
         // and parses from scratch (#348).
         let invalidated = self.documents.apply_edit(uri, text, &edits, || {
+            // A task still waiting for downstream readiness has not registered
+            // its virtual document yet, so closing the documents of removed
+            // regions would miss it, and it could open one that no parse will
+            // ever own. Under the guard, because a running pass that registers
+            // such tasks reads the version afterwards: it either registered
+            // them before this, or it sees the new version and drops them.
+            self.bridge.cancel_eager_open(uri);
             self.bridge.apply_input_edits(uri, &node_edits)
         })?;
+        self.reparse.schedule(uri.clone(), ticket);
         Some(AppliedEdit { invalidated })
+    }
+}
+
+fn document_uri(request: &Request) -> Option<Url> {
+    let raw = request.params()?["textDocument"]["uri"].as_str()?;
+    uri_to_url(&raw.parse::<Uri>().ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WorkspaceSettings;
+    use crate::lsp::IngressOrderGate;
+    use futures::StreamExt;
+    use serde_json::{Value, json};
+    use tower::Service;
+    use tower_lsp_server::LspService;
+
+    /// The server behind the real gate, with one document's messages.
+    struct Session {
+        gate: IngressOrderGate<LspService<Kakehashi>>,
+        ingress: Arc<TextIngress>,
+        uri: Url,
+    }
+
+    type Running = <IngressOrderGate<LspService<Kakehashi>> as Service<Request>>::Future;
+
+    impl Session {
+        async fn start() -> Self {
+            let (service, mut socket) = LspService::new(Kakehashi::new);
+            // The handlers log to the client, which has to take the messages.
+            tokio::spawn(async move { while socket.next().await.is_some() {} });
+            let settings = std::sync::Arc::clone(&service.inner().settings_manager);
+            let ingress = service.inner().text_ingress();
+            let mut gate = IngressOrderGate::new(service, ingress, 64);
+            let ingress = gate.text_for_test();
+            gate.call(
+                Request::build("initialize")
+                    .params(json!({ "capabilities": {} }))
+                    .id(1)
+                    .finish(),
+            )
+            .await
+            .unwrap();
+            settings.apply_settings(WorkspaceSettings {
+                auto_install: false,
+                ..Default::default()
+            });
+            Self {
+                gate,
+                ingress,
+                uri: Url::parse("file:///test/text-ingress.txt").unwrap(),
+            }
+        }
+
+        fn send(&mut self, method: &'static str, mut params: Value) -> Running {
+            params["textDocument"]["uri"] = json!(self.uri.as_str());
+            self.gate
+                .call(Request::build(method).params(params).finish())
+        }
+
+        fn open(&mut self, text: &str) -> Running {
+            self.send(
+                "textDocument/didOpen",
+                json!({ "textDocument": { "languageId": "plaintext", "version": 1, "text": text } }),
+            )
+        }
+
+        /// Replace the first `old` characters.
+        fn edit(&mut self, old: usize, new: &str) -> Running {
+            self.send(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "version": 2 },
+                    "contentChanges": [{
+                        "range": {
+                            "start": { "line": 0, "character": 0 },
+                            "end": { "line": 0, "character": old }
+                        },
+                        "text": new
+                    }]
+                }),
+            )
+        }
+
+        fn text(&self) -> Option<String> {
+            let current = self.ingress.current_text(&self.uri)?;
+            Some(current.text.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_is_stored_while_another_task_holds_the_document() {
+        let mut session = Session::start().await;
+        session.open("first").await.unwrap();
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+
+        let edited = session.edit(5, "second");
+        assert_eq!(session.text().as_deref(), Some("second"));
+
+        let synced = session.send(
+            "textDocument/didChange",
+            json!({ "textDocument": { "version": 3 }, "contentChanges": [{ "text": "third" }] }),
+        );
+        assert_eq!(session.text().as_deref(), Some("third"));
+
+        drop(holder);
+        let (edited, synced) = tokio::join!(edited, synced);
+        edited.unwrap();
+        synced.unwrap();
+        assert_eq!(session.text().as_deref(), Some("third"), "applied once");
+    }
+
+    #[tokio::test]
+    async fn a_change_behind_a_reopen_edits_the_reopened_text() {
+        let mut session = Session::start().await;
+        session.open("old lifetime").await.unwrap();
+        let old = session.ingress.current_text(&session.uri).unwrap();
+        // The close cannot finish yet, as when it waits for a language server.
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+
+        let close = session.send("textDocument/didClose", json!({}));
+        let reopen = session.open("first");
+        let edit = session.edit(5, "second");
+        let current = session.ingress.current_text(&session.uri).unwrap();
+        assert_eq!(&*current.text, "old lifetime");
+        assert_eq!(current.content_version, old.content_version);
+
+        let mut request = std::pin::pin!(session.send(
+            "textDocument/hover",
+            json!({ "position": { "line": 0, "character": 0 } }),
+        ));
+        assert!(
+            futures::poll!(request.as_mut()).is_pending(),
+            "there is no text to answer for before the reopen"
+        );
+
+        drop(holder);
+        close.await.unwrap();
+        reopen.await.unwrap();
+        let reopened = session.ingress.current_text(&session.uri).unwrap();
+        assert_eq!(&*reopened.text, "second", "stored together with the open");
+        assert_ne!(reopened.incarnation, old.incarnation);
+        request.await.unwrap();
+        edit.await.unwrap();
+        assert_eq!(session.text().as_deref(), Some("second"), "applied once");
+    }
+
+    #[tokio::test]
+    async fn a_save_means_the_text_it_arrived_after() {
+        let session = Session::start().await;
+        let (ingress, uri) = (&session.ingress, &session.uri);
+        let message = |method: &'static str, mut params: Value| {
+            params["textDocument"]["uri"] = json!(uri.as_str());
+            Request::build(method).params(params).finish()
+        };
+        let edit = |text: &str| {
+            message(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "version": 2 },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )
+        };
+        let save = message("textDocument/didSave", json!({}));
+        let saved_text = |arrival: &Option<Arrival>| match arrival {
+            Some(Arrival::Save(slot)) => slot.get().map(|saved| saved.text.to_string()),
+            _ => panic!("a save arrived"),
+        };
+
+        // Behind an open that has not stored its text.
+        let _open = ingress.arrive(&message("textDocument/didOpen", json!({})), 1);
+        ingress.arrive(&edit("saved early"), 2);
+        let early = ingress.arrive(&save, 3);
+        ingress.arrive(&edit("edited"), 4);
+        assert_eq!(saved_text(&early), None);
+        ingress.open(uri, "opened".into(), None, Some(1));
+        assert_eq!(saved_text(&early).as_deref(), Some("saved early"));
+
+        // On an open document.
+        let late = ingress.arrive(&save, 5);
+        ingress.arrive(&edit("edited again"), 6);
+        assert_eq!(saved_text(&late).as_deref(), Some("edited"));
+        assert_eq!(session.text().as_deref(), Some("edited again"));
+    }
+
+    #[tokio::test]
+    async fn messages_behind_an_open_that_fails_do_not_wait_for_it() {
+        let mut session = Session::start().await;
+        // No text: the server refuses the message before its handler runs.
+        let open = session.send("textDocument/didOpen", json!({}));
+        let edit = session.edit(0, "text");
+        let request = session.send(
+            "textDocument/hover",
+            json!({ "position": { "line": 0, "character": 0 } }),
+        );
+
+        let _ = open.await;
+        request.await.unwrap();
+        edit.await.unwrap();
+        assert_eq!(session.text(), None);
+        assert!(session.ingress.pending.0.lock().unwrap().is_empty());
     }
 }

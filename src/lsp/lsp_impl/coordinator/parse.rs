@@ -1118,7 +1118,7 @@ impl ParseCoordinator {
     }
 
     /// Re-parse `uri`'s **latest** store text off the ingress path, for the
-    /// per-document parse scheduler (`Kakehashi::schedule_reparse`).
+    /// per-document parse scheduler (`ReparseLoop::schedule`).
     ///
     /// `did_change` bumps the content version synchronously (which makes the
     /// published tree stale for readers) and schedules this; it runs in a spawned

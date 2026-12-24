@@ -2,8 +2,9 @@
 //! applied at once, unless it takes longer than the limit of the wait. The
 //! request may see later edits as well.
 //!
-//! The messages go through [`IngressOrderGate`]. Notifications reach the real
-//! handlers. A request is answered at once with the text it finds, so that the
+//! The messages go through an [`IngressOrderGate`] that leaves the text to the
+//! handlers; `text_ingress` tests the one that changes it. Notifications reach the
+//! real handlers. A request is answered at once with the text it finds, so that the
 //! tests depend neither on a parser nor on a language server.
 
 use super::*;
@@ -101,7 +102,7 @@ impl Editor {
         });
         let service = Arc::new(service);
         let mut editor = Self {
-            gate: IngressOrderGate::new(Handlers(Arc::clone(&service))),
+            gate: IngressOrderGate::ordering_only(Handlers(Arc::clone(&service))),
             service,
             stop_reading: Some(stop_reading),
         };
@@ -511,7 +512,7 @@ async fn a_request_cancelled_while_it_waits_is_never_run() {
         hovered: Arc::clone(&hovered),
     });
     tokio::time::pause();
-    let mut gate = IngressOrderGate::new(service);
+    let mut gate = IngressOrderGate::ordering_only(service);
     let mut send = |method: &'static str, id: Option<i64>, params: Value| {
         let message = Request::build(method).params(params);
         gate.call(match id {

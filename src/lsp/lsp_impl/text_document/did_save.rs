@@ -4,6 +4,7 @@ use tower_lsp_server::ls_types::DidSaveTextDocumentParams;
 
 use super::super::{Kakehashi, uri_to_url};
 use crate::lsp::lsp_impl::snapshot_read::SnapshotWait;
+use crate::lsp::lsp_impl::text_ingress::save_on_arrival;
 
 const VIRTUAL_SAVE_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -61,30 +62,27 @@ impl Kakehashi {
             uri
         );
 
-        // Serialize the host save with document edits and snapshot the latest
-        // text. Every recipient must first receive any pending full-text
-        // didChange on the same downstream queue.
+        // The saved text is the one that was current when the save arrived; a
+        // later edit may be stored already. Every recipient must first receive
+        // any pending full-text didChange on the same downstream queue.
         let edit_lock = self.documents.edit_lock(&uri);
         let edit_guard = edit_lock.lock().await;
-        let saved_document = self.documents.get(&uri).map(|document| {
-            (
-                document.text_arc(),
-                document.incarnation(),
-                document.content_version(),
-            )
-        });
+        let saved_document = match save_on_arrival() {
+            Some(slot) => slot.get().cloned(),
+            None => self.text_ingress().current_text(&uri),
+        };
 
         // Forward didSave to both bridge layers, in host-before-virt order.
         // Each path only touches an already-open document. The downstream
         // notification includes this tracked saved text when requested (#357).
         let pool = self.bridge.pool_arc();
-        if let Some((host_text, incarnation, content_version)) = &saved_document {
+        if let Some(saved) = &saved_document {
             pool.sync_and_notify_host_did_save(
                 &uri,
-                host_text,
+                &saved.text,
                 crate::lsp::bridge::HostRevision {
-                    incarnation: *incarnation,
-                    content_version: *content_version,
+                    incarnation: saved.incarnation,
+                    content_version: saved.content_version,
                 },
             )
             .await;
@@ -101,14 +99,14 @@ impl Kakehashi {
         // otherwise an immediate save can overtake its projected didChange and
         // run the downstream save hook against stale fragment text. If the
         // bounded settle fails, omit didSave rather than violate that contract.
-        if let Some((_, saved_incarnation, saved_content_version)) = &saved_document
-            && saved_parse_is_current(self, &uri, *saved_incarnation, *saved_content_version).await
+        if let Some(saved) = &saved_document
+            && saved_parse_is_current(self, &uri, saved.incarnation, saved.content_version).await
         {
             self.forward_virtual_did_save_for_saved_version(
                 &pool,
                 &uri,
-                *saved_incarnation,
-                *saved_content_version,
+                saved.incarnation,
+                saved.content_version,
             )
             .await;
         }
@@ -117,12 +115,12 @@ impl Kakehashi {
         // off-ingress. This preserves the saved-version trigger even when
         // parsing exceeds the virtual forwarding budget, while a later save,
         // edit, close, or shutdown can still supersede the background task.
-        if let Some((_, saved_incarnation, saved_content_version)) = saved_document {
+        if let Some(saved) = saved_document {
             self.diagnostic_scheduler()
                 .spawn_synthetic_diagnostic_task_when_current(
                     uri,
-                    saved_incarnation,
-                    saved_content_version,
+                    saved.incarnation,
+                    saved.content_version,
                 );
         }
 
@@ -130,9 +128,9 @@ impl Kakehashi {
     }
 
     /// Forward the save to `uri`'s virtual documents, but only while the
-    /// document still carries the saved lineage. The edit lock is held across
-    /// the check and the downstream enqueue so a concurrent edit cannot slip
-    /// between them and turn the projected content stale.
+    /// document still carries the saved lineage. The regions are read for a
+    /// current parse only, and the edit lock keeps a pass for a later edit from
+    /// sending before the save is queued, so the save never follows later text.
     async fn forward_virtual_did_save_for_saved_version(
         &self,
         pool: &std::sync::Arc<crate::lsp::LanguageServerPool>,

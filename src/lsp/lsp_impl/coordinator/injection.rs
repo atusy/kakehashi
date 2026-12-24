@@ -470,6 +470,7 @@ impl InjectionCoordinator {
             return false;
         }
         let incarnation = document.incarnation();
+        let content_version = document.content_version();
         drop(document);
 
         // Stored language first (see `document_language`): parser-aware
@@ -596,7 +597,23 @@ impl InjectionCoordinator {
                     .await;
             },
         );
+        self.drop_eager_opens_of_an_edited_document(uri, content_version);
         synchronized
+    }
+
+    /// An edit cancels the eager opens it finds. It does not wait for a running
+    /// pass, so it can come and go before that pass registers its own. Those
+    /// could open the document of a region the edit removed. The caller holds
+    /// the edit lock, so the opens found here are its own; the pass for the
+    /// edited text registers new ones.
+    fn drop_eager_opens_of_an_edited_document(&self, uri: &Url, content_version: u64) {
+        if self
+            .documents
+            .get(uri)
+            .is_none_or(|document| document.content_version() != content_version)
+        {
+            self.bridge.cancel_eager_open(uri);
+        }
     }
 
     /// Check injected languages and handle missing parsers: auto-install when enabled,
@@ -1856,6 +1873,25 @@ mod tests {
             !token.is_cancelled(),
             "a stale pass must not cancel the reopened lifetime's eager batch"
         );
+    }
+
+    #[tokio::test]
+    async fn eager_opens_registered_after_an_edit_are_dropped() {
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///edited-during-pass.rs").unwrap();
+        server
+            .documents
+            .insert(uri.clone(), "old".into(), None, None);
+        let injection = server.injection_coordinator();
+
+        let token = server.bridge.begin_test_eager_open_batch(&uri);
+        injection.drop_eager_opens_of_an_edited_document(&uri, 0);
+        assert!(!token.is_cancelled(), "the pass's text is still current");
+
+        server.documents.apply_edit(&uri, "new".into(), &[], || ());
+        injection.drop_eager_opens_of_an_edited_document(&uri, 0);
+        assert!(token.is_cancelled());
     }
 
     #[tokio::test]

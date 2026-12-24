@@ -13,7 +13,7 @@ mod reparse_loop;
 mod show_document_translation;
 mod snapshot_read;
 pub(crate) mod text_document;
-mod text_ingress;
+pub(crate) mod text_ingress;
 mod whole_document;
 mod workspace;
 
@@ -683,6 +683,8 @@ pub struct Kakehashi {
     /// the ingress writer ticket, coalescing bursts to one reparse over the latest
     /// text. Shared (`Arc`) with the spawned parse loops.
     parse_scheduler: std::sync::Arc<parse_scheduler::ParseScheduler>,
+    /// Shared with the ingress gate, which queues messages behind them.
+    pending_opens: std::sync::Arc<text_ingress::PendingOpens>,
 }
 
 impl std::fmt::Debug for Kakehashi {
@@ -766,6 +768,7 @@ impl Kakehashi {
             cli_mode: std::sync::atomic::AtomicBool::new(false),
             experimental: std::sync::atomic::AtomicBool::new(crate::experimental::enabled()),
             parse_scheduler: std::sync::Arc::new(parse_scheduler::ParseScheduler::default()),
+            pending_opens: std::sync::Arc::default(),
         }
     }
 
@@ -988,7 +991,9 @@ impl Kakehashi {
         std::sync::Arc::new(self.reparse_loop()).schedule(uri, ticket);
     }
 
-    pub(super) fn text_ingress(&self) -> text_ingress::TextIngress {
+    /// The part of the server that must see every message as it arrives; see
+    /// [`IngressOrderGate`](crate::lsp::IngressOrderGate).
+    pub fn text_ingress(&self) -> text_ingress::TextIngress {
         text_ingress::TextIngress::new(self)
     }
 

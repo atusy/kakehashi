@@ -1,13 +1,12 @@
 //! Per-document coalescing scheduler for the **off-ingress parse**
 //! (per-document-parse-scheduler ADR).
 //!
-//! `did_change` applies the edit to the store and clears the tree synchronously
-//! (under the edit lock), then asks this scheduler to (re)parse off the ingress
-//! ticket. The scheduler guarantees **one** in-flight parse loop per document:
+//! `TextIngress` applies the edit to the store synchronously as the message
+//! arrives, then asks this scheduler to (re)parse off the ingress ticket. The scheduler guarantees **one** in-flight parse loop per document:
 //! edits arriving while a parse runs only set a `dirty` bit, so a burst collapses
 //! to a single follow-up reparse over the latest text rather than one parse per
 //! edit — the coalescing the cost table makes worthwhile. The parse loop itself
-//! lives in `Kakehashi::schedule_reparse`; this type owns only the
+//! lives in `ReparseLoop`; this type owns only the
 //! spawn-or-mark-dirty decision and is the one piece that must be race-tight.
 
 use std::sync::Arc;

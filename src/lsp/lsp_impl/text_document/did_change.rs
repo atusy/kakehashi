@@ -2,6 +2,7 @@
 
 use tower_lsp_server::ls_types::DidChangeTextDocumentParams;
 
+use super::super::text_ingress::change_on_arrival;
 use super::super::{Kakehashi, uri_to_url};
 
 impl Kakehashi {
@@ -14,38 +15,30 @@ impl Kakehashi {
             return;
         };
 
-        // Serialize edits to this document, acquired as the FIRST `.await` of
-        // the handler. `didChange` handlers are dispatched concurrently and the
-        // read-of-old-text → reparse → persist cycle below is not atomic, so
-        // without this a later edit can read the same stale base text as an
-        // earlier one and apply its range to the wrong state (corrupting the
-        // text, and — before clamping — panicking in `replace_range`). Taking
-        // the lock before any other `.await` removes the known pre-lock yield,
-        // so handlers acquire it in first-poll order. That is a strong practical
-        // mitigation, not a hard guarantee of JSON-RPC wire order (tower-lsp
-        // first-polls buffered futures); hard ingress-level ordering is tracked
-        // in https://github.com/atusy/kakehashi/issues/342. Other documents are
-        // unaffected.
+        // The text changed when this message arrived. What is left waits for
+        // the edit lock, behind a pass that may be sending to the virtual
+        // documents closed below.
         let edit_lock = self.documents.edit_lock(&uri);
         let _edit_guard = edit_lock.lock().await;
-
-        // Stop both the timer body and any already-registered collection from
-        // the previous edit before advancing the document version.
-        self.debounced_diagnostics.cancel(&uri);
-        // A save-triggered pull owns the exact saved incarnation/version. Abort
-        // it before changing the document so it cannot publish that old result
-        // after this edit. The later post-parse debounce installs the replacement.
-        self.synthetic_diagnostics.remove_document(&uri);
 
         self.notifier()
             .log_trace(format!("[DID_CHANGE] START uri={}", uri))
             .await;
 
-        let ticket = crate::lsp::current_writer_ticket();
-        let Some(applied) = self
-            .text_ingress()
-            .apply_change(&uri, params.content_changes)
-        else {
+        let on_arrival = change_on_arrival();
+        let applied_here;
+        let applied = match &on_arrival {
+            Some(slot) => slot.get(),
+            None => {
+                applied_here = self.text_ingress().apply_change(
+                    &uri,
+                    params.content_changes,
+                    crate::lsp::current_writer_ticket(),
+                );
+                applied_here.as_ref()
+            }
+        };
+        let Some(applied) = applied else {
             self.notifier()
                 .log_warning("Document not found for change event")
                 .await;
@@ -70,11 +63,6 @@ impl Kakehashi {
         // tokens won't be returned for mismatched result_ids.
 
         // lazy-node-identity-tracking: Close invalidated virtual documents.
-        // Stop the previous parse's eager-open batch first. A task still waiting
-        // for downstream readiness has not registered host_to_virtual state yet;
-        // without cancellation it could resume after this close and open an old
-        // ULID that the new parse will never own or invalidate.
-        self.bridge.cancel_eager_open(&uri);
         // Send didClose notifications to downstream LSs for orphaned docs. Stays in
         // the handler (text-derived). It closes the **invalidated** (old) region
         // ulids, whereas the scheduler loop's forward targets the **current** region
@@ -85,19 +73,11 @@ impl Kakehashi {
             .close_invalidated_virtual_docs(&uri, &applied.invalidated)
             .await;
 
-        // Schedule the OFF-INGRESS reparse: this replaces the inline parse_document,
-        // the post-parse process_injections (didChange forwarding + injected-language
-        // processing + eager bridge spawn), the geometry re-merge republish, AND the
-        // debounced diagnostic — all of which need the fresh tree and so run in the
-        // spawned, coalescing parse loop instead of holding the writer ticket.
-        //
-        // The debounced diagnostic in particular MUST run post-parse, not here: this
-        // handler just made the tree stale, and `prepare_diagnostic_snapshot` returns
-        // `None` without one (`Document::snapshot()` requires a tree). A `None`
-        // snapshot makes the debounce a no-op, skipping the on-edit host re-sync
-        // (#431) that keeps a push-only `_self` host server's diagnostics following
-        // edits. The handler returns without waiting on the parse.
-        self.schedule_reparse(uri, ticket);
+        // The reparse was scheduled together with the text. Everything that
+        // needs the fresh tree runs in its loop: forwarding to the virtual
+        // documents, injected-language processing, the geometry re-merge and the
+        // debounced diagnostic. Without a current tree that diagnostic would be a
+        // no-op and skip the on-edit host re-sync (#431).
 
         // NOTE: We intentionally do NOT call semantic_tokens_refresh() here.
         // LSP clients already request new tokens after didChange (via semanticTokens/full/delta).

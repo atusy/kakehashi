@@ -11,20 +11,13 @@ use url::Url;
 // The central store for all document-related information.
 pub struct DocumentStore {
     documents: DashMap<Url, Document>,
-    /// Per-document serialization lock for `didChange` application.
+    /// Per-document lock for the work around the text: opening and closing a
+    /// lifetime, sending to language servers, and storing results that a close
+    /// must be able to clear. Different documents run concurrently.
     ///
-    /// `didChange` handlers read the current text, apply incremental ranges, and
-    /// only persist the result after an async reparse. Without serialization,
-    /// concurrently-dispatched handlers for the same document all read the same
-    /// stale base text, so a later edit's range (authored against a newer state)
-    /// is applied to an older one — corrupting the text and, before clamping,
-    /// panicking in `replace_range`. Holding this per-URI async lock across a
-    /// document's edit critical section gives each edit mutual exclusion and lets
-    /// it see the previous one's persisted result. Handlers take the lock as their
-    /// first `.await`, so acquisition follows first-poll order — a practical
-    /// mitigation, not a hard JSON-RPC wire-order guarantee (tracked in
-    /// <https://github.com/atusy/kakehashi/issues/342>). Different documents keep
-    /// their own locks and run concurrently.
+    /// It does **not** protect the text. The ingress gate changes that as the
+    /// messages arrive, without this lock, so its holders can see the version
+    /// move on at any `.await`. Only a new incarnation needs the lock.
     edit_locks: DashMap<Url, Arc<Mutex<()>>>,
     /// Source of the process-wide-unique **open incarnation** stamped onto every
     /// [`Document`] this store constructs (see [`Document::incarnation`] and
@@ -265,10 +258,8 @@ impl DocumentStore {
         Some(shifted)
     }
 
-    /// Return the per-document `didChange` serialization lock, creating it on
-    /// first use. Callers hold the guard across the document's edit critical
-    /// section so concurrent edits to the same document apply in order. See the
-    /// `edit_locks` field docs for why this is required.
+    /// The document's lock, created on first use. See the `edit_locks` field for
+    /// what it covers and what it does not.
     pub(crate) fn edit_lock(&self, uri: &Url) -> Arc<Mutex<()>> {
         self.edit_locks
             .entry(uri.clone())

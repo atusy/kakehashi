@@ -1585,12 +1585,8 @@ fn execute_captures_walk(
     // snapshot's byte offsets must never be written into it — they would be
     // wrong-space entries that later edits keep shifting as if they were live
     // (the "a stale read never mints" invariant, see snapshot_read.rs).
-    // `entry_mint_epoch` + `mint_into_tracker` are captured by the CALLER,
-    // atomically under the document's edit lock (see `compute_captures`) —
-    // `did_change` shifts the tracker BEFORE it bumps `content_version`
-    // under that lock, so computing the pair lock-free here could observe
-    // the intermediate state and mint old-snapshot coordinates as
-    // correct-at-birth. A stale-at-entry serve (`mint_into_tracker` false)
+    // `entry_mint_epoch` + `mint_into_tracker` are captured by the CALLER as
+    // one consistent pair (see `mint_epoch_at_revision`). A stale-at-entry serve (`mint_into_tracker` false)
     // goes READ-ONLY on the tracker: a position the intervening edits did
     // not shift reuses its live id (so the delta lineage stays a minimal
     // diff), and an unknown position gets an unregistered id — resolving
@@ -3445,8 +3441,7 @@ mod tests {
                 .unwrap()
                 .slot
                 .current_incarnation;
-            // Latch-then-validate, mirroring the production caller
-            // (`compute_captures` takes both under the edit lock).
+            // Latch-then-validate; nothing edits concurrently here.
             let entry_mint_epoch = self.tracker.mint_epoch(&self.uri);
             let mint_into_tracker = self.store.latest_snapshot(&self.uri).is_some_and(|view| {
                 view.slot.current_incarnation == incarnation

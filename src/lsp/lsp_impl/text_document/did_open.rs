@@ -69,10 +69,12 @@ impl Kakehashi {
         // Insert document immediately (without tree) so concurrent requests can find it.
         // This handles race conditions where semanticTokens/full arrives before
         // parse_document completes. The tree will be updated by parse_document.
-        let incarnation =
-            self.documents
-                .insert(uri.clone(), text.clone(), language_name.clone(), None);
-        self.bridge.open_tracker_incarnation(&uri, incarnation);
+        let incarnation = self.text_ingress().open(
+            &uri,
+            text,
+            language_name.clone(),
+            crate::lsp::current_writer_ticket(),
+        );
         self.bridge.open_host_incarnation(&uri, incarnation).await;
 
         // Host-tier hoist (parse-decoupled-document-lifecycle ADR): attach the real
@@ -88,7 +90,12 @@ impl Kakehashi {
         // per-(uri, connection) state machine still emits didOpen before any
         // didChange regardless of task-schedule order (see
         // ls-bridge-message-ordering).
-        if let Some(ref lang) = language_name {
+        //
+        // Text and version are read together from the store: an edit can already
+        // have followed the opened text.
+        if let Some(ref lang) = language_name
+            && let Some(opened) = self.text_ingress().current_text(&uri)
+        {
             let settings = self.settings_manager.load_settings();
             // Read under the bridge's `host_documents` lock at send time (see
             // the debounced re-sync for the lock-ordering argument); the
@@ -104,17 +111,13 @@ impl Kakehashi {
                 });
             let revision = crate::lsp::bridge::HostRevision {
                 incarnation,
-                content_version: self
-                    .documents
-                    .get(&uri)
-                    .map(|doc| doc.content_version())
-                    .unwrap_or_default(),
+                content_version: opened.content_version,
             };
             self.bridge.eager_open_host_document_on_servers(
                 &settings,
                 lang,
                 &uri,
-                &text,
+                &opened.text,
                 revision,
                 live_text_reader,
             );

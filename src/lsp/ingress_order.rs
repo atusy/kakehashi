@@ -1,26 +1,27 @@
-//! Tower middleware enforcing per-document wire order between document
-//! mutations and the requests behind them at LSP ingress (#342).
+//! Tower middleware keeping the messages of a document in the order they
+//! arrived (#342).
 //!
 //! tower-lsp-server dispatches handler futures through `buffer_unordered`,
-//! which polls them concurrently: a `didChange` received *before* a
-//! `semanticTokens` request can be first-polled *after* it, so the request
-//! may snapshot a document missing edits that preceded it on the wire. The
-//! per-URI `edit_lock` acquired as a handler's first `.await` follows
-//! first-poll order — a strong practical mitigation but not a guarantee.
+//! which polls them concurrently: a request can be first-polled *before* the
+//! handler of a `didChange` that was received earlier, or while that handler
+//! waits for something.
 //!
 //! `Server::serve` calls `service.call(req)` synchronously in wire order
-//! *before* buffering the returned futures, so this middleware can assign
-//! per-URI sequence tickets at `call` time:
+//! *before* buffering the returned futures, so what happens inside `call`
+//! happens in wire order, and before every later message:
+//!
+//! - **The text changes there** ([`TextIngress`]). A request can never miss an
+//!   edit that was sent before it, gated or not. The text of a `didOpen` is the
+//!   exception, because the previous lifetime may still be closing. Edits and
+//!   saves behind it are queued, and requests that are not gated below wait
+//!   until it is stored.
+//! - **Tickets are assigned there**, for the work that has to wait:
 //!
 //! - **Writers** (`didOpen` / `didChange` / `didSave` / `didClose`) take the next ticket
 //!   and run only after the previous writer for the same document finished,
-//!   so opens, edits, saves, and closes apply in strict wire order. Treating
-//!   `didSave` as an ordering fence keeps a later unsaved edit from overtaking
-//!   the save-time host/virtual synchronization. Gating `didOpen`
-//!   (#374) closes the two residual first-poll-order races: a `didChange`
-//!   first-polled before `didOpen` no longer misses the document and discards
-//!   its edit (open→edit), and a reopen no longer inserts ahead of a gated
-//!   `didClose` that then evicts it (close→reopen). The historical deadlock
+//!   so what opens, edits, saves, and closes do besides changing the text
+//!   happens in strict wire order. Gating `didOpen` (#374) keeps a reopen from
+//!   inserting ahead of a gated `didClose` that then evicts it. The historical deadlock
 //!   rationale for leaving `didOpen` ungated — its handler awaiting
 //!   downstream spawn that itself waits on the client — no longer applies:
 //!   downstream spawn is fire-and-forget and the open path never *awaits* a
@@ -38,26 +39,40 @@
 //!   triple, the edit-producing formatting/rename/color-presentation requests,
 //!   code lens and document link, and pull diagnostics) snapshot the current
 //!   tail ticket at `call` time and run only once that ticket is done, so a
-//!   request observes every edit that preceded it on the wire — without
+//!   request also observes the side effects of every edit that preceded it on
+//!   the wire, such as the closed documents of removed regions — without
 //!   serializing its computation against later edits or other documents.
 //! - **Every other request that names a document** (hover, completion,
-//!   on-type formatting, ...) waits only until the closest `didChange` in front
-//!   of it is *applied*, and for at most [`EDIT_WAIT_LIMIT`]. Without this, a
-//!   `didChange` that finds the document's `edit_lock` taken is suspended, and the
-//!   request behind it can be answered from the text before the edit. However
-//!   short the lock is held, that can happen, because both are polled in the same
-//!   round.
-//!   Unlike a reader, such a request does not wait for the rest of the
-//!   `didChange` handler, nor for a save, an open or a close that no edit
-//!   follows. An edit takes its turn behind earlier writers, though, so a request
-//!   can wait for a save that its own edit is queued behind.
+//!   on-type formatting, ...) needs only the text, so it waits for no ticket. A
+//!   gate without a [`TextIngress`] leaves the text to the `didChange` handler.
+//!   There, such a request waits until the closest `didChange` in front of it is
+//!   *applied*, for at most [`EDIT_WAIT_LIMIT`]. The server has no such gate, only
+//!   tests do.
 //!
-//! Everything else passes through untouched.
+//! Everything else passes through, apart from the wait for a pending open.
+//!
+//! **An edit first starts what arrived before it.** The transport reads all
+//! messages there are before it polls their futures, so a request can still be
+//! untouched when the `didChange` behind it arrives. The gate then runs every such
+//! message, in order, up to its first wait, and only afterwards changes the text.
+//! In that first step a request takes the text it answers for and its parse
+//! snapshot, so an edit sent right behind it does not change what it is about.
+//! Without an edit, nothing starts early. The first step is expensive in a large
+//! document, and a request whose `$/cancelRequest` is already there skips it. This
+//! has two limits:
+//!
+//! - A request that has to wait before it can take a snapshot, because the text
+//!   is not parsed yet or an earlier writer still runs, looks again afterwards.
+//!   It can then find an edit that was sent after it.
+//! - A message is started early only if the transport is sure to go on with it,
+//!   that is, if fewer messages than the transport handles at a time were
+//!   unfinished when it arrived; see [`IngressOrderGate::has_free_slot`]. A
+//!   request beyond that number can find a later edit, too.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -69,16 +84,11 @@ use tower_lsp_server::jsonrpc::{Request, Response};
 
 use crate::error::LockResultExt;
 use crate::lsp::bridge::envelope::ENVELOPE_KEY;
+use crate::lsp::lsp_impl::text_ingress::TextIngress;
 
-/// How long after its arrival a request waits for the edit in front of it. Past
-/// that, it runs on the text there is, as it would without the wait.
-///
-/// An edit is normally applied within microseconds, or within tens of
-/// milliseconds behind the pass that forwards the previous edit. The limit is for
-/// an edit that is late for much longer. Re-opening the documents of a respawned
-/// server holds the `edit_lock` until host requests are answered, which can take
-/// 30 s. An edit can also be queued behind a save that waits for a parse, or
-/// behind a slow open or close.
+/// How long after its arrival a request waits for the edit in front of it, where
+/// the gate does not change the text itself. Past that, it runs on the text there
+/// is, as it would without the wait.
 const EDIT_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 tokio::task_local! {
@@ -379,10 +389,26 @@ enum Role {
     BehindEdit { uri: String },
 }
 
+/// Run a request once the text of the `didOpen` before it is stored.
+fn behind_open<R: 'static, E: 'static>(
+    pending_open: Option<watch::Receiver<()>>,
+    request: impl Future<Output = Result<R, E>> + Send + 'static,
+) -> Handling<R, E> {
+    match pending_open {
+        None => Box::pin(request),
+        Some(mut stored) => Box::pin(async move {
+            // Nothing is ever sent: the channel closes when the text is
+            // stored, or when the open failed.
+            let _ = stored.changed().await;
+            request.await
+        }),
+    }
+}
+
 /// Classify a request and extract its `textDocument.uri`, both synchronously.
 ///
 /// Readers are the document-snapshotting request families: `semanticTokens`
-/// (including `range`, which never had the in-handler `edit_lock` settle),
+/// (including `range`),
 /// the `kakehashi/captures` triple, which mirrors it, the edit-producing
 /// requests (formatting, rename — their edits are applied by the client to
 /// its current text, so edits computed against a stale snapshot corrupt the
@@ -525,17 +551,83 @@ pub(crate) fn normalize_uri(raw: &str) -> String {
 /// Tower middleware applying [`DocumentSequencer`] ordering to the LSP
 /// request stream. Wraps the outermost service handed to `Server::serve` so
 /// ticket assignment happens in wire order.
-pub struct IngressOrderGate<S> {
+pub struct IngressOrderGate<S: Service<Request>> {
     inner: S,
     sequencer: Arc<DocumentSequencer>,
+    text: Option<Arc<TextIngress>>,
+    /// How many messages the transport handles at a time.
+    slots: usize,
+    /// Cloned into the future of every message, and dropped when that ends.
+    unfinished: Arc<()>,
+    /// The messages that an edit has to start, in the order they arrived.
+    unstarted: Vec<Weak<Unstarted<S::Response, S::Error>>>,
 }
 
-impl<S> IngressOrderGate<S> {
-    pub fn new(inner: S) -> Self {
+type Handling<R, E> = Pin<Box<dyn Future<Output = Result<R, E>> + Send>>;
+
+/// The handling of a message until the transport polls it and takes it out. After
+/// that, only the transport may poll it: another waker would replace its own.
+///
+/// The transport's future owns this, so dropping it unpolled drops the handling.
+type Unstarted<R, E> = Mutex<Option<Handling<R, E>>>;
+
+impl<S: Service<Request>> IngressOrderGate<S> {
+    /// `slots` is the `concurrency_level` of the `Server` that runs the gate.
+    pub fn new(inner: S, text: TextIngress, slots: usize) -> Self {
+        Self::build(inner, Some(text), slots)
+    }
+
+    /// For an inner service without documents.
+    #[cfg(test)]
+    pub(crate) fn ordering_only(inner: S) -> Self {
+        Self::build(inner, None, 64)
+    }
+
+    fn build(inner: S, text: Option<TextIngress>, slots: usize) -> Self {
         Self {
             inner,
             sequencer: Arc::new(DocumentSequencer::default()),
+            text: text.map(Arc::new),
+            slots,
+            unfinished: Arc::new(()),
+            unstarted: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn text_for_test(&self) -> Arc<TextIngress> {
+        Arc::clone(self.text.as_ref().expect("a gate with documents"))
+    }
+
+    /// Whether the transport is sure to take up the next message without waiting
+    /// for another one to finish.
+    ///
+    /// A message that is started without a slot would be left alone after its first
+    /// step. By then it can stand in line for a lock, `edit_lock` for example, and
+    /// a tokio lock is handed to the next in line, polled or not. If the messages
+    /// in all slots wait for that lock, nothing ever moves again.
+    fn has_free_slot(&self) -> bool {
+        Arc::strong_count(&self.unfinished) - 1 < self.slots
+    }
+}
+
+fn is_waiting<R, E>(message: &Unstarted<R, E>) -> bool {
+    message.lock().recover_poison("IngressOrderGate").is_some()
+}
+
+/// Run the handling of a message up to its first wait.
+///
+/// The waker does nothing: the transport polls every future it takes up at once,
+/// so whatever wakes the handling until then is found by that poll.
+fn start<R: Send + 'static, E: Send + 'static>(mut handling: Handling<R, E>) -> Handling<R, E> {
+    // The messages of a burst start within one poll of the reading task. Without
+    // `unconstrained`, those at the end could find tokio's budget for that poll
+    // used up, and would have to wait for no other reason.
+    let first_step = tokio::task::unconstrained(handling.as_mut());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(first_step).poll(&mut cx) {
+        Poll::Ready(result) => Box::pin(std::future::ready(result)),
+        Poll::Pending => handling,
     }
 }
 
@@ -547,20 +639,80 @@ where
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    type Future = Handling<Self::Response, Self::Error>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
+        if req.method() == "textDocument/didChange" {
+            self.start_waiting();
+        }
+        let may_start_early = self.has_free_slot();
+        let unstarted = Arc::new(Mutex::new(Some(self.in_order(req))));
+        self.unstarted
+            .retain(|earlier| earlier.upgrade().is_some_and(|m| is_waiting(&m)));
+        if may_start_early {
+            self.unstarted.push(Arc::downgrade(&unstarted));
+        }
+        let unfinished = Arc::clone(&self.unfinished);
+        Box::pin(async move {
+            let _unfinished = unfinished;
+            let handling = unstarted.lock().recover_poison("IngressOrderGate").take();
+            handling.expect("only this future takes it for good").await
+        })
+    }
+}
+
+impl<S> IngressOrderGate<S>
+where
+    S: Service<Request, Response = Option<Response>>,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    /// Run every message that the transport has not polled yet up to its first
+    /// wait. Settings and other notifications are among them, because a request
+    /// must not get ahead of those before it.
+    fn start_waiting(&mut self) {
+        for message in self.unstarted.drain(..) {
+            let Some(message) = message.upgrade() else {
+                continue;
+            };
+            let mut message = message.lock().recover_poison("IngressOrderGate");
+            *message = message.take().map(start);
+        }
+    }
+
+    /// The handling of `req` behind the messages it has to wait for.
+    fn in_order(&mut self, req: Request) -> Handling<S::Response, S::Error> {
         let arrived = Instant::now();
         let role = classify(&req);
+        // Everything up to the returned future runs in wire order, so this is
+        // where the message takes effect on the stored text.
+        let writer = match &role {
+            Some(Role::Writer { uri, .. }) => {
+                let gate = self.sequencer.issue_writer_ticket(uri);
+                let arrival = self
+                    .text
+                    .as_ref()
+                    .and_then(|text| text.arrive(&req, gate.ticket()));
+                Some((gate, arrival))
+            }
+            _ => None,
+        };
+        let pending_open = match &role {
+            None | Some(Role::BehindEdit { .. }) => {
+                self.text.as_ref().and_then(|text| text.pending_open(&req))
+            }
+            // Readers wait for the whole `didOpen` handler.
+            Some(Role::Writer { .. } | Role::Reader { .. }) => None,
+        };
         // The inner call must stay synchronous inside `call` so nested
         // middleware (e.g. RequestIdCapture) keeps seeing wire order too.
         let inner_fut = self.inner.call(req);
         match role {
-            None => Box::pin(inner_fut),
+            None => behind_open(pending_open, inner_fut),
             Some(Role::Writer {
                 uri,
                 edit,
@@ -568,14 +720,22 @@ where
                 reclaim_if_missing,
             }) => {
                 let sequencer = Arc::clone(&self.sequencer);
-                let mut gate = sequencer.issue_writer_ticket(&uri);
+                let (mut gate, arrival) = writer.expect("a writer has a ticket");
                 let ticket = gate.ticket();
-                if edit {
+                // An edit that changed the text above is not to be waited for. One
+                // behind an open changes it together with the open.
+                if edit && self.text.is_none() {
                     sequencer.note_edit(&uri, ticket);
                 }
                 let inner_fut = WRITER_COMPLETION.scope(Arc::clone(&gate.completion), inner_fut);
                 Box::pin(async move {
                     gate.wait_turn().await;
+                    let inner_fut = async move {
+                        match arrival {
+                            Some(arrival) => arrival.scope(inner_fut).await,
+                            None => inner_fut.await,
+                        }
+                    };
                     // Scope the ticket around the handler so it can stamp its
                     // scheduled parse with this wire-order ticket.
                     let reclaim = reclaim_if_missing.then(|| Arc::new(AtomicBool::new(false)));
@@ -616,7 +776,7 @@ where
                 // Like a reader's, the barrier is snapshotted at `call` time, so
                 // that an edit arriving later is not waited for.
                 match self.sequencer.edit_barrier(&uri) {
-                    None => Box::pin(inner_fut),
+                    None => behind_open(pending_open, inner_fut),
                     Some(barrier) => {
                         // Not counted from the first poll of the returned future,
                         // which comes when one of the server's request slots is
@@ -850,7 +1010,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_save_reclaims_idle_sequence_state() {
-        let mut gate = IngressOrderGate::new(MissingSaveInner);
+        let mut gate = IngressOrderGate::ordering_only(MissingSaveInner);
 
         gate.call(notification("textDocument/didSave", URI))
             .await
@@ -861,7 +1021,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_missing_save_reclaims_state_preserved_by_close() {
-        let mut gate = IngressOrderGate::new(MissingSaveInner);
+        let mut gate = IngressOrderGate::ordering_only(MissingSaveInner);
 
         let close = gate.call(notification("textDocument/didClose", URI));
         let late_save = gate.call(notification("textDocument/didSave", URI));
@@ -878,7 +1038,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_save_reclaims_sequence_state_through_the_real_handler() {
         let (service, _socket) = tower_lsp_server::LspService::new(crate::lsp::Kakehashi::new);
-        let mut gate = IngressOrderGate::new(service);
+        let mut gate = IngressOrderGate::ordering_only(service);
         // WHATWG `url::Url` accepts and percent-encodes this space, while the
         // typed LSP URI parser rejects it before `did_save_impl` is entered.
         let malformed = "file:///test/a b";
@@ -894,7 +1054,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_save_params_do_not_create_sequence_state() {
         let (service, _socket) = tower_lsp_server::LspService::new(crate::lsp::Kakehashi::new);
-        let mut gate = IngressOrderGate::new(service);
+        let mut gate = IngressOrderGate::ordering_only(service);
         let malformed = Request::build("textDocument/didSave")
             .params(serde_json::json!({
                 "textDocument": { "uri": URI },
@@ -1209,7 +1369,7 @@ mod tests {
     async fn gate_runs_reader_only_after_preceding_writer() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didChange",
             release: Some(release_rx),
@@ -1243,7 +1403,7 @@ mod tests {
     async fn gate_runs_color_presentation_only_after_preceding_change() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didChange",
             release: Some(release_rx),
@@ -1278,7 +1438,7 @@ mod tests {
     async fn gate_runs_document_color_only_after_preceding_change() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didChange",
             release: Some(release_rx),
@@ -1307,7 +1467,7 @@ mod tests {
     async fn gate_runs_node_text_only_after_preceding_close() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didClose",
             release: Some(release_rx),
@@ -1335,7 +1495,7 @@ mod tests {
     async fn gate_runs_node_navigation_only_after_preceding_change() {
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didChange",
             release: Some(release_rx),
@@ -1373,7 +1533,7 @@ mod tests {
         // inserted + parsed document.
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didOpen",
             release: Some(release_rx),
@@ -1409,7 +1569,7 @@ mod tests {
         // reopen runs only after the close completes.
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let mut gate = IngressOrderGate::new(MockInner {
+        let mut gate = IngressOrderGate::ordering_only(MockInner {
             log: Arc::clone(&log),
             stall_method: "textDocument/didClose",
             release: Some(release_rx),
@@ -1476,7 +1636,7 @@ mod tests {
     async fn gate_propagates_writer_ticket_into_the_handler() {
         let writer_ticket = Arc::new(std::sync::Mutex::new(None));
         let reader_tail = Arc::new(std::sync::Mutex::new(None));
-        let mut gate = IngressOrderGate::new(TaskLocalProbe {
+        let mut gate = IngressOrderGate::ordering_only(TaskLocalProbe {
             writer_ticket: Arc::clone(&writer_ticket),
             reader_tail: Arc::clone(&reader_tail),
         });
@@ -1502,7 +1662,7 @@ mod tests {
     async fn gate_propagates_reader_tail_into_the_handler() {
         let writer_ticket = Arc::new(std::sync::Mutex::new(None));
         let reader_tail = Arc::new(std::sync::Mutex::new(None));
-        let mut gate = IngressOrderGate::new(TaskLocalProbe {
+        let mut gate = IngressOrderGate::ordering_only(TaskLocalProbe {
             writer_ticket: Arc::clone(&writer_ticket),
             reader_tail: Arc::clone(&reader_tail),
         });
@@ -1526,5 +1686,335 @@ mod tests {
             None,
             "a reader handler is not a writer and sees no writer ticket"
         );
+    }
+
+    fn request(method: &'static str, id: i64) -> Request {
+        Request::build(method)
+            .params(serde_json::json!({ "textDocument": { "uri": URI } }))
+            .id(id)
+            .finish()
+    }
+
+    /// Answers a request with what `handler` returns.
+    struct Answering<H>(H);
+
+    impl<H, F> Service<Request> for Answering<H>
+    where
+        H: FnMut() -> F,
+        F: Future<Output = serde_json::Value> + Send + 'static,
+    {
+        type Response = Option<Response>;
+        type Error = std::convert::Infallible;
+        type Future = Handling<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Request) -> Self::Future {
+            let answer = (self.0)();
+            Box::pin(async move {
+                let result = answer.await;
+                Ok(req.id().map(|id| Response::from_ok(id.clone(), result)))
+            })
+        }
+    }
+
+    async fn answer(
+        handling: Handling<Option<Response>, std::convert::Infallible>,
+    ) -> serde_json::Value {
+        let response = handling.await.unwrap().expect("a request is answered");
+        response.result().expect("not an error").clone()
+    }
+
+    #[tokio::test]
+    async fn a_request_reads_the_text_before_the_edit_behind_it() {
+        let text = Arc::new(std::sync::Mutex::new("old"));
+        let mut gate = IngressOrderGate::ordering_only(Answering({
+            let text = Arc::clone(&text);
+            move || {
+                let text = Arc::clone(&text);
+                async move {
+                    let read = *text.lock().unwrap();
+                    tokio::task::yield_now().await;
+                    serde_json::json!(read)
+                }
+            }
+        }));
+
+        let ungated = gate.call(request("textDocument/hover", 1));
+        let reader = gate.call(request("textDocument/formatting", 2));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+        *text.lock().unwrap() = "new";
+
+        assert_eq!(answer(ungated).await, "old");
+        assert_eq!(answer(reader).await, "old");
+    }
+
+    /// The first step runs outside the transport's poll, but inside everything
+    /// that the middleware sets up for a handler.
+    #[tokio::test]
+    async fn the_first_step_sees_the_task_locals_of_the_message() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut gate =
+            IngressOrderGate::ordering_only(crate::lsp::RequestIdCapture::new(Answering({
+                let seen = Arc::clone(&seen);
+                move || {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let locals = (
+                            crate::lsp::current_upstream_id(),
+                            current_reader_tail(),
+                            current_writer_ticket(),
+                        );
+                        seen.lock().unwrap().push(locals);
+                        serde_json::Value::Null
+                    }
+                }
+            })));
+
+        let _writer = gate.call(notification("textDocument/didSave", URI));
+        let _reader = gate.call(request("textDocument/formatting", 7));
+        let _ungated = gate.call(request("textDocument/hover", 8));
+        assert!(seen.lock().unwrap().is_empty(), "nothing starts by itself");
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        let id = |id| Some(crate::lsp::bridge::UpstreamId::Number(id));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (None, None, Some(1)),
+                (id(7), Some(1), None),
+                (id(8), None, None)
+            ],
+            "in the order of the messages"
+        );
+    }
+
+    /// Two requests wait for a lock that is handed on in the order they asked for
+    /// it. If the second asked for it before it had a slot, it would be given the
+    /// lock without being polled, and the first would wait for it forever.
+    #[tokio::test]
+    async fn an_edit_does_not_start_a_request_without_a_slot() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut gate = IngressOrderGate::build(
+            Answering({
+                let (lock, started) = (Arc::clone(&lock), Arc::clone(&started));
+                move || {
+                    let (lock, started) = (Arc::clone(&lock), Arc::clone(&started));
+                    async move {
+                        started.fetch_add(1, Ordering::Relaxed);
+                        drop(lock.lock().await);
+                        drop(lock.lock().await);
+                        serde_json::Value::Null
+                    }
+                }
+            }),
+            None,
+            1,
+        );
+        let held = lock.lock().await;
+        let first = gate.call(request("textDocument/hover", 1));
+        let second = gate.call(request("textDocument/hover", 2));
+        let edit = gate.call(notification("textDocument/didChange", URI));
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+        drop(held);
+
+        // As the transport with one slot does.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            answer(first).await;
+            answer(second).await;
+            edit.await.unwrap();
+        })
+        .await
+        .expect("the requests block each other");
+
+        let _third = gate.call(request("textDocument/hover", 3));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+        assert_eq!(started.load(Ordering::Relaxed), 4, "the slot is free again");
+    }
+
+    #[tokio::test]
+    async fn every_message_of_a_burst_starts() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut gate = IngressOrderGate::build(
+            Answering({
+                let (lock, started) = (Arc::clone(&lock), Arc::clone(&started));
+                move || {
+                    let (lock, started) = (Arc::clone(&lock), Arc::clone(&started));
+                    async move {
+                        drop(lock.lock().await);
+                        started.fetch_add(1, Ordering::Relaxed);
+                        serde_json::Value::Null
+                    }
+                }
+            }),
+            None,
+            1000,
+        );
+
+        let burst: Vec<_> = (0..1000)
+            .map(|id| gate.call(request("textDocument/hover", id)))
+            .collect();
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        assert_eq!(started.load(Ordering::Relaxed), burst.len());
+    }
+
+    struct Waiting {
+        cancels: crate::lsp::CancelForwarder,
+        worked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tower_lsp_server::LanguageServer for Waiting {
+        async fn initialize(
+            &self,
+            _: tower_lsp_server::ls_types::InitializeParams,
+        ) -> tower_lsp_server::jsonrpc::Result<tower_lsp_server::ls_types::InitializeResult>
+        {
+            Ok(Default::default())
+        }
+
+        async fn shutdown(&self) -> tower_lsp_server::jsonrpc::Result<()> {
+            Ok(())
+        }
+
+        /// Subscribes to its cancellation before it does any work, as the real
+        /// handlers do. Waits forever on a document of that name.
+        async fn hover(
+            &self,
+            params: tower_lsp_server::ls_types::HoverParams,
+        ) -> tower_lsp_server::jsonrpc::Result<Option<tower_lsp_server::ls_types::Hover>> {
+            let id = crate::lsp::current_upstream_id().expect("the request's id");
+            let mut cancelled = self.cancels.subscribe(id).expect("the only subscriber");
+            if cancelled.try_recv().is_ok() {
+                return Err(tower_lsp_server::jsonrpc::Error::request_cancelled());
+            }
+            self.worked.fetch_add(1, Ordering::Relaxed);
+            let uri = params.text_document_position_params.text_document.uri;
+            if uri.as_str().ends_with("forever") {
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
+        }
+    }
+
+    type Client = crate::lsp::RequestIdCapture<tower_lsp_server::LspService<Waiting>>;
+
+    /// An initialized server, and how many of its requests did any work.
+    async fn waiting_server() -> (
+        IngressOrderGate<Client>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let pool = Arc::new(crate::lsp::LanguageServerPool::new());
+        let cancels = crate::lsp::CancelForwarder::new(pool);
+        let (service, _socket) = tower_lsp_server::LspService::new(|_| Waiting {
+            cancels: cancels.clone(),
+            worked: Arc::default(),
+        });
+        let worked = Arc::clone(&service.inner().worked);
+        let mut gate = IngressOrderGate::ordering_only(
+            crate::lsp::RequestIdCapture::with_cancel_forwarder(service, cancels),
+        );
+        let initialize = Request::build("initialize")
+            .params(serde_json::json!({ "capabilities": {} }))
+            .id(0)
+            .finish();
+        gate.call(initialize).await.unwrap();
+        (gate, worked)
+    }
+
+    fn hover(uri: &str, id: i64) -> Request {
+        Request::build("textDocument/hover")
+            .params(serde_json::json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 0, "character": 0 }
+            }))
+            .id(id)
+            .finish()
+    }
+
+    fn cancel(id: i64) -> Request {
+        Request::build("$/cancelRequest")
+            .params(serde_json::json!({ "id": id }))
+            .finish()
+    }
+
+    /// The first step can take long in a large document. A client that cancels
+    /// each request when it sends the next one must not pay for all of them.
+    #[tokio::test]
+    async fn an_edit_does_not_make_a_cancelled_request_work() {
+        let (mut gate, worked) = waiting_server().await;
+
+        let cancelled = gate.call(hover("file:///forever", 1));
+        let cancel = gate.call(cancel(1));
+        let _wanted = gate.call(hover("file:///forever", 2));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        assert_eq!(worked.load(Ordering::Relaxed), 1);
+        cancel.await.unwrap();
+        let response = cancelled.await.unwrap().expect("answered");
+        assert_eq!(
+            response.error().map(|error| error.code),
+            Some(tower_lsp_server::jsonrpc::ErrorCode::RequestCancelled)
+        );
+    }
+
+    /// Polling it again with a waker that does nothing would lose its wakeup.
+    #[tokio::test]
+    async fn an_edit_leaves_a_message_alone_that_the_transport_has_polled() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let mut released = Some(released);
+        let mut gate = IngressOrderGate::ordering_only(Answering({
+            let polls = Arc::clone(&polls);
+            move || {
+                let (polls, released) = (Arc::clone(&polls), released.take());
+                async move {
+                    if let Some(mut released) = released {
+                        std::future::poll_fn(|cx| {
+                            polls.fetch_add(1, Ordering::Relaxed);
+                            Pin::new(&mut released).poll(cx).map(|_| ())
+                        })
+                        .await;
+                    }
+                    serde_json::Value::Null
+                }
+            }
+        }));
+
+        let mut request = tokio_test::task::spawn(gate.call(request("textDocument/hover", 1)));
+        assert!(request.poll().is_pending());
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        assert!(request.is_woken());
+        assert!(request.poll().is_ready());
+    }
+
+    /// `$/cancelRequest` when the transport has not polled the request itself yet.
+    #[tokio::test]
+    async fn a_request_that_an_edit_started_can_be_cancelled() {
+        let (mut gate, _) = waiting_server().await;
+
+        let waiting = gate.call(hover("file:///forever", 1));
+        let done = gate.call(hover("file:///at-once", 2));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+        gate.call(cancel(1)).await.unwrap();
+        gate.call(cancel(2)).await.unwrap();
+
+        let cancelled = waiting.await.unwrap().expect("answered");
+        assert_eq!(
+            cancelled.error().map(|error| error.code),
+            Some(tower_lsp_server::jsonrpc::ErrorCode::RequestCancelled)
+        );
+        let done = done.await.unwrap().expect("answered");
+        assert!(done.is_ok(), "it was finished before the cancel arrived");
+        // Its id is free again.
+        let again = gate.call(hover("file:///at-once", 2)).await.unwrap();
+        assert!(again.expect("answered").is_ok());
     }
 }

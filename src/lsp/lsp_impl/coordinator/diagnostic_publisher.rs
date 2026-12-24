@@ -554,8 +554,10 @@ impl DiagnosticPublisher {
     /// reporting what the commit means for the forwarded-refresh editor nudge.
     ///
     /// The lineage check and synchronous cache mutation share the document's
-    /// edit lock with didChange/didClose/didOpen. This closes the check→commit
-    /// race without holding the lock across the editor-facing republish await.
+    /// edit lock with didClose/didOpen. This closes the check→commit race without
+    /// holding the lock across the editor-facing republish await. An edit can
+    /// still land right behind the check, which is no different from one right
+    /// behind the commit: its own pull replaces the result.
     async fn commit_refresh_prefetch(
         &self,
         uri: &Url,
