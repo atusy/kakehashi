@@ -31,8 +31,8 @@ two unrelated purposes:
 | **State repair** | the *host document* whose virtual documents must be re-opened | directly |
 
 Repair exists because a downstream respawn purges that connection's document
-tracker, while `workspace/executeCommand` — unlike the request paths — has no
-`ensure_document_opened` step. The command's `arguments` typically reference a
+tracker, while `workspace/executeCommand` — unlike the request paths — does not
+open documents itself. The command's `arguments` typically reference a
 virtual document that the replacement process never opened, so the bridge
 re-opens it just before dispatching.
 

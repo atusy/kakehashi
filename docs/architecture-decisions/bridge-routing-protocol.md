@@ -180,7 +180,7 @@ The result layers a "kakehashi decides" default at every granularity:
   server for this language. Suppression is enforced at the **routing
   gate**, a per-decision point every open path consults before sending
   any `didOpen` — the eager per-server open tasks, the lazy per-request
-  open (the `ensure_document_opened` call on the request-execute path),
+  open (on the request-execute path),
   and the derived re-open sweep alike. The applied decision is recorded
   as an **active route binding** that lives until the decided document
   closes — the host's `didClose`, or a virtual document's close when its
@@ -1516,9 +1516,8 @@ a slot a routing provider left in play.
   coordinator, and the virt candidate enumeration) stays synchronous.
   Suppression and root overrides apply at the routing gate: one shared
   per-decision future awaited inside the per-server open tasks; the lazy
-  per-request open (`ensure_document_opened`, a pool function called
-  from the request-execute path) and the re-open sweep consult the route
-  binding, awaiting a pending entry bounded by the lesser of the
+  per-request open (on the request-execute path) and the re-open sweep
+  consult the route binding, awaiting a pending entry bounded by the lesser of the
   decision's remaining deadline and (for the sweep) its own fixed
   budget — still pending at that bound is **applicable-but-unsettled**,
   never "not applicable" (that outcome is reserved for documents that

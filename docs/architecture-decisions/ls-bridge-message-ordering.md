@@ -88,15 +88,21 @@ Each server connection has exactly one writer task consuming from a unified queu
 **Key Properties:**
 - Strict FIFO ordering (notifications and requests maintain sequence)
 - No byte-level corruption (single writer, no interleaving)
-- Prevents notification/request race (all flow through same channel)
+- A notification and a request reach the server in the order in which they were
+  queued (all flow through same channel). Queueing a request behind the text it
+  was made for is a separate rule (§ Requests and Document Text)
 
 ### 2. Request Forwarding (Thin Bridge)
 
 Requests are forwarded directly to downstream servers without method/URI
-coalescing or bridge-inferred supersession. One exception honors an explicit
-upstream `$/cancelRequest`: a tracked request still waiting in the writer queue is
-skipped before any bytes are written; a request whose write has started is followed
-by the cancel notification through the same FIFO queue.
+coalescing or bridge-inferred supersession, with two exceptions:
+
+- An explicit upstream `$/cancelRequest` is honored: a tracked request still
+  waiting in the writer queue is skipped before any bytes are written; a request
+  whose write has started is followed by the cancel notification through the same
+  FIFO queue.
+- A request for a virtual document is refused when the server cannot be given
+  the text it was made for (§ Requests and Document Text).
 
 **Rationale**:
 - Upstream clients manage stale requests via `$/cancelRequest`
@@ -177,7 +183,7 @@ pipe backpressure to the downstream instead of ever dropping silently.
 
 | Operation Type | Queue Full Behavior | Rationale |
 |---------------|-------------------|-----------|
-| **Notifications** (didChange, didSave, etc.) | Drop with telemetry | Extreme backpressure, recoverable via next notification |
+| **Notifications** (didChange, didSave, etc.) | Drop with telemetry | Extreme backpressure; a dropped `didChange` is sent again by the next edit or request |
 | **Requests** | Explicit error | Return `REQUEST_FAILED` |
 
 **Notification Drop Telemetry:**
@@ -336,13 +342,71 @@ LSP requires `didOpen` before any document-specific operations. Two-level gating
 |-----------|------------------|-------------------|
 | `didOpen` | Requires `Ready` | Transitions NotOpened → Opened |
 | `didChange`, `didSave`, `willSave` | Requires `Ready` | Requires `Opened` (DROP if NotOpened) |
-| Document requests (hover, etc.) | Requires `Ready` | Requires `Opened` |
+| Document requests (hover, etc.) | Requires `Ready` | Opens the document if needed; requires it to hold the request's text (§ Requests and Document Text) |
 
 **Key constraint**: `didOpen` is only sent **after** the server reaches `Ready` state. This ensures:
 1. LSP handshake completes before document notifications
-2. `didOpen` contains the current document snapshot (not stale content)
+2. `didOpen` can carry the text the document has by then, not the text it had when the server was started
 
 The `didOpen` notification contains the complete accumulated state, making queued `didChange` notifications redundant.
+
+**Requests and Document Text:**
+
+A host edit becomes visible to requests before the `didChange` for it is queued:
+the parse is published first, and the blocks are forwarded afterwards, one by
+one. A request made in between has positions in the new text. Sent right away, it
+would be answered for the old text, and nothing in the answer would show it.
+
+So a request for a virtual document is queued only behind the text it was made
+for. "Current" below means that the host document has not been edited, reloaded or
+closed since the request read it.
+
+| The server | The request's text | What is queued |
+|------------|--------------------|----------------|
+| holds the request's text | any | the request |
+| holds other text, or a `didChange` was dropped | current | `didChange`, then the request |
+| holds other text, or a `didChange` was dropped | no longer current | nothing; the request fails |
+| has not opened the document | current | `didOpen` with the request's text, then the request |
+| has not opened the document | no longer current, and the text last forwarded for the block differs | nothing; the request fails |
+| has not opened the document | no longer current, and that text is the same or there is none | `didOpen` with the request's text, then the request |
+
+- The first row holds however old the request is. An edit in another block, or
+  one that was undone, does not cost it its answer.
+- A request that fails here counts as a failure of that one server. Another
+  server or layer can still answer. It is not reported as an empty result, which
+  would mean "no problems" for diagnostics and "already formatted" for
+  formatting.
+- A server gets at most one more `didChange` per edit and block than without the
+  rule, and only when a request asks for an edit whose forwarding would have been
+  skipped in favor of a newer one.
+
+Requests for the host document itself follow host-document-bridge.
+
+The rule compares texts inside the bridge. It does not cover:
+
+- **A request that overtakes its own edit.** An edit waits while something else
+  works on the same document under its edit lock, and a request the client sent
+  after the edit can run first. It then reads the previous text, which is still
+  current, and is answered for it. There are two known ways to get there: a key
+  that arrives before the previous edit has been forwarded, such as a held key in
+  a document with hundreds of blocks; and, rarely, a key that arrives just when
+  the debounced diagnostics for the previous edit start. This concerns hover,
+  completion, signature help, on-type formatting and the other requests that are
+  not ordered behind edits on arrival. Range formatting and diagnostic pulls, for
+  example, are.
+- **A client that moves on** after sending the request. Only the client can tell.
+- **A configuration reload during an edit's forwarding.** The forwarding can
+  finish after a newer request and put the older block text back until the
+  reparse that follows the reload.
+- **A parser install that changes where a block ends.** It does not make earlier
+  requests outdated, so one of them can send the previous extent. The next request
+  or edit corrects it.
+- **A block that is removed.** Its `didClose` can come between the text and the
+  request.
+- **Other blocks.** A server may still hold old text for a block the request is
+  not about.
+- **Resolve requests for code lenses and document links**, and
+  `workspace/executeCommand`. They do not say which text they were made for.
 
 ### 5. Cancellation Forwarding
 
@@ -476,19 +540,25 @@ awaits only cancel-safe primitives.
   snapshot.** The ordering itself is contract (§ Document Lifecycle Gating);
   the trap is that a correctly-ordered `didOpen` built from content captured
   earlier desynchronizes the document for as long as it stays open.
+- **Queue order alone does not match a request to its text.** The request can be
+  queued before the `didChange` it depends on, and the server then answers for old
+  text without any sign of it. No other text may be queued between the two either.
+- **A request must not bring back old text.** Synchronizing to the text of a
+  request that has been overtaken by an edit rolls the server back, and if that
+  edit was already forwarded, nothing sends it again.
 
 ## Consequences
 
 ### Positive
 
 **Simplicity (Thin Bridge):**
-- No coalescing map, no generation counters, no superseding logic
+- No coalescing map, no generation counters, no superseding of one request by another
 - Just forward requests, forward responses, forward cancellations
 - Easier to understand, test, and debug
 
 **Guaranteed Message Ordering:**
 - Unified queue ensures notifications and requests maintain order
-- Eliminates didChange → completion race condition
+- A completion right behind a `didChange` is answered for the edited text, within the limits in § Requests and Document Text
 - Critical for stable URIs (PBI-200)
 
 **End-to-End Principle:**
@@ -520,7 +590,7 @@ awaits only cancel-safe primitives.
 **Notification Dropping Under Extreme Backpressure:**
 - Notifications can be dropped if queue full (4096+ operations at the admission threshold)
 - Only under extreme conditions
-- Recoverable via subsequent notifications
+- A dropped `didChange` is recoverable via the next edit or request; until then the server keeps old text
 
 **No Bridge-Level Superseding:**
 - Rapid-fire requests all forwarded to server

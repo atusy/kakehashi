@@ -278,7 +278,7 @@ the other is harder to document than the `_self` gate that already exists.
   *everything*, and the starved case is not merely a slower warm start: a
   **push-only** server — one that publishes diagnostics instead of answering
   pulls — issues no request, so nothing opens the document lazily and the pull
-  path returns on its capability check before `ensure_document_opened`. Missing
+  path returns on its capability check before it would open the document. Missing
   the eager open meant never seeing the region at all, for exactly the
   grammar/spell-checker shape this wildcard exists to support. The eager open
   now fans out to every matching server, like every other selection site, and
