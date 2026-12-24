@@ -238,6 +238,8 @@ sequence follows, and in `"$ "`.
 
 Conversely, a real interpolation is taken for text if its code directly begins
 with the same delimiter, unless that one opens a nested node of the same kind.
+The delimiter of a real interpolation also stays in the string if the parser
+puts it into an error node of its own, as the second `$` in Puppet's `"$$name"`.
 
 A cut has no effect on a token that it reaches out of. This happens, also with
 `@none`, if an interpolation starts a line and its opening delimiter is a named
