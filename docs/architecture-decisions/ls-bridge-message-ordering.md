@@ -357,8 +357,8 @@ the parse is published first, and the blocks are forwarded afterwards, one by
 one. A request made in between has positions in the new text. Sent right away, it
 would be answered for the old text, and nothing in the answer would show it.
 
-So a request for a virtual document is queued only behind the text it was made
-for. "Current" below means that the host document has not been edited, reloaded or
+So a request made for a position, a range or all blocks of the document is queued
+only behind the block text it was made for. "Current" below means that the host document has not been edited, reloaded or
 closed since the request read it.
 
 | The server | The request's text | What is queued |
@@ -412,6 +412,10 @@ The rule compares texts inside the bridge. It does not cover:
   not about.
 - **Resolve requests for code lenses and document links**, and
   `workspace/executeCommand`. They do not say which text they were made for.
+- **Other follow-up requests.** Resolving a code action or an inlay hint, and
+  asking for the calls or types around an item, compare the host's revision
+  instead. Resolving a completion item brings the server to the current text,
+  because the list outlives edits by design.
 
 ### 5. Cancellation Forwarding
 
