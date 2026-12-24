@@ -32,15 +32,28 @@ fn init_client_with_mode_and_language(
     mode: &str,
     language: &str,
 ) -> (LspClient, tempfile::TempDir) {
+    init_client_with_event_dir(mode, language, None)
+}
+
+/// `event_dir` is where the mock records the requests it receives.
+fn init_client_with_event_dir(
+    mode: &str,
+    language: &str,
+    event_dir: Option<&std::path::Path>,
+) -> (LspClient, tempfile::TempDir) {
     let bin = mock_formatter_bin();
     let config_dir = tempfile::TempDir::new().expect("Failed to create config temp dir");
     let config_path = config_dir.path().join("code_lens_resolve.toml");
     std::fs::write(&config_path, "").expect("Failed to write config");
 
-    let mut client = LspClient::builder()
+    let builder = LspClient::builder()
         .arg("--config-file")
-        .arg(config_path.to_str().expect("temp path should be UTF-8"))
-        .build();
+        .arg(config_path.to_str().expect("temp path should be UTF-8"));
+    let builder = match event_dir {
+        Some(dir) => builder.env("MOCK_LSP_CANCEL_DIR", dir.to_string_lossy()),
+        None => builder,
+    };
+    let mut client = builder.build();
 
     let init_response = client.send_request(
         "initialize",
@@ -783,10 +796,14 @@ fn replace_one_character(client: &mut LspClient, line: u32, character: u32, text
 }
 
 /// An edit of equal length leaves the block where it was, but the lens was
-/// made for the text before it: `local x = 1` becomes `local x = 2`.
+/// made for the text before it: `local x = 1` becomes `local x = 2`. The
+/// server must not even see it: the check after the reply would refuse the
+/// result as well, but the server would have worked on an item for old text.
 #[test]
 fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_block() {
-    let (mut client, _config_dir) = init_client();
+    let event_dir = tempfile::TempDir::new().expect("event dir");
+    let (mut client, _config_dir) =
+        init_client_with_event_dir("code-lens-slow-resolve", "lua", Some(event_dir.path()));
     open_markdown(&mut client);
     let lens = code_lens_with_retry(&mut client).remove(0);
 
@@ -797,6 +814,14 @@ fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_bloc
     assert_eq!(
         response["result"], lens,
         "a lens made for the old text must come back unchanged: {response}"
+    );
+    // The mock records a resolve on receipt, before anything else.
+    assert!(
+        !event_dir
+            .path()
+            .join("code-lens-slow-resolve.request.json")
+            .exists(),
+        "the server must not be asked about a lens for old text"
     );
 
     shutdown(&mut client);

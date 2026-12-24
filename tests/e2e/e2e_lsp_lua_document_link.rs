@@ -955,8 +955,11 @@ const EDITED_LINK_URI: &str = "file:///test_document_link_equal_length_edit.md";
 
 /// Open a document with one lua block, whose content is host line 3, and
 /// return the block's unresolved link.
-fn open_block_with_link(mode: &str) -> (LspClient, tempfile::TempDir, Value) {
-    let (mut client, config_dir) = init_mock_document_link_client(mode, "lua", false, None);
+fn open_block_with_link(
+    mode: &str,
+    event_dir: Option<&std::path::Path>,
+) -> (LspClient, tempfile::TempDir, Value) {
+    let (mut client, config_dir) = init_mock_document_link_client(mode, "lua", false, event_dir);
     client.send_notification(
         "textDocument/didOpen",
         json!({ "textDocument": {
@@ -990,10 +993,14 @@ fn replace_one_character(client: &mut LspClient, line: u32, character: u32, text
 }
 
 /// An edit of equal length leaves the block where it was, but the link was
-/// made for the text before it: `local x = 1` becomes `local x = 2`.
+/// made for the text before it: `local x = 1` becomes `local x = 2`. The
+/// server must not even see it: the check after the reply would refuse the
+/// result as well, but the server would have worked on an item for old text.
 #[test]
 fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_block() {
-    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve");
+    let event_dir = tempfile::TempDir::new().expect("event dir");
+    let (mut client, _config_dir, link) =
+        open_block_with_link("document-link-slow-resolve", Some(event_dir.path()));
 
     // Not the block's first byte: an edit there gives the block a new id,
     // which refuses the link by itself.
@@ -1003,6 +1010,14 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
         response["result"], link,
         "a link made for the old text must come back unchanged: {response}"
     );
+    // The mock records a resolve on receipt, before anything else.
+    assert!(
+        !event_dir
+            .path()
+            .join("document-link-slow-resolve.request.json")
+            .exists(),
+        "the server must not be asked about a link for old text"
+    );
 
     shutdown_client(&mut client);
 }
@@ -1011,7 +1026,7 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
 /// outside the block must not keep its link from being resolved.
 #[test]
 fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
-    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve");
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
 
     // `# Test` becomes `# Text`.
     replace_one_character(&mut client, 0, 4, "x");
@@ -1034,7 +1049,8 @@ fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
 /// answering; the target then belongs to the text before the edit.
 #[test]
 fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discarded() {
-    let (mut client, _config_dir, link) = open_block_with_link("document-link-delayed-resolve");
+    let (mut client, _config_dir, link) =
+        open_block_with_link("document-link-delayed-resolve", None);
 
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
