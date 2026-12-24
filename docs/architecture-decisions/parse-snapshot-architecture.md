@@ -121,10 +121,11 @@ remain until their callers migrate. The contracts are distinct:
   trails the document, so a reader needs no case of its own for it and treats it
   as it treats an edit whose reparse is pending. What a reader does have to know
   is that a reload retires languages loaded on demand: one that looks its language
-  up before it waits finds none until the reparse has loaded it again. No parse
-  ever reads the placeholder's version, so the
-  equal-version arm below cannot attach a tree parsed before the reload, and the
-  reparse replaces the placeholder whether or not it produces a tree. Stamping
+  up before it waits can find none, or another one that the path points to, until
+  the document's own language has been loaded again. No parse ever reads the
+  placeholder's version, so the equal-version arm below cannot attach a tree
+  parsed before the reload, and the reparse replaces the placeholder whether or
+  not it produces a tree. Stamping
   the placeholder at the document's own version made it look like a finished
   parse without a tree, and readers answered `null` or no tokens (#923).
 - `parsed_version` is the document content version consumed by the parse;
