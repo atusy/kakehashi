@@ -891,6 +891,66 @@ mod tests {
         .unwrap()
     }
 
+    /// `virtual_text` as a peer prepares it, without its indentation.
+    fn prepared_from(virtual_text: &str) -> crate::lsp::bridge::protocol::PreparedDocument {
+        use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
+        apply_prepare_result(
+            virtual_text,
+            &VirtualLayout::single(virtual_text),
+            Some(dedent_answer()),
+        )
+        .unwrap()
+    }
+
+    fn as_sent(prepared: &crate::lsp::bridge::protocol::PreparedDocument) -> SentText<'_> {
+        SentText {
+            text: &prepared.text,
+            map: Some(&prepared.map),
+        }
+    }
+
+    /// A request made for `prepared`; the host has been edited since if
+    /// `superseded`.
+    fn start_prepared_request(
+        pool: &Arc<LanguageServerPool>,
+        handle: &Arc<ConnectionHandle>,
+        host_uri: &Url,
+        prepared: &crate::lsp::bridge::protocol::PreparedDocument,
+        superseded: bool,
+        probe: Arc<std::sync::OnceLock<RequestId>>,
+    ) -> tokio::task::JoinHandle<io::Result<()>> {
+        let token = if superseded {
+            crate::cancel::CancelToken::already_cancelled()
+        } else {
+            crate::cancel::CancelToken::default()
+        };
+        let text = RequestText::new(prepared.text.as_str(), token);
+        let offset = RegionOffset::new(0, 0).with_prepared(Arc::clone(&prepared.map));
+        let (pool, handle, host_uri) = (Arc::clone(pool), Arc::clone(handle), host_uri.clone());
+        tokio::spawn(async move {
+            pool.execute_bridge_request_observed(
+                handle,
+                &host_uri,
+                "lua",
+                TEST_ULID_LUA_0,
+                &offset,
+                &text,
+                Some(UpstreamId::Number(1)),
+                None,
+                |_, request_id| {
+                    JsonRpcRequest::new(
+                        request_id.as_i64(),
+                        "test/request",
+                        serde_json::Value::Null,
+                    )
+                },
+                |_, _| (),
+                Some(&probe),
+            )
+            .await
+        })
+    }
+
     #[tokio::test]
     async fn a_request_reads_only_the_text_its_coordinates_describe() {
         use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
@@ -2044,6 +2104,123 @@ mod tests {
         assert_eq!(
             pool.is_document_opened_on_connection(&virtual_uri, &key),
             held.is_some()
+        );
+        assert_eq!(handle.router().pending_count(), 0);
+        assert!(
+            pool.upstream_request_registry
+                .lock()
+                .recover_poison("test")
+                .is_empty()
+        );
+    }
+
+    /// The server only records what it is sent. The request adds no text of its
+    /// own: the one ahead of it is the lifecycle pass's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_current_prepared_request_goes_out_behind_the_text_the_lifecycle_pass_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let wire = dir.path().join("wire");
+        let key = ConnectionKey::for_server("test-server");
+        let handle = create_recording_handle(key.clone(), &wire).await;
+        let pool = Arc::new(LanguageServerPool::preparing());
+        pool.insert_connection(Arc::clone(&handle)).await;
+        let host_uri = test_host_uri("doc");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap(),
+            "lua",
+            TEST_ULID_LUA_0,
+        );
+        let (old, new) = (prepared_from("  old"), prepared_from("  new"));
+        pool.ensure_document_opened(
+            &mut ConnectionHandleSender(&handle),
+            &host_uri,
+            &virtual_uri,
+            as_sent(&old),
+            &key,
+        )
+        .await
+        .unwrap();
+
+        let probe = Arc::new(std::sync::OnceLock::new());
+        let request =
+            start_prepared_request(&pool, &handle, &host_uri, &new, false, Arc::clone(&probe));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probe.get().is_none(), "the request waits for its text");
+
+        let change = pool
+            .increment_version_if_content_changed(&virtual_uri, &key, as_sent(&new))
+            .await
+            .expect("another text");
+        pool.send_didchange_recorded(&handle, &virtual_uri, &key, as_sent(&new), change);
+
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let sent = std::fs::read_to_string(&wire).unwrap_or_default();
+                if sent.contains("test/request") {
+                    return sent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request must be sent");
+        request.abort();
+
+        let (ahead, _) = sent.split_once("test/request").unwrap();
+        assert_eq!(ahead.matches("textDocument/didChange").count(), 1, "{sent}");
+        assert!(ahead.contains(r#""text":"new""#), "{sent}");
+    }
+
+    /// Refused with nothing sent, and nothing left behind.
+    #[rstest::rstest]
+    #[case::not_open(false)]
+    #[case::open_with_newer_text(true)]
+    #[tokio::test(start_paused = true)]
+    async fn an_outdated_prepared_request_is_refused_before_anything_is_sent(#[case] open: bool) {
+        use crate::error::LockResultExt;
+
+        let pool = Arc::new(LanguageServerPool::preparing());
+        let key = ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(Arc::clone(&handle)).await;
+        let host_uri = test_host_uri("doc");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap(),
+            "lua",
+            TEST_ULID_LUA_0,
+        );
+        let (old, new) = (prepared_from("  old"), prepared_from("  new"));
+        pool.record_latest_virtual_content(&host_uri, 1, "lua", TEST_ULID_LUA_0, as_sent(&new));
+        if open {
+            pool.ensure_document_opened(
+                &mut ConnectionHandleSender(&handle),
+                &host_uri,
+                &virtual_uri,
+                as_sent(&new),
+                &key,
+            )
+            .await
+            .unwrap();
+        }
+        let sent_before = pool.sync_sequence();
+
+        start_prepared_request(&pool, &handle, &host_uri, &old, true, Arc::default())
+            .await
+            .unwrap()
+            .expect_err("the request must be refused");
+
+        assert_eq!(pool.sync_sequence(), sent_before, "no text was sent");
+        assert_eq!(
+            pool.is_document_opened_on_connection(&virtual_uri, &key),
+            open
+        );
+        assert!(
+            pool.document_tracker
+                .open_claim_waiter(&virtual_uri, &key)
+                .is_none()
         );
         assert_eq!(handle.router().pending_count(), 0);
         assert!(

@@ -2920,7 +2920,8 @@ impl LanguageServerPool {
     }
 
     /// The part of [`Self::ensure_document_holds_request_text`] for a document
-    /// that is open, and a `text` that no peer prepared. Called with the transition lock held.
+    /// that is open, and a `text` that no peer prepared. Called with the
+    /// transition lock held.
     async fn bring_open_document_to_request_text<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
@@ -10376,6 +10377,166 @@ mod tests {
         rule.pool
             .record_latest_virtual_content(&rule.host_uri, 1, "lua", TEST_ULID_LUA_0, "A");
         assert_eq!(rule.request("A", Superseded).await, sent(&[OPEN_A]));
+    }
+
+    impl RequestTextRule {
+        async fn preparing() -> Self {
+            let mut rule = Self::new(4).await;
+            rule.pool = LanguageServerPool::preparing();
+            rule.pool.open_host_incarnation(&rule.host_uri, 1).await;
+            rule
+        }
+
+        /// [`Self::request`] for the text a peer prepared from `virtual_text`,
+        /// which it indents by two columns less.
+        async fn request_prepared(
+            &mut self,
+            virtual_text: &str,
+            map: &Arc<crate::lsp::bridge::protocol::PreparedMap>,
+            revision: Revision,
+        ) -> (Result<(), io::ErrorKind>, Vec<String>) {
+            let superseded = match revision {
+                Current => CancelToken::default(),
+                Superseded => CancelToken::already_cancelled(),
+            };
+            let outcome = self
+                .pool
+                .ensure_document_holds_request_text(
+                    &mut self.sender,
+                    &self.host_uri,
+                    &self.virtual_uri,
+                    &RequestText::new(&virtual_text[2..], superseded),
+                    Some(map),
+                    &self.key,
+                )
+                .await
+                .map_err(|error| error.kind());
+            (outcome, self.drain())
+        }
+
+        /// What the lifecycle pass last resolved for the block.
+        fn forwarded<'a>(&self, text: impl Into<SentText<'a>>) {
+            self.pool.record_latest_virtual_content(
+                &self.host_uri,
+                1,
+                "lua",
+                TEST_ULID_LUA_0,
+                text,
+            );
+        }
+    }
+
+    /// The prepared text of a request never equals the virtual text that was
+    /// forwarded, though nothing was edited: what is compared is the virtual
+    /// text both come from.
+    #[tokio::test]
+    async fn a_document_is_opened_for_a_late_prepared_request_made_from_the_forwarded_text() {
+        let mut rule = RequestTextRule::preparing().await;
+        rule.forwarded("  A");
+        let map = dedent_map("  A");
+        assert_eq!(
+            rule.request_prepared("  A", &map, Superseded).await,
+            sent(&[OPEN_A])
+        );
+
+        let mut rule = RequestTextRule::preparing().await;
+        let again = dedent_map("  A");
+        rule.forwarded(SentText {
+            text: "A",
+            map: Some(&again),
+        });
+        assert_eq!(
+            rule.request_prepared("  A", &map, Superseded).await,
+            sent(&[OPEN_A])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_document_is_not_opened_for_a_prepared_text_known_to_be_old() {
+        let old = dedent_map("  old");
+        let new = dedent_map("   A");
+        let mut rule = RequestTextRule::preparing().await;
+        rule.forwarded(SentText {
+            text: " A",
+            map: Some(&new),
+        });
+        assert_eq!(
+            rule.request_prepared("  old", &old, Superseded).await,
+            refused()
+        );
+        assert!(
+            rule.pool
+                .document_tracker
+                .open_claim_waiter(&rule.virtual_uri, &rule.key)
+                .is_none(),
+            "the refused request gave its claim back"
+        );
+
+        // Prepared into the same text, but from another virtual text.
+        let same_text = dedent_map("\t A");
+        let mut rule = RequestTextRule::preparing().await;
+        rule.forwarded(SentText {
+            text: "A",
+            map: Some(&same_text),
+        });
+        let map = dedent_map("  A");
+        assert_eq!(
+            rule.request_prepared("  A", &map, Superseded).await,
+            refused()
+        );
+    }
+
+    /// The pass that forwards the current text has not run yet, however late
+    /// the older text was recorded.
+    #[tokio::test]
+    async fn a_document_is_opened_with_the_prepared_text_of_a_current_request() {
+        let map = dedent_map("  A");
+        let mut rule = RequestTextRule::preparing().await;
+        rule.forwarded("  older");
+        assert_eq!(
+            rule.request_prepared("  A", &map, Current).await,
+            sent(&[OPEN_A])
+        );
+    }
+
+    /// Of two answers a peer gave for one virtual text, the request's token
+    /// does not tell the newer: only the lifecycle pass sends an open document
+    /// a prepared text, and the request is queued only if the server holds it.
+    #[tokio::test]
+    async fn a_prepared_request_sends_no_text_to_an_open_document() {
+        let old = dedent_map("  old");
+        let map = dedent_map("  A");
+        let mut rule = RequestTextRule::preparing().await;
+        assert_eq!(
+            rule.request_prepared("  old", &old, Current).await,
+            sent(&["textDocument/didOpen old"])
+        );
+        for revision in [Current, Superseded] {
+            assert_eq!(
+                rule.request_prepared("  A", &map, revision).await,
+                sent(&[])
+            );
+        }
+        let held = rule
+            .pool
+            .held_text(&rule.virtual_uri.to_uri_string(), &rule.key)
+            .unwrap();
+        assert_eq!(held.fingerprint, content_fingerprint("old"));
+    }
+
+    /// Text as is does not replace a prepared text, not even an equal one:
+    /// the lifecycle pass says when the pair has lost its peer.
+    #[tokio::test]
+    async fn a_request_as_is_does_not_replace_a_prepared_text() {
+        let map = dedent_map("  A");
+        let mut rule = RequestTextRule::preparing().await;
+        assert_eq!(
+            rule.request_prepared("  A", &map, Current).await,
+            sent(&[OPEN_A])
+        );
+        for text in ["  A", "A", "B"] {
+            assert_eq!(rule.request(text, Current).await, refused(), "{text:?}");
+        }
     }
 
     /// To a forward pass, nothing to send means that the server is up to date.
