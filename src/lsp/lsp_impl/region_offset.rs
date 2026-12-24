@@ -74,6 +74,21 @@ impl Kakehashi {
         })
     }
 
+    /// The parse wait a resolve gate pays before rebuilding its region: a hard
+    /// bound, unlike the request handlers' wait, whose first-parse backstop
+    /// (15s) is right for a request that needs an answer and wrong for a
+    /// gate that fails soft. A reparse still running when it expires reads as
+    /// a stale region; a close+reopen that lands between the lifetime check
+    /// and this wait would otherwise park the resolve on the reopened
+    /// lifetime's first parse.
+    pub(super) async fn wait_for_resolve_parse(&self, host_url: &Url) {
+        let _ = tokio::time::timeout(
+            RESOLVE_PARSE_WAIT,
+            self.wait_for_current_snapshot(host_url, RESOLVE_PARSE_WAIT),
+        )
+        .await;
+    }
+
     /// Whether the injection region a resolve envelope names still resolves
     /// to the offset snapshot the envelope carries.
     ///
@@ -103,22 +118,7 @@ impl Kakehashi {
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was
     /// deliberately produced would leave those items permanently unresolved.
-    /// The parse wait a resolve gate pays before rebuilding its region: a hard
-    /// bound, unlike the request handlers' wait, whose first-parse backstop
-    /// (15s) is right for a request that needs an answer and wrong for a
-    /// gate that fails soft. A reparse still running when it expires reads as
-    /// a stale region; a close+reopen that lands between the lifetime check
-    /// and this wait would otherwise park the resolve on the reopened
-    /// lifetime's first parse.
-    pub(super) async fn wait_for_resolve_parse(&self, host_url: &Url) {
-        let _ = tokio::time::timeout(
-            RESOLVE_PARSE_WAIT,
-            self.wait_for_current_snapshot(host_url, RESOLVE_PARSE_WAIT),
-        )
-        .await;
-    }
-
-    pub(super) async fn region_offset_is_fresh(
+    pub(super) async fn region_is_fresh(
         &self,
         host_uri: &str,
         region_id: &str,

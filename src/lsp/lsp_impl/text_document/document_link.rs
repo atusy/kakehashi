@@ -60,7 +60,7 @@ impl Kakehashi {
         };
         if !envelope.is_host_layer()
             && !self
-                .region_offset_is_fresh(
+                .region_is_fresh(
                     &envelope.host_uri,
                     &envelope.region_id,
                     &envelope.offset,
@@ -102,7 +102,7 @@ impl Kakehashi {
                     self.host_incarnation_is_current(&host_url, envelope.incarnation)
                 })
             } else {
-                self.region_offset_is_fresh(
+                self.region_is_fresh(
                     &envelope.host_uri,
                     &envelope.region_id,
                     &envelope.offset,
