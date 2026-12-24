@@ -1129,6 +1129,10 @@ impl Kakehashi {
         {
             // Register token interest, as the full request does when it rejects,
             // so that the parse this request ran ahead of asks for a refresh.
+            // Tokens served for a range later do not move the mark. They cover
+            // one viewport, and a rejected request for another one, or for the
+            // whole document, still needs the refresh. The price is that a
+            // client which has caught up in time can get one it does not need.
             self.cache.record_served_semantic_version(&uri, 0);
             return Err(crate::error::content_modified_error());
         }
