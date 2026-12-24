@@ -916,3 +916,33 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_equal_length_edit_is_discarded()
 
     shutdown(&mut client);
 }
+
+/// An editor can hand back a lens whose stamp is gone or has another type.
+/// Nothing then says which text it was made for, so it is not resolved.
+#[test]
+fn e2e_virtual_code_lens_without_a_usable_stamp_stays_unresolved() {
+    let (mut client, _config_dir) = init_client();
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    let mut without = lens.clone();
+    without["data"]["kakehashi"]
+        .as_object_mut()
+        .expect("envelope")
+        .remove("text_stamp")
+        .expect("the lens must carry a stamp");
+    let mut number = lens.clone();
+    number["data"]["kakehashi"]["text_stamp"] = json!(1);
+    for item in [without, number] {
+        let response = client.send_request("codeLens/resolve", item.clone());
+        assert_eq!(response["result"], item, "{response}");
+    }
+
+    let response = client.send_request("codeLens/resolve", lens);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "the untouched lens must still resolve: {response}"
+    );
+
+    shutdown(&mut client);
+}
