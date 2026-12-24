@@ -156,8 +156,9 @@ struct DocCompletion {
     /// this channel; dropping the sender (entry removal after a close) wakes
     /// them with an error, which they treat as "nothing left to wait for".
     done: watch::Sender<u64>,
-    /// Highest ticket whose edit is applied. At least `done`, and ahead of it
-    /// while a `didChange` handler still runs after applying its edit.
+    /// Every edit up to this ticket is applied, or has ended without that. At
+    /// least `done`, and ahead of it while a `didChange` handler still runs after
+    /// applying its edit.
     applied: watch::Sender<u64>,
     /// Tickets completed ahead of a still-running predecessor. `done` only
     /// advances through consecutive tickets, so a hypothetical selectively
@@ -306,7 +307,7 @@ impl DocumentSequencer {
 
     /// Drop `uri`'s sequencing state after a close completed, unless later
     /// writers were already ticketed behind it. Dropping the entry also drops
-    /// the `done` sender, waking any stragglers still subscribed.
+    /// the senders, waking any stragglers still subscribed.
     pub(crate) fn finish_close(&self, uri: &str, ticket: u64) {
         self.docs.remove_if(uri, |_, seq| seq.tail == ticket);
     }
@@ -352,7 +353,7 @@ pub(crate) struct ReaderBarrier {
 }
 
 impl ReaderBarrier {
-    /// Wait until every such writer ticketed before this request got there.
+    /// Wait until `rx` reaches the target.
     pub(crate) async fn wait(mut self) {
         // Err means the sender was dropped (entry removed after a close):
         // every prior writer finished, so proceed.
