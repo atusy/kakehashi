@@ -3,7 +3,8 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tree_sitter::{InputEdit, Tree};
 
-use super::snapshot::{ParseSnapshot, SnapshotSlot};
+use super::snapshot::{ParseSnapshot, ResolvedRegions, SnapshotSlot};
+use crate::language::injection::ResolvedInjection;
 
 /// Immutable snapshot of document state for lock-free processing
 pub(crate) struct DocumentSnapshot {
@@ -11,6 +12,7 @@ pub(crate) struct DocumentSnapshot {
     tree: Tree,
     incarnation: u64,
     content_version: u64,
+    regions: Option<ResolvedRegions>,
 }
 
 impl DocumentSnapshot {
@@ -37,6 +39,16 @@ impl DocumentSnapshot {
 
     pub(crate) fn content_version(&self) -> u64 {
         self.content_version
+    }
+
+    /// The injection regions that the parse resolved for this very text, or
+    /// `None` while it has not derived them yet or when it did so under other
+    /// settings; the caller then resolves them from this text and tree.
+    pub(crate) fn resolved_regions(&self, generation: u64) -> Option<Arc<Vec<ResolvedInjection>>> {
+        self.regions
+            .as_ref()
+            .filter(|regions| regions.generation == generation)
+            .map(|regions| Arc::clone(&regions.whole_document))
     }
 }
 
@@ -336,6 +348,7 @@ impl Document {
             text: Arc::clone(&snapshot.text),
             incarnation: self.incarnation,
             content_version: self.content_version,
+            regions: snapshot.regions.clone(),
         })
     }
 
@@ -926,6 +939,32 @@ mod tests {
             "coalesced edits must still yield a seed with both replayed"
         );
         assert_eq!(doc.text(), "fn main() {  }");
+    }
+
+    /// A snapshot hands out the regions of its own parse, and only for the
+    /// settings that they were resolved under.
+    #[test]
+    fn document_snapshot_carries_the_regions_of_its_parse() {
+        let mut doc = Document::with_tree(
+            "fn main() {}".to_string(),
+            "rust".to_string(),
+            rust_tree("fn main() {}"),
+            0,
+        );
+        let bare = doc.bare_snapshot(Some(rust_tree("fn main() {}")));
+        assert!(doc.snapshot().unwrap().resolved_regions(1).is_none());
+
+        doc.snapshot_tx
+            .send_replace(doc.slot_with(Arc::new(ParseSnapshot {
+                regions: Some(ResolvedRegions::empty(1)),
+                ..Arc::into_inner(bare).unwrap()
+            })));
+        let snapshot = doc.snapshot().unwrap();
+        assert!(snapshot.resolved_regions(1).is_some());
+        assert!(snapshot.resolved_regions(2).is_none());
+
+        doc.update_tree_and_text(rust_tree("fn f() {}"), "fn f() {}".to_string());
+        assert!(doc.snapshot().unwrap().resolved_regions(1).is_none());
     }
 
     #[test]

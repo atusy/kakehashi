@@ -931,6 +931,13 @@ impl LspClient {
         self.send_message(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
+    /// Receive the next message of any kind (response, notification or
+    /// server request) within `timeout`, for tests that must observe the
+    /// interleaving of a pending response with notifications.
+    pub(crate) fn receive_any_message(&mut self, timeout: Duration) -> Option<Value> {
+        self.try_receive_message(timeout)
+    }
+
     /// Try to receive a message within `timeout`, returning None if none arrives.
     ///
     /// Backed by the background reader thread's channel, so the deadline is

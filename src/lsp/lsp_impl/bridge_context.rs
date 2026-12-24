@@ -253,7 +253,7 @@ pub(crate) struct PositionRequestContext {
 
 /// Document context plus a range.
 ///
-/// Used by range-based handlers (inlay_hint, color_presentation).
+/// Used by range-based handlers (inlay_hint, code_action, color_presentation).
 pub(crate) struct RangeRequestContext {
     /// The document-level context.
     pub(crate) document: DocumentRequestContext,
@@ -1223,6 +1223,28 @@ impl Kakehashi {
         preamble: PreambleResult,
         method_name: &str,
     ) -> Option<DocumentRequestContext> {
+        // Drop servers already known (a live, `Ready` connection) NOT to support
+        // this method, so the fan-out never spawns a task + connection lookup
+        // only to hit the per-handler capability gate and return empty
+        // (capability-prefilter-fanout).
+        let incapable = self
+            .incapable_virt_servers(
+                &preamble.language_name,
+                std::iter::once(preamble.resolved.injection_language.as_str()),
+                method_name,
+            )
+            .await;
+        self.preamble_to_capable_document_context(preamble, method_name, &incapable)
+    }
+
+    /// [`Self::preamble_to_document_context`] with the servers to drop already
+    /// known, so a request over many regions asks the pool once for all.
+    fn preamble_to_capable_document_context(
+        &self,
+        preamble: PreambleResult,
+        method_name: &str,
+        incapable: &std::collections::HashSet<String>,
+    ) -> Option<DocumentRequestContext> {
         if !self.virt_layer_enabled(&preamble.language_name, method_name) {
             log::debug!(
                 "{}: virt layer disabled for {} via layers.aggregation priorities",
@@ -1246,17 +1268,6 @@ impl Kakehashi {
             return None;
         }
 
-        // Drop servers already known (a live, `Ready` connection) NOT to support
-        // this method, so the fan-out never spawns a task + connection lookup
-        // only to hit the per-handler capability gate and return empty
-        // (capability-prefilter-fanout).
-        let incapable = self
-            .incapable_virt_servers(
-                &preamble.language_name,
-                std::iter::once(preamble.resolved.injection_language.as_str()),
-                method_name,
-            )
-            .await;
         if !incapable.is_empty() {
             configs.retain(|c| !incapable.contains(&c.server_name));
             if configs.is_empty() {
@@ -1798,8 +1809,8 @@ impl Kakehashi {
             .await?;
 
         // Dispatch must see the same defended endpoints the region was
-        // resolved with — this path (inlay hints, color presentations)
-        // forwards the range verbatim, with no later clamp. Both endpoints
+        // resolved with — this path (color presentations) forwards
+        // the range verbatim, with no later clamp. Both endpoints
         // are normalized by the preamble; `max` keeps the range well-formed
         // even for a degenerate all-overlong input.
         let end = end.unwrap_or(range.end);
@@ -1819,15 +1830,24 @@ impl Kakehashi {
     /// at (0,0), outside any injection. Unconfigured injections (e.g.
     /// `markdown_inline`) contribute nothing but never shadow a configured region
     /// further down. A range spanning several injection fences yields one context
-    /// per fence, and the caller merges their results into one menu (#628
-    /// multi-region). The common case (a range within a single fence) returns
-    /// exactly one context.
+    /// per fence, and the caller merges their results (#628 multi-region). A
+    /// range within a single fence returns at most one, unless injections
+    /// overlap there.
     pub(crate) async fn resolve_bridge_contexts_for_all_overlapping_regions(
         &self,
         lsp_uri: &Uri,
         range: Range,
         method_name: &str,
     ) -> Vec<RangeRequestContext> {
+        // The parse derives no regions then, so each request would resolve
+        // them all only to find no server for any.
+        if !self
+            .settings_manager
+            .load_settings()
+            .any_bridge_server_runnable()
+        {
+            return Vec::new();
+        }
         self.ensure_fresh_tree_for_bridge(lsp_uri).await;
         self.resolve_all_regions_overlapping_range(lsp_uri, range, method_name)
             .await
@@ -1845,6 +1865,9 @@ impl Kakehashi {
         let Ok(uri) = uri_to_url(lsp_uri) else {
             return Vec::new();
         };
+        // Read before the query, so that regions resolved under newer settings
+        // are not taken for this query's.
+        let generation = self.cache.semantic_token_generation();
         let Some(snapshot) = self.documents.get(&uri).and_then(|d| d.snapshot()) else {
             return Vec::new();
         };
@@ -1854,16 +1877,6 @@ impl Kakehashi {
         let Some(injection_query) = self.language.injection_query(&language_name) else {
             return Vec::new();
         };
-
-        let regions = crate::language::InjectionResolver::resolve_all(
-            &self.language,
-            self.bridge.node_tracker(),
-            &uri,
-            snapshot.tree(),
-            snapshot.text(),
-            injection_query.as_ref(),
-            snapshot.incarnation(),
-        );
 
         // One upstream request ID for the whole scan: every overlapping
         // region's context shares it — with the OTHER layers too, so nothing
@@ -1884,17 +1897,46 @@ impl Kakehashi {
         let Some(range) = normalize_range_endpoints(&mapper, range) else {
             return Vec::new();
         };
-        let mut contexts = Vec::new();
-        for resolved in regions {
-            if !resolved.contiguous && method_requires_contiguous_injection(method_name) {
-                continue;
-            }
+        // The parse resolved the regions already, normally: running the
+        // injection query again would block this worker thread for the whole
+        // document. The regions come with the text and tree of `snapshot`, so
+        // an edit cannot pair them with another version.
+        let regions = snapshot.resolved_regions(generation).unwrap_or_else(|| {
+            std::sync::Arc::new(crate::language::InjectionResolver::resolve_all(
+                &self.language,
+                self.bridge.node_tracker(),
+                &uri,
+                snapshot.tree(),
+                snapshot.text(),
+                injection_query.as_ref(),
+                snapshot.incarnation(),
+            ))
+        });
+
+        let touched: Vec<_> = regions
+            .iter()
+            .filter(|resolved| {
+                resolved.contiguous || !method_requires_contiguous_injection(method_name)
+            })
             // Clamp to the region so the translated range is in-region; skip a
             // region the range never touches.
-            let Some(clamped) = clamp_range_to_region(&resolved, &range, &mapper) else {
-                continue;
-            };
+            .filter_map(|resolved| {
+                let clamped = clamp_range_to_region(resolved, &range, &mapper)?;
+                Some((resolved.clone(), clamped))
+            })
+            .collect();
+        let incapable = self
+            .incapable_virt_servers(
+                &language_name,
+                touched
+                    .iter()
+                    .map(|(resolved, _)| resolved.injection_language.as_str()),
+                method_name,
+            )
+            .await;
 
+        let mut contexts = Vec::new();
+        for (resolved, clamped) in touched {
             let preamble = PreambleResult {
                 uri: uri.clone(),
                 region_end: crate::lsp::bridge::region_host_end(
@@ -1911,9 +1953,8 @@ impl Kakehashi {
                 content_version: snapshot.content_version(),
             };
             // A region that resolves to no bridge config contributes nothing.
-            let Some(document) = self
-                .preamble_to_document_context(preamble, method_name)
-                .await
+            let Some(document) =
+                self.preamble_to_capable_document_context(preamble, method_name, &incapable)
             else {
                 continue;
             };

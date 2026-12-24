@@ -248,12 +248,16 @@ server at N = 1, highest-priority *named* anchor at N > 1; a wildcard `Rest`
 group that outranks the candidate yields no anchor), routes that downstream's
 `$/progress` onto the editor's token, and guarantees a terminal `End` on
 teardown. Coverage spans the **single-region** methods (`references`, the goto
-family, `inlayHint`) and the **multi-region** methods (`documentSymbol`,
-`formatting`, `rangeFormatting`, `codeLens` — whole-document except
-`rangeFormatting`, which is range-scoped): the latter fan out over several
-injection regions and so share **one** request-level aggregator and teardown
-guard, joined by the **winner-token rule** (the first source to relay a `Begin`
-owns the lifecycle), instead of a per-dispatch aggregator. (`documentColor` is
+family) and the **multi-region** methods (`documentSymbol`, `formatting`,
+`rangeFormatting`, `codeLens`, `inlayHint` — whole-document except
+`rangeFormatting` and `inlayHint`, which are range-scoped). The multi-region
+methods fan out over several injection regions and so share **one**
+request-level aggregator and teardown guard, joined by the **winner-token rule**
+(the first source to relay a `Begin` owns the lifecycle), instead of a
+per-dispatch aggregator. The winner's own `End` is relayed as it arrives, so it
+can close the editor's progress while other regions are still in flight (#1173).
+`codeAction` asks its regions one after another and hands the token only to the
+first, so its progress ends with that region. (`documentColor` is
 not yet wired — it still passes no client token.) Per-method plumbing and
 remaining capability-advertisement gaps are tracked under #437/#447/#457.
 

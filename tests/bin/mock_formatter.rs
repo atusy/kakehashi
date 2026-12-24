@@ -89,6 +89,11 @@
 //!   `MOCK_LSP_CANCEL_DIR` and answers `textDocument/hover` with the requested
 //!   URI and position, so a test can observe the virtual document a region
 //!   maps to.
+//! - `inlay-hint-progress` — like `inlay-hint-resolve`, but an inlay hint
+//!   request with a work-done token reports progress on it, without an End, or,
+//!   for a document containing `slow`, is held (after a `window/logMessage`
+//!   `inlay-hint-parked:<id>`) until the next request without a token. Logs
+//!   `inlay-hint-cancelled:<id>` for each `$/cancelRequest`.
 //! - `inlay-hint-escaping-resolve` — like `inlay-hint-resolve`, but the resolve
 //!   reply's accept edit ends on line 5, past any one-line region.
 //! - `document-link-no-resolve-plain-data` /
@@ -428,7 +433,8 @@ fn main() {
                     | "inlay-hint-delayed-resolve"
                     | "inlay-hint-reopen-delayed-resolve"
                     | "inlay-hint-escaping-resolve"
-                    | "inlay-hint-slow-resolve" => json!({
+                    | "inlay-hint-slow-resolve"
+                    | "inlay-hint-progress" => json!({
                         "inlayHintProvider": { "resolveProvider": true },
                         "executeCommandProvider": { "commands": ["mock.hint", "mock.resolved"] },
                         "textDocumentSync": 1
@@ -929,6 +935,15 @@ fn main() {
             }
             "$/cancelRequest" => {
                 record_mock_event(&mode, "cancel", &message);
+                if mode == "inlay-hint-progress"
+                    && let Some(cancelled) = message.pointer("/params/id")
+                {
+                    notify(
+                        &mut writer,
+                        "window/logMessage",
+                        json!({ "type": 3, "message": format!("inlay-hint-cancelled:{cancelled}") }),
+                    );
+                }
             }
             "textDocument/willSaveWaitUntil" => {
                 // `will-save-slow` stalls past kakehashi's 5s save budget so the
@@ -2143,10 +2158,50 @@ fn main() {
                 // answered on the next `textDocument/inlayHint`. The test
                 // sends that only after closing and reopening the host, so
                 // the reply lands after the reopen was processed upstream.
-                if mode == "inlay-hint-reopen-delayed-resolve"
-                    && let Some((pending_id, pending_result)) = pending_inlay_resolve.take()
+                // `inlay-hint-progress`: a request carrying a work-done token
+                // either reports progress on it (Begin, then Report, never an
+                // End of its own) and answers, or, for a document containing
+                // `slow`, is parked unanswered until the next request WITHOUT
+                // a token releases it. Token-carrying requests never release
+                // it: they are the parked request's own siblings, which can
+                // arrive in either order.
+                let progress_token = message.pointer("/params/workDoneToken").cloned();
+                let releases = match mode.as_str() {
+                    "inlay-hint-reopen-delayed-resolve" => true,
+                    "inlay-hint-progress" => progress_token.is_none(),
+                    _ => false,
+                };
+                if releases && let Some((pending_id, pending_result)) = pending_inlay_resolve.take()
                 {
                     respond(&mut writer, pending_id, pending_result);
+                }
+                let parks = mode == "inlay-hint-progress"
+                    && progress_token.is_some()
+                    && message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .and_then(|uri| documents.get(uri))
+                        .is_some_and(|text| text.contains("slow"));
+                if mode == "inlay-hint-progress"
+                    && !parks
+                    && let Some(token) = &progress_token
+                {
+                    notify(
+                        &mut writer,
+                        "$/progress",
+                        json!({
+                            "token": token,
+                            "value": { "kind": "begin", "title": "mock inlay hints" }
+                        }),
+                    );
+                    notify(
+                        &mut writer,
+                        "$/progress",
+                        json!({
+                            "token": token,
+                            "value": { "kind": "report", "message": "fast region working" }
+                        }),
+                    );
                 }
                 let result = message
                     .pointer("/params/textDocument/uri")
@@ -2156,7 +2211,12 @@ fn main() {
                         let data = if mode == "inlay-hint-no-resolve-reserved-data" {
                             json!({ "kakehashi": { "origin": "downstream" } })
                         } else {
-                            json!({ "mock": "hint-1", "uri": uri })
+                            json!({
+                                "mock": "hint-1",
+                                "uri": uri,
+                                "receivedRange": message.pointer("/params/range"),
+                                "receivedWorkDoneToken": message.pointer("/params/workDoneToken")
+                            })
                         };
                         json!([{
                             "position": { "line": 0, "character": 1 },
@@ -2182,7 +2242,17 @@ fn main() {
                         }])
                     })
                     .unwrap_or(Value::Null);
-                respond(&mut writer, id, result);
+                if parks {
+                    let held = id.as_ref().map(ToString::to_string).unwrap_or_default();
+                    notify(
+                        &mut writer,
+                        "window/logMessage",
+                        json!({ "type": 3, "message": format!("inlay-hint-parked:{held}") }),
+                    );
+                    pending_inlay_resolve = Some((id, result));
+                } else {
+                    respond(&mut writer, id, result);
+                }
             }
             "textDocument/prepareCallHierarchy" => {
                 let result = message
