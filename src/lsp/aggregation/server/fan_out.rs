@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::LanguageServerPool;
 use crate::lsp::bridge::RegionOffset;
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::ResolvedServerConfig;
 use crate::lsp::bridge::UpstreamId;
 use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
@@ -31,7 +32,7 @@ pub(crate) struct FanOutTask {
     pub(crate) injection_language: String,
     pub(crate) region_id: String,
     pub(crate) offset: RegionOffset,
-    pub(crate) virtual_content: String,
+    pub(crate) virtual_content: RequestText,
     /// Lazily derived end-of-content position, shared across every arm of one
     /// request (see [`FanOutTask::region_end`]).
     region_end_cell: std::sync::Arc<std::sync::OnceLock<tower_lsp_server::ls_types::Position>>,
@@ -117,6 +118,9 @@ where
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
     let mut join_set = JoinSet::new();
+    if selected.is_empty() {
+        return join_set;
+    }
     // One shared cell per request, seeded from the preamble's precheck
     // derivation when the producing path carried it — then no arm ever
     // re-derives; the lazy init remains for contexts built without one.
@@ -125,6 +129,10 @@ where
     if let Some(region_end) = ctx.region_end {
         let _ = region_end_cell.set(region_end);
     }
+    let virtual_content = RequestText::new(
+        ctx.resolved.virtual_content.as_str(),
+        ctx.superseded.clone(),
+    );
     for config in selected {
         let server_name = config.server_name.clone();
         let task = FanOutTask {
@@ -138,7 +146,7 @@ where
                 ctx.resolved.region.line_range.start,
                 ctx.resolved.line_column_offsets.clone(),
             ),
-            virtual_content: ctx.resolved.virtual_content.clone(),
+            virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),
             client_progress_token: client_progress_tokens

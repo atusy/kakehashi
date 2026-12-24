@@ -27,7 +27,9 @@
 //!   document it holds with a JSON string naming that document's text and
 //!   every URI it holds open (`{"text": .., "open": [..]}`). Used by
 //!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region an edit mints
-//!   anew does not leave its old virtual document open beside the new one.
+//!   anew does not leave its old virtual document open beside the new one, and
+//!   by `tests/e2e/e2e_request_text.rs` to prove which text a hover was
+//!   answered for.
 //! - `options-echo` — advertises `documentFormattingProvider`; replaces the
 //!   text with a line echoing the received `FormattingOptions` (`tabSize`,
 //!   `insertSpaces`), so tests can assert the options a client sent actually
@@ -118,6 +120,11 @@
 //!   that echoes the requested URI, but only for documents it received via
 //!   `didOpen`. Used to prove cross-layer diagnostic aggregation merges the
 //!   host layer in (cross-layer-aggregation).
+//! - `diagnostics-held-text` — like `diagnostics`, but the diagnostic's message
+//!   is the text the server holds for the document. Used by
+//!   `tests/e2e/e2e_request_text.rs` to prove which text a pull was answered
+//!   for. With a path as the next argument, it answers `initialize` only once
+//!   that file exists.
 //! - `diagnostics-malformed` — advertises `diagnosticProvider`; answers
 //!   `textDocument/diagnostic` with a successful response whose `result` is a
 //!   present, non-null but unparsable report (unknown `kind`). Exercises the
@@ -321,6 +328,11 @@ fn main() {
 
         match method {
             "initialize" => {
+                if let Some(gate) = std::env::args().nth(2)
+                    && mode == "diagnostics-held-text"
+                {
+                    wait_for_file(Path::new(&gate));
+                }
                 bridge_peer_advertised = message
                     .pointer("/params/capabilities/experimental/kakehashi/bridgePeer")
                     == Some(&json!(true));
@@ -489,6 +501,7 @@ fn main() {
                     // (below). Used to prove `pullFallback = false` still
                     // publishes a pull-driven server's spontaneous push (#425).
                     "diagnostics"
+                    | "diagnostics-held-text"
                     | "diagnostics-save"
                     | "diagnostics-fail"
                     | "diagnostics-malformed"
@@ -1905,6 +1918,13 @@ fn main() {
                         | "diagnostics-refresh-prefetch-disabled"
                 ) {
                     format!("mock-diagnostic-refresh-prefetched:{diagnostic_generation}")
+                } else if mode == "diagnostics-held-text" {
+                    message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .and_then(|uri| documents.get(uri))
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
                     message
                         .pointer("/params/textDocument/uri")
@@ -3042,7 +3062,20 @@ fn append_wire_log(method: &str, message: &Value) {
     else {
         return;
     };
-    let _ = writeln!(file, "{method}\t{uri}");
+    // One write per line: `writeln!` on the bare file issues several, which
+    // two servers sharing the log would interleave.
+    let _ = file.write_all(format!("{method}\t{uri}\n").as_bytes());
+}
+
+/// Return once `path` exists, or after 30 s, so that a failed test leaves no
+/// process behind.
+fn wait_for_file(path: &Path) {
+    for _ in 0..1500 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// True exactly once per test run, across process incarnations: the first

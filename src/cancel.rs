@@ -44,6 +44,13 @@ impl Default for CancelToken {
 }
 
 impl CancelToken {
+    /// A token for something that is already over.
+    pub(crate) fn already_cancelled() -> Self {
+        let token = Self::default();
+        token.cancel();
+        token
+    }
+
     /// Signal cancellation to every holder of this token. Idempotent.
     pub(crate) fn cancel(&self) {
         self.inner.cancel();

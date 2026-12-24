@@ -32,6 +32,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -216,7 +217,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         revision: crate::lsp::bridge::envelope::HostRevision,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<NumberOrString>,

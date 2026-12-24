@@ -2,8 +2,8 @@
 //! end-to-end lifecycle for every bridge request (hover, definition,
 //! documentLink, …). Steps: convert host URI, build virtual URI, register
 //! upstream for cancel forwarding, register with router, build request (via
-//! callback), ensure `didOpen`, send, await, unregister upstream, transform
-//! the response (via callback).
+//! callback), make the server hold the text the request was made for, send,
+//! await, unregister upstream, transform the response (via callback).
 
 use std::io;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use url::Url;
 use super::{
     ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool, UpstreamId,
 };
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, host_position_within_region_bounds,
@@ -146,7 +147,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         build_request: impl FnOnce(&VirtualDocumentUri, RequestId) -> JsonRpcRequest<P>,
         transform_response: impl FnOnce(serde_json::Value, &BridgeResponseContext<'_>) -> T,
@@ -182,7 +183,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: Option<u64>,
         build_request: impl FnOnce(&VirtualDocumentUri, RequestId) -> JsonRpcRequest<P>,
@@ -258,7 +259,7 @@ impl LanguageServerPool {
         // wait_for_response completes normally (any exit path).
         let mut router_guard = RouterCleanupGuard::new(Arc::clone(handle.router()), request_id);
 
-        // Claim/didOpen and enqueue the request under the `connections` lock,
+        // Sync the document and enqueue the request under the `connections` lock,
         // after verifying `handle` is still the pool's LIVE connection for its
         // key. `handle` was fetched earlier; a concurrent respawn
         // (get_or_create's SpawnNew branch) could have removed it and PURGED the
@@ -269,6 +270,10 @@ impl LanguageServerPool {
         // the claim + send excludes the purge from interleaving — the same
         // guard the host path (`execute_host_request`) uses. Lock order
         // connections → document tracker matches the respawn purge.
+        //
+        // The same lock keeps the request behind its own text: whoever sends a
+        // `didOpen` or `didChange` needs it too, so no other text gets between
+        // the sync and the request.
         let sent_by;
         {
             let connections = self.connections().await;
@@ -286,9 +291,11 @@ impl LanguageServerPool {
                 ));
             }
 
-            // Send didOpen notification only if document hasn't been opened yet
+            // The server must hold the text this request was made for. If it
+            // cannot, the request fails rather than being answered for other
+            // text.
             if let Err(e) = self
-                .ensure_document_opened(
+                .ensure_document_holds_request_text(
                     &mut ConnectionHandleSender(&handle),
                     host_uri,
                     &virtual_uri,
@@ -352,8 +359,8 @@ impl LanguageServerPool {
     /// start line but *before* its start column (e.g. the cursor is on the
     /// markdown fence backticks or inside a blockquote `> ` prefix), or *past*
     /// the region's end-of-content (a caret inside a trailing child the query
-    /// excluded). The bound is snapshot-scoped — see the comment at the guard
-    /// below for the in-flight-edit window it does not cover — and checked by
+    /// excluded). The bound is that of the text the request was made for, which
+    /// is also the text the server is asked about, and is checked by
     /// [`host_position_within_region_bounds`].
     ///
     /// Translating an out-of-region position would silently mistranslate it
@@ -376,7 +383,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         host_position: Position,
         region_end: Position,
@@ -413,7 +420,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: u64,
         host_position: Position,
@@ -448,7 +455,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: &RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
         expected_incarnation: Option<u64>,
         host_position: Position,
@@ -459,16 +466,10 @@ impl LanguageServerPool {
     ) -> io::Result<T> {
         // `region_end` is `region_host_end(virtual_content, offset)`, derived
         // once per request by the fan-out (deriving it is O(virtual_content))
-        // and shared by every arm. The bound is SNAPSHOT-scoped, not
-        // wire-scoped: `virtual_content` and `offset` come from the
-        // preamble's document snapshot, while the open path
-        // (`ensure_document_opened`) deliberately substitutes the latest
-        // published content at enqueue time so later didChanges serialize
-        // behind a current didOpen. An edit landing between the snapshot and
-        // the enqueue can therefore still put this (validated) position past
-        // the content actually opened — the same in-flight staleness every
-        // LSP position request has, which downstream servers clamp. Closing
-        // it needs generation-bound opens (issue #996).
+        // and shared by every arm. `virtual_content` and `offset` come from the
+        // preamble's document snapshot, and the request is only enqueued behind
+        // that same text (`ensure_document_holds_request_text`), so a position
+        // found inside the region here is inside the document the server has.
         if !host_position_within_region_bounds(host_position, offset, region_end) {
             if host_position.line < offset.line() {
                 // Line above the region → almost certainly stale region data
@@ -571,7 +572,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 &RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 Some(upstream_id),
                 None,
                 |_, request_id| {
@@ -807,7 +808,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -866,7 +867,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(10, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -921,7 +922,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(10, 4),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;
@@ -930,6 +931,138 @@ mod tests {
         assert!(
             result.unwrap().is_none(),
             "position before start column must abort to None"
+        );
+    }
+
+    /// The server only records what it is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_current_request_goes_out_behind_its_own_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let wire = dir.path().join("wire");
+        let key = ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_command(
+            ConnectionState::Ready,
+            key.clone(),
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "cat > \"$1\"".to_string(),
+                "sh".to_string(),
+                wire.to_str().expect("utf-8 path").to_string(),
+            ],
+            None,
+        )
+        .await
+        .0;
+        let pool = Arc::new(LanguageServerPool::new());
+        pool.insert_connection(Arc::clone(&handle)).await;
+
+        let host_uri = test_host_uri("doc");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap(),
+            "lua",
+            TEST_ULID_LUA_0,
+        );
+        // `start_observed_request` asks about "print('hello')".
+        pool.open_document_with_content_for_test(&host_uri, &virtual_uri, &key, "print('hell')")
+            .await;
+        let (request, _) =
+            start_observed_request(Arc::clone(&pool), handle, host_uri, UpstreamId::Number(1));
+
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let sent = std::fs::read_to_string(&wire).unwrap_or_default();
+                if sent.contains("test/request") {
+                    return sent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request must be sent");
+        request.abort();
+
+        let (ahead, _) = sent.split_once("test/request").unwrap();
+        assert!(ahead.contains("textDocument/didChange"), "{sent}");
+        assert!(ahead.contains("print('hello')"), "{sent}");
+    }
+
+    /// The server never replies, so a request that was sent would run into the
+    /// timeout here.
+    #[rstest::rstest]
+    #[case::not_open(None)]
+    #[case::open_with_newer_text(Some("print('newer')"))]
+    #[tokio::test]
+    async fn an_outdated_request_is_refused_before_anything_is_sent(#[case] held: Option<&str>) {
+        use crate::error::LockResultExt;
+        use tower_lsp_server::ls_types::{HoverProviderCapability, Position, ServerCapabilities};
+
+        let pool = Arc::new(LanguageServerPool::new());
+        let config = devnull_config();
+        let key = ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        handle.set_server_capabilities(ServerCapabilities {
+            hover_provider: Some(HoverProviderCapability::Simple(true)),
+            ..Default::default()
+        });
+        pool.connections
+            .lock()
+            .await
+            .insert(key.clone(), Arc::clone(&handle));
+
+        let host_uri = test_host_uri("doc");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        pool.record_latest_virtual_content(&host_uri, 1, "lua", TEST_ULID_LUA_0, "print('newer')");
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap(),
+            "lua",
+            TEST_ULID_LUA_0,
+        );
+        if let Some(text) = held {
+            pool.open_document_with_content_for_test(&host_uri, &virtual_uri, &key, text)
+                .await;
+        }
+        let sent_before = pool.sync_sequence();
+
+        let text = "print('older')";
+        let outdated = RequestText::new(
+            text.to_string(),
+            crate::cancel::CancelToken::already_cancelled(),
+        );
+        let request = pool.send_hover_request(
+            "test-server",
+            &config,
+            &host_uri,
+            Position {
+                line: 0,
+                character: 0,
+            },
+            region_host_end(text, &RegionOffset::new(0, 0)),
+            "lua",
+            TEST_ULID_LUA_0,
+            RegionOffset::new(0, 0),
+            &outdated,
+            Some(UpstreamId::Number(1)),
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+            .await
+            .expect("the request must not be sent")
+            .expect_err("the request must be refused");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(pool.sync_sequence(), sent_before, "no text was sent");
+        assert_eq!(
+            pool.is_document_opened_on_connection(&virtual_uri, &key),
+            held.is_some()
+        );
+        assert_eq!(handle.router().pending_count(), 0);
+        assert!(
+            pool.upstream_request_registry
+                .lock()
+                .recover_poison("test")
+                .is_empty()
         );
     }
 
@@ -964,7 +1097,7 @@ mod tests {
                 "lua",
                 TEST_ULID_LUA_0,
                 RegionOffset::new(0, 0),
-                "print('hello')",
+                &RequestText::detached("print('hello')"),
                 None,
             )
             .await;

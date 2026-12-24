@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
 use tower_lsp_server::ls_types::{CompletionItem, CompletionList, Position};
 use url::Url;
@@ -47,7 +48,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         upstream_request_id: Option<UpstreamId>,
     ) -> io::Result<Option<CompletionList>> {
         let host_incarnation = self.current_host_incarnation(host_uri);

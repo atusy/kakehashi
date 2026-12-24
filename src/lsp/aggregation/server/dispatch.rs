@@ -335,6 +335,7 @@ mod tests {
         use crate::language::injection::{CacheableInjectionRegion, ResolvedInjection};
 
         DocumentRequestContext {
+            superseded: crate::cancel::CancelToken::default(),
             uri: url::Url::parse("file:///suppression.md").expect("valid URI"),
             resolved: ResolvedInjection {
                 region: CacheableInjectionRegion {
@@ -358,6 +359,26 @@ mod tests {
             max_fan_out: None,
             client_progress_token: token,
         }
+    }
+
+    #[tokio::test]
+    async fn fan_out_hands_each_server_the_requests_own_token() {
+        let ctx = ctx_with_token(None);
+        let mut join_set = fan_out(
+            &ctx,
+            Arc::new(LanguageServerPool::new()),
+            |task: FanOutTask| async move { Ok(task.virtual_content) },
+            &[config("ra"), config("typos")],
+            None,
+        );
+        let mut texts = Vec::new();
+        while let Some(result) = join_set.join_next().await {
+            texts.push(result.unwrap().value.unwrap());
+        }
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().all(|text| !text.is_superseded()));
+        ctx.superseded.cancel();
+        assert!(texts.iter().all(|text| text.is_superseded()));
     }
 
     /// Suppression regression (#442): under *preferred*, `setup_client_progress`

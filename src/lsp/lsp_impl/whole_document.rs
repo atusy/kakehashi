@@ -113,6 +113,11 @@ impl Kakehashi {
             if all_regions.is_empty() {
                 return Ok(None);
             }
+            let superseded = self.documents.superseded_token(
+                &uri,
+                snapshot.incarnation,
+                snapshot.parsed_version,
+            );
 
             // Get upstream request ID from task-local storage (set by RequestIdCapture middleware)
             let upstream_request_id = crate::lsp::current_upstream_id();
@@ -173,6 +178,7 @@ impl Kakehashi {
                 let region_ctx = DocumentRequestContext {
                     uri: uri.clone(),
                     resolved: resolved.clone(),
+                    superseded: superseded.clone(),
                     region_end: None,
                     configs,
                     upstream_request_id: upstream_request_id.clone(),

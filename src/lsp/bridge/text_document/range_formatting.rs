@@ -21,6 +21,7 @@
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use tower_lsp_server::ls_types::{
     DocumentRangeFormattingParams, FormattingOptions, NumberOrString, Range,
     TextDocumentIdentifier, TextEdit, WorkDoneProgressParams,
@@ -57,7 +58,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         host_range: Range,
         options: FormattingOptions,
         upstream_request_id: Option<UpstreamId>,

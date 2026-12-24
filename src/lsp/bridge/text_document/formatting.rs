@@ -31,6 +31,7 @@ use std::io;
 use log::warn;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use crate::text::PositionMapper;
 use crate::text::edge_layout::{EdgeRestore, restore_edges};
 use crate::text::position::positions_to_bytes_clamped;
@@ -70,7 +71,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         options: FormattingOptions,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<NumberOrString>,

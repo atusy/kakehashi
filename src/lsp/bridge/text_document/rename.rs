@@ -11,6 +11,7 @@
 use std::io;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::lsp::bridge::RequestText;
 use tower_lsp_server::ls_types::{
     NumberOrString, Position, Uri, WorkDoneProgressParams, WorkspaceEdit,
 };
@@ -43,7 +44,7 @@ impl LanguageServerPool {
         injection_language: &str,
         region_id: &str,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         new_name: &str,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<NumberOrString>,

@@ -13,6 +13,7 @@ pub(crate) struct DocumentSnapshot {
     incarnation: u64,
     content_version: u64,
     regions: Option<ResolvedRegions>,
+    superseded: crate::cancel::CancelToken,
 }
 
 impl DocumentSnapshot {
@@ -49,6 +50,12 @@ impl DocumentSnapshot {
             .as_ref()
             .filter(|regions| regions.generation == generation)
             .map(|regions| Arc::clone(&regions.whole_document))
+    }
+
+    /// Cancelled once the document has moved past this snapshot's revision:
+    /// by an edit, a reload that invalidates parses, or its close.
+    pub(crate) fn superseded(&self) -> crate::cancel::CancelToken {
+        self.superseded.clone()
     }
 }
 
@@ -349,6 +356,7 @@ impl Document {
             incarnation: self.incarnation,
             content_version: self.content_version,
             regions: snapshot.regions.clone(),
+            superseded: self.version_cancel_token(),
         })
     }
 

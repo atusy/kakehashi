@@ -22,6 +22,7 @@ use serde_json::Value;
 
 use crate::config::settings::{BridgeServerConfig, WorkspaceSettings};
 use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, HostRevision, wrap_envelope};
 use tower_lsp_server::ls_types::{
@@ -447,7 +448,7 @@ impl LanguageServerPool {
         region_id: &str,
         region_end: Position,
         offset: RegionOffset,
-        virtual_content: &str,
+        virtual_content: &RequestText,
         revision: HostRevision,
         upstream_request_id: Option<UpstreamId>,
         client_progress_token: Option<NumberOrString>,
