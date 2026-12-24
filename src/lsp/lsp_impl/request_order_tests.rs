@@ -387,6 +387,17 @@ async fn a_cancelled_edit_does_not_release_a_request_from_the_edit_before_it() {
     assert!(!poll(&mut request), "the first edit is not applied yet");
 }
 
+#[tokio::test]
+async fn a_request_waits_for_its_edit_however_the_uri_is_spelled() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let _held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover("FILE:///request-order/./edited.txt");
+    poll(&mut edit);
+
+    assert!(!poll(&mut request));
+}
+
 /// The edit takes its turn behind the save, and the request behind the edit.
 #[tokio::test]
 async fn a_request_waits_for_its_edit_behind_a_save() {
