@@ -338,8 +338,8 @@ enum VirtualOpenContent<'a> {
     Snapshot(&'a str),
 }
 
-/// The request's text is no longer the document's, and the server holds, or
-/// would have been opened with, other text.
+/// The request's text is no longer current. The server is not known to hold it,
+/// or has not opened the document and newer text has been forwarded.
 fn superseded_request_text(
     virtual_uri: &VirtualDocumentUri,
     connection_key: &ConnectionKey,
@@ -9018,8 +9018,8 @@ mod tests {
         );
     }
 
-    /// Nothing says that the block itself changed, and an edit that did change
-    /// it will be forwarded to the document opened here.
+    /// Nothing says that the block itself changed. If it did and is still there,
+    /// the edit will be forwarded to the document opened here.
     #[tokio::test]
     async fn a_document_is_opened_for_a_late_request_when_no_newer_text_is_known() {
         let mut rule = RequestTextRule::new(4).await;
