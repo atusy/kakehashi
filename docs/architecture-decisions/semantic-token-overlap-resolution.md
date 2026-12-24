@@ -229,10 +229,13 @@ part of the code has no node. This is the case for the default value in
 `${port:8080}` in properties files, and for the `> ` of a quoted code block if a
 line breaks directly inside an interpolation, as after `${` in JavaScript.
 
-Whether a lone delimiter is text cannot always be told either. If no text is
-around a literal one and no other delimiter follows directly, it is taken for
-the start of an interpolation, because the tree has the same shape as for code.
-This is the case for the `$` before the escape sequence in CMake's `"$\n"`.
+Whether a lone delimiter is text cannot always be told either. A literal one is
+taken for the start of an interpolation if it starts a node that goes on after
+it, this node has no text of its own other than whitespace, and no other
+delimiter of the same kind follows directly. The tree then has the same shape as
+for code. This is the case for the `$` in CMake's `"$\n"`, where an escape
+sequence follows, and in `"$ "`.
+
 Conversely, a real interpolation is taken for text if its code directly begins
 with the same delimiter of another kind of node.
 
