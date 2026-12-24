@@ -325,6 +325,24 @@ async fn a_request_does_not_wait_for_a_save_after_the_last_edit() {
     assert_eq!(text(request).await, "new");
 }
 
+#[tokio::test]
+async fn a_request_waits_for_its_edit_when_a_save_follows_the_edit() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut save = editor.save(URI);
+    let mut request = editor.hover(URI);
+    poll(&mut edit);
+    poll(&mut save);
+    assert!(!poll(&mut request), "the save hid the edit");
+    drop(held);
+    edit.await.unwrap();
+
+    // The save has not run: nothing has polled it since the edit ended.
+    assert!(poll(&mut request), "waits for the save");
+    assert_eq!(text(request).await, "new");
+}
+
 /// The edit takes its turn behind the save, and the request behind the edit.
 #[tokio::test]
 async fn a_request_waits_for_its_edit_behind_a_save() {
