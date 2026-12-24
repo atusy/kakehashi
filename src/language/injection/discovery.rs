@@ -2869,20 +2869,22 @@ mod tests {
             "a region outside the span must not be materialized"
         );
 
-        // Both ends are inclusive: a zero-length span at a region's end
-        // still reaches it, and the full span reaches both.
-        let at_end = first + 3;
-        let resolved = InjectionResolver::resolve_intersecting(
-            &coordinator,
-            &tracker,
-            &uri,
-            &tree,
-            text,
-            &query,
-            0,
-            at_end..at_end,
-        );
-        assert_eq!(resolved.len(), 1);
+        // Both ends are inclusive: a zero-length span (a caret) at a region's
+        // first byte or at its end still reaches it, and the full span
+        // reaches both.
+        for caret in [first, first + 3, second, second + 3] {
+            let resolved = InjectionResolver::resolve_intersecting(
+                &coordinator,
+                &tracker,
+                &uri,
+                &tree,
+                text,
+                &query,
+                0,
+                caret..caret,
+            );
+            assert_eq!(resolved.len(), 1, "caret at {caret}");
+        }
         let resolved = InjectionResolver::resolve_intersecting(
             &coordinator,
             &tracker,
@@ -2900,7 +2902,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["aaa", "bbb"]
         );
-        assert!(second > at_end);
+    }
+
+    /// An `#offset!` that widens a region adds bytes outside its node; a span
+    /// that touches only those bytes still selects the region.
+    #[test]
+    fn resolve_intersecting_covers_bytes_added_by_an_offset() {
+        let mut parser = create_rust_parser();
+        let text = r#"fn main() { let a = "aaa"; }"#;
+        let tree = parse_rust_code(&mut parser, text);
+        let query = Query::new(
+            &tree_sitter_rust::LANGUAGE.into(),
+            r#"((string_content) @injection.content
+                 (#set! injection.language "html")
+                 (#offset! @injection.content 0 -4 0 3))"#,
+        )
+        .expect("valid query");
+        let coordinator = test_coordinator();
+        let start = text.find("aaa").unwrap();
+
+        for (span, expected) in [
+            (start - 3..start - 2, 1),
+            (start + 5..start + 6, 1),
+            (0..start - 5, 0),
+        ] {
+            let resolved = InjectionResolver::resolve_intersecting(
+                &coordinator,
+                &NodeTracker::new(),
+                &test_uri("intersecting_offset"),
+                &tree,
+                text,
+                &query,
+                0,
+                span.clone(),
+            );
+            assert_eq!(resolved.len(), expected, "{span:?}");
+        }
     }
 
     /// A combined group is one document spanning all its members, so a span
