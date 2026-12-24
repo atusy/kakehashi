@@ -2944,7 +2944,7 @@ mod tests {
             .query_store()
             .insert_injection_query("rust".to_string(), std::sync::Arc::new(query));
         let uri = Url::parse("file:///tree_less.rs").unwrap();
-        server.documents.insert(
+        let incarnation = server.documents.insert(
             uri.clone(),
             "fn main() {}".to_string(),
             Some("rust".into()),
@@ -2964,7 +2964,17 @@ mod tests {
             .register("rust".to_string(), language);
         assert!(
             injection.resolve_injection_data(&uri, "rust").is_none(),
-            "with a parser, a tree-less document could not be looked at"
+            "the replacement parse is still to come"
+        );
+
+        let live = server.documents.get(&uri).unwrap().content_version();
+        server
+            .documents
+            .publish_treeless_parse(&uri, incarnation, live);
+        assert!(injection.snapshot_is_current(&uri));
+        assert!(
+            injection.resolve_injection_data(&uri, "rust").is_none(),
+            "a document whose parse ended without a tree could not be looked at"
         );
     }
 
