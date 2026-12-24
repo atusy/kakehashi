@@ -286,23 +286,28 @@ async fn an_edit_that_ends_without_being_applied_releases_the_request() {
 }
 
 /// `didChange` logs to the editor after it applied the edit, and is stuck there
-/// while the editor reads nothing. The text is up to date by then.
+/// while the editor reads nothing. The text is up to date by then, so that must
+/// wake the request; the end of the handler or of the limit would do so too late.
 #[tokio::test]
-async fn a_request_does_not_wait_for_the_handler_of_an_applied_edit() {
+async fn applying_the_edit_wakes_the_request_while_the_handler_still_runs() {
     let mut editor = Editor::with_open_documents(&[URI]).await;
     editor.stop_reading.take();
 
     for n in 0..20 {
         let new = format!("new{n}");
+        let held = editor.hold_writes(URI).await;
         let mut edit = editor.edit(URI, &new);
-        let mut request = editor.hover(URI);
+        let mut request = tokio_test::task::spawn(editor.hover(URI));
+        poll(&mut edit);
+        assert!(request.poll().is_pending());
+        drop(held);
         let mut polls = 0;
         while !poll(&mut edit) {
             assert!(polls < 1000, "the edit is not applied");
             polls += 1;
             if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
-                assert!(poll(&mut request), "waits for more than the edit");
-                assert_eq!(text(request).await, new);
+                assert!(request.is_woken(), "waits for more than the edit");
+                assert_eq!(text(request.into_inner()).await, new);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -379,20 +384,6 @@ async fn a_request_does_not_wait_for_an_open_or_a_close() {
     let mut request = editor.hover(OTHER_URI);
     assert!(!poll(&mut open));
     assert!(poll(&mut request), "waits for an open");
-}
-
-#[tokio::test]
-async fn applying_the_edit_wakes_the_request() {
-    let mut editor = Editor::with_open_documents(&[URI]).await;
-    let held = editor.hold_writes(URI).await;
-    let mut edit = editor.edit(URI, "new");
-    let mut request = tokio_test::task::spawn(editor.hover(URI));
-    poll(&mut edit);
-    assert!(request.poll().is_pending());
-    drop(held);
-    edit.await.unwrap();
-
-    assert!(request.is_woken(), "left to wait for its limit");
 }
 
 #[tokio::test]
