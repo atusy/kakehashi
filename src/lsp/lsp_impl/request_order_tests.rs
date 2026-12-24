@@ -359,6 +359,21 @@ async fn a_request_does_not_wait_for_an_open_or_a_close() {
     assert!(poll(&mut request), "waits for an open");
 }
 
+#[tokio::test]
+async fn applying_the_edit_wakes_the_request() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = tokio_test::task::spawn(editor.hover(URI));
+    poll(&mut edit);
+    tokio::time::pause();
+    assert!(request.poll().is_pending());
+    drop(held);
+    edit.await.unwrap();
+
+    assert!(request.is_woken(), "left to wait for its limit");
+}
+
 /// The edit takes its turn behind the save, and the request behind the edit.
 #[tokio::test]
 async fn a_request_waits_for_its_edit_behind_a_save() {
