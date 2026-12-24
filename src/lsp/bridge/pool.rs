@@ -2923,20 +2923,28 @@ impl LanguageServerPool {
             connection_key: connection_key.clone(),
             armed: true,
         };
-        // Register host_to_virtual BEFORE send so that close_host_document
-        // can find this document even if the task is aborted after send.
-        // The single-writer loop (ls-bridge-message-ordering) guarantees FIFO ordering, so
-        // any subsequent didClose queued by close_host_document will arrive
-        // after didOpen on the wire.
-        self.document_tracker
-            .register_pending_document(host_uri, virtual_uri, connection_key)
-            .await;
-        // The forwarded-content cache and the request's token are read here,
-        // after the claim, and not before it. A forward pass records its text
-        // and then looks for connections that have the document open or
+        // The request's token and the forwarded-content cache are read from here
+        // on, after the claim, and not before it. A forward pass records its
+        // text and then looks for connections that have the document open or
         // claimed. Reading first would leave a gap in which the pass finds no
         // claim to follow up on and this opens the document with the old text.
-        //
+        let refused = match content {
+            VirtualOpenContent::Request(text) if text.is_superseded() => self
+                .latest_virtual_content(host_uri, virtual_uri)
+                .is_some_and(|latest| *latest != **text),
+            _ => false,
+        };
+        if !refused {
+            // Register host_to_virtual BEFORE send so that close_host_document
+            // can find this document even if the task is aborted after send.
+            // The single-writer loop (ls-bridge-message-ordering) guarantees
+            // FIFO ordering, so any subsequent didClose queued by
+            // close_host_document will arrive after didOpen on the wire. A
+            // refused document is never opened, so nothing may close it.
+            self.document_tracker
+                .register_pending_document(host_uri, virtual_uri, connection_key)
+                .await;
+        }
         // A deferred open refreshes from that cache as close to enqueue as
         // possible. A revision-guarded repair and a request made for the
         // current text already own newer authoritative text: the cache can
@@ -2947,12 +2955,6 @@ impl LanguageServerPool {
             }
             VirtualOpenContent::Request(text) => (&**text, None),
             VirtualOpenContent::Snapshot(provided) => (provided, None),
-        };
-        let refused = match content {
-            VirtualOpenContent::Request(text) if text.is_superseded() => self
-                .latest_virtual_content(host_uri, virtual_uri)
-                .is_some_and(|latest| *latest != **text),
-            _ => false,
         };
         let virtual_content = current_content.as_deref().unwrap_or(provided);
         let sent = if refused {
