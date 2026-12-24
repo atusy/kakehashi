@@ -109,12 +109,20 @@ remain until their callers migrate. The contracts are distinct:
   current-tree question adds `parsed_version == content_version`
   (`Document::has_current_tree`, `snapshot_has_tree` in the injection coordinator). A
   **resolved-but-tree-less** outcome — a parse that completed with no usable tree
-  (no parser installed, install failed, no usable tree reached the publish, or a
-  settings-reload placeholder awaiting its reparse — see `ParseSnapshot`), distinct
-  from the pre-first-parse `None` — is `resolved && !has_tree`; it advances
-  `parsed_version` and releases first-parse waiters (who then fall through to their
-  empty / `null` / `ContentModified` paths), which the old boolean `has_tree` could
-  not express.
+  (no parser installed, install failed, or no usable tree reached the publish —
+  see `ParseSnapshot`), distinct from the pre-first-parse `None` — is
+  `resolved && !has_tree`; it advances `parsed_version` and releases waiting
+  readers (who then fall through to their empty / `null` / `ContentModified`
+  paths), which the old boolean `has_tree` could not express.
+- A settings or grammar reload (`Document::invalidate_parse`) takes two versions:
+  it publishes a tree-less placeholder at the first and leaves the document at
+  the second. Readers therefore need no knowledge of a reload. The placeholder
+  trails the document, so each reader treats it as it treats an edit whose
+  reparse is pending. No parse ever reads the placeholder's version, so the
+  equal-version arm below cannot attach a tree parsed before the reload, and the
+  reparse replaces the placeholder whether or not it produces a tree. Stamping
+  the placeholder at the document's own version made it look like a finished
+  parse without a tree, and readers answered `null` or no tokens (#923).
 - `parsed_version` is the document content version consumed by the parse;
   `current_incarnation` is the per-lifetime guard. The separately retained
   watermark tracks ingress writer tickets, which are not content versions.
@@ -146,11 +154,11 @@ check-then-act rather than a cross-map TOCTOU against `Document.incarnation`):
 >
 > The bootstrap case relaxes only the version compare (clause 2), never the
 > incarnation check (clause 1). The equal-version arm is what lets a reparse
-> attach its tree over a same-version tree-less publish — the reload placeholder
-> and the give-up snapshot both depend on it — without which strict `>` alone
-> would strand those documents tree-less until the next edit. Region completion
-> does not use this general admission rule: an equal-version replacement stays
-> rejected even if it carries a clone of the tree already published.
+> attach its tree over a same-version tree-less publish, such as the give-up
+> snapshot, without which strict `>` alone would strand those documents
+> tree-less until the next edit. Region completion does not use this general
+> admission rule: an equal-version replacement stays rejected even if it carries
+> a clone of the tree already published.
 
 `DocumentStore::complete_parse` instead receives the exact `Arc<ParseSnapshot>`
 accepted by the first install and optional resolved regions. Under the same
@@ -286,7 +294,7 @@ releasing token readers before resolution. After the awaited work,
 `complete_parse` may enrich that exact snapshot with regions and separately
 reports currency at completion. A pass without a hand-off installs once.
 Downstream decisions use the appropriate outcome: current-tree follow-ups use
-completion-time currency; settle refresh uses the initial publication/placeholder
+completion-time currency; settle refresh uses the initial publication/tree
 upgrade and its existing live-version check. The scheduler order remains
 `populate → initial publish → optional enrichment → watermark advance → downstream`.
  A rejected publish (a racing
@@ -807,7 +815,10 @@ bridge/formatting/node families staleness-reject (`ContentModified`, or the
 protocol-appropriate `null`); `formatting`, `rangeFormatting`, and
 `selectionRange` take the explicit-action bounded wait (the two formatting
 verbs share the treatment as well as the `textDocument/formatting`
-configuration key); and **every** reader inline-parse fallback is
+configuration key); a reparse that ends without a tree publishes that outcome
+for the version it read (`publish_treeless_parse`) unless an older tree is still
+published, so after a reload no reader waits for longer than the reparse takes;
+and **every** reader inline-parse fallback is
 removed — `get_tree_with_wait`, `wait_for_epoch`, and the on-demand parse in
 `ensure_document_parsed` are gone, closing the resurrection vector.
 

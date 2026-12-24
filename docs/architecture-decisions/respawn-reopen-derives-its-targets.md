@@ -318,12 +318,13 @@ in progress, even when the document revision still matches.
 
 ### Undeterminable parses fail soft
 
-`invalidate_parse` publishes a tree-less snapshot whose `parsed_version`
-equals the content version, so the parse wait alone can classify it as settled.
-The sweep does not use that currency as proof of an empty injection set:
-`bridge_injections` reports an undeterminable result for the placeholder, and
-`done` reports incomplete. This already prevented the false-success placeholder
-case described in #929 before the revision and content checks above were added.
+A parse that ended without a tree publishes a tree-less snapshot whose
+`parsed_version` equals the content version, so the parse wait alone classifies
+it as settled. The sweep does not use that currency as proof of an empty
+injection set: `bridge_injections` reports an undeterminable result for it, and
+`done` reports incomplete. The placeholder of a settings reload trails the
+document instead, so the sweep waits for the reparse, and reports incomplete if
+that does not land within its budget.
 
 Commands observing this incomplete result fail soft. Once the sender drops,
 the registry retires that completed barrier when a waiter observes it; a
