@@ -35,8 +35,8 @@
 //!   (#480) is therefore a liveness fix, not just a latency one; until then
 //!   the exposure is one-time, first open of an uninstalled parser.
 //! - **Readers** (the `semanticTokens` family, the `kakehashi/captures`
-//!   triple, the edit-producing formatting/rename/color-presentation requests, and pull
-//!   diagnostics) snapshot the current
+//!   triple, the edit-producing formatting/rename/color-presentation requests,
+//!   code lens and document link, and pull diagnostics) snapshot the current
 //!   tail ticket at `call` time and run only once that ticket is done, so a
 //!   request observes every edit that preceded it on the wire — without
 //!   serializing its computation against later edits or other documents.
@@ -308,7 +308,11 @@ enum Role {
 /// `textDocument/codeAction` is in the same class: its
 /// `context.diagnostics` and returned edits are computed against the
 /// document snapshot (#568), and so is `textDocument/inlayHint`, whose
-/// accept-time edits and resolve stamp are computed against it. `codeLens/resolve`, `codeAction/resolve`,
+/// accept-time edits and resolve stamp are computed against it, and
+/// `textDocument/codeLens` and `textDocument/documentLink`, whose items are
+/// stamped with their block's text: overtaking an edit, they would be stamped
+/// with the text before it, and the resolve would refuse them although nothing
+/// was edited since. `codeLens/resolve`, `codeAction/resolve`,
 /// `documentLink/resolve`, `inlayHint/resolve` and `completionItem/resolve` are readers too (#355, #568):
 /// their freshness gates read tracker/document
 /// document snapshot (#568). `codeLens/resolve`, `codeAction/resolve`, and
@@ -361,6 +365,8 @@ fn classify(req: &Request) -> Option<Role> {
         | "textDocument/prepareRename"
         | "textDocument/codeAction"
         | "textDocument/inlayHint"
+        | "textDocument/codeLens"
+        | "textDocument/documentLink"
         | "textDocument/documentColor"
         | "textDocument/colorPresentation"
         | "textDocument/prepareCallHierarchy"
@@ -813,6 +819,8 @@ mod tests {
             "textDocument/prepareRename",
             "textDocument/codeAction",
             "textDocument/inlayHint",
+            "textDocument/codeLens",
+            "textDocument/documentLink",
             "textDocument/documentColor",
             "textDocument/colorPresentation",
             "textDocument/diagnostic",
