@@ -1752,3 +1752,97 @@ fn e2e_inlay_hint_cancel_reaches_the_request_of_every_region() {
 
     shutdown_client(&mut client);
 }
+
+/// A region that cannot take part does not cost the others their hints: here
+/// the lua fences form one non-contiguous document, which is skipped, and the
+/// rust fence's server does not start. Only the python fence answers.
+#[test]
+fn e2e_inlay_hint_regions_that_cannot_answer_leave_the_others_alone() {
+    let config_dir = tempfile::TempDir::new().expect("config temp dir");
+    let config_path = config_dir.path().join("inlay_hint_neighbours.toml");
+    std::fs::write(&config_path, "").expect("write config");
+    let query_path = config_dir.path().join("injections.scm");
+    std::fs::write(
+        &query_path,
+        r#"
+        ((fenced_code_block
+          (info_string (language) @injection.language)
+          (code_fence_content) @injection.content)
+          (#eq? @injection.language "lua")
+          (#set! injection.combined))
+        ((fenced_code_block
+          (info_string (language) @injection.language)
+          (code_fence_content) @injection.content)
+          (#not-eq? @injection.language "lua"))
+        "#,
+    )
+    .expect("write injection query");
+    let mut client = LspClient::builder()
+        .arg("--config-file")
+        .arg(config_path.to_str().expect("UTF-8 config path"))
+        .build();
+    client.send_request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "capabilities": {},
+            "workspaceFolders": null,
+            "initializationOptions": {
+                "languageServers": {
+                    "mock-inlay-hint": {
+                        "cmd": [mock_formatter_bin(), "inlay-hint-resolve"],
+                        "languages": ["lua", "python"]
+                    },
+                    "missing": {
+                        "cmd": [config_dir.path().join("no-such-server")],
+                        "languages": ["rust"]
+                    }
+                },
+                "languages": {
+                    "markdown": {
+                        "queries": [{
+                            "path": query_path.to_str().expect("UTF-8 query path"),
+                            "kind": "injections"
+                        }]
+                    }
+                }
+            }
+        }),
+    );
+    client.send_notification("initialized", json!({}));
+    let uri = "file:///test_inlay_hint_neighbours.md";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": uri,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "```lua\nlocal a = 1\n```\n\n```python\nb = 2\n```\n\n```rust\nfn c() {}\n```\n\n```lua\nlocal d = 4\n```\n"
+        }}),
+    );
+    inlay_hints_with_retry(&mut client, uri, 5, 6);
+    // The lua pattern matches and its server answers when there is one piece,
+    // so only the gap keeps the two fences above from being asked.
+    let single = "file:///test_inlay_hint_single_piece.md";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": single,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "```lua\nlocal a = 1\n```\n"
+        }}),
+    );
+    inlay_hints_with_retry(&mut client, single, 1, 2);
+
+    let hints = inlay_hints_once(&mut client, uri, 0, 15);
+    let positions: Vec<&Value> = hints.iter().map(|hint| &hint["position"]).collect();
+    assert_eq!(
+        positions,
+        [&json!({ "line": 5, "character": 1 })],
+        "{hints:?}"
+    );
+
+    shutdown_client(&mut client);
+}
