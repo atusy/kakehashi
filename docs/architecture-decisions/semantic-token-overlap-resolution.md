@@ -205,10 +205,11 @@ Stage 2 (`apply_none_preprocessing`):
   `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If several matches share their
   first delimiter, a pair is preferred to the delimiter alone, and of the pairs
   the shortest one counts, because a pattern over siblings also pairs an opening
-  delimiter with the closing ones of later interpolations. For the same reason, a
-  delimiter that closes an interpolation does not open another one. The code is
-  cut out of the string and the tokens around it, but not out of tokens inside
-  the string, such as the variable `${name}` in Perl, whose braces are delimiters.
+  delimiter with the closing ones of later interpolations. Delimiters
+  within located code, including its closing one, do not locate further code of
+  the same string. The code is cut out of the string and the tokens around it, but
+  not out of tokens inside the string, such as the variable `${name}` in Perl,
+  whose braces are delimiters.
 
 The rule relies on capture names and tree shape only, so it needs no knowledge of
 languages. It looks at names rather than mapped types because the punctuation is

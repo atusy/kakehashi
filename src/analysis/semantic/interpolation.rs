@@ -8,7 +8,7 @@
 //! nothing are not collected in the first place.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::cancel::{CancelToken, is_cancelled_periodically};
@@ -168,43 +168,39 @@ impl<'tree> InterpolationFinder<'tree> {
         delimiters.sort_unstable_by_key(|(opening, _)| *opening);
 
         let mut strings = self.strings.into_iter().peekable();
-        let mut open_strings: Vec<Node> = Vec::new();
-        let mut closing_ends = HashSet::new();
-        let mut last_opening = None;
+        // Each with the end of the last interpolation located in it.
+        let mut open_strings: Vec<(Node, usize)> = Vec::new();
         for (_, delimiters) in delimiters {
             if is_cancelled_periodically(cancel, work_items) {
                 return None;
             }
             let opening = delimiters.first.byte_range();
-            if last_opening == Some(opening.start) {
-                continue;
-            }
-
-            // A delimiter that closes an interpolation does not open another one.
-            if closing_ends.contains(&opening.end) {
-                continue;
-            }
-
             while let Some(string) = strings.next_if(|s| s.start_byte() <= opening.start) {
                 if is_cancelled_periodically(cancel, work_items) {
                     return None;
                 }
                 while open_strings
-                    .pop_if(|outer| outer.end_byte() <= string.start_byte())
+                    .pop_if(|(outer, _)| outer.end_byte() <= string.start_byte())
                     .is_some()
                 {}
-                open_strings.push(string);
+                open_strings.push((string, 0));
             }
             while open_strings
-                .pop_if(|string| string.end_byte() < opening.end)
+                .pop_if(|(string, _)| string.end_byte() < opening.end)
                 .is_some()
             {}
-            let Some(&string) = open_strings
-                .iter()
-                .rfind(|string| string.byte_range().len() > opening.len())
+            let Some((string, located_end)) = open_strings
+                .iter_mut()
+                .rfind(|(string, _)| string.byte_range().len() > opening.len())
             else {
                 continue;
             };
+            // Located already, unless in a nested string. That holds for the closing
+            // delimiter too, which would otherwise open the text up to the next one.
+            if opening.start < *located_end {
+                continue;
+            }
+            let string = *string;
 
             let Some(range) = delimiters.range(string, text) else {
                 continue;
@@ -213,8 +209,7 @@ impl<'tree> InterpolationFinder<'tree> {
             if range.end_byte <= string.end_byte()
                 && range.end_byte - range.start_byte < string.byte_range().len()
             {
-                last_opening = Some(opening.start);
-                closing_ends.insert(range.end_byte);
+                *located_end = range.end_byte;
                 found.push(Interpolation { string, range });
             }
         }
@@ -345,7 +340,7 @@ mod tests {
         (array (true) @punctuation.special (true) @punctuation.special)
         "#,
         "[0, null, 1, true, 2, null, 3, true, 4, null, 5]",
-        &["null, 1, true, 2, null", "true, 2, null, 3, true"]
+        &["null, 1, true, 2, null"]
     )]
     #[case::opening_one_also_matched_alone(
         r#"
@@ -405,6 +400,15 @@ mod tests {
         "#,
         "[[longer, than, the, pair, true], b, false]",
         &[]
+    )]
+    #[case::inside_a_located_interpolation(
+        r#"
+        (template_string) @string
+        (template_substitution "${" @punctuation.special "}" @punctuation.special)
+        (array "[" @punctuation.special)
+        "#,
+        "`a ${ [b] }`",
+        &["${ [b] }"]
     )]
     #[case::next_to_a_string(
         r#"
