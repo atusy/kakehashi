@@ -378,9 +378,10 @@ closed since the request read it.
   that server's empty answer. The client cannot always tell the two apart: with no
   other answer, a hover is `null`, and a diagnostic pull reports without that
   block's items until the next pull.
-- A server gets at most one more `didChange` per edit and block than without the
-  rule, and only when a request asks for an edit whose forwarding would have been
-  skipped in favor of a newer one.
+- The rule usually adds no `didChange`: the forwarding finds the text already sent
+  and skips it. It adds one when a request needs text whose forwarding would have
+  been skipped in favor of a newer edit, or was dropped, and possibly another when
+  that text has to be replaced.
 
 Requests for the host document itself follow host-document-bridge.
 
