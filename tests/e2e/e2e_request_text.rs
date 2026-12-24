@@ -88,28 +88,13 @@ impl Typing {
             target_line,
             digits: "0".to_string(),
         };
-        typing.wait_until_received("textDocument/didOpen", LEADING_BLOCKS + 2);
+        wait_until_received(
+            &typing.config_dir,
+            "textDocument/didOpen",
+            LEADING_BLOCKS + 2,
+        );
         std::thread::sleep(KEY_PAUSE);
         typing
-    }
-
-    fn received(&self, method: &str) -> usize {
-        std::fs::read_to_string(wire_log(&self.config_dir))
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.split('\t').next() == Some(method))
-            .count()
-    }
-
-    fn wait_until_received(&self, method: &str, count: usize) {
-        poll_until(1500, 20, || (self.received(method) >= count).then_some(())).unwrap_or_else(
-            || {
-                panic!(
-                    "the servers received {} of {count} {method}",
-                    self.received(method)
-                )
-            },
-        );
     }
 
     /// Edit both blocks, send the request as soon as the edit is applied, and
@@ -164,7 +149,7 @@ impl Typing {
             if answered.as_ref() != Some(&expected) {
                 wrong.push((expected, answered, response.get("error").cloned()));
             }
-            self.wait_until_received("textDocument/didChange", key * 2);
+            wait_until_received(&self.config_dir, "textDocument/didChange", key * 2);
             std::thread::sleep(KEY_PAUSE);
         }
         assert!(
@@ -174,7 +159,7 @@ impl Typing {
             wrong.len(),
         );
         assert_eq!(
-            self.received("textDocument/didChange"),
+            received(&self.config_dir, "textDocument/didChange"),
             KEYS * 2,
             "a request that brings the server up to date replaces the forwarded didChange"
         );
@@ -198,6 +183,27 @@ fn wait_until_edit_is_applied(client: &mut LspClient) {
 
 fn wire_log(config_dir: &tempfile::TempDir) -> PathBuf {
     config_dir.path().join("wire.log")
+}
+
+/// How many `method` messages all servers together have received.
+fn received(config_dir: &tempfile::TempDir, method: &str) -> usize {
+    std::fs::read_to_string(wire_log(config_dir))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.split('\t').next() == Some(method))
+        .count()
+}
+
+fn wait_until_received(config_dir: &tempfile::TempDir, method: &str, count: usize) {
+    poll_until(1500, 20, || {
+        (received(config_dir, method) >= count).then_some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the servers received {} of {count} {method}",
+            received(config_dir, method)
+        )
+    });
 }
 
 fn mock(mode: &str, languages: &[&str]) -> Value {
@@ -290,12 +296,17 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
     let config_path = config_dir.path().join("request_text.toml");
     std::fs::write(&config_path, "").expect("write config");
     let gate = config_dir.path().join("initialize.gate");
+    let mut starting = mock("diagnostics-held-text", &["lua"]);
+    starting["cmd"]
+        .as_array_mut()
+        .expect("a command")
+        .push(json!(gate.to_str().expect("utf-8 path")));
     let mut client = LspClient::builder()
         .arg("--config-file")
         .arg(config_path.to_str().expect("utf-8 path"))
         .env(
-            "MOCK_LSP_INITIALIZE_GATE",
-            gate.to_str().expect("utf-8 path"),
+            "MOCK_LSP_WIRE_LOG",
+            wire_log(&config_dir).to_str().expect("utf-8 path"),
         )
         .build();
     client.send_request(
@@ -306,7 +317,8 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "capabilities": { "textDocument": { "diagnostic": {} } },
             "workspaceFolders": null,
             "initializationOptions": { "languageServers": {
-                "mock-diagnostics": mock("diagnostics-held-text", &["lua"])
+                "mock-open": mock("open-documents", &["lua"]),
+                "mock-diagnostics": starting
             }}
         }),
     );
@@ -320,6 +332,7 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "text": "```lua\nlocal target = 0\n```\n"
         }}),
     );
+    wait_until_received(&config_dir, "textDocument/didOpen", 1);
     let pull = client.send_request_async(
         "textDocument/diagnostic",
         json!({ "textDocument": { "uri": MARKDOWN_URI } }),
@@ -341,7 +354,9 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             }]
         }),
     );
-    wait_until_edit_is_applied(&mut client);
+    // The other server has the new text, so it is recorded as forwarded. Before
+    // that, a late request may open a document with its own text.
+    wait_until_received(&config_dir, "textDocument/didChange", 1);
     std::fs::write(&gate, "").expect("open the gate");
 
     let response = client.receive_response_for_id_public(pull);
