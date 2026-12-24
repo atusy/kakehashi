@@ -1032,3 +1032,34 @@ fn e2e_virtual_code_lens_resolve_reply_after_an_edit_of_another_block_is_kept() 
 
     shutdown(&mut client);
 }
+
+/// The stamp is of the block's own text, without the `> ` of its lines. If one
+/// side took the lines as they stand in the document, no such lens would
+/// resolve.
+#[test]
+fn e2e_virtual_code_lens_in_a_blockquote_resolves() {
+    let (mut client, _config_dir) = init_client();
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "> ```lua\n> local x = 1\n> local y = 2\n> ```\n"
+        }}),
+    );
+    let lens = code_lens_with_retry(&mut client).remove(0);
+    assert_eq!(
+        lens["range"]["start"],
+        json!({ "line": 1, "character": 2 }),
+        "the block starts behind the prefix"
+    );
+
+    let response = client.send_request("codeLens/resolve", lens);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "an unchanged block's lens must resolve: {response}"
+    );
+
+    shutdown(&mut client);
+}

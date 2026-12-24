@@ -1201,3 +1201,30 @@ fn e2e_virtual_document_link_listed_after_an_edit_of_its_block_resolves() {
 
     shutdown_client(&mut client);
 }
+
+/// The stamp is of the block's own text, without the `> ` of its lines. If one
+/// side took the lines as they stand in the document, no such link would
+/// resolve.
+#[test]
+fn e2e_virtual_document_link_in_a_blockquote_resolves() {
+    let (mut client, _config_dir, mut links) = open_blocks_with_links(
+        "document-link-resolve",
+        None,
+        "> ```lua\n> local x = 1\n> local y = 2\n> ```\n",
+        1,
+    );
+    let link = links.remove(0);
+    assert_eq!(
+        link["range"]["start"],
+        json!({ "line": 1, "character": 2 }),
+        "the block starts behind the prefix"
+    );
+
+    let response = client.send_request("documentLink/resolve", link);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "an unchanged block's link must resolve: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
