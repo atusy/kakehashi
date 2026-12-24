@@ -847,6 +847,10 @@ fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_bloc
         relisted["data"]["kakehashi"]["region_id"],
         lens["data"]["kakehashi"]["region_id"]
     );
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"], lens["data"]["kakehashi"]["text_stamp"],
+        "a lens listed after the edit must be stamped with the new text"
+    );
     let response = client.send_request("codeLens/resolve", lens.clone());
     assert_eq!(
         response["result"], lens,
@@ -979,6 +983,11 @@ fn e2e_virtual_code_lens_stays_unresolved_after_a_line_is_added_to_its_block() {
     assert_eq!(
         response["result"], lens,
         "a lens made for the shorter block must come back unchanged: {response}"
+    );
+    let response = client.send_request("codeLens/resolve", relisted);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "a lens listed after the edit must resolve: {response}"
     );
 
     shutdown(&mut client);

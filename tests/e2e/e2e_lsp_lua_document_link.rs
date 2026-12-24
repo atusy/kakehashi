@@ -1034,6 +1034,10 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
         relisted["data"]["kakehashi"]["region_id"],
         link["data"]["kakehashi"]["region_id"]
     );
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"], link["data"]["kakehashi"]["text_stamp"],
+        "a link listed after the edit must be stamped with the new text"
+    );
     let response = client.send_request("documentLink/resolve", link.clone());
     assert_eq!(
         response["result"], link,
