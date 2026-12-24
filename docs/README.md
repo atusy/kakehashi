@@ -19,8 +19,10 @@ Provides LSP semantic tokens based on Tree-sitter `highlights.scm` queries. Work
   - Format placeholders whose delimiters are captured the same way lose the
     `string` token too, e.g. the `@` signs of Meson's `@0@`.
   - Interpolations whose delimiters the query captures differently stay `string`.
-    Capture the delimiters as `@punctuation.special`, or the whole interpolation
-    as `@none`, in your own query to change that.
+    So do some whose delimiters are captured by separate patterns, e.g. those with
+    a default value in properties files, `${port:8080}`. To change that, capture
+    both delimiters in one pattern as `@punctuation.special`, or the whole
+    interpolation as `@none`, in your own query.
 
   `@none` captures are cut out of the tokens around them as well. In either case,
   text inside that gets no token from another capture has none, e.g. `:>10.2f` in

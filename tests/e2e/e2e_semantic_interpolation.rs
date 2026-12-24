@@ -32,7 +32,7 @@ fn init_client(initialization_options: Value) -> LspClient {
     client
 }
 
-/// The parts of a one-line ASCII document covered by `string` tokens.
+/// The parts of an ASCII document covered by `string` tokens.
 fn string_parts(client: &mut LspClient, language: &str, text: &str) -> Vec<String> {
     const STRING: u64 = 2;
 
@@ -59,12 +59,17 @@ fn string_parts(client: &mut LspClient, language: &str, text: &str) -> Vec<Strin
         .map(|value| value.as_u64().expect("token data are integers"))
         .collect();
 
-    let mut start = 0;
+    let lines: Vec<_> = text.lines().collect();
+    let (mut line, mut start) = (0, 0);
     let mut parts = Vec::new();
-    for &[_, delta_start, length, token_type, _] in data.as_chunks::<5>().0 {
+    for &[delta_line, delta_start, length, token_type, _] in data.as_chunks::<5>().0 {
+        if delta_line > 0 {
+            line += delta_line as usize;
+            start = 0;
+        }
         start += delta_start as usize;
         if token_type == STRING {
-            parts.push(text[start..start + length as usize].to_owned());
+            parts.push(lines[line][start..start + length as usize].to_owned());
         }
     }
     parts
@@ -95,6 +100,21 @@ fn javascript_template_substitution_is_not_string() {
             "`a ${ f(b, c.d) } z ${ `n ${ x } m` }`"
         ),
         ["`a ", " z ", "`n ", " m`", "`"],
+    );
+}
+
+/// The parser of the code block does not see the `> ` at the line starts.
+#[test]
+fn quoted_multi_line_substitution_is_not_string() {
+    let mut client = init_client(json!({}));
+
+    assert_eq!(
+        string_parts(
+            &mut client,
+            "markdown",
+            "> ```javascript\n> x = `a ${\n>   b\n> } c`\n> ```\n"
+        ),
+        ["```", "`a ", " c`", "```"],
     );
 }
 

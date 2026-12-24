@@ -200,20 +200,22 @@ Stage 2 (`apply_none_preprocessing`):
 - **Interpolations located from their delimiters.** Within a `@string` or
   `@string.*` capture, the code reaches from the first to the last
   `@punctuation.special` of a query match. If a match has only one, the code is
-  the node that the delimiter opens, unless this node has text that belongs to
-  none of its children. That is text of the string, as around the bare `$` in
-  CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If several matches share their first
-  delimiter, the shortest one counts, because a pattern over siblings also pairs
-  an opening delimiter with the closing ones of later interpolations. For the
-  same reason, a delimiter that closes an interpolation does not open another
-  one.
+  the node that the delimiter opens, unless this node has words that belong to
+  none of its children. Those are usually text of the string, as around the bare
+  `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If several matches share their
+  first delimiter, a pair is preferred to the delimiter alone, and of the pairs
+  the shortest one counts, because a pattern over siblings also pairs an opening
+  delimiter with the closing ones of later interpolations. For the same reason, a
+  delimiter that closes an interpolation does not open another one.
 
 The rule relies on capture names and tree shape only, so it needs no knowledge of
 languages. It looks at names rather than mapped types because the punctuation is
 mapped to nothing by default. It works within one query run: delimiters in an
 injected language are related to strings of that language only, not to those of
 its host. It also cannot help where a query captures the delimiters differently
-or the whole interpolation as a string.
+or the whole interpolation as a string, or matches them one by one although the
+grammar has no node for a part of the code, as for the default value in
+`${port:8080}` in properties files.
 
 A cut has no effect on a token that it reaches out of. This happens, also with
 `@none`, if an interpolation starts a line and its opening delimiter is a named
