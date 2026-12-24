@@ -1,8 +1,8 @@
 //! End-to-end tests for what an open document answers around a settings change.
 //!
 //! The parsers here come from the search paths and are loaded when a document
-//! needs them, which is how installed languages work without any
-//! `languages.<name>.parser` setting.
+//! needs them, which is how installed languages work without a
+//! `languages.<name>` entry.
 //!
 //! Run with: `cargo test --features e2e --test e2e e2e_settings_reload::`
 
@@ -48,6 +48,19 @@ fn wait_for_selection_range(client: &mut LspClient) -> Option<()> {
     })
 }
 
+fn full_tokens(client: &mut LspClient) -> Value {
+    client.send_request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": URI } }),
+    )
+}
+
+fn is_highlighted(tokens: &Value) -> bool {
+    tokens["result"]["data"]
+        .as_array()
+        .is_some_and(|data| !data.is_empty())
+}
+
 /// Push a setting that no parse depends on. Any effective change reloads the
 /// languages, so `round` keeps each push different from the one before.
 fn push_setting(client: &mut LspClient, round: u64) {
@@ -74,14 +87,9 @@ fn a_settings_change_keeps_an_unedited_document_parsed() {
         wait_for_selection_range(&mut client).is_some(),
         "selectionRange should work again without an edit"
     );
-    let tokens = client.send_request(
-        "textDocument/semanticTokens/full",
-        json!({ "textDocument": { "uri": URI } }),
-    );
+    let tokens = full_tokens(&mut client);
     assert!(
-        tokens["result"]["data"]
-            .as_array()
-            .is_some_and(|data| !data.is_empty()),
+        is_highlighted(&tokens),
         "highlighting should come back without an edit: {tokens}"
     );
 }
@@ -96,20 +104,19 @@ fn a_settings_change_never_answers_as_if_the_document_had_no_tree() {
     for round in 1..=5 {
         push_setting(&mut client, 2 * round);
         for _ in 0..20 {
-            let tokens = client.send_request(
-                "textDocument/semanticTokens/full",
-                json!({ "textDocument": { "uri": URI } }),
-            );
+            let tokens = full_tokens(&mut client);
             // `null` tells the client that the reload overtook the request.
             assert!(
-                tokens["error"]["code"] == CONTENT_MODIFIED
-                    || (tokens["error"].is_null() && tokens["result"].is_null())
-                    || tokens["result"]["data"]
-                        .as_array()
-                        .is_some_and(|data| !data.is_empty()),
+                is_highlighted(&tokens)
+                    || tokens["error"]["code"] == CONTENT_MODIFIED
+                    || (tokens["error"].is_null() && tokens["result"].is_null()),
                 "highlighting should not go away, round {round}: {tokens}"
             );
         }
+        let landed = poll_until(20, 50, || {
+            is_highlighted(&full_tokens(&mut client)).then_some(())
+        });
+        assert!(landed.is_some(), "the reparse should land, round {round}");
 
         push_setting(&mut client, 2 * round + 1);
         for _ in 0..20 {
@@ -120,5 +127,9 @@ fn a_settings_change_never_answers_as_if_the_document_had_no_tree() {
                 "selectionRange should wait for the reparse, round {round}: {selection}"
             );
         }
+        assert!(
+            wait_for_selection_range(&mut client).is_some(),
+            "the reparse should land, round {round}"
+        );
     }
 }
