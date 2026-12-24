@@ -490,16 +490,14 @@ fn a_language_missing_after_a_reload_is_reported(
 
         let request = async {
             if selection_range {
-                let params = tower_lsp_server::ls_types::SelectionRangeParams {
-                    text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
-                        uri: url_to_uri(&uri).unwrap(),
-                    },
-                    positions: vec![Default::default()],
-                    work_done_progress_params: Default::default(),
-                    partial_result_params: Default::default(),
-                };
+                // The request drops a load that outlasts its short wait, and
+                // the message with it. The paused clock stands still while the
+                // load runs, however slow the machine is.
+                tokio::time::pause();
                 drop(release);
-                let _ = server.selection_range_impl(params).await;
+                let _ = server
+                    .selection_range_impl(selection_range_params(&uri))
+                    .await;
             } else {
                 let parse = server.parse_coordinator();
                 let mut reparse = std::pin::pin!(parse.reparse_latest(&uri, None));
