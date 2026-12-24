@@ -367,7 +367,7 @@ mod tests {
             publish_parse(server, &uri, TEXT);
             let pool = server.bridge.pool();
             pool.open_host_incarnation(&uri, incarnation).await;
-            let origin = resolving_connection().await;
+            let origin = resolving_connection(std::path::Path::new("/dev/null")).await;
             pool.insert_connection(Arc::clone(&origin)).await;
 
             let (_, Some(regions)) = server
@@ -482,20 +482,27 @@ mod tests {
         );
     }
 
+    /// A connection that can resolve completion items and writes everything it
+    /// is sent to `received`.
     #[cfg(unix)]
-    async fn resolving_connection() -> Arc<ConnectionHandle> {
+    async fn resolving_connection(received: &std::path::Path) -> Arc<ConnectionHandle> {
         use tower_lsp_server::ls_types::{CompletionOptions, ServerCapabilities};
-        crate::lsp::bridge::test_helpers::create_ready_handle_with_capabilities(
+        let command = ["sh", "-c", "cat > \"$1\"", "sh"].map(String::from);
+        let received = received.to_str().expect("a UTF-8 path").to_string();
+        crate::lsp::bridge::test_helpers::create_handle_with_command(
+            crate::lsp::bridge::ConnectionState::Ready,
             crate::lsp::bridge::ConnectionKey::for_server("test"),
-            ServerCapabilities {
+            command.into_iter().chain([received]).collect(),
+            Some(ServerCapabilities {
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(true),
                     ..Default::default()
                 }),
                 ..Default::default()
-            },
+            }),
         )
         .await
+        .0
     }
 
     /// While a resolve waits for a lifecycle change, the document can be
@@ -519,12 +526,14 @@ mod tests {
             server.documents.edit_lock(&served.uri).try_lock().is_ok(),
             "an edit must not wait for the resolve"
         );
-        let edited = format!("{TEXT}\n// edited");
+        // The same length, so that the region keeps its identity.
+        let edited = TEXT.replace("<div>", "<pre>");
         server
             .documents
             .update_document(served.uri.clone(), edited.clone(), None);
         publish_parse(server, &served.uri, &edited);
-        let replacement = resolving_connection().await;
+        let received = tempfile::NamedTempFile::new().expect("a temporary file");
+        let replacement = resolving_connection(received.path()).await;
         server
             .bridge
             .pool()
@@ -546,6 +555,21 @@ mod tests {
         assert!(
             lifecycle.try_write().is_ok(),
             "a close must not wait for the reply"
+        );
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let sent = std::fs::read_to_string(received.path()).expect("readable");
+                if let Some((before, _)) = sent.split_once("completionItem/resolve") {
+                    break before.to_string();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request reaches the new server");
+        assert!(
+            sent.contains("<pre>") && !sent.contains("<div>"),
+            "the new text must go out before the request: {sent}"
         );
         let _ = replacement.router().route(serde_json::json!({
             "jsonrpc": "2.0",
