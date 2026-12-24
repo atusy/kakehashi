@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use url::Url;
 
+use crate::analysis::SemanticSnapshotIdentity;
 use crate::document::snapshot::ParseSnapshot;
 use crate::language::injection::{InjectionResolver, ResolvedInjection, collect_all_injections};
 
@@ -61,6 +62,23 @@ pub(crate) const FIRST_PARSE_BACKSTOP: std::time::Duration = std::time::Duration
 pub(crate) const TOKEN_SETTLE_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Kakehashi {
+    /// Run `act` if `snapshot` still is what the document holds.
+    ///
+    /// This is one step for edits, close and reopen, see
+    /// [`DocumentStore::if_current`](crate::document::DocumentStore::if_current).
+    pub(super) fn if_snapshot_is_current<R>(
+        &self,
+        uri: &Url,
+        snapshot: SemanticSnapshotIdentity,
+        act: impl FnOnce() -> R,
+    ) -> Option<R> {
+        self.documents
+            .if_current(uri, snapshot.incarnation, snapshot.parsed_version, || {
+                (self.cache.semantic_token_generation() == snapshot.generation).then(act)
+            })
+            .flatten()
+    }
+
     /// Resolve one snapshot's whole-document regions. `None` means the
     /// parser/query pair could not be read consistently; `Some(empty)` means
     /// the settled language has no injection query or no matching regions.
