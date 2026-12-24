@@ -1874,9 +1874,11 @@ mod tests {
             assert_ne!(new_incarnation, old_incarnation);
 
             store.publish_giveup_snapshot(&uri, old_incarnation);
+            store.publish_treeless_parse(&uri, old_incarnation, 0);
 
             let view = store.latest_snapshot(&uri).unwrap();
             assert_eq!(view.slot.current_incarnation, new_incarnation);
+            assert_eq!(view.content_version, 0);
             assert!(
                 view.slot.snapshot.is_none(),
                 "an old task must not release the reopened lifetime's bootstrap waiters"
