@@ -250,8 +250,8 @@ group that outranks the candidate yields no anchor), routes that downstream's
 teardown. Coverage spans the **single-region** methods (`references`, the goto
 family) and the **multi-region** methods (`documentSymbol`, `formatting`,
 `rangeFormatting`, `codeLens`, `inlayHint` — whole-document except
-`rangeFormatting` and `inlayHint`, which are range-scoped): the latter fan out over several
-injection regions and so share **one** request-level aggregator and teardown
+`rangeFormatting` and `inlayHint`, which are range-scoped). The multi-region
+methods fan out over several injection regions and so share **one** request-level aggregator and teardown
 guard, joined by the **winner-token rule** (the first source to relay a `Begin`
 owns the lifecycle), instead of a per-dispatch aggregator. Over several
 regions, `inlayHint` also holds the winner's own `End` and relays it at
