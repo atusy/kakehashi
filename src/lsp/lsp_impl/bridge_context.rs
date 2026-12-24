@@ -3568,6 +3568,9 @@ mod tests {
 
     /// A context whose token no edit cancels would let its late request take
     /// the server back to old text, and nothing about the answer would show it.
+    /// Handlers that build their contexts themselves are not covered here: the
+    /// formatting ones, the editor's diagnostic pull and those that ask about
+    /// all blocks.
     #[tokio::test]
     async fn an_edit_supersedes_the_contexts_built_before_it() {
         let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
