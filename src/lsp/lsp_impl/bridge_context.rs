@@ -1839,6 +1839,15 @@ impl Kakehashi {
         range: Range,
         method_name: &str,
     ) -> Vec<RangeRequestContext> {
+        // The parse derives no regions then, so each request would resolve
+        // them all only to find no server for any.
+        if !self
+            .settings_manager
+            .load_settings()
+            .any_bridge_server_runnable()
+        {
+            return Vec::new();
+        }
         self.ensure_fresh_tree_for_bridge(lsp_uri).await;
         self.resolve_all_regions_overlapping_range(lsp_uri, range, method_name)
             .await
