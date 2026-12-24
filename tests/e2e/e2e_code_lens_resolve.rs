@@ -837,9 +837,11 @@ fn e2e_virtual_code_lens_resolves_after_an_edit_outside_its_block() {
 
     // `# Test` becomes `# Text`.
     replace_one_character(&mut client, 0, 4, "x");
-    // The second resolve sends back what the first one returned.
+    // The second resolve sends back what the first one returned, without the
+    // command, so that only an answer of the server can supply it again.
     let mut item = lens.clone();
     for _ in 0..2 {
+        item.as_object_mut().expect("a lens").remove("command");
         let response = client.send_request("codeLens/resolve", item);
         item = response["result"].clone();
         assert_eq!(

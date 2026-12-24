@@ -1030,9 +1030,11 @@ fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
 
     // `# Test` becomes `# Text`.
     replace_one_character(&mut client, 0, 4, "x");
-    // The second resolve sends back what the first one returned.
+    // The second resolve sends back what the first one returned, without the
+    // tooltip, so that only an answer of the server can supply it again.
     let mut item = link.clone();
     for _ in 0..2 {
+        item.as_object_mut().expect("a link").remove("tooltip");
         let response = client.send_request("documentLink/resolve", item);
         item = response["result"].clone();
         assert_eq!(
