@@ -187,6 +187,9 @@ impl<'tree> InterpolationFinder<'tree> {
             }
 
             while let Some(string) = strings.next_if(|s| s.start_byte() <= opening.start) {
+                if is_cancelled_periodically(cancel, work_items) {
+                    return None;
+                }
                 while open_strings
                     .pop_if(|outer| outer.end_byte() <= string.start_byte())
                     .is_some()
@@ -226,6 +229,7 @@ mod tests {
     use super::super::token_collector::{
         RawToken, TokenKind, build_line_start_bytes, collect_host_tokens,
     };
+    use super::{Delimiters, InterpolationFinder};
     use crate::cancel::CancelToken;
     use crate::config::{CaptureMappings, QueryTypeMappings, WILDCARD_KEY};
     use rstest::rstest;
@@ -525,6 +529,40 @@ mod tests {
         );
 
         assert_eq!(cut(&tokens, text), ["${ b +", "c }"]);
+    }
+
+    #[rstest]
+    #[case::many_delimiters(1, 200)]
+    #[case::many_strings_before_a_delimiter(200, 1)]
+    fn cancellation_is_noticed_while_locating_interpolations(
+        #[case] strings: usize,
+        #[case] delimiters: usize,
+    ) {
+        let text = format!("[{}]", "a,".repeat(200));
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_javascript::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&text, None).unwrap();
+        let array = tree.root_node().named_descendant_for_byte_range(0, 1);
+        let array = array.unwrap();
+        let elements: Vec<_> = array.named_children(&mut array.walk()).collect();
+        let find = |cancel: &CancelToken| {
+            let mut finder = InterpolationFinder::default();
+            for string in &elements[..strings] {
+                finder.add_string(*string);
+            }
+            for delimiter in &elements[elements.len() - delimiters..] {
+                finder.add_delimiters(Delimiters::extended(None, *delimiter));
+            }
+            finder.find(&text, Some(cancel), &mut 0).is_some()
+        };
+        assert!(find(&CancelToken::default()));
+
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+
+        assert!(!find(&cancelled));
     }
 
     #[test]
