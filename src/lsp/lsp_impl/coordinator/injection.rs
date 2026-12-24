@@ -349,10 +349,8 @@ impl InjectionCoordinator {
             return settled().then(Vec::new);
         };
         let Some(tree) = snapshot.tree.clone() else {
-            // No tree under a published parser: a reload placeholder
-            // (`Document::invalidate_parse`, version-current and tree-less) or
-            // a parse that yielded nothing. The document could not be looked
-            // at.
+            // No tree under a published parser: the parse of this text ended
+            // without one. The document could not be looked at.
             return None;
         };
         let text = std::sync::Arc::clone(&snapshot.text);
@@ -1376,11 +1374,11 @@ impl InjectionCoordinator {
         }
     }
 
-    /// Whether `uri`'s current snapshot carries a tree — i.e. is a parse
-    /// result rather than a reload placeholder or a pre-parse slot. The
-    /// stored language of a document without one may predate the reload
-    /// that invalidated it (`invalidate_parse` keeps it until the replacement
-    /// parse lands), so a screen must not trust a rejection based on it.
+    /// Whether `uri`'s published snapshot is current and carries a tree. The
+    /// stored language of a document without one may predate the reload that
+    /// invalidated it: `invalidate_parse` keeps it until the replacement parse
+    /// lands, and a parse that ends without a tree keeps it too. So a screen
+    /// must not trust a rejection based on it.
     pub(crate) fn snapshot_has_tree(&self, uri: &Url) -> bool {
         self.documents.latest_snapshot(uri).is_some_and(|view| {
             view.slot.snapshot.as_ref().is_some_and(|snapshot| {
@@ -2926,10 +2924,10 @@ mod tests {
         );
     }
 
-    /// A reload publishes a version-current placeholder with no tree while
-    /// the replacement parse is still queued, and a language publishes its
-    /// queries before its parser. A tree-less document could not be looked
-    /// at in either state.
+    /// A reload takes the tree away until the replacement parse lands, that
+    /// parse may end without a tree, and a language publishes its queries
+    /// before its parser. A tree-less document could not be looked at in any
+    /// of these states.
     #[tokio::test]
     async fn tree_less_document_is_undeterminable() {
         let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
