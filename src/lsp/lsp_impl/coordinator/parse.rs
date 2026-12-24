@@ -8,7 +8,7 @@ use crate::text::terminal::escape_terminal_controls;
 use tower_lsp_server::Client;
 use url::Url;
 
-use crate::lsp::lsp_impl::{Kakehashi, build_notifier};
+use crate::lsp::lsp_impl::{Kakehashi, build_notifier, load_document_language};
 use crate::lsp::settings_manager::SettingsManager;
 
 /// The document revision whose parse may drive downstream work. Enriching
@@ -1133,6 +1133,17 @@ impl ParseCoordinator {
     /// it diffs cached token arrays by `result_id` (never `changed_ranges`), so as
     /// long as the seed keeps this reparse cheap the delta stays cheap too.
     pub(crate) async fn reparse_latest(&self, uri: &Url, ticket: Option<u64>) {
+        // As `didOpen` does before its parse. Without this, the reparse that
+        // follows a settings reload finds no language and leaves the document
+        // without a tree until something else loads the language. A failure is
+        // not reported: `didOpen` did, and detection may still find a parser.
+        let loaded = load_document_language(&self.language, &self.documents, uri).await;
+        let mut events = if loaded.success {
+            loaded.events
+        } else {
+            Vec::new()
+        };
+
         // Re-read the latest text + detect the language under one read guard. A
         // missing document means a `didClose` ran — stop without touching the
         // watermark (no resurrection). Advancing it here would be unsafe: the
@@ -1203,12 +1214,11 @@ impl ParseCoordinator {
             .language
             .ensure_language_loaded_async(&language_name)
             .await;
+        events.extend(load_result.events);
         if !load_result.success {
             self.documents.publish_giveup_snapshot(uri, incarnation);
             advance_watermark();
-            self.notifier()
-                .log_language_events(&load_result.events)
-                .await;
+            self.notifier().log_language_events(&events).await;
             return;
         }
 
@@ -1251,7 +1261,6 @@ impl ParseCoordinator {
             )
             .await;
 
-        let mut events = load_result.events;
         if let Some(tree) = parsed {
             // The publish is the one `install_parse` under the entry guard;
             // readers derive the tree from it. Language + the snapshot's own
