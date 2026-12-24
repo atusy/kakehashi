@@ -21,6 +21,12 @@ fn mock_formatter_bin() -> &'static str {
 }
 
 fn document_links_with_retry(client: &mut LspClient, uri: &str) -> Vec<Value> {
+    document_links_until(client, uri, 1)
+}
+
+/// Each block is asked about on its own, so while the server starts a list can
+/// lack some of them.
+fn document_links_until(client: &mut LspClient, uri: &str, count: usize) -> Vec<Value> {
     for _ in 0..300 {
         let response = client.send_request(
             "textDocument/documentLink",
@@ -31,13 +37,13 @@ fn document_links_with_retry(client: &mut LspClient, uri: &str) -> Vec<Value> {
             "unexpected response: {response}"
         );
         if let Some(links) = response["result"].as_array()
-            && !links.is_empty()
+            && links.len() >= count
         {
             return links.clone();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("timed out waiting for a document link");
+    panic!("timed out waiting for {count} document link(s)");
 }
 
 fn init_mock_document_link_client(
@@ -922,10 +928,8 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
             "text": "```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
         }}),
     );
-    let link = document_links_with_retry(&mut client, uri)
-        .into_iter()
-        .find(|link| link["range"]["start"]["line"] == 1)
-        .expect("a link of the first block");
+    let link = document_links_until(&mut client, uri, 2).remove(0);
+    assert_eq!(link["range"]["start"]["line"], 1, "the first block's link");
 
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
