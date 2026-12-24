@@ -13,7 +13,7 @@ use crate::helpers::lsp_polling::poll_until;
 use crate::helpers::lua_bridge::shutdown_client;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MARKDOWN_URI: &str = "file:///test_request_text.md";
 
@@ -26,6 +26,10 @@ const KEYS: usize = 5;
 
 /// Pause after a key's `didChange`s went out, for one too many to arrive.
 const KEY_PAUSE: Duration = Duration::from_millis(200);
+
+/// How long kakehashi waits for a server's answer to a pull
+/// (`DIAGNOSTIC_REQUEST_TIMEOUT`).
+const PULL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An editor typing digits at the end of the last two blocks, `target` and
 /// `last`. Requests go to `target`. Nothing asks about `last` in the hover and
@@ -351,6 +355,7 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_is_refused() {
             }]
         }),
     );
+    let pulled_at = Instant::now();
     let pull = client.send_request_async(
         "textDocument/diagnostic",
         json!({ "textDocument": { "uri": MARKDOWN_URI } }),
@@ -373,13 +378,13 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_is_refused() {
     // `last` is recorded. Before that, a late request may open the document
     // with its own.
     wait_until_received(&config_dir, "textDocument/didChange", 1);
-    assert!(
-        !gate.with_extension("expired").exists(),
-        "the server started before the edit"
-    );
     std::fs::write(&gate, "").expect("open the gate");
 
     let response = client.receive_response_for_id_public(pull);
+    assert!(
+        pulled_at.elapsed() < PULL_TIMEOUT,
+        "the pull may have timed out instead of being refused"
+    );
     let items = response
         .pointer("/result/items")
         .and_then(Value::as_array)
