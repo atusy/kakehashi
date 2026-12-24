@@ -941,11 +941,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wire = dir.path().join("wire");
         let key = ConnectionKey::for_server("test-server");
-        let command = format!("cat > '{}'", wire.display());
         let handle = create_handle_with_command(
             ConnectionState::Ready,
             key.clone(),
-            vec!["sh".to_string(), "-c".to_string(), command],
+            vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "cat > \"$1\"".to_string(),
+                "sh".to_string(),
+                wire.to_str().expect("utf-8 path").to_string(),
+            ],
             None,
         )
         .await
