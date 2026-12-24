@@ -13,9 +13,9 @@ pub(crate) const ENVELOPE_KEY: &str = "kakehashi";
 /// under, read with the text it was computed from. Code action and inlay
 /// hint envelopes carry both so a resolve can refuse an item the document has
 /// moved past; completion, code lens and document link envelopes carry the
-/// lifetime but no revision (a completion list outlives edits; code lens and
-/// document link rebuild the region instead and compare its text, see
-/// [`block_text_stamp`]). The transport binds every stamped host
+/// lifetime but no revision (a completion list outlives edits, and so do the
+/// host layer's code lenses and document links; on the virtual layer those two
+/// compare the block's text instead, see [`block_text_stamp`]). The transport binds every stamped host
 /// sync to the lifetime and refuses text older than the revision already
 /// synced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
