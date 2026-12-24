@@ -279,3 +279,80 @@ fn e2e_a_diagnostic_pull_right_behind_an_edit_reports_on_the_edited_text() {
         |text| text,
     );
 }
+
+/// A diagnostic pull waits for a starting server, so an edit can overtake it.
+/// The server is then opened with the newer text, or not yet, and must not be
+/// asked about the older one.
+#[test]
+fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() {
+    let config_dir = tempfile::TempDir::new().expect("temp dir");
+    let config_path = config_dir.path().join("request_text.toml");
+    std::fs::write(&config_path, "").expect("write config");
+    let gate = config_dir.path().join("initialize.gate");
+    let mut client = LspClient::builder()
+        .arg("--config-file")
+        .arg(config_path.to_str().expect("utf-8 path"))
+        .env(
+            "MOCK_LSP_INITIALIZE_GATE",
+            gate.to_str().expect("utf-8 path"),
+        )
+        .build();
+    client.send_request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "capabilities": { "textDocument": { "diagnostic": {} } },
+            "workspaceFolders": null,
+            "initializationOptions": { "languageServers": {
+                "mock-diagnostics": mock("diagnostics-held-text", &["lua"])
+            }}
+        }),
+    );
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "```lua\nlocal target = 0\n```\n"
+        }}),
+    );
+    let pull = client.send_request_async(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": MARKDOWN_URI } }),
+    );
+    // Nothing tells when the pull has read the text and waits for the server.
+    // If this is too short, it reads the new text and the test shows nothing,
+    // but it does not fail.
+    std::thread::sleep(Duration::from_millis(500));
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": 1, "character": 16 },
+                    "end": { "line": 1, "character": 16 }
+                },
+                "text": "1"
+            }]
+        }),
+    );
+    wait_until_edit_is_applied(&mut client);
+    std::fs::write(&gate, "").expect("open the gate");
+
+    let response = client.receive_response_for_id_public(pull);
+    let items = response
+        .pointer("/result/items")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("a full report: {response}"));
+    assert!(
+        items
+            .iter()
+            .all(|item| item["message"] != "local target = 0\n"),
+        "{response}"
+    );
+    shutdown_client(&mut client);
+}

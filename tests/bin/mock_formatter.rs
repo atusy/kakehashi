@@ -327,6 +327,7 @@ fn main() {
 
         match method {
             "initialize" => {
+                wait_for_initialize_gate();
                 bridge_peer_advertised = message
                     .pointer("/params/capabilities/experimental/kakehashi/bridgePeer")
                     == Some(&json!(true));
@@ -3059,6 +3060,21 @@ fn append_wire_log(method: &str, message: &Value) {
     // One write per line: `writeln!` on the bare file issues several, which
     // two servers sharing the log would interleave.
     let _ = file.write_all(format!("{method}\t{uri}\n").as_bytes());
+}
+
+/// Hold back the `initialize` response until the file named by
+/// `MOCK_LSP_INITIALIZE_GATE` exists, so that a test decides when the server
+/// becomes ready. Gives up after 30 s, so that a failed test leaves no process.
+fn wait_for_initialize_gate() {
+    let Ok(gate) = std::env::var("MOCK_LSP_INITIALIZE_GATE") else {
+        return;
+    };
+    for _ in 0..1500 {
+        if Path::new(&gate).exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// True exactly once per test run, across process incarnations: the first
