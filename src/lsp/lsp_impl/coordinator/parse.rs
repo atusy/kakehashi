@@ -752,7 +752,12 @@ impl ParseCoordinator {
         ticket: Option<u64>,
         expected_incarnation: Option<u64>,
     ) -> Option<ParseLineage> {
-        let mut events = Vec::new();
+        // A settings reload since `didOpen` loaded the language has retired it.
+        // Without a language this parse would record "none" over the label the
+        // client gave, and the reload's own reparse could not load it either.
+        let mut events = load_document_language(&self.language, &self.documents, &uri)
+            .await
+            .events;
 
         // Read the text the registering didOpen already stored (a refcount bump, not
         // a copy), together with the open lifetime's **incarnation**. A missing

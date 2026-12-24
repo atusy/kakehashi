@@ -446,6 +446,49 @@ async fn identical_reload_reparses_when_a_missing_parser_appeared() {
     client.abort();
 }
 
+/// `didOpen` loads the language and then parses in a task of its own. A reload
+/// between the two retires the language again.
+#[tokio::test]
+async fn reload_between_the_load_and_the_parse_of_an_open_keeps_the_language() {
+    let Some(parser) = lua_parser() else {
+        eprintln!("skipping: lua parser not built");
+        return;
+    };
+    let search_path = tempfile::tempdir().unwrap();
+    install_lua_parser(search_path.path(), &parser);
+    let (service, client) = server_with_builtin_rust();
+    let server = service.inner();
+    let settings = search_path_settings(search_path.path());
+    let _ = server.language.load_settings(&settings);
+    let uri = Url::parse("file:///settings-reload/opening.lua").unwrap();
+    let incarnation = server.documents.insert(
+        uri.clone(),
+        "local x = 1\n".into(),
+        Some("lua".into()),
+        None,
+    );
+    assert!(
+        server
+            .language
+            .ensure_language_loaded_async("lua")
+            .await
+            .success
+    );
+
+    let _ = server.language.load_settings(&settings);
+    server.documents.invalidate_all_parses();
+    server
+        .parse_coordinator()
+        .parse_document(uri.clone(), Some("lua"), None, Some(incarnation))
+        .await;
+
+    let document = server.documents.get(&uri).unwrap();
+    assert_eq!(document.language_id(), Some("lua"));
+    assert!(document.has_current_tree());
+    drop(document);
+    client.abort();
+}
+
 /// A configured language derived from a discovered one registers on every
 /// language reload and announces a refresh when it does; an identical reload
 /// must not run that registration at all.
