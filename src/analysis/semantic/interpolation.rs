@@ -224,6 +224,9 @@ impl<'tree> InterpolationFinder<'tree> {
             }
             let string = *string;
 
+            // One match is enough here, although others can capture delimiters of other
+            // kinds at the same position. Upstream's queries do that only in unclosed
+            // code, where the parser inserts a closing delimiter of no width.
             let next = delimiters.get(index + 1).map(|(_, next)| next.first);
             let Some(range) = current.range(string, next, text) else {
                 continue;
