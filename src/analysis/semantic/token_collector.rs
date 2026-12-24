@@ -156,8 +156,9 @@ pub(crate) struct RawToken {
     /// Priority from `#set! priority N` directive (default 100).
     /// Higher values win during overlap resolution.
     pub priority: u32,
-    /// Byte length of the tree-sitter node that produced this token, or of the
-    /// located range for code interpolated into a string.
+    /// Byte length of the tree-sitter node that produced this token. For code
+    /// interpolated into a string, one less than that of the string, so that
+    /// only the string and larger nodes count as its ancestors.
     ///
     /// Encodes node specificity (smaller nodes are more specific than larger
     /// ancestor nodes). Used in two places:
