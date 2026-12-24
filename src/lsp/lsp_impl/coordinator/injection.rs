@@ -17,6 +17,7 @@ use crate::lsp::lsp_impl::Kakehashi;
 use crate::lsp::settings_manager::SettingsManager;
 use tower_lsp_server::Client;
 
+use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
 use crate::lsp::lsp_impl::{build_notifier, detect_document_language};
 
 use super::InstallCoordinator;
@@ -356,6 +357,15 @@ impl InjectionCoordinator {
         };
         let text = std::sync::Arc::clone(&snapshot.text);
         let incarnation = snapshot.incarnation;
+        // An edit can land while the regions below are collected. Their
+        // coordinates are then those of a text the tracker has moved on from.
+        let mint_epoch = mint_epoch_at_revision(
+            &self.documents,
+            self.bridge.node_tracker(),
+            uri,
+            incarnation,
+            snapshot.parsed_version,
+        )?;
 
         let Some(regions) =
             collect_all_injections(&tree.root_node(), &text, Some(injection_query.as_ref()))
@@ -367,14 +377,15 @@ impl InjectionCoordinator {
             return settled().then(Vec::new);
         }
 
-        let resolved = InjectionResolver::resolve_from_regions(
+        let resolved = InjectionResolver::resolve_from_regions_at_epoch(
             &self.language,
             self.bridge.node_tracker(),
             uri,
             &regions,
             &text,
             incarnation,
-        )
+            mint_epoch,
+        )?
         .into_iter()
         .map(|region| BridgeInjection {
             language: region.injection_language,

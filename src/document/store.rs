@@ -844,10 +844,14 @@ mod tests {
         type Supersede = fn(&DocumentStore, &Url);
         let causes: [(&str, Supersede); 4] = [
             ("edit", |store, uri| {
-                store.apply_edit(uri, "# new\n".to_string(), &[], || ()).unwrap()
+                store
+                    .apply_edit(uri, "# new\n".to_string(), &[], || ())
+                    .unwrap()
             }),
             ("edit back to the same text", |store, uri| {
-                store.apply_edit(uri, "# doc\n".to_string(), &[], || ()).unwrap()
+                store
+                    .apply_edit(uri, "# doc\n".to_string(), &[], || ())
+                    .unwrap()
             }),
             ("reload", |store, _| {
                 store.invalidate_all_parses();

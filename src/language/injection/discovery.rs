@@ -1486,6 +1486,45 @@ impl InjectionResolver {
         .expect("resolution without cancellation cannot be cancelled")
     }
 
+    /// [`resolve_from_regions`](Self::resolve_from_regions) for a caller that
+    /// an edit can overtake. `None`, with nothing minted, when the tracker is
+    /// no longer at `mint_epoch`. `regions` must be all regions of the
+    /// document: the batch retires the languages it does not name.
+    pub(crate) fn resolve_from_regions_at_epoch(
+        coordinator: &LanguageCoordinator,
+        tracker: &NodeTracker,
+        uri: &Url,
+        regions: &[InjectionRegionInfo<'_>],
+        text: &str,
+        incarnation: u64,
+        mint_epoch: (u64, u64),
+    ) -> Option<Vec<ResolvedInjection>> {
+        let region_ids = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            uri,
+            mint_epoch,
+            incarnation,
+            REGION_IDENTITY_LAYER_BASE,
+            regions.iter().map(|region| {
+                (
+                    region.content_node.start_byte(),
+                    region.content_node.end_byte(),
+                    crate::language::loader::static_node_kind(&region.content_node),
+                    region.pattern_index,
+                    region.language.as_str(),
+                )
+            }),
+        )?;
+        let lone_crs = LoneCarriageReturns::new(text);
+        let cacheable: Vec<_> = regions
+            .iter()
+            .zip(&region_ids)
+            .map(|(region, id)| {
+                CacheableInjectionRegion::from_region_info(region, &id.to_string(), text, &lone_crs)
+            })
+            .collect();
+        Self::resolve_from_prebuilt_cancellable(coordinator, regions, &cacheable, text, None)
+    }
+
     /// [`resolve_from_regions`](Self::resolve_from_regions) fed with the
     /// `CacheableInjectionRegion`s the caller already built from the SAME
     /// `regions` (populate's path): skips the duplicate per-region id mint
@@ -2712,6 +2751,44 @@ mod tests {
         );
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].virtual_content, "    original\n");
+    }
+
+    #[test]
+    fn regions_of_a_superseded_text_get_no_ids() {
+        let mut parser = create_rust_parser();
+        let text = r#"fn main() { let page = "<div>"; }"#;
+        let tree = parse_rust_code(&mut parser, text);
+        let query = Query::new(
+            &tree_sitter_rust::LANGUAGE.into(),
+            r#"((string_literal (string_content) @injection.content)
+                (#set! injection.language "html"))"#,
+        )
+        .unwrap();
+        let regions = collect_all_injections(&tree.root_node(), text, Some(&query)).unwrap();
+        let tracker = NodeTracker::new();
+        let uri = test_uri("superseded_text");
+        let coordinator = test_coordinator();
+        let resolve = |epoch| {
+            InjectionResolver::resolve_from_regions_at_epoch(
+                &coordinator,
+                &tracker,
+                &uri,
+                &regions,
+                text,
+                0,
+                epoch,
+            )
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let before = resolve(epoch).expect("the text is current");
+        assert_eq!(before[0].virtual_content, "<div>");
+
+        tracker.apply_input_edits(
+            &uri,
+            &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
+        );
+        assert!(resolve(epoch).is_none());
     }
 
     #[test]
