@@ -203,8 +203,8 @@ Stage 2 (`apply_none_preprocessing`):
   the node that the delimiter opens, unless one of these shows that the node is
   a part of the string:
   - The node has text other than whitespace that belongs to none of its children.
-    That is usually text of the string, as around the bare `$` in CMake's
-    `"$ORIGIN/lib"` or `"^(a|b)$"`.
+    That is usually text of the string, as after the bare `$` in CMake's
+    `"$ORIGIN/lib"`.
   - The next child of the node begins with another delimiter of the same kind.
     Then the first delimiter is text, as the first `$` in CMake's `"$${name}"`,
     `"$ ${name}"` or `"$$"`. This does not hold if the two delimiters open
