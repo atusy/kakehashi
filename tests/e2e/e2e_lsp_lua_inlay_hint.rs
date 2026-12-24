@@ -1275,12 +1275,20 @@ fn e2e_inlay_hint_range_starting_before_regions_covers_every_intersected_region(
     let response = client.send_request("inlayHint/resolve", whole[1].clone());
     assert!(response.get("error").is_none(), "{response}");
     assert_eq!(response["result"]["tooltip"], "mock resolved:hint-1");
-    // The lazily filled edit is translated with the region it was resolved
-    // in, so its line tells the two identical fences apart.
+    // The server is asked about the document that the hint came from, and its
+    // edit, not the one that the hint already had, lands in that fence.
+    assert_ne!(
+        whole[0]["data"]["kakehashi"]["inner"]["uri"],
+        whole[1]["data"]["kakehashi"]["inner"]["uri"]
+    );
     assert_eq!(
-        response["result"]["textEdits"][0]["range"]["start"]["line"], 9,
+        resolve_request_observation(&response["result"])["receivedLocation"]["uri"],
+        whole[1]["data"]["kakehashi"]["inner"]["uri"],
         "{response}"
     );
+    let edit = &response["result"]["textEdits"][0];
+    assert_eq!(edit["newText"], "resolved ", "{response}");
+    assert_eq!(edit["range"]["start"]["line"], 9, "{response}");
 
     shutdown_client(&mut client);
 }
