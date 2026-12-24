@@ -1,6 +1,7 @@
 //! The text a virtual-document request was made for.
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use super::pool::content_fingerprint;
 use crate::cancel::CancelToken;
@@ -15,7 +16,8 @@ use crate::cancel::CancelToken;
 /// later, it could take the server back to old text.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestText {
-    text: String,
+    /// Shared, because every server's task of a fan-out has a clone.
+    text: Arc<str>,
     /// Taken when the text is built, because the comparison with what a
     /// server holds runs under a lock that all documents share.
     fingerprint: u64,
@@ -29,7 +31,8 @@ impl RequestText {
     /// would vouch for text it does not belong to. An older one is safe. What
     /// made the text newer has cancelled it, so at worst a request is refused
     /// that could have been sent.
-    pub(crate) fn new(text: String, superseded: CancelToken) -> Self {
+    pub(crate) fn new(text: impl Into<Arc<str>>, superseded: CancelToken) -> Self {
+        let text = text.into();
         Self {
             fingerprint: content_fingerprint(&text),
             text,
@@ -39,8 +42,8 @@ impl RequestText {
 
     /// Text that is not a block of the host document, so that no edit
     /// supersedes it: a scratch document's own.
-    pub(crate) fn detached(text: impl Into<String>) -> Self {
-        Self::new(text.into(), CancelToken::default())
+    pub(crate) fn detached(text: impl Into<Arc<str>>) -> Self {
+        Self::new(text, CancelToken::default())
     }
 
     /// The [`content_fingerprint`] of this text.

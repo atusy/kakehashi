@@ -126,8 +126,10 @@ where
     if let Some(region_end) = ctx.region_end {
         let _ = region_end_cell.set(region_end);
     }
-    let virtual_content =
-        RequestText::new(ctx.resolved.virtual_content.clone(), ctx.superseded.clone());
+    let virtual_content = RequestText::new(
+        ctx.resolved.virtual_content.as_str(),
+        ctx.superseded.clone(),
+    );
     for config in selected {
         let server_name = config.server_name.clone();
         let task = FanOutTask {
