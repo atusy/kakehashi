@@ -64,6 +64,8 @@ impl<'tree> Delimiters<'tree> {
         text: &str,
     ) -> Option<CaptureRange> {
         if self.is_single() {
+            // Literal delimiters nested in each other would take quadratic time, but no
+            // known grammar nests them. CMake's stand side by side in one node.
             let node = parent_within(string, self.first)?;
             let is_opened = node.start_byte() == self.first.start_byte()
                 && node.end_byte() > self.first.end_byte();
