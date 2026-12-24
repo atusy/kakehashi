@@ -946,3 +946,40 @@ fn e2e_virtual_code_lens_without_a_usable_stamp_stays_unresolved() {
 
     shutdown(&mut client);
 }
+
+/// A block without line prefixes keeps its position when a line is added to
+/// it, so only its text tells that the lens is old.
+#[test]
+fn e2e_virtual_code_lens_stays_unresolved_after_a_line_is_added_to_its_block() {
+    let (mut client, _config_dir) = init_client();
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": 3, "character": 11 },
+                    "end": { "line": 3, "character": 11 }
+                },
+                "text": "\nlocal y = 2"
+            }]
+        }),
+    );
+    // Listing again waits for the reparse and shows that the block kept its
+    // id, which it does not when text is added at its very end.
+    let relisted = code_lens_with_retry(&mut client).remove(0);
+    assert_eq!(
+        relisted["data"]["kakehashi"]["region_id"],
+        lens["data"]["kakehashi"]["region_id"]
+    );
+    let response = client.send_request("codeLens/resolve", lens.clone());
+    assert_eq!(
+        response["result"], lens,
+        "a lens made for the shorter block must come back unchanged: {response}"
+    );
+
+    shutdown(&mut client);
+}
