@@ -555,8 +555,9 @@ awaits only cancel-safe primitives.
   queued before the `didChange` it depends on, and the server then answers for old
   text without any sign of it. No other text may be queued between the two either.
 - **A request must not bring back old text.** Synchronizing to the text of a
-  request that has been overtaken by an edit rolls the server back, and if that
-  edit was already forwarded, nothing sends it again.
+  request that has been overtaken by an edit can roll the server back, and if that
+  edit was already forwarded, the server stays there until the next edit, save or
+  current request.
 
 ## Consequences
 

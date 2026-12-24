@@ -12,7 +12,7 @@ use crate::cancel::CancelToken;
 /// is sent the server is brought to this one first
 /// (`LanguageServerPool::ensure_document_holds_request_text`). That is right
 /// only while the host revision the text was read from is the current one:
-/// later, it would take the server back to old text.
+/// later, it could take the server back to old text.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestText {
     text: String,

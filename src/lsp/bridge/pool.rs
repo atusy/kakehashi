@@ -2704,7 +2704,7 @@ impl LanguageServerPool {
     ///   its text and the edit was in another block, or was undone.
     /// - It holds other text, or a dropped send left it unknown: send the
     ///   request's text while that is the document's current text. Later, it
-    ///   would take the server back to old text, so fail.
+    ///   could take the server back to old text, so fail.
     /// - The document is not open: open it with the request's text. Fail if
     ///   the document has moved on and the text last forwarded for the block is
     ///   another one.
