@@ -422,8 +422,8 @@ The rule compares texts inside the bridge. It does not cover:
   block carries a stamp of the block's text, and a resolve is refused when the
   document's block has another text. What the server holds is not compared: after
   an edit and its undo, the resolve can arrive while the server still has the
-  edited text. An item of the host document carries no stamp; the current text is
-  sent before its resolve.
+  edited text. An item of the host document carries no stamp; the server is
+  brought to the current text before its resolve.
 - **Other follow-up requests.** Resolving a code action or an inlay hint, and
   asking for the calls or types around an item, compare the host's revision
   instead. Resolving a completion item brings the server to the current text,

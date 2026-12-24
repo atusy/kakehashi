@@ -143,7 +143,7 @@ Partially implemented:
   and line prefixes in place. For a virtual item the region is rebuilt
   and compared again after the reply. A host item has no block: its only text
   is the whole document, so it carries no stamp, re-checks the lifetime, and is
-  resolved against the current text, which the resolve sends first.
+  resolved against the current text, to which the server is brought first.
   Completion carries no revision
   either — a completion list outlives edits — but rebuilds the region before
   dispatch (identity, start, contiguity, language; the end and per-line
