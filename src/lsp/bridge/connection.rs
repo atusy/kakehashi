@@ -488,6 +488,13 @@ impl SplitConnectionWriter {
         self.child.id()
     }
 
+    /// Wait until the child process has exited, so tests can rely on writes
+    /// to it failing: an exited process has closed its end of the stdin pipe.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
     /// Write a JSON-RPC message to the child process stdin.
     pub(crate) async fn write_message(
         &mut self,

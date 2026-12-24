@@ -339,6 +339,10 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
+    /// How long a test waits for something that must happen before it fails
+    /// instead of hanging. Not a measure of how fast it should happen.
+    const HANG_LIMIT: Duration = Duration::from_secs(30);
+
     /// A child that never reads stdin leaves the kernel pipe buffer full and
     /// the in-flight write parked forever. The select arms can't preempt a
     /// write that already began, so the write itself must race the cancel
@@ -581,11 +585,8 @@ mod tests {
         // Cancel immediately
         handle.cancel();
 
-        // Give the writer task time to process the cancellation
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
         // The pending request should receive an error response
-        let response = tokio::time::timeout(Duration::from_millis(100), response_rx)
+        let response = tokio::time::timeout(HANG_LIMIT, response_rx)
             .await
             .expect("should not timeout")
             .expect("should receive response");
@@ -622,7 +623,7 @@ mod tests {
         drop(tx);
 
         // The pending request should receive an error response
-        let response = tokio::time::timeout(Duration::from_millis(100), response_rx)
+        let response = tokio::time::timeout(HANG_LIMIT, response_rx)
             .await
             .expect("should not timeout")
             .expect("should receive response");
@@ -653,14 +654,17 @@ mod tests {
         .await
         .expect("should spawn process");
 
-        let (writer, _reader) = conn.split();
+        let (mut writer, _reader) = conn.split();
+        // Until the process has exited, the pipe still takes the write and
+        // nothing fails the request.
+        tokio::time::timeout(HANG_LIMIT, writer.wait_for_exit())
+            .await
+            .expect("the process should exit")
+            .expect("should wait for the process");
         let router = Arc::new(ResponseRouter::new());
         let (tx, rx) = mpsc::channel(16);
 
         let _handle = spawn_writer_task(writer, rx, Arc::clone(&router));
-
-        // Give the process time to exit
-        tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Register a request with the router
         let request_id = RequestId::new(123);
@@ -675,7 +679,7 @@ mod tests {
         .unwrap();
 
         // The pending request should receive an error response from fail_request
-        let response = tokio::time::timeout(Duration::from_millis(200), response_rx)
+        let response = tokio::time::timeout(HANG_LIMIT, response_rx)
             .await
             .expect("should not timeout")
             .expect("should receive response");
