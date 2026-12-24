@@ -205,4 +205,94 @@ mod tests {
             "didChange must supersede the saved-version pull before editing"
         );
     }
+
+    /// A parse publishes its tree and then resolves the languages of the
+    /// document's regions. The reparse of the next edit waits for that to end,
+    /// so it must end once the text is outdated, however long it would take.
+    /// Otherwise the document has no current tree, and requests that wait for
+    /// one only briefly, such as `completionItem/resolve`, give up.
+    #[tokio::test]
+    async fn an_edit_is_parsed_while_the_previous_text_is_still_being_resolved() {
+        use crate::config::WorkspaceSettings;
+        use crate::lsp::lsp_impl::snapshot_read::SnapshotWait;
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        let (service, socket) = LspService::new(Kakehashi::new);
+        // Unread messages to the client would block the handlers.
+        tokio::spawn(socket.for_each(|_| std::future::ready(())));
+        let server = service.inner();
+        // Regions are resolved only when a server is configured that could
+        // use them.
+        server.settings_manager.apply_settings(WorkspaceSettings {
+            auto_install: false,
+            language_servers: std::collections::HashMap::from([(
+                "unused".to_string(),
+                serde_json::from_value(serde_json::json!({
+                    "cmd": ["unused"],
+                    "languages": ["unused"]
+                }))
+                .expect("valid server config"),
+            )]),
+            ..Default::default()
+        });
+        let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            "(fenced_code_block (info_string (language) @injection.language) \
+             (code_fence_content) @injection.content)",
+        )
+        .expect("valid injection query");
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), grammar);
+        server
+            .language
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        let uri = url::Url::parse("file:///test/edit-during-resolution.md").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "# text\n".to_string(),
+            Some("markdown".to_string()),
+            None,
+        );
+        let edit = |version: i32, text: &str| {
+            server.did_change_impl(DidChangeTextDocumentParams {
+                text_document: VersionedTextDocumentIdentifier {
+                    uri: crate::lsp::lsp_impl::url_to_uri(&uri).unwrap(),
+                    version,
+                },
+                content_changes: vec![TextDocumentContentChangeEvent {
+                    range: None,
+                    range_length: None,
+                    text: text.to_string(),
+                }],
+            })
+        };
+        // Bounds a failure only; the waits end with the publish.
+        let limit = Duration::from_secs(10);
+
+        // No syntax is named like this, so the language of the block is looked
+        // for in its first line, and that scan does not end by itself.
+        let _hold = crate::language::heuristic::hold_first_line_scan("held by the edit test");
+        edit(2, "```no-such-language\nheld by the edit test\n```\n").await;
+        assert!(
+            matches!(
+                server.wait_for_current_snapshot(&uri, limit).await,
+                SnapshotWait::Current(_)
+            ),
+            "the tree is published before the regions are resolved"
+        );
+
+        edit(3, "```no-such-language\nanother line\n```\n").await;
+        assert!(
+            matches!(
+                server.wait_for_current_snapshot(&uri, limit).await,
+                SnapshotWait::Current(_)
+            ),
+            "the next edit must not wait for the outdated text's regions"
+        );
+    }
 }
