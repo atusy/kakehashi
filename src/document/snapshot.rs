@@ -154,9 +154,10 @@ impl SnapshotSlot {
     /// 2. no snapshot yet (bootstrap), **or** strictly newer `parsed_version`
     ///    (an equal-version double-publish must not swap the `Tree` under an
     ///    already-issued `result_id`) that does not **tree-downgrade**
-    ///    (`Some → None`: a parse that ended without a tree adds nothing over
-    ///    an older tree, and admitting it would strip serve-stale readers of
-    ///    a usable tree until the next edit), **or** an
+    ///    (`Some → None`: admitting a parse that ended without a tree would
+    ///    strip serve-stale readers of a usable older tree until the next
+    ///    edit; the price is that readers waiting for the newer version run
+    ///    into their time limit), **or** an
     ///    equal-version **tree upgrade** (`None → Some`): a give-up publish
     ///    (tree-less, releases parked first-parse waiters) must not block
     ///    the real parse of the same version that a later successful install
@@ -282,8 +283,7 @@ mod tests {
         slot.snapshot = Some(Arc::new(snap_with_tree(7, 3)));
         assert!(
             !slot.admits(&snap(7, 4)),
-            "a newer tree-less publish must not strip a usable tree (only a \
-             give-up racing a slower parse can produce it)"
+            "a newer tree-less publish must not strip a usable tree"
         );
         assert!(
             slot.admits(&snap_with_tree(7, 4)),

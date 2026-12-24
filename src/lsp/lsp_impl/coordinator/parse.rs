@@ -1213,7 +1213,8 @@ impl ParseCoordinator {
 
         let Some(language_name) = language_name else {
             // Release the readers waiting for this parse rather than letting
-            // every request burn its full wait.
+            // every request burn its full wait. Does nothing while an older tree
+            // is still published.
             self.documents
                 .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
