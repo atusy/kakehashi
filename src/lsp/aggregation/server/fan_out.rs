@@ -118,6 +118,9 @@ where
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
     let mut join_set = JoinSet::new();
+    if selected.is_empty() {
+        return join_set;
+    }
     // One shared cell per request, seeded from the preamble's precheck
     // derivation when the producing path carried it — then no arm ever
     // re-derives; the lazy init remains for contexts built without one.
