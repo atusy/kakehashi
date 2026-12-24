@@ -533,9 +533,9 @@ impl DocumentStore {
     }
 
     /// Release parked first-parse waiters when a parse pass gives up without
-    /// producing anything to publish — auto-install failed, the parser is
-    /// still missing after an install, or the edit path detected no
-    /// language. Publishes a resolved-but-tree-less snapshot at the EXPECTED
+    /// producing anything to publish: auto-install failed, or the reparse
+    /// after an install found no language, parser or tree. The reparse after an
+    /// edit or a reload uses [`Self::publish_treeless_parse`] instead. Publishes a resolved-but-tree-less snapshot at the EXPECTED
     /// lifetime's current (text, version), which advances it out of bootstrap so the
     /// generous first-parse backstop is bounded by the give-up instead of
     /// burning in full on every request. Gated on the lifetime still being
@@ -561,6 +561,10 @@ impl DocumentStore {
     /// live: the edit or reload that overtook the parse schedules another,
     /// and readers wait for that one. A published tree stays (see
     /// [`SnapshotSlot::admits`]).
+    ///
+    /// A reload counts as overtaking only once it has invalidated the document.
+    /// A reparse that fails because the next reload is still registering its
+    /// languages therefore publishes, and that reload's own reparse repairs it.
     pub(crate) fn publish_treeless_parse(
         &self,
         uri: &Url,
