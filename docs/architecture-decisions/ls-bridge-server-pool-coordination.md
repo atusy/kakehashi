@@ -348,7 +348,7 @@ advertisement.
 
 **Per-Downstream Document Lifecycle:**
 
-Maintain the latest host-document snapshot per downstream. When a slower server reaches `didOpen`, send the full text as of "now", not as of when the first downstream opened.
+Maintain the latest host-document snapshot per downstream. When a slower server reaches `didOpen`, send the full text as of "now", not as of when the first downstream opened. A request that opens the document sends the text it was made for (ls-bridge-message-ordering § Requests and Document Text).
 
 **Document Lifecycle States** (per downstream, per URI):
 

@@ -348,7 +348,7 @@ LSP requires `didOpen` before any document-specific operations. Two-level gating
 1. LSP handshake completes before document notifications
 2. `didOpen` can carry the text the document has by then, not the text it had when the server was started
 
-The `didOpen` notification contains the complete accumulated state, making queued `didChange` notifications redundant.
+The `didOpen` notification contains the full text, so no `didChange` from before it needs to be queued.
 
 **Requests and Document Text:**
 
@@ -538,10 +538,12 @@ awaits only cancel-safe primitives.
 
 **Documents**
 
-- **Ordering `didOpen` first is not enough; it must also carry the current
-  snapshot.** The ordering itself is contract (§ Document Lifecycle Gating);
+- **Ordering `didOpen` first is not enough; it must not carry text that is known
+  to be replaced.** The ordering itself is contract (§ Document Lifecycle Gating);
   the trap is that a correctly-ordered `didOpen` built from content captured
-  earlier desynchronizes the document for as long as it stays open.
+  earlier desynchronizes the document until something corrects it. A request may
+  open a document with outdated text only while nothing newer has been forwarded
+  for the block, because the forwarding still to come then corrects it.
 - **Queue order alone does not match a request to its text.** The request can be
   queued before the `didChange` it depends on, and the server then answers for old
   text without any sign of it. No other text may be queued between the two either.
