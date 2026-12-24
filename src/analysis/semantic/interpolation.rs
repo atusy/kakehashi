@@ -85,26 +85,23 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
     }
 }
 
-/// Whether `node` has words that belong to none of its children. The code in an
-/// interpolation usually has none, but the text of a string often has no node,
-/// so a node with such words is a part of a string.
-///
-/// Only letters and digits count, because code can have other text without a
-/// node: line continuations, or the `> ` of a quoted code block, which its parser
-/// does not see.
+/// Whether `node` has text other than whitespace that belongs to none of its
+/// children. The code in an interpolation usually has none, but the text of a
+/// string often has no node, so a node with such text is a part of a string.
 fn has_text_of_its_own(node: &Node, text: &str) -> bool {
-    let has_words = |range: Range<usize>| {
-        text.get(range)
-            .is_some_and(|text| text.contains(char::is_alphanumeric))
+    let is_blank = |range: Range<usize>| {
+        text.as_bytes()
+            .get(range)
+            .is_none_or(|bytes| bytes.trim_ascii().is_empty())
     };
     let mut end = node.start_byte();
     for child in node.children(&mut node.walk()) {
-        if has_words(end..child.start_byte()) {
+        if !is_blank(end..child.start_byte()) {
             return true;
         }
         end = child.end_byte();
     }
-    has_words(end..node.end_byte())
+    !is_blank(end..node.end_byte())
 }
 
 fn range_between(first: &Node, last: &Node) -> CaptureRange {
@@ -220,12 +217,11 @@ mod tests {
     use super::super::token_collector::{
         RawToken, TokenKind, build_line_start_bytes, collect_host_tokens,
     };
-    use super::has_text_of_its_own;
     use crate::cancel::CancelToken;
     use crate::config::{CaptureMappings, QueryTypeMappings, WILDCARD_KEY};
     use rstest::rstest;
     use tower_lsp_server::ls_types::SemanticTokensResult;
-    use tree_sitter::{Language, Parser, Point, Query};
+    use tree_sitter::{Language, Parser, Query};
 
     fn collect(language: &Language, query: &str, text: &str) -> Vec<RawToken> {
         collect_with(language, query, text, None, &[], &[])
@@ -445,6 +441,10 @@ mod tests {
     /// `"^(a|b)$"`, it can hold the text of the string, which has no node.
     #[rstest]
     #[case::next_to_text("(format_specifier \":\" @punctuation.special)", "f'{x:>10}'")]
+    #[case::between_punctuation_and_code(
+        "(format_specifier \":\" @punctuation.special)",
+        "f'{x:>{y}}'"
+    )]
     #[case::between_text_and_code("(format_specifier \":\" @punctuation.special)", "f'{x:>10{y}}'")]
     #[case::not_opening("(argument_list \",\" @punctuation.special)", "(f(a, b), c)")]
     #[case::nothing_opened("(pass_statement \"pass\" @punctuation.special)", "if a: pass")]
@@ -457,33 +457,6 @@ mod tests {
         let tokens = collect(&tree_sitter_python::LANGUAGE.into(), &query, text);
 
         assert_eq!(cut(&tokens, text), [""; 0]);
-    }
-
-    #[test]
-    fn line_prefixes_unknown_to_the_parser_are_not_string_text() {
-        let text = "`a ${\n> b\n> } c`";
-        // Everything but the `> ` of the second and third line.
-        let included = [(0, 6, 0, 0), (8, 10, 1, 2), (12, 16, 2, 2)].map(
-            |(start_byte, end_byte, row, column)| tree_sitter::Range {
-                start_byte,
-                end_byte,
-                start_point: Point::new(row, column),
-                end_point: Point::new(row, column + end_byte - start_byte),
-            },
-        );
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_javascript::LANGUAGE.into())
-            .unwrap();
-        parser.set_included_ranges(&included).unwrap();
-        let tree = parser.parse(text, None).unwrap();
-        let substitution = tree
-            .root_node()
-            .named_descendant_for_byte_range(3, 13)
-            .unwrap();
-        assert_eq!(substitution.kind(), "template_substitution");
-
-        assert!(!has_text_of_its_own(&substitution, text));
     }
 
     #[test]
