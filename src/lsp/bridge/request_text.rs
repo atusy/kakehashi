@@ -2,6 +2,7 @@
 
 use std::ops::Deref;
 
+use super::pool::content_fingerprint;
 use crate::cancel::CancelToken;
 
 /// The text of the block a bridged request is about, as the request's
@@ -15,6 +16,9 @@ use crate::cancel::CancelToken;
 #[derive(Clone, Debug)]
 pub(crate) struct RequestText {
     text: String,
+    /// Taken when the text is built, because the comparison with what a
+    /// server holds runs under a lock that all documents share.
+    fingerprint: u64,
     superseded: CancelToken,
 }
 
@@ -24,13 +28,22 @@ impl RequestText {
     /// snapshot's revision (`DocumentStore::superseded_token`). The document's
     /// token of a later moment would vouch for text it does not belong to.
     pub(crate) fn new(text: String, superseded: CancelToken) -> Self {
-        Self { text, superseded }
+        Self {
+            fingerprint: content_fingerprint(&text),
+            text,
+            superseded,
+        }
     }
 
     /// Text that is not a block of the host document, so that no edit
     /// supersedes it: a scratch document's own.
     pub(crate) fn detached(text: impl Into<String>) -> Self {
         Self::new(text.into(), CancelToken::default())
+    }
+
+    /// The [`content_fingerprint`] of this text.
+    pub(super) fn fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     /// Whether the host document has moved past the revision this text was

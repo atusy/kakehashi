@@ -18,6 +18,7 @@ use crate::error::LockResultExt;
 use url::Url;
 
 use super::ConnectionKey;
+use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::protocol::{DID_OPEN_VERSION, VirtualDocumentUri};
 
 #[derive(Default)]
@@ -118,7 +119,7 @@ impl VirtualUriObserver {
 /// It would also let a server's edit computed for the one content be placed in the
 /// other ([`SentContent::is_text`]). This is the standard fingerprint-guard tradeoff,
 /// accepted for the collision odds.
-fn content_fingerprint(content: &str) -> u64 {
+pub(in crate::lsp::bridge) fn content_fingerprint(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     content.hash(&mut hasher);
@@ -147,6 +148,11 @@ impl SentContent {
     /// [`content_fingerprint`].
     pub(crate) fn is_text(&self, content: &str) -> bool {
         self.fingerprint == content_fingerprint(content)
+    }
+
+    /// [`Self::is_text`] for text whose fingerprint is known.
+    pub(super) fn is_request_text(&self, text: &RequestText) -> bool {
+        self.fingerprint == text.fingerprint()
     }
 }
 

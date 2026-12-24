@@ -48,7 +48,7 @@ pub(crate) struct CrashedConnection {
     pub(crate) uptime: Duration,
 }
 pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
-pub(in crate::lsp::bridge) use document_tracker::DocumentTracker;
+pub(in crate::lsp::bridge) use document_tracker::{DocumentTracker, content_fingerprint};
 pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
 pub(crate) use execute::{NavigationAnswer, SendReceipt};
@@ -2751,7 +2751,7 @@ impl LanguageServerPool {
                 connection_key,
                 connection_generation,
             )
-            .is_some_and(|sent| sent.is_text(text))
+            .is_some_and(|sent| sent.is_request_text(text))
         {
             return Ok(());
         }

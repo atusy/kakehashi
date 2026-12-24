@@ -126,6 +126,8 @@ where
     if let Some(region_end) = ctx.region_end {
         let _ = region_end_cell.set(region_end);
     }
+    let virtual_content =
+        RequestText::new(ctx.resolved.virtual_content.clone(), ctx.superseded.clone());
     for config in selected {
         let server_name = config.server_name.clone();
         let task = FanOutTask {
@@ -139,10 +141,7 @@ where
                 ctx.resolved.region.line_range.start,
                 ctx.resolved.line_column_offsets.clone(),
             ),
-            virtual_content: RequestText::new(
-                ctx.resolved.virtual_content.clone(),
-                ctx.superseded.clone(),
-            ),
+            virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),
             client_progress_token: client_progress_tokens
