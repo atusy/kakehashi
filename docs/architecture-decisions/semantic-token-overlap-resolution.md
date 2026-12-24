@@ -200,16 +200,16 @@ Stage 2 (`apply_none_preprocessing`):
 - **Interpolations located from their delimiters.** Within a `@string` or
   `@string.*` capture, the code reaches from the first to the last
   `@punctuation.special` of a query match. If a match has only one, the code is
-  the node that the delimiter opens, unless this node has text that belongs to
-  none of its children. That is usually text of the string, as around the bare
-  `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If several matches share their
-  first delimiter, a pair is preferred to the delimiter alone, and of the pairs
-  the shortest one counts, because a pattern over siblings also pairs an opening
-  delimiter with the closing ones of later interpolations. Delimiters
-  within located code, including its closing one, do not locate further code of
-  the same string. The code is cut out of the string and the tokens around it, but
-  not out of tokens inside the string, such as the variable `${name}` in Perl,
-  whose braces are delimiters.
+  the node that the delimiter opens, unless this node has text other than
+  whitespace that belongs to none of its children. That is usually text of the
+  string, as around the bare `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If
+  several matches share their first delimiter, a pair is preferred to the
+  delimiter alone, and of the pairs the shortest one counts, because a pattern
+  over siblings also pairs an opening delimiter with the closing ones of later
+  interpolations. Delimiters within located code, including its closing one, do
+  not locate further code of the same string. The code is cut out of the string
+  and the tokens around it, but not out of tokens inside the string, such as the
+  variable `${name}` in Perl, whose braces are delimiters.
 
 The rule relies on capture names and tree shape only, so it needs no knowledge of
 languages. It looks at names rather than mapped types because the punctuation is
