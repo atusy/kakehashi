@@ -820,10 +820,11 @@ bridge/formatting/node families staleness-reject (`ContentModified`, or the
 protocol-appropriate `null`); `formatting`, `rangeFormatting`, and
 `selectionRange` take the explicit-action bounded wait (the two formatting
 verbs share the treatment as well as the `textDocument/formatting`
-configuration key); a reparse that ends without a tree publishes that outcome
-for the version it read (`publish_treeless_parse`) unless an older tree is still
-published or the document has moved on; after a reload this releases the readers
-that are still within their wait;
+configuration key); a reparse after an edit or a settings reload that ends
+without a tree publishes that outcome for the version it read
+(`publish_treeless_parse`) unless an older tree is still published or the
+document has moved on; after a reload this releases the readers that are still
+within their wait;
 and **every** reader inline-parse fallback is
 removed — `get_tree_with_wait`, `wait_for_epoch`, and the on-demand parse in
 `ensure_document_parsed` are gone, closing the resurrection vector.
