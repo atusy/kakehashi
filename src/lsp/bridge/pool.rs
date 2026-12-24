@@ -2717,7 +2717,7 @@ impl LanguageServerPool {
     ///
     /// An edit that lands after the text was found current is forwarded behind
     /// the request, because its pass needs `connections` as well.
-    pub(crate) async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
+    async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
         host_uri: &Url,
