@@ -234,10 +234,10 @@ taken for the start of an interpolation if it starts a node that goes on after
 it, this node has no text of its own other than whitespace, and no other
 delimiter of the same kind follows directly. The tree then has the same shape as
 for code. This is the case for the `$` in CMake's `"$\n"`, where an escape
-sequence follows, and in `"$ "`. It is also the case if a query captures
+sequence follows, and in `"$ "`. It can also happen if a query captures
 delimiters of different kinds at the position that follows, because only one
-match there is compared. Upstream's queries do not do that in code without
-syntax errors.
+match there is compared, which can be the one of another kind. Upstream's
+queries do not do that in code without syntax errors.
 
 Conversely, a real interpolation is taken for text if its code directly begins
 with the same delimiter, unless that one opens a nested node of the same kind.
