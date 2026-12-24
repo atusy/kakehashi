@@ -554,6 +554,7 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
+        let arrived = Instant::now();
         let role = classify(&req);
         // The inner call must stay synchronous inside `call` so nested
         // middleware (e.g. RequestIdCapture) keeps seeing wire order too.
@@ -617,12 +618,11 @@ where
                 match self.sequencer.edit_barrier(&uri) {
                     None => Box::pin(inner_fut),
                     Some(barrier) => {
-                        // Taken here and not inside the returned future, because
-                        // that is first polled when one of the server's request
-                        // slots is free. Each batch of requests behind a stuck
-                        // edit would then wait for the full limit after the batch
-                        // before it.
-                        let deadline = Instant::now() + EDIT_WAIT_LIMIT;
+                        // Not counted from the first poll of the returned future,
+                        // which comes when one of the server's request slots is
+                        // free. Each batch of requests behind a stuck edit would
+                        // then wait for the full limit after the batch before it.
+                        let deadline = arrived + EDIT_WAIT_LIMIT;
                         Box::pin(async move {
                             if timeout_at(deadline, barrier.wait()).await.is_err() {
                                 log::debug!(
