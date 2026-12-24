@@ -398,5 +398,25 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_is_refused() {
         !messages.iter().any(|message| message.contains("target")),
         "{response}"
     );
+    // The next pull reaches the server, and it is the first one to do so.
+    let next = client.send_request(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": MARKDOWN_URI } }),
+    );
+    assert!(
+        next.to_string().contains("local target = 01"),
+        "the server answers for the edited text: {next}"
+    );
+    let log = std::fs::read_to_string(wire_log(&config_dir)).expect("read the wire log");
+    let of_starting: Vec<_> = log
+        .lines()
+        .filter(|line| line.ends_with(".lua"))
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(
+        of_starting,
+        ["textDocument/didOpen", "textDocument/diagnostic"],
+        "{log}"
+    );
     shutdown_client(&mut client);
 }
