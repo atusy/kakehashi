@@ -36,7 +36,9 @@ pub(crate) struct HostRevision {
 ///
 /// Not the fingerprint that the request's text already has: the resolve has
 /// only the block's text, so both sides call this one function instead. It
-/// costs one pass over the block per server reply, not per item.
+/// costs one pass over the block per server reply when items are listed, and
+/// one per check when an item is resolved, where rebuilding the block already
+/// queries the whole document and hashes the block.
 pub(crate) fn block_text_stamp(virtual_content: &str) -> String {
     format!("{:016x}", crate::text::fnv1a_hash(virtual_content))
 }
