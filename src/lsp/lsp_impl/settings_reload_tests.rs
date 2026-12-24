@@ -575,6 +575,55 @@ fn a_reparse_leaves_a_document_reopened_during_its_load_alone() {
     });
 }
 
+fn selection_range_params(uri: &Url) -> tower_lsp_server::ls_types::SelectionRangeParams {
+    tower_lsp_server::ls_types::SelectionRangeParams {
+        text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+            uri: url_to_uri(uri).unwrap(),
+        },
+        positions: vec![Default::default()],
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }
+}
+
+/// The positions were chosen in the document that was open when the request
+/// came in, so a document opened in its place must not answer them.
+#[test]
+fn selection_range_rejects_a_document_reopened_during_its_load() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let _ = server
+            .language
+            .load_settings(&search_path_settings(search_path.path()));
+        let uri = Url::parse("file:///settings-reload/reopened.rs").unwrap();
+        let open = |tree| {
+            server.documents.insert(
+                uri.clone(),
+                "fn main() {}".into(),
+                Some("dialect".into()),
+                tree,
+            )
+        };
+        open(None);
+        server.documents.invalidate_all_parses();
+
+        let mut request = std::pin::pin!(server.selection_range_impl(selection_range_params(&uri)));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        server.documents.remove(&uri);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        open(parser.parse("fn main() {}", None));
+        drop(release);
+
+        assert_eq!(request.await, Err(crate::error::content_modified_error()));
+        client.abort();
+    });
+}
+
 /// The reload retires a language that was loaded on demand, so looking it up
 /// would answer `null` until the reparse has loaded it again.
 #[tokio::test]
@@ -598,14 +647,7 @@ async fn selection_range_waits_although_the_reload_retired_the_language() {
     server.documents.invalidate_all_parses();
     assert_eq!(server.document_language(&uri), None);
     let result = server
-        .selection_range_impl(tower_lsp_server::ls_types::SelectionRangeParams {
-            text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
-                uri: url_to_uri(&uri).unwrap(),
-            },
-            positions: vec![Default::default()],
-            work_done_progress_params: Default::default(),
-            partial_result_params: Default::default(),
-        })
+        .selection_range_impl(selection_range_params(&uri))
         .await;
 
     assert_eq!(result, Err(crate::error::content_modified_error()));

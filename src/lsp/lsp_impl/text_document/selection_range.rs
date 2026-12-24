@@ -28,6 +28,10 @@ impl Kakehashi {
             return Ok(None);
         };
 
+        let Some(opened) = self.documents.get(&uri).map(|doc| doc.incarnation()) else {
+            return Ok(None);
+        };
+
         // Without a parser there is no parse worth waiting for. Load the
         // language instead of only looking it up: `didOpen` may not have
         // loaded it yet, and a settings reload retires it until the reparse.
@@ -57,8 +61,8 @@ impl Kakehashi {
         let snapshot = loop {
             // Subscribe BEFORE checking (lost-wakeup guard, see
             // snapshot_for_tokens), then re-resolve per iteration
-            // (per-request re-resolution rule): a close/reopen between
-            // wakeups is observed here, never served.
+            // (per-request re-resolution rule), so that a close or reopen
+            // between wakeups is seen.
             let Some(mut receiver) = self.documents.subscribe_snapshots(&uri) else {
                 return Ok(None);
             };
@@ -66,6 +70,11 @@ impl Kakehashi {
                 // Unregistered or closed.
                 return Ok(None);
             };
+            if view.slot.current_incarnation != opened {
+                // Reopened during the load or the wait: the positions belong
+                // to the document that was open before.
+                return Err(crate::error::content_modified_error());
+            }
             match &view.slot.snapshot {
                 Some(snapshot) if snapshot.parsed_version == view.content_version => {
                     break std::sync::Arc::clone(snapshot);
