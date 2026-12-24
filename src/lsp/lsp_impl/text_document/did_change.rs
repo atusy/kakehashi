@@ -276,7 +276,7 @@ mod tests {
 
         // No syntax is named like this, so the language of the block is looked
         // for in its first line, and that scan does not end by itself.
-        let _hold = crate::language::heuristic::hold_first_line_scan("held by the edit test");
+        let hold = crate::language::heuristic::hold_first_line_scan("held by the edit test");
         edit(2, "```no-such-language\nheld by the edit test\n```\n").await;
         assert!(
             matches!(
@@ -285,6 +285,9 @@ mod tests {
             ),
             "the tree is published before the regions are resolved"
         );
+        tokio::time::timeout(limit, hold.scan_running())
+            .await
+            .expect("the block's first line must be scanned");
 
         edit(3, "```no-such-language\nanother line\n```\n").await;
         assert!(

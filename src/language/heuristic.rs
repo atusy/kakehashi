@@ -61,29 +61,47 @@ fn first_line_patterns(_first_line: &str) -> impl Iterator<Item = &'static First
 /// the scan of `first_line`: a scan that takes as long as the test wants.
 #[cfg(test)]
 fn first_line_patterns(first_line: &str) -> impl Iterator<Item = &'static FirstLinePattern> {
-    std::iter::repeat_with(|| HELD_SCANS.contains(first_line))
-        .take_while(|held| *held)
-        .flat_map(|_| FIRST_LINE_PATTERNS.iter())
-        .chain(FIRST_LINE_PATTERNS.iter())
+    std::iter::from_fn(|| {
+        HELD_SCANS.get(first_line)?.notify_one();
+        Some(FIRST_LINE_PATTERNS.iter())
+    })
+    .flatten()
+    .chain(FIRST_LINE_PATTERNS.iter())
 }
 
 #[cfg(test)]
-static HELD_SCANS: LazyLock<dashmap::DashSet<String>> = LazyLock::new(dashmap::DashSet::new);
+static HELD_SCANS: LazyLock<dashmap::DashMap<String, std::sync::Arc<tokio::sync::Notify>>> =
+    LazyLock::new(dashmap::DashMap::new);
 
 /// Keeps every scan of one first line from finishing until dropped.
 #[cfg(test)]
-pub(crate) struct FirstLineScanHold(String);
+pub(crate) struct FirstLineScanHold {
+    first_line: String,
+    running: std::sync::Arc<tokio::sync::Notify>,
+}
 
 #[cfg(test)]
 pub(crate) fn hold_first_line_scan(first_line: &str) -> FirstLineScanHold {
-    HELD_SCANS.insert(first_line.to_string());
-    FirstLineScanHold(first_line.to_string())
+    let running = std::sync::Arc::new(tokio::sync::Notify::new());
+    HELD_SCANS.insert(first_line.to_string(), std::sync::Arc::clone(&running));
+    FirstLineScanHold {
+        first_line: first_line.to_string(),
+        running,
+    }
+}
+
+#[cfg(test)]
+impl FirstLineScanHold {
+    /// Returns once a scan is being held.
+    pub(crate) async fn scan_running(&self) {
+        self.running.notified().await;
+    }
 }
 
 #[cfg(test)]
 impl Drop for FirstLineScanHold {
     fn drop(&mut self) {
-        HELD_SCANS.remove(&self.0);
+        HELD_SCANS.remove(&self.first_line);
     }
 }
 
