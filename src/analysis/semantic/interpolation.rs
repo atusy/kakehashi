@@ -572,14 +572,13 @@ mod tests {
         let mut parser = Parser::new();
         parser.set_language(&language).unwrap();
         let tree = parser.parse(&text, None).unwrap();
-        let query = Query::new(&language, EACH_DELIMITER).unwrap();
 
-        let collect = |cancel: &CancelToken| {
+        let collect = |query: &Query, cancel: &CancelToken| {
             let mut tokens = Vec::new();
             collect_host_tokens(
                 &text,
                 &tree,
-                &query,
+                query,
                 None,
                 None,
                 &text,
@@ -595,18 +594,29 @@ mod tests {
             )
             .then_some(tokens.len())
         };
-        let complete = collect(&CancelToken::default());
-        assert!(complete.is_some());
+        // How often a collection checks for cancellation until it is complete.
+        let checks = |query: &str| {
+            let query = Query::new(&language, query).unwrap();
+            let complete = collect(&query, &CancelToken::default());
+            assert!(complete.is_some());
+            (1..)
+                .find(|polls| {
+                    let cancel = CancelToken::default();
+                    cancel.cancel_after_polls(*polls);
+                    let collected = collect(&query, &cancel);
+                    assert!(
+                        collected.is_none() || collected == complete,
+                        "cancelled at poll {polls}"
+                    );
+                    collected.is_some()
+                })
+                .unwrap()
+        };
 
-        for polls in 1..100 {
-            let cancel = CancelToken::default();
-            cancel.cancel_after_polls(polls);
-            let collected = collect(&cancel);
-            assert!(
-                collected.is_none() || collected == complete,
-                "cancelled at poll {polls}"
-            );
-        }
+        // One of 64 work items checks: 200 opening and 200 closing delimiters
+        // are looked at, and 200 interpolations are emitted.
+        let without_strings = EACH_DELIMITER.replace("@string", "@_ignored");
+        assert!(checks(EACH_DELIMITER) - checks(&without_strings) >= 600 / 64);
     }
 
     /// The `a` looks like a line prefix to the inner string, but not to the
