@@ -363,6 +363,7 @@ impl Kakehashi {
             let region_ctx = DocumentRequestContext {
                 uri: uri.clone(),
                 resolved: resolved.clone(),
+                superseded: snapshot.superseded(),
                 region_end: None,
                 configs,
                 upstream_request_id: upstream_request_id.clone(),
@@ -904,13 +905,12 @@ async fn dispatch_preferred_formatting(
 /// the final text is byte-identical to the region's original content (no step
 /// changed anything, or the changes round-tripped), contributes no edit.
 ///
-/// Each step targets a unique scratch virtual document
-/// ([`scratch_region_id`]), so the bridge always sends a fresh `didOpen`
-/// carrying the current accumulated text — fixing the stale-content bug where a
-/// step reused an already-open canonical document and formatted the *original*
-/// region text. Scratch documents are `didClose`d solely by
-/// [`ScratchCleanupGuard`]'s Drop rather than per step, so cancellation can never
-/// leak one (concatenated-formatting-pipeline Decision point 7).
+/// Each step targets a unique scratch virtual document ([`scratch_region_id`]),
+/// so the bridge always sends a fresh `didOpen` carrying the current
+/// accumulated text and leaves the canonical region document with the text the
+/// host document has. Scratch documents are `didClose`d solely by
+/// [`ScratchCleanupGuard`]'s Drop rather than per step, so cancellation can
+/// never leak one (concatenated-formatting-pipeline Decision point 7).
 ///
 /// Cleanup is guaranteed even on cancel: every opened-but-not-yet-closed scratch
 /// document is tracked, and the guard's Drop — which fires on the normal return,
@@ -986,12 +986,10 @@ async fn dispatch_concatenated_formatting(
 
     // Each pipeline step targets a *fresh* scratch virtual document so the
     // bridge always performs a new `didOpen` carrying the current accumulated
-    // text. Reusing the canonical region virtual document would make a step
-    // format STALE text whenever that document is already open downstream (e.g.
-    // after a prior hover/diagnostic), because `send_formatting_request` only
-    // pushes content on the first `didOpen` (concatenated-formatting-pipeline
-    // Decision point 7, stale-content bug). The per-step counter makes the
-    // scratch id unique; scratch documents are `didClose`d solely by
+    // text. A step on the canonical region virtual document would bring that
+    // document to text the host document does not have
+    // (concatenated-formatting-pipeline Decision point 7). The per-step counter
+    // makes the scratch id unique; scratch documents are `didClose`d solely by
     // `ScratchCleanupGuard`'s Drop, not per step, so a cancel can't leak one.
     let step_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // A bounded run slot keeps concurrent requests distinct while allowing
@@ -1508,15 +1506,13 @@ fn lock_open_scratch(
 /// formatting pipeline.
 ///
 /// The pipeline feeds each server the *previous* server's output by passing the
-/// accumulated text to `send_formatting_request`. But the bridge only pushes
-/// that content downstream via `didOpen` when the virtual document is not yet
-/// open (`ensure_document_opened`); if the canonical region virtual document is
-/// already open for that server (common after a prior hover/diagnostic), the
-/// formatting request reuses the stale open document and the server formats the
-/// *original* region text, breaking the serial semantics
-/// (concatenated-formatting-pipeline, the stale-content bug). Giving each step a
-/// distinct `region_id` yields a distinct [`VirtualDocumentUri`], so the bridge
-/// always performs a fresh `didOpen` carrying the current accumulated text.
+/// accumulated text to `send_formatting_request`, which makes the server hold
+/// that text. On the canonical region virtual document, which is often open
+/// already (after a hover or a diagnostic), that would replace the region's
+/// text by an intermediate result the host document does not have
+/// (concatenated-formatting-pipeline). Giving each step a distinct `region_id`
+/// yields a distinct [`VirtualDocumentUri`], so the bridge always performs a
+/// fresh `didOpen` carrying the current accumulated text.
 ///
 /// The id keeps the canonical `region_id` as a prefix (so it stays unique per
 /// region — no host-file collision) and appends a `-kakehashi-scratch-{run}-{step}`

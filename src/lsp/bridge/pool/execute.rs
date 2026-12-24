@@ -2,8 +2,8 @@
 //! end-to-end lifecycle for every bridge request (hover, definition,
 //! documentLink, …). Steps: convert host URI, build virtual URI, register
 //! upstream for cancel forwarding, register with router, build request (via
-//! callback), ensure `didOpen`, send, await, unregister upstream, transform
-//! the response (via callback).
+//! callback), make the server hold the text the request was made for, send,
+//! await, unregister upstream, transform the response (via callback).
 
 use std::io;
 use std::sync::Arc;
@@ -259,7 +259,7 @@ impl LanguageServerPool {
         // wait_for_response completes normally (any exit path).
         let mut router_guard = RouterCleanupGuard::new(Arc::clone(handle.router()), request_id);
 
-        // Claim/didOpen and enqueue the request under the `connections` lock,
+        // Sync the document and enqueue the request under the `connections` lock,
         // after verifying `handle` is still the pool's LIVE connection for its
         // key. `handle` was fetched earlier; a concurrent respawn
         // (get_or_create's SpawnNew branch) could have removed it and PURGED the
@@ -270,6 +270,10 @@ impl LanguageServerPool {
         // the claim + send excludes the purge from interleaving — the same
         // guard the host path (`execute_host_request`) uses. Lock order
         // connections → document tracker matches the respawn purge.
+        //
+        // The same lock keeps the request behind its own text: whoever sends a
+        // `didOpen` or `didChange` needs it too, so no other text gets between
+        // the sync and the request.
         let sent_by;
         {
             let connections = self.connections().await;
@@ -287,7 +291,9 @@ impl LanguageServerPool {
                 ));
             }
 
-            // Send didOpen notification only if document hasn't been opened yet
+            // The server must hold the text this request was made for. If it
+            // cannot, the request fails rather than being answered for other
+            // text.
             if let Err(e) = self
                 .ensure_document_holds_request_text(
                     &mut ConnectionHandleSender(&handle),
@@ -460,16 +466,10 @@ impl LanguageServerPool {
     ) -> io::Result<T> {
         // `region_end` is `region_host_end(virtual_content, offset)`, derived
         // once per request by the fan-out (deriving it is O(virtual_content))
-        // and shared by every arm. The bound is SNAPSHOT-scoped, not
-        // wire-scoped: `virtual_content` and `offset` come from the
-        // preamble's document snapshot, while the open path
-        // (`ensure_document_opened`) deliberately substitutes the latest
-        // published content at enqueue time so later didChanges serialize
-        // behind a current didOpen. An edit landing between the snapshot and
-        // the enqueue can therefore still put this (validated) position past
-        // the content actually opened — the same in-flight staleness every
-        // LSP position request has, which downstream servers clamp. Closing
-        // it needs generation-bound opens (issue #996).
+        // and shared by every arm. `virtual_content` and `offset` come from the
+        // preamble's document snapshot, and the request is only enqueued behind
+        // that same text (`ensure_document_holds_request_text`), so a position
+        // found inside the region here is inside the document the server has.
         if !host_position_within_region_bounds(host_position, offset, region_end) {
             if host_position.line < offset.line() {
                 // Line above the region → almost certainly stale region data

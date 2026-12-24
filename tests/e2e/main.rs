@@ -68,6 +68,7 @@ mod e2e_on_type_formatting;
 mod e2e_organize_imports;
 mod e2e_push_diagnostics;
 mod e2e_reminted_region_close;
+mod e2e_request_text;
 mod e2e_resolve_reconnect;
 mod e2e_selection_range;
 mod e2e_semantic;

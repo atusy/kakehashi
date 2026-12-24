@@ -9,7 +9,7 @@
 //!
 //! This handler does NOT repair document state before dispatching. It used to,
 //! because a respawn purges the origin's virtual documents and — unlike the
-//! request paths — this path has no `ensure_document_opened` step. That repair
+//! request paths — this path does not open documents itself. That repair
 //! now runs when the replacement connection reaches `Ready`, off the
 //! user-facing path and covering every request path
 //! (execute-command-routing-token); needing a host document for it was the only

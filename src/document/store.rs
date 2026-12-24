@@ -157,6 +157,26 @@ impl DocumentStore {
         self.documents.get(uri).map(DocumentHandle::new)
     }
 
+    /// The token that is cancelled once `uri` moves past the revision
+    /// `(incarnation, content_version)`; already cancelled if that is not its
+    /// revision now. For readers of a `ParseSnapshot`, which names its revision
+    /// but carries no token.
+    pub(crate) fn superseded_token(
+        &self,
+        uri: &Url,
+        incarnation: u64,
+        content_version: u64,
+    ) -> crate::cancel::CancelToken {
+        self.documents
+            .get(uri)
+            .filter(|doc| {
+                doc.incarnation() == incarnation && doc.content_version() == content_version
+            })
+            .map_or_else(crate::cancel::CancelToken::already_cancelled, |doc| {
+                doc.version_cancel_token()
+            })
+    }
+
     // Lock safety: Uses entry() API for atomic check-and-update/insert operations,
     // eliminating race conditions between get_mut and insert.
     /// Test-only since the snapshot conversion removed the last production
@@ -809,6 +829,68 @@ mod tests {
             regions: None,
             layer_trees: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
+    }
+
+    /// The token of a snapshot and the one looked up for its revision are
+    /// cancelled together, by whatever moves the document past that revision.
+    #[test]
+    fn the_superseded_token_is_cancelled_by_an_edit_a_reload_and_a_close() {
+        type Supersede = fn(&DocumentStore, &Url);
+        let causes: [(&str, Supersede); 4] = [
+            ("edit", |store, uri| {
+                store.apply_edit(uri, "# new\n".to_string(), &[])
+            }),
+            ("edit back to the same text", |store, uri| {
+                store.apply_edit(uri, "# doc\n".to_string(), &[])
+            }),
+            ("reload", |store, _| {
+                store.invalidate_all_parses();
+            }),
+            ("close", |store, uri| {
+                store.remove(uri);
+            }),
+        ];
+        for (cause, supersede) in causes {
+            let store = DocumentStore::new();
+            let uri = Url::parse("file:///superseded.md").unwrap();
+            let text = "# doc\n";
+            store.insert(
+                uri.clone(),
+                text.to_string(),
+                Some("markdown".to_string()),
+                Some(markdown_tree(text)),
+            );
+            let snapshot = store.get(&uri).unwrap().snapshot().unwrap();
+            let revision = (snapshot.incarnation(), snapshot.content_version());
+            let looked_up = store.superseded_token(&uri, revision.0, revision.1);
+            assert!(!snapshot.superseded().is_cancelled(), "before the {cause}");
+            assert!(!looked_up.is_cancelled(), "before the {cause}");
+
+            supersede(&store, &uri);
+
+            assert!(snapshot.superseded().is_cancelled(), "after the {cause}");
+            assert!(looked_up.is_cancelled(), "after the {cause}");
+            assert!(
+                store
+                    .superseded_token(&uri, revision.0, revision.1)
+                    .is_cancelled(),
+                "a revision looked up after the {cause} is already superseded"
+            );
+        }
+    }
+
+    #[test]
+    fn the_superseded_token_of_another_lifetime_is_cancelled() {
+        let store = DocumentStore::new();
+        let uri = Url::parse("file:///superseded.md").unwrap();
+        let text = "# doc\n".to_string();
+        let first = store.insert(uri.clone(), text.clone(), None, None);
+        store.remove(&uri);
+        let second = store.insert(uri.clone(), text, None, None);
+        let version = store.get(&uri).unwrap().content_version();
+
+        assert!(store.superseded_token(&uri, first, version).is_cancelled());
+        assert!(!store.superseded_token(&uri, second, version).is_cancelled());
     }
 
     /// A parse of text an edit has moved on from — before that edit's own

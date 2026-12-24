@@ -189,7 +189,8 @@ pub(crate) struct DocumentTracker {
     /// last sent to that connection, with the version it was sent with and stamped
     /// with the [`Self::sync_sequence`] value of that send so
     /// [`Self::downstream_holds`] can tell whether it preceded a request).
-    /// [`Self::last_sent`] reads it to check server-initiated edits. It also
+    /// [`Self::last_sent`] reads it to check server-initiated edits, and to tell
+    /// whether the server holds the text a request was made for. It also
     /// lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
@@ -200,7 +201,7 @@ pub(crate) struct DocumentTracker {
     /// send) — keeping "fingerprint set ⟺ content sent" so the gate is never bumped
     /// without a corresponding sync. A content-changing version bump forgets the
     /// entry until its send is recorded, so a dropped send leaves none and the next
-    /// edit re-syncs.
+    /// edit or request re-syncs.
     ///
     /// A `std::sync::Mutex` (not tokio's): only ever held for a brief synchronous map
     /// op, never across an `.await`, so the async mutex's overhead is unwanted (mirrors
@@ -683,7 +684,7 @@ impl DocumentTracker {
         // until the send is recorded. Otherwise, should the region return to the
         // old text before then, `downstream_holds` would vouch for it while the
         // server answers against this content. A dropped send stays self-healing:
-        // with nothing recorded, the next edit re-sends.
+        // with nothing recorded, the next edit or request re-sends.
         if let Some(docs) = self
             .document_fingerprints
             .lock()
@@ -702,7 +703,7 @@ impl DocumentTracker {
     /// one the notification carried. Call this only after the send returns
     /// `Queued` — recording before the send (or on a dropped send) would mark
     /// content the server never received, defeating the self-heal on the next
-    /// edit.
+    /// edit or request.
     pub(super) async fn record_sent_content_fingerprint(
         &self,
         virtual_uri: &VirtualDocumentUri,

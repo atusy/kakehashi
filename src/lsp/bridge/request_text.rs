@@ -2,23 +2,41 @@
 
 use std::ops::Deref;
 
+use crate::cancel::CancelToken;
+
 /// The text of the block a bridged request is about, as the request's
-/// positions were computed on it. A type of its own, so that it cannot be
-/// confused with other text on the way to where the request is sent.
+/// positions were computed on it, and whether it is still the document's.
+///
+/// A server that holds other text answers for that text, so where the request
+/// is sent the server is brought to this one first
+/// (`LanguageServerPool::ensure_document_holds_request_text`). That is right
+/// only while the host revision the text was read from is the current one:
+/// later, it would take the server back to old text.
 #[derive(Clone, Debug)]
 pub(crate) struct RequestText {
     text: String,
+    superseded: CancelToken,
 }
 
 impl RequestText {
-    pub(crate) fn new(text: String) -> Self {
-        Self { text }
+    /// `superseded` must have been taken together with the snapshot `text` was
+    /// read from (`DocumentSnapshot::superseded`), or looked up for that
+    /// snapshot's revision (`DocumentStore::superseded_token`). The document's
+    /// token of a later moment would vouch for text it does not belong to.
+    pub(crate) fn new(text: String, superseded: CancelToken) -> Self {
+        Self { text, superseded }
     }
 
-    /// Text that is not a block of the host document: a scratch document's
-    /// own.
+    /// Text that is not a block of the host document, so that no edit
+    /// supersedes it: a scratch document's own.
     pub(crate) fn detached(text: impl Into<String>) -> Self {
-        Self::new(text.into())
+        Self::new(text.into(), CancelToken::default())
+    }
+
+    /// Whether the host document has moved past the revision this text was
+    /// read from. The block's own text may still be the same.
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.is_cancelled()
     }
 }
 

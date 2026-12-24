@@ -168,6 +168,10 @@ pub(crate) struct DocumentRequestContext {
     pub(crate) uri: Url,
     /// The resolved injection region with virtual content and region metadata.
     pub(crate) resolved: ResolvedInjection,
+    /// Cancelled once the document has moved past the revision `resolved` was
+    /// read from; what [`RequestText`](crate::lsp::bridge::RequestText) carries
+    /// to the servers.
+    pub(crate) superseded: crate::cancel::CancelToken,
     /// The region's end-of-content in host coordinates, when the producing
     /// path already derived it (the position/range preamble derives it for
     /// the bounds precheck). `None` on paths that never need it (diagnostics,
@@ -272,6 +276,8 @@ struct PreambleResult {
     region_end: Position,
     incarnation: u64,
     content_version: u64,
+    /// See [`DocumentRequestContext::superseded`].
+    superseded: crate::cancel::CancelToken,
 }
 
 fn resolve_bridge_language_config_from_settings(
@@ -1134,6 +1140,7 @@ impl Kakehashi {
                 region_end,
                 incarnation: snapshot.incarnation(),
                 content_version: snapshot.content_version(),
+                superseded: snapshot.superseded(),
             },
             position,
             range_end,
@@ -1324,6 +1331,7 @@ impl Kakehashi {
         Some(DocumentRequestContext {
             uri: preamble.uri,
             resolved: preamble.resolved,
+            superseded: preamble.superseded,
             region_end: Some(preamble.region_end),
             configs,
             upstream_request_id: preamble.upstream_request_id,
@@ -1951,6 +1959,7 @@ impl Kakehashi {
                 upstream_request_id: upstream_request_id.clone(),
                 incarnation: snapshot.incarnation(),
                 content_version: snapshot.content_version(),
+                superseded: snapshot.superseded(),
             };
             // A region that resolves to no bridge config contributes nothing.
             let Some(document) =

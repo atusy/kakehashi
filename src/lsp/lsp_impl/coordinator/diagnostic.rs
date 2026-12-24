@@ -561,6 +561,7 @@ impl DiagnosticSnapshotPreparer {
                         contexts.push(DocumentRequestContext {
                             uri: uri.clone(),
                             resolved: resolved.clone(),
+                            superseded: snapshot.superseded(),
                             region_end: None,
                             configs: configs.clone(),
                             upstream_request_id: None,

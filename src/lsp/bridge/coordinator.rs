@@ -1569,7 +1569,7 @@ impl BridgeCoordinator {
     /// **Every** matching server, not a preferred one: the eager open is the
     /// only way a push-only server ever receives a region. It issues no
     /// request, so nothing opens the document lazily, and the pull path
-    /// returns on its capability check before `ensure_document_opened`. Any
+    /// returns on its capability check before it would open the document. Any
     /// ranking here would silently starve such a server whenever another
     /// server also matched the language — which, for an any-language server
     /// (any-language-server-wildcard), is every language that has a real
@@ -3932,8 +3932,8 @@ mod tests {
         // The eager open is the ONLY way a push-only server (one that
         // publishes diagnostics rather than answering pulls) ever receives a
         // region: it issues no request, so nothing opens the document lazily,
-        // and the pull path returns on its capability check before
-        // `ensure_document_opened`. Resolving one server per language starves
+        // and the pull path returns on its capability check before it would
+        // open the document. Resolving one server per language starves
         // it whenever another server also matches — and for a `"*"` server
         // that is every language that has a real server of its own.
         let coordinator = BridgeCoordinator::new();

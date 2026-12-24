@@ -646,11 +646,10 @@ mod tests {
     /// A scratch URI is distinct from the canonical region URI, so an
     /// already-open canonical document does NOT suppress the scratch `didOpen`.
     ///
-    /// This is the crux of the stale-content fix: when the canonical region
-    /// document is already open for a server (e.g. after a prior hover), the
-    /// formatting step targets a *different* URI, so `ensure_document_opened`
-    /// (gated on `is_document_opened`) still sends a fresh `didOpen` carrying the
-    /// current accumulated text rather than reusing the stale open document.
+    /// When the canonical region document is already open for a server (e.g.
+    /// after a prior hover), the formatting step targets a *different* URI, so
+    /// it opens a document of its own with the current accumulated text rather
+    /// than changing the canonical one.
     #[tokio::test]
     async fn scratch_uri_is_not_suppressed_by_open_canonical_document() {
         let pool = LanguageServerPool::new();

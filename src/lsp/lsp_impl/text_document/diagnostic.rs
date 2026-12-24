@@ -228,6 +228,12 @@ impl Kakehashi {
             .and_then(|snapshot| self.whole_document_regions(&uri, snapshot));
         let regions_unavailable = resolved_regions.is_none();
         let virt_regions = resolved_regions.unwrap_or_default();
+        // Without a snapshot there are no regions to ask about either.
+        let superseded =
+            snapshot.map_or_else(crate::cancel::CancelToken::already_cancelled, |snapshot| {
+                self.documents
+                    .superseded_token(&uri, snapshot.incarnation, snapshot.parsed_version)
+            });
         // Lightweight per-region metadata `(region_id, injection_language,
         // current offset)` for the pushFallback fold; the live pull below moves
         // the regions themselves.
@@ -290,6 +296,7 @@ impl Kakehashi {
                 let region_ctx = DocumentRequestContext {
                     uri: uri.clone(),
                     resolved: resolved.clone(),
+                    superseded: superseded.clone(),
                     region_end: None,
                     configs,
                     upstream_request_id: upstream_request_id.clone(),

@@ -325,9 +325,32 @@ pub(super) struct HostDocSyncState {
 pub(in crate::lsp::bridge) type HostDocuments =
     Mutex<HashMap<String, HashMap<ConnectionKey, HostDocSyncState>>>;
 
+/// The text a virtual document is opened with, and whether a document that is
+/// already open is brought to it.
 enum VirtualOpenContent<'a> {
+    /// Open with the newest text a forward pass has seen, or with this one if
+    /// there is none. Leave an open document alone.
     LatestKnown(&'a str),
+    /// See [`LanguageServerPool::ensure_document_holds_request_text`].
+    Request(&'a RequestText),
+    /// The caller keeps this text current: open with it, or bring an open
+    /// document to it.
     Snapshot(&'a str),
+}
+
+/// The request's text is no longer the document's, and the server holds, or
+/// would have been opened with, other text.
+fn superseded_request_text(
+    virtual_uri: &VirtualDocumentUri,
+    connection_key: &ConnectionKey,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        format!(
+            "bridge: {} moved past the text this request to {connection_key} was made for",
+            virtual_uri.to_uri_string()
+        ),
+    )
 }
 
 /// Cancellation-safe rollback for the pre-send virtual-document claim.
@@ -2644,8 +2667,9 @@ impl LanguageServerPool {
     }
 
     /// Send `didOpen` for the virtual document if not already opened, registering
-    /// all tracking state on success. Callers handle error cleanup (router entry
-    /// and upstream-request registry).
+    /// all tracking state on success. A document that is already open is left
+    /// alone, whatever text it holds; a request needs
+    /// [`Self::ensure_document_holds_request_text`].
     ///
     /// Uses `try_claim_for_open()` as a compare-and-swap. Concurrent callers wait
     /// for the owner to enqueue didOpen or finish rollback, then either reuse the
@@ -2672,8 +2696,27 @@ impl LanguageServerPool {
         .await
     }
 
-    /// Make the server hold the document a request is about, ahead of that
-    /// request.
+    /// Make the server hold the text a request was made for, ahead of that
+    /// request, or fail if it cannot:
+    ///
+    /// - The server holds that text: nothing to do. This is asked first, so a
+    ///   request made before an edit still goes out if the edit left its block
+    ///   alone, or was undone.
+    /// - It holds other text, or a dropped send left it unknown: send the
+    ///   request's text while that is the document's current text. Later, it
+    ///   would take the server back to old text, so fail.
+    /// - The document is not open: open it with the request's text. Fail if
+    ///   the document has moved on and the text last forwarded for the block is
+    ///   another one.
+    ///
+    /// The caller holds `connections` until the request is enqueued. Every
+    /// sender of a `didOpen` or `didChange` acquires the document's transition
+    /// under that map, so none can put other text between this and the
+    /// request. A `didClose` can: it takes the transition alone, and the
+    /// server then answers about a document it no longer has.
+    ///
+    /// An edit that lands after the text was found current is forwarded behind
+    /// the request, because its pass needs `connections` as well.
     pub(crate) async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
@@ -2682,43 +2725,104 @@ impl LanguageServerPool {
         text: &RequestText,
         connection_key: &ConnectionKey,
     ) -> io::Result<()> {
-        self.ensure_document_opened(sender, host_uri, virtual_uri, text, connection_key)
-            .await
+        self.ensure_document_opened_with_content(
+            sender,
+            host_uri,
+            virtual_uri,
+            VirtualOpenContent::Request(text),
+            connection_key,
+        )
+        .await
+    }
+
+    /// The part of [`Self::ensure_document_holds_request_text`] for a document
+    /// that is open. Called with the transition lock held.
+    async fn bring_open_document_to_request_text<S: message_sender::MessageSender>(
+        &self,
+        sender: &mut S,
+        virtual_uri: &VirtualDocumentUri,
+        text: &RequestText,
+        connection_key: &ConnectionKey,
+        connection_generation: u64,
+    ) -> io::Result<()> {
+        if self
+            .last_sent(
+                &virtual_uri.to_uri_string(),
+                connection_key,
+                connection_generation,
+            )
+            .is_some_and(|sent| sent.is_text(text))
+        {
+            return Ok(());
+        }
+        if text.is_superseded() {
+            return Err(superseded_request_text(virtual_uri, connection_key));
+        }
+        if !self
+            .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
+            .await?
+        {
+            // The document stopped being tracked in between.
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "bridge: {} is being closed on {connection_key}",
+                    virtual_uri.to_uri_string()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Called with the document transition lock held so the repair cannot race
     /// another open or content update. Only confirmed sends advance the content
-    /// fingerprint, allowing a failed enqueue to be retried.
+    /// fingerprint, allowing a failed enqueue to be retried. Returns whether a
+    /// `didChange` was sent; it is not when `content` is already recorded as
+    /// sent, or when the document is not tracked for this connection.
     async fn sync_open_document_from_snapshot<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
         virtual_uri: &VirtualDocumentUri,
         content: &str,
         connection_key: &ConnectionKey,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let uri = virtual_uri
             .to_uri_string()
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if let Some(version) = self
+        let Some(version) = self
             .increment_version_if_content_changed(virtual_uri, connection_key, content)
             .await
-        {
-            let params = DidChangeTextDocumentParams {
-                text_document: VersionedTextDocumentIdentifier::new(uri, version),
-                content_changes: vec![TextDocumentContentChangeEvent {
-                    range: None,
-                    range_length: None,
-                    text: content.to_owned(),
-                }],
-            };
-            sender
-                .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
-                .await?;
-            self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
-                .await;
-        }
-        Ok(())
+        else {
+            return Ok(false);
+        };
+        let params = DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier::new(uri, version),
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: None,
+                range_length: None,
+                text: content.to_owned(),
+            }],
+        };
+        sender
+            .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
+            .await?;
+        self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
+            .await;
+        Ok(true)
+    }
+
+    /// The text of a block that a forward pass last resolved, whether or not
+    /// it was sent anywhere.
+    fn latest_virtual_content(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> Option<Arc<str>> {
+        let host = self.latest_virtual_contents.get(host_uri)?;
+        let regions = host.contents.get(virtual_uri.language())?;
+        let content = regions.get(virtual_uri.region_id())?;
+        Some(Arc::clone(content.value()))
     }
 
     async fn ensure_document_opened_with_content<S: message_sender::MessageSender>(
@@ -2761,15 +2865,20 @@ impl LanguageServerPool {
             {
                 let result = match content {
                     VirtualOpenContent::LatestKnown(_) => Ok(()),
-                    VirtualOpenContent::Snapshot(text) => {
-                        self.sync_open_document_from_snapshot(
+                    VirtualOpenContent::Request(text) => {
+                        self.bring_open_document_to_request_text(
                             sender,
                             virtual_uri,
                             text,
                             connection_key,
+                            connection_generation,
                         )
                         .await
                     }
+                    VirtualOpenContent::Snapshot(text) => self
+                        .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
+                        .await
+                        .map(|_sent| ()),
                 };
                 drop(transition_guard);
                 self.remove_open_transition_lock_if_unshared(
@@ -2822,27 +2931,38 @@ impl LanguageServerPool {
         self.document_tracker
             .register_pending_document(host_uri, virtual_uri, connection_key)
             .await;
-        // A deferred open refreshes from the forwarded-content cache as close
-        // to enqueue as possible. A revision-guarded repair already owns newer
-        // authoritative text: that cache can still trail the completed parse.
+        // The forwarded-content cache and the request's token are read here,
+        // after the claim, and not before it. A forward pass records its text
+        // and then looks for connections that have the document open or
+        // claimed. Reading first would leave a gap in which the pass finds no
+        // claim to follow up on and this opens the document with the old text.
+        //
+        // A deferred open refreshes from that cache as close to enqueue as
+        // possible. A revision-guarded repair and a request made for the
+        // current text already own newer authoritative text: the cache can
+        // still trail the completed parse.
         let (provided, current_content) = match content {
-            VirtualOpenContent::LatestKnown(provided) => (
-                provided,
-                self.latest_virtual_contents.get(host_uri).and_then(|host| {
-                    host.contents
-                        .get(virtual_uri.language())
-                        .and_then(|regions| {
-                            regions
-                                .get(virtual_uri.region_id())
-                                .map(|entry| Arc::clone(entry.value()))
-                        })
-                }),
-            ),
+            VirtualOpenContent::LatestKnown(provided) => {
+                (provided, self.latest_virtual_content(host_uri, virtual_uri))
+            }
+            VirtualOpenContent::Request(text) => (&**text, None),
             VirtualOpenContent::Snapshot(provided) => (provided, None),
         };
+        let refused = match content {
+            VirtualOpenContent::Request(text) if text.is_superseded() => self
+                .latest_virtual_content(host_uri, virtual_uri)
+                .is_some_and(|latest| *latest != **text),
+            _ => false,
+        };
         let virtual_content = current_content.as_deref().unwrap_or(provided);
-        let did_open = build_didopen_notification(virtual_uri, virtual_content);
-        if let Err(e) = sender.send_notification(did_open).await {
+        let sent = if refused {
+            Err(superseded_request_text(virtual_uri, connection_key))
+        } else {
+            sender
+                .send_notification(build_didopen_notification(virtual_uri, virtual_content))
+                .await
+        };
+        if let Err(e) = sent {
             self.document_tracker
                 .rollback_open_claim_if(host_uri, virtual_uri, connection_key, &claim)
                 .await;
@@ -5371,6 +5491,7 @@ fn incapable_shared_serves(handle: &ConnectionHandle, root: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cancel::CancelToken;
     use crate::lsp::bridge::actor::{OutboundMessage, RouteResult, spawn_reader_task};
     use crate::lsp::bridge::protocol::RegionOffset;
     use std::time::Duration;
@@ -8718,6 +8839,219 @@ mod tests {
         };
         assert_eq!(change["method"], "textDocument/didChange");
         assert_eq!(change["params"]["contentChanges"][0]["text"], "current");
+    }
+
+    /// One server and one block, for the rule that decides what goes out ahead
+    /// of a request.
+    struct RequestTextRule {
+        pool: LanguageServerPool,
+        host_uri: Url,
+        virtual_uri: VirtualDocumentUri,
+        key: ConnectionKey,
+        sender: tokio::sync::mpsc::Sender<OutboundMessage>,
+        queue: tokio::sync::mpsc::Receiver<OutboundMessage>,
+    }
+
+    /// Whether the document has moved past a request's revision.
+    #[derive(Clone, Copy)]
+    enum Revision {
+        Current,
+        Superseded,
+    }
+    use Revision::{Current, Superseded};
+
+    impl RequestTextRule {
+        async fn new(queue_capacity: usize) -> Self {
+            let pool = LanguageServerPool::new();
+            let host_uri = Url::parse("file:///test/request-text.md").unwrap();
+            pool.open_host_incarnation(&host_uri, 1).await;
+            let virtual_uri =
+                VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+            let (sender, queue) = tokio::sync::mpsc::channel(queue_capacity);
+            Self {
+                pool,
+                host_uri,
+                virtual_uri,
+                key: ConnectionKey::for_server("lua"),
+                sender,
+                queue,
+            }
+        }
+
+        /// Prepare the server for a request made for `text`: whether the
+        /// request may go out, and what was queued ahead of it.
+        async fn request(
+            &mut self,
+            text: &str,
+            revision: Revision,
+        ) -> (Result<(), io::ErrorKind>, Vec<String>) {
+            let superseded = match revision {
+                Current => CancelToken::default(),
+                Superseded => CancelToken::already_cancelled(),
+            };
+            let outcome = self
+                .pool
+                .ensure_document_holds_request_text(
+                    &mut self.sender,
+                    &self.host_uri,
+                    &self.virtual_uri,
+                    &RequestText::new(text.to_owned(), superseded),
+                    &self.key,
+                )
+                .await
+                .map_err(|error| error.kind());
+            (outcome, self.drain())
+        }
+
+        async fn make_server_hold(&mut self, text: &str) {
+            assert_eq!(self.request(text, Current).await.0, Ok(()));
+        }
+
+        fn drain(&mut self) -> Vec<String> {
+            let mut queued = Vec::new();
+            while let Ok(OutboundMessage::Untracked(message)) = self.queue.try_recv() {
+                let params = &message["params"];
+                let text = params["contentChanges"][0]["text"]
+                    .as_str()
+                    .or(params["textDocument"]["text"].as_str())
+                    .expect("a message that carries text");
+                queued.push(format!("{} {text}", message["method"].as_str().unwrap()));
+            }
+            queued
+        }
+    }
+
+    fn sent(messages: &[&str]) -> (Result<(), io::ErrorKind>, Vec<String>) {
+        (Ok(()), messages.iter().map(|m| m.to_string()).collect())
+    }
+
+    fn refused() -> (Result<(), io::ErrorKind>, Vec<String>) {
+        (Err(io::ErrorKind::NotConnected), Vec::new())
+    }
+
+    const OPEN_A: &str = "textDocument/didOpen A";
+    const CHANGE_A: &str = "textDocument/didChange A";
+    const CHANGE_B: &str = "textDocument/didChange B";
+
+    #[tokio::test]
+    async fn a_request_brings_the_server_to_its_text_once() {
+        let mut rule = RequestTextRule::new(4).await;
+        assert_eq!(rule.request("A", Current).await, sent(&[OPEN_A]));
+        assert_eq!(rule.request("A", Current).await, sent(&[]));
+        assert_eq!(rule.request("B", Current).await, sent(&[CHANGE_B]));
+        assert_eq!(rule.request("B", Current).await, sent(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_late_request_neither_takes_the_server_back_nor_goes_out() {
+        let mut rule = RequestTextRule::new(4).await;
+        rule.make_server_hold("A").await;
+        rule.make_server_hold("B").await;
+        assert_eq!(rule.request("A", Superseded).await, refused());
+        assert_eq!(
+            rule.request("B", Current).await,
+            sent(&[]),
+            "the refused request left the server's text alone"
+        );
+    }
+
+    /// The text decides before the age does: a late request goes out when the
+    /// server holds just what it was made for.
+    #[tokio::test]
+    async fn an_undone_edit_is_judged_by_its_text() {
+        let mut rule = RequestTextRule::new(4).await;
+        rule.make_server_hold("A").await;
+        // A -> B -> A before anything was forwarded.
+        assert_eq!(rule.request("B", Superseded).await, refused());
+        assert_eq!(rule.request("A", Superseded).await, sent(&[]));
+        // B reaches the server, then the undo that is not forwarded yet.
+        assert_eq!(rule.request("B", Current).await, sent(&[CHANGE_B]));
+        assert_eq!(rule.request("A", Current).await, sent(&[CHANGE_A]));
+        assert_eq!(rule.request("B", Superseded).await, refused());
+    }
+
+    /// A dropped `didChange` leaves the server's text unknown. The next
+    /// request for the current text sends it again, without waiting for an
+    /// edit; a late one cannot tell whether the server holds its text.
+    #[tokio::test]
+    async fn a_dropped_did_change_is_repaired_by_the_next_current_request() {
+        let mut rule = RequestTextRule::new(1).await;
+        rule.make_server_hold("A").await;
+        let filler = serde_json::json!({
+            "method": "filler", "params": { "textDocument": { "text": "" } }
+        });
+        rule.sender
+            .try_send(OutboundMessage::Untracked(filler))
+            .unwrap();
+        assert_eq!(
+            rule.request("B", Current).await,
+            (Err(io::ErrorKind::WouldBlock), vec!["filler ".to_owned()]),
+            "a request does not go out behind a didChange that was dropped"
+        );
+        assert_eq!(rule.request("A", Superseded).await, refused());
+        assert_eq!(rule.request("B", Current).await, sent(&[CHANGE_B]));
+    }
+
+    #[tokio::test]
+    async fn a_document_is_opened_with_the_text_of_a_current_request() {
+        let mut rule = RequestTextRule::new(4).await;
+        // The forward pass for the current text A has not run yet.
+        rule.pool
+            .record_latest_virtual_content(&rule.host_uri, 1, "lua", TEST_ULID_LUA_0, "older");
+        assert_eq!(rule.request("A", Current).await, sent(&[OPEN_A]));
+    }
+
+    #[tokio::test]
+    async fn a_document_is_not_opened_for_text_known_to_be_old() {
+        let mut rule = RequestTextRule::new(4).await;
+        rule.pool
+            .record_latest_virtual_content(&rule.host_uri, 1, "lua", TEST_ULID_LUA_0, "A");
+        assert_eq!(rule.request("older", Superseded).await, refused());
+        assert_eq!(
+            rule.request("A", Current).await,
+            sent(&[OPEN_A]),
+            "the refused request gave its claim back"
+        );
+    }
+
+    /// Nothing says that the block itself changed, and an edit that did change
+    /// it will be forwarded to the document opened here.
+    #[tokio::test]
+    async fn a_document_is_opened_for_a_late_request_when_no_newer_text_is_known() {
+        let mut rule = RequestTextRule::new(4).await;
+        assert_eq!(rule.request("A", Superseded).await, sent(&[OPEN_A]));
+
+        let mut rule = RequestTextRule::new(4).await;
+        rule.pool
+            .record_latest_virtual_content(&rule.host_uri, 1, "lua", TEST_ULID_LUA_0, "A");
+        assert_eq!(rule.request("A", Superseded).await, sent(&[OPEN_A]));
+    }
+
+    /// `None` for the new version means "unchanged" to a forward pass. Here the
+    /// text is known to differ, so it must not pass for a server that was
+    /// brought up to date.
+    #[tokio::test]
+    async fn a_request_fails_when_its_text_could_not_be_sent() {
+        let mut rule = RequestTextRule::new(4).await;
+        rule.make_server_hold("A").await;
+        rule.pool
+            .document_tracker
+            .lock_document_versions_for_test()
+            .await
+            .clear();
+        let generation = rule.pool.document_connection_generation(&rule.key);
+        let outcome = rule
+            .pool
+            .bring_open_document_to_request_text(
+                &mut rule.sender,
+                &rule.virtual_uri,
+                &RequestText::new("B".to_owned(), CancelToken::default()),
+                &rule.key,
+                generation,
+            )
+            .await
+            .map_err(|error| error.kind());
+        assert_eq!((outcome, rule.drain()), refused());
     }
 
     #[tokio::test]

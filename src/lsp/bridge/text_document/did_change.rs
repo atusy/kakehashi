@@ -56,11 +56,13 @@ impl LanguageServerPool {
         // For each injection, check if it's actually opened and send didChange
         for injection in injections {
             // Publish the latest content even when no downstream document is
-            // open yet. A first interactive request may still be awaiting the
-            // server handshake with an older snapshot; its didOpen consumes
+            // open yet. An eager open may still be awaiting the server
+            // handshake with an older snapshot; its didOpen consumes
             // this value after taking the per-document transition. Keep the
             // value after didOpen so a respawned server also reopens from the
-            // latest host content; unchanged edits avoid replacing it.
+            // latest host content; unchanged edits avoid replacing it. A
+            // request that waited as long is checked against it instead, and
+            // does not open the document if its own text is older.
             self.record_latest_virtual_content(
                 host_uri,
                 incarnation,
@@ -131,8 +133,8 @@ impl LanguageServerPool {
                 );
                 // Record the fingerprint ONLY on a confirmed enqueue (#422): a dropped
                 // send (full/closed queue) must leave no fingerprint for this content
-                // so the next edit re-sends, rather than marking content the server
-                // never received.
+                // so the next edit or request re-sends, rather than marking content
+                // the server never received.
                 if matches!(send_result, NotificationSendResult::Queued) {
                     self.record_sent_content_fingerprint(
                         &virtual_uri,

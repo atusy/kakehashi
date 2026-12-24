@@ -139,7 +139,10 @@ where
                 ctx.resolved.region.line_range.start,
                 ctx.resolved.line_column_offsets.clone(),
             ),
-            virtual_content: RequestText::new(ctx.resolved.virtual_content.clone()),
+            virtual_content: RequestText::new(
+                ctx.resolved.virtual_content.clone(),
+                ctx.superseded.clone(),
+            ),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),
             client_progress_token: client_progress_tokens
