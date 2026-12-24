@@ -1657,15 +1657,30 @@ mod tests {
         assert!(parsed.is_some(), "a live deadline parses normally");
     }
 
+    #[rstest::rstest]
+    #[case::no_language(None)]
+    #[case::parse_ended_without_a_tree(Some("rust"))]
     #[tokio::test]
-    async fn a_reload_reparse_without_a_language_releases_waiting_readers() {
+    async fn a_reload_reparse_without_a_tree_releases_waiting_readers(
+        #[case] language: Option<&str>,
+    ) {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
-        let uri = Url::parse("file:///test/no-language.unknown-923").unwrap();
         server
-            .documents
-            .insert(uri.clone(), "plain text".into(), None, None);
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), tree_sitter_rust::LANGUAGE.into());
+        let uri = Url::parse("file:///test/no-tree.unknown-923").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "fn main() {}".into(),
+            language.map(str::to_string),
+            None,
+        );
         server.documents.invalidate_all_parses();
+        // Makes a parse give up as a timeout does.
+        let live = server.documents.get(&uri).unwrap().version_cancel_token();
+        live.cancel();
 
         server.parse_coordinator().reparse_latest(&uri, None).await;
 
