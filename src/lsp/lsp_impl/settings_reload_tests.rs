@@ -505,6 +505,47 @@ async fn a_language_missing_after_a_reload_is_reported(#[case] selection_range: 
     .expect("the client should be told that the parser is missing");
 }
 
+/// The reparse loads a language before it reads the document. If the document
+/// is reopened in between, the reparse must leave the new lifetime to the parse
+/// of its own `didOpen`, which knows the language the client gave.
+#[tokio::test]
+async fn a_reparse_leaves_a_document_reopened_during_its_load_alone() {
+    let search_path = tempfile::tempdir().unwrap();
+    let (service, client) = server_with_builtin_rust();
+    let server = service.inner();
+    let _ = server
+        .language
+        .load_settings(&search_path_settings(search_path.path()));
+    let uri = Url::parse("file:///settings-reload/reopened.rs").unwrap();
+    let open = |language: &str| {
+        server.documents.insert(
+            uri.clone(),
+            "fn main() {}".into(),
+            Some(language.into()),
+            None,
+        )
+    };
+    open("old-dialect");
+    server.documents.invalidate_all_parses();
+
+    let parse = server.parse_coordinator();
+    let mut reparse = std::pin::pin!(parse.reparse_latest(&uri, None));
+    assert!(
+        futures::poll!(reparse.as_mut()).is_pending(),
+        "the load runs on the blocking pool"
+    );
+    server.documents.remove(&uri);
+    open("new-dialect");
+    reparse.await;
+
+    let view = server.documents.latest_snapshot(&uri).unwrap();
+    assert!(
+        view.slot.snapshot.is_none(),
+        "the path's grammar must not be installed for a language still loading"
+    );
+    client.abort();
+}
+
 /// The reload retires a language that was loaded on demand, so looking it up
 /// would answer `null` until the reparse has loaded it again.
 #[tokio::test]

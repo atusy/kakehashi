@@ -1138,6 +1138,9 @@ impl ParseCoordinator {
     /// it diffs cached token arrays by `result_id` (never `changed_ranges`), so as
     /// long as the seed keeps this reparse cheap the delta stays cheap too.
     pub(crate) async fn reparse_latest(&self, uri: &Url, ticket: Option<u64>) {
+        let Some(opened) = self.documents.get(uri).map(|doc| doc.incarnation()) else {
+            return;
+        };
         // As `didOpen` does before its parse. Without this, the reparse that
         // follows a settings reload finds no language and leaves the document
         // without a tree until something else loads the language.
@@ -1152,15 +1155,20 @@ impl ParseCoordinator {
         // channel, a plain advance with this prior-lifetime ticket would inflate it
         // and prematurely release a new-lifetime reader — and it is also
         // unnecessary, since a genuine close drops the channel and wakes its readers
-        // (they fall back). The incarnation isn't known on this path, but it isn't
-        // needed: only the post-read paths below (which captured it) advance, and
-        // they gate on it. `language_id` is captured so the tree write can reject a
+        // (they fall back). Only the post-read paths below advance, and they gate
+        // on the incarnation. `language_id` is captured so the tree write can reject a
         // reopen that changed the language while this parse was in flight. The
         // `incremental_seed` is the published tree (a cheap `Tree` clone) with the
         // edits logged since replayed; `None` after a full-text sync or for a
         // never-parsed document, in which case we parse from scratch.
         let (language_name, language_id, text, seed, incarnation, content_version, version_cancel) = {
-            let Some(doc) = self.documents.get(uri) else {
+            // Reopened during the load: the parse of that `didOpen` covers it, and
+            // detection here could miss a language that is still loading.
+            let Some(doc) = self
+                .documents
+                .get(uri)
+                .filter(|doc| doc.incarnation() == opened)
+            else {
                 return;
             };
             // `text_arc()` is a refcount bump, not a full copy of the document text
