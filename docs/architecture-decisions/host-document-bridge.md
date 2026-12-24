@@ -78,8 +78,9 @@ Partially implemented:
   `documentLink/resolve` uses the same origin, incarnation, connection-key,
   generation, reserved-key collision, and cancellation rules. It preserves the
   already-translated range while allowing the producer to materialize `target`,
-  `tooltip`, and updated opaque `data`; a virtual region that was moved, edited
-  or invalidated returns the original unresolved link, as it does for a lens.
+  `tooltip`, and updated opaque `data`; a virtual region that moved, was
+  invalidated or has other text than when the link was listed returns the
+  original unresolved link, as it does for a lens.
   Both layers bind opaque link data to
   the exact producing process: resolve never respawns or selects a replacement
   connection after a restart, configuration reroute, or pool-key change.
