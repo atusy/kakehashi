@@ -172,13 +172,17 @@ impl Kakehashi {
         // (before the closing-fence line's prefix), and a region the range
         // meets only there is not asked at all, as translation would
         // otherwise saturate the range onto text it does not cover or past
-        // the virtual EOF.
+        // the virtual EOF. A region without any text (empty front matter)
+        // has nothing to hint.
         let contexts: Vec<_> = self
             .resolve_bridge_contexts_for_all_overlapping_regions(lsp_uri, range, METHOD)
             .await
             .into_iter()
             .filter_map(|mut ctx| {
                 let resolved = &ctx.document.resolved;
+                if resolved.virtual_content.is_empty() {
+                    return None;
+                }
                 let offset = crate::lsp::bridge::RegionOffset::with_per_line_offsets(
                     resolved.region.line_range.start,
                     resolved.line_column_offsets.clone(),

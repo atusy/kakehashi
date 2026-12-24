@@ -1635,3 +1635,41 @@ fn e2e_inlay_hint_range_stops_at_the_virtual_end_before_a_closing_prefix() {
 
     shutdown_client(&mut client);
 }
+
+/// Empty front matter is a region without text, so a range over it asks no
+/// server, while front matter with text is asked.
+#[test]
+fn e2e_inlay_hint_range_over_an_empty_region_asks_no_region() {
+    let (mut client, _config_dir) =
+        init_mock_inlay_hint_client("inlay-hint-resolve", "yaml", false, None);
+    let open = |client: &mut LspClient, uri: &str, text: &str| {
+        client.send_notification(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": uri, "languageId": "markdown", "version": 1, "text": text
+            }}),
+        );
+    };
+    // Waiting for hints here also proves that the server is ready, so the
+    // null below cannot come from a server that is still starting.
+    let filled = "file:///test_inlay_hint_front_matter.md";
+    open(&mut client, filled, "---\na: 1\n---\ntext\n");
+    inlay_hints_with_retry(&mut client, filled, 0, 4);
+
+    let empty = "file:///test_inlay_hint_empty_front_matter.md";
+    open(&mut client, empty, "---\n---\ntext\n");
+    let response = client.send_request(
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": empty },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 3, "character": 0 }
+            }
+        }),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    assert!(response["result"].is_null(), "{response}");
+
+    shutdown_client(&mut client);
+}
