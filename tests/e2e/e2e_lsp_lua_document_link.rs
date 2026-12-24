@@ -1023,6 +1023,13 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
     // Not the block's first byte: an edit there gives the block a new id,
     // which refuses the link by itself.
     replace_one_character(&mut client, 3, 10, "2");
+    // Listing again waits for the reparse, so the old link is not refused
+    // merely because the parse is late, and shows that the block kept its id.
+    let relisted = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
+    assert_eq!(
+        relisted["data"]["kakehashi"]["region_id"],
+        link["data"]["kakehashi"]["region_id"]
+    );
     let response = client.send_request("documentLink/resolve", link.clone());
     assert_eq!(
         response["result"], link,
@@ -1048,6 +1055,8 @@ fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
 
     // `# Test` becomes `# Text`.
     replace_one_character(&mut client, 0, 4, "x");
+    // Listing again waits for the reparse; a late one refuses the link too.
+    document_links_with_retry(&mut client, EDITED_LINK_URI);
     // The second resolve sends back what the first one returned, without the
     // tooltip, so that only an answer of the server can supply it again.
     let mut item = link.clone();
