@@ -281,8 +281,9 @@ fn e2e_a_diagnostic_pull_right_behind_an_edit_reports_on_the_edited_text() {
 }
 
 /// A diagnostic pull waits for a starting server, so an edit can overtake it.
-/// The server is then opened with the newer text, or not yet, and must not be
-/// asked about the older one.
+/// If the pull lost its link to that edit, it would open the server with the
+/// old text and report on it. Whether it is refused does not show here, as the
+/// server also gets background pulls; unit tests cover that.
 #[test]
 fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
