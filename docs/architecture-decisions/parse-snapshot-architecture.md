@@ -533,6 +533,9 @@ the **explicit-action wait** above (`formatting`/`rename`), and the
 **serve-current token wait** (`semanticTokens` full/delta — parked, not
 polling; bounded by parse completion and released early by supersede/cancel).
 No other *per-keystroke* read ever waits.
+These are waits for a parse. Before it runs at all, a request about a document can
+also wait at the ingress gate until the edit before it is applied, for at most
+200 ms (see per-document-parse-scheduler).
 
 *(`kakehashi/node/*` stays staleness-reject: a node request resolves to a
 specific live-position node, so a stale-position answer is wrong, not merely
