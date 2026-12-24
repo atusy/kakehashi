@@ -644,16 +644,18 @@ fn selection_range_does_not_wait_for_a_slow_load() {
         );
         server.documents.invalidate_all_parses();
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            server.selection_range_impl(selection_range_params(&uri)),
-        )
-        .await;
+        // The clock stands still while the load is held, so only the 500 ms
+        // below pass: not enough for a wait for the load and one for the parse.
+        tokio::time::pause();
+        let mut request = std::pin::pin!(server.selection_range_impl(selection_range_params(&uri)));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(501)).await;
+        let answer = futures::poll!(request.as_mut());
         drop(release);
 
         assert_eq!(
-            result.expect("the request should not wait for the load"),
-            Err(crate::error::content_modified_error())
+            answer,
+            std::task::Poll::Ready(Err(crate::error::content_modified_error()))
         );
         client.abort();
     });
