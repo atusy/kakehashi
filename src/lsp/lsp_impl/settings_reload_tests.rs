@@ -446,6 +446,65 @@ async fn identical_reload_reparses_when_a_missing_parser_appeared() {
     client.abort();
 }
 
+/// Only one load of a missing language runs per settings load, so whoever runs
+/// it has to say why highlighting is gone; a later `didOpen` cannot.
+#[rstest::rstest]
+#[case::reparse(false)]
+#[case::selection_range(true)]
+#[tokio::test]
+async fn a_language_missing_after_a_reload_is_reported(#[case] selection_range: bool) {
+    use futures::StreamExt;
+    let search_path = tempfile::tempdir().unwrap();
+    let (service, socket) = LspService::new(Kakehashi::new);
+    let server = service.inner();
+    let settings = search_path_settings(search_path.path());
+    let _ = server.language.load_settings(&settings);
+    let uri = Url::parse("file:///settings-reload/gone.lua").unwrap();
+    server.documents.insert(
+        uri.clone(),
+        "local x = 1\n".into(),
+        Some("lua".into()),
+        None,
+    );
+    server.documents.invalidate_all_parses();
+
+    let request = async {
+        if selection_range {
+            let params = tower_lsp_server::ls_types::SelectionRangeParams {
+                text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+                    uri: url_to_uri(&uri).unwrap(),
+                },
+                positions: vec![Default::default()],
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            let _ = server.selection_range_impl(params).await;
+        } else {
+            server.parse_coordinator().reparse_latest(&uri, None).await;
+        }
+        std::future::pending::<()>().await
+    };
+    let reported = async {
+        let mut messages = std::pin::pin!(socket);
+        while let Some(message) = messages.next().await {
+            let params = message.params().map(ToString::to_string);
+            if message.method() == "window/logMessage"
+                && params.is_some_and(|params| params.contains("lua"))
+            {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            () = request => {}
+            () = reported => {}
+        }
+    })
+    .await
+    .expect("the client should be told that the parser is missing");
+}
+
 /// `didOpen` loads the language and then parses in a task of its own. A reload
 /// between the two retires the language again.
 #[tokio::test]

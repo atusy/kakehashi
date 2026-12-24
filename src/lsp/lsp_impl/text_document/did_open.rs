@@ -1841,7 +1841,12 @@ print("hello")
         #[case] cancel_after_publication: bool,
         #[case] reload_before_reconciliation: bool,
     ) {
-        let (service, _socket) = LspService::new(Kakehashi::new);
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        // The reparse reports that no parser exists for "text".
+        tokio::spawn(async move {
+            use futures::StreamExt;
+            while socket.next().await.is_some() {}
+        });
         let server = service.inner();
         configure_rust_self_host(server);
         let mut settings = (*server.settings_manager.load_settings()).clone();

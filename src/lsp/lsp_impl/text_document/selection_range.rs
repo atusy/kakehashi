@@ -31,9 +31,10 @@ impl Kakehashi {
         // Without a parser there is no parse worth waiting for. Load the
         // language instead of only looking it up: `didOpen` may not have
         // loaded it yet, and a settings reload retires it until the reparse.
-        let loaded = load_document_language(&self.language, &self.documents, &uri)
-            .await
-            .success
+        let stored = load_document_language(&self.language, &self.documents, &uri).await;
+        // Only the caller that runs a load gets its messages.
+        self.notifier().log_language_events(&stored.events).await;
+        let loaded = stored.success
             || match self.document_language(&uri) {
                 Some(name) => {
                     self.language

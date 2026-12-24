@@ -1140,14 +1140,10 @@ impl ParseCoordinator {
     pub(crate) async fn reparse_latest(&self, uri: &Url, ticket: Option<u64>) {
         // As `didOpen` does before its parse. Without this, the reparse that
         // follows a settings reload finds no language and leaves the document
-        // without a tree until something else loads the language. A failure is
-        // not reported: `didOpen` did, and detection may still find a parser.
-        let loaded = load_document_language(&self.language, &self.documents, uri).await;
-        let mut events = if loaded.success {
-            loaded.events
-        } else {
-            Vec::new()
-        };
+        // without a tree until something else loads the language.
+        let mut events = load_document_language(&self.language, &self.documents, uri)
+            .await
+            .events;
 
         // Re-read the latest text + detect the language under one read guard. A
         // missing document means a `didClose` ran — stop without touching the
@@ -1213,6 +1209,7 @@ impl ParseCoordinator {
             self.documents
                 .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
+            self.notifier().log_language_events(&events).await;
             return;
         };
         let load_result = self
