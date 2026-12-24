@@ -668,6 +668,25 @@ mod tests {
         assert_eq!(items, [(3, 'a'), (3, 'b'), (4, 'b'), (8, 'b'), (9, 'a')]);
     }
 
+    /// Enough hints at few positions that an unstable sort would reorder
+    /// them; short slices are sorted stably either way.
+    #[test]
+    fn merge_region_results_keeps_the_order_of_hints_at_one_position() {
+        let region = |tag: u32| (0..100).map(|n| (n % 3, tag, n)).collect::<Vec<_>>();
+        let merged = merge_region_results(
+            vec![
+                FanInResult::Done(Some(region(0))),
+                FanInResult::Done(Some(region(1))),
+            ],
+            |&(position, _, _)| position,
+        );
+        let FanInResult::Done(Some(items)) = merged else {
+            panic!("expected merged hints");
+        };
+        assert_eq!(items.len(), 200);
+        assert!(items.is_sorted(), "{items:?}");
+    }
+
     /// A single region's hints keep the server's own order, even unsorted,
     /// as they did before regions were merged.
     #[test]
