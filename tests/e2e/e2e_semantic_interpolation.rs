@@ -117,6 +117,19 @@ fn javascript_template_substitution_is_not_string() {
     );
 }
 
+/// The first `(` is not a delimiter but text, like the first `$` in CMake's
+/// `"$${name}"`. CMake's parser is not installed for the tests.
+#[test]
+fn literal_delimiter_before_an_interpolation_is_string() {
+    let (mut client, _query) =
+        init_client_with_query("javascript", r#"(array) @string "(" @punctuation.special"#);
+
+    assert_eq!(
+        string_parts(&mut client, "javascript", "[((a) => b)]"),
+        ["[(", " => b)]"],
+    );
+}
+
 /// Queries written for `@none` get the same result, whether an interpolation
 /// is located by `@none`, by its delimiters, or by both.
 #[test]
