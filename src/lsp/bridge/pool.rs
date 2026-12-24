@@ -2700,8 +2700,8 @@ impl LanguageServerPool {
     /// request, or fail if it cannot:
     ///
     /// - The server holds that text: nothing to do. This is asked first, so a
-    ///   request made before an edit still goes out if the edit left its block
-    ///   alone, or was undone.
+    ///   request made before an edit still goes out if the server already had
+    ///   its text and the edit was in another block, or was undone.
     /// - It holds other text, or a dropped send left it unknown: send the
     ///   request's text while that is the document's current text. Later, it
     ///   would take the server back to old text, so fail.

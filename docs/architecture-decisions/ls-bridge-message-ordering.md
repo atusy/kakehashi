@@ -370,8 +370,9 @@ closed since the request read it.
 | has not opened the document | no longer current, and the text last forwarded for the block differs | nothing; the request fails |
 | has not opened the document | no longer current, and that text is the same or there is none | `didOpen` with the request's text, then the request |
 
-- The first row holds however old the request is. An edit in another block, or
-  one that was undone, does not cost it its answer.
+- The first row holds however old the request is. If the server already has the
+  request's text, an edit in another block, or one that was undone, does not cost
+  the request its answer.
 - A request that fails here counts as a failure of that one server. Another
   server or layer can still answer, and the bridge does not take the failure for
   that server's empty answer. The client cannot always tell the two apart: with no
