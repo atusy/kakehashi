@@ -244,8 +244,9 @@ impl Document {
     }
 
     /// A snapshot of the current inputs carrying `tree` and nothing derived —
-    /// the reload placeholder and the test fixtures' published tree.
-    fn bare_snapshot(&self, tree: Option<Tree>) -> Arc<ParseSnapshot> {
+    /// the reload placeholder, a parse that ended without a tree, and the test
+    /// fixtures' published tree.
+    pub(super) fn bare_snapshot(&self, tree: Option<Tree>) -> Arc<ParseSnapshot> {
         Arc::new(ParseSnapshot {
             text: Arc::clone(&self.text),
             tree,

@@ -553,17 +553,7 @@ impl DocumentStore {
         if doc.latest_snapshot_slot().snapshot.is_some() {
             return;
         }
-        let snapshot = super::snapshot::ParseSnapshot {
-            text: doc.text_arc(),
-            tree: None,
-            language: doc.language_id().map(|s| s.to_string()),
-            parsed_version: doc.content_version(),
-            incarnation: doc.incarnation(),
-            injection_regions: None,
-            regions: None,
-            layer_trees: std::sync::Arc::new(std::sync::OnceLock::new()),
-        };
-        doc.publish_snapshot(&Arc::new(snapshot));
+        doc.publish_snapshot(&doc.bare_snapshot(None));
     }
 
     /// The CURRENT snapshot's fully resolved injection regions, or `None` when
