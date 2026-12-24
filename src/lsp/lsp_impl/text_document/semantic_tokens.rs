@@ -438,8 +438,8 @@ impl Kakehashi {
             return Ok(Some(SemanticTokensResult::Tokens(cached)));
         }
 
-        // Validity key for the snapshot's text under the generation captured at
-        // the top: keys both the unchanged-document cache short-circuit below
+        // Validity key for the snapshot's text under the generation captured
+        // above: keys both the unchanged-document cache short-circuit below
         // and the store of the freshly computed tokens. Keying off the
         // snapshot's own text hash means a compute racing a fresh edit stores
         // under its own text's hash, which a post-edit request never looks up.
@@ -830,8 +830,8 @@ impl Kakehashi {
             )));
         }
 
-        // Validity key for the snapshot's text under the generation captured at
-        // the top (see semanticTokens/full for why snapshot-text keying makes
+        // Validity key for the snapshot's text under the generation captured
+        // above (see semanticTokens/full for why snapshot-text keying makes
         // a compute racing a fresh edit cache-safe).
         let cache_key = self.cache.cache_key_for(&text, token_generation);
 
