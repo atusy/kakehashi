@@ -523,17 +523,21 @@ mod tests {
         assert_eq!(cut(&tokens, text), expected);
     }
 
-    #[test]
-    fn lone_delimiter_before_other_punctuation_of_its_kind_locates_an_interpolation() {
+    #[rstest]
+    #[case::not_captured("", "((a) => b)")]
+    #[case::captured_in_a_pair(
+        r#"(formal_parameters "(" @punctuation.special ")" @punctuation.special)"#,
+        "(a)"
+    )]
+    fn delimiter_after_a_lone_one_counts_if_captured(#[case] next: &str, #[case] expected: &str) {
         let text = "[((a) => b)]";
-
-        let tokens = collect(
-            &tree_sitter_javascript::LANGUAGE.into(),
-            r#"(array) @string (parenthesized_expression "(" @punctuation.special)"#,
-            text,
+        let query = format!(
+            r#"(array) @string (parenthesized_expression "(" @punctuation.special) {next}"#
         );
 
-        assert_eq!(cut(&tokens, text), ["((a) => b)"]);
+        let tokens = collect(&tree_sitter_javascript::LANGUAGE.into(), &query, text);
+
+        assert_eq!(cut(&tokens, text), [expected]);
     }
 
     #[test]
