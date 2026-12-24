@@ -906,9 +906,8 @@ fn e2e_virtual_document_link_resolve_reply_after_a_reopen_is_discarded() {
 }
 
 /// A `didChange` can land while the downstream is still answering a resolve;
-/// the link envelope carries no revision stamp, so the region geometry is
-/// checked again after the reply, and a region the edit moved refuses the
-/// target.
+/// the region is checked again after the reply, and one the edit moved refuses
+/// the target.
 #[test]
 fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_is_discarded() {
     let (mut client, _config_dir) =
@@ -947,6 +946,110 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
     assert_eq!(
         response["result"], link,
         "a reply that lands after the region moved must leave the link unresolved: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+const EDITED_LINK_URI: &str = "file:///test_document_link_equal_length_edit.md";
+
+/// Open a document with one lua block, whose content is host line 3, and
+/// return the block's unresolved link.
+fn open_block_with_link(mode: &str) -> (LspClient, tempfile::TempDir, Value) {
+    let (mut client, config_dir) = init_mock_document_link_client(mode, "lua", false, None);
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": EDITED_LINK_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n"
+        }}),
+    );
+    let link = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
+    (client, config_dir, link)
+}
+
+/// Replace the character at `character` of host line `line` by `text`, which
+/// keeps every line and column of the document in place.
+fn replace_one_character(client: &mut LspClient, line: u32, character: u32, text: &str) {
+    assert_eq!(text.len(), 1, "the edit must keep the line's length");
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": EDITED_LINK_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": line, "character": character },
+                    "end": { "line": line, "character": character + 1 }
+                },
+                "text": text
+            }]
+        }),
+    );
+}
+
+/// An edit of equal length leaves the block where it was, but the link was
+/// made for the text before it: `local x = 1` becomes `local x = 2`.
+#[test]
+fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_block() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve");
+
+    // Not the block's first byte: an edit there gives the block a new id,
+    // which refuses the link by itself.
+    replace_one_character(&mut client, 3, 10, "2");
+    let response = client.send_request("documentLink/resolve", link.clone());
+    assert_eq!(
+        response["result"], link,
+        "a link made for the old text must come back unchanged: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// Links stay on screen while the user types somewhere else, so an edit
+/// outside the block must not keep its link from being resolved.
+#[test]
+fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve");
+
+    // `# Test` becomes `# Text`.
+    replace_one_character(&mut client, 0, 4, "x");
+    // The second resolve sends back what the first one returned.
+    let mut item = link.clone();
+    for _ in 0..2 {
+        let response = client.send_request("documentLink/resolve", item);
+        item = response["result"].clone();
+        assert_eq!(
+            item["tooltip"], "mock resolved:link-1",
+            "the block's text is unchanged, so its link must resolve: {response}"
+        );
+        assert_eq!(item["range"], link["range"]);
+    }
+
+    shutdown_client(&mut client);
+}
+
+/// The equal-length edit can also land while the downstream is still
+/// answering; the target then belongs to the text before the edit.
+#[test]
+fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discarded() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-delayed-resolve");
+
+    let request_id = client.send_request_async("documentLink/resolve", link.clone());
+    assert!(
+        client.wait_for_log_message(
+            "document-link-resolve-started",
+            std::time::Duration::from_secs(10)
+        ),
+        "resolve must reach the downstream before the edit"
+    );
+    // The mock answers the parked resolve on the block's didChange.
+    replace_one_character(&mut client, 3, 10, "2");
+    let response = client.receive_response_for_id_public(request_id);
+    assert_eq!(
+        response["result"], link,
+        "a reply that lands after the block's text changed must leave the link unresolved: {response}"
     );
 
     shutdown_client(&mut client);

@@ -19,9 +19,9 @@
 //! relaunch or a routing-key change never hands process-owned lens data to a
 //! replacement (the documentLink twin follows the same rule).
 //!
-//! Resolution fails soft for stale regions, missing servers, replaced
-//! producers, connection errors, and parse failures: the lens returns
-//! unresolved with its envelope intact. Client cancellation is the exception
+//! Resolution fails soft for regions that moved or whose text changed, missing
+//! servers, replaced producers, connection errors, and parse failures: the
+//! lens returns unresolved with its envelope intact. Client cancellation is the exception
 //! and surfaces as `RequestCancelled`; clients re-request lenses on change,
 //! so the ordinary fail-soft window is short (#355 maintainer decision).
 //!
@@ -50,7 +50,7 @@ use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::{
-    ENVELOPE_KEY, nests_reserved_key, should_envelope, wrap_envelope,
+    ENVELOPE_KEY, block_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
 };
 
 /// Envelope stored in `CodeLens.data` for routing `codeLens/resolve` (#355).
@@ -88,6 +88,11 @@ pub(crate) struct CodeLensEnvelope {
     pub(crate) connection_key: Option<ConnectionKey>,
     /// Region offset snapshot for coordinate translation at resolve time.
     pub(crate) offset: EnvelopeOffset,
+    /// The block's text the lens was made for
+    /// ([`block_text_stamp`]). `None` on the host layer, whose lenses are
+    /// resolved against the document's current text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_stamp: Option<String>,
     /// The downstream server's original `data` value (preserved verbatim).
     pub(crate) inner: Option<Value>,
     /// Host-layer lens: coordinates and URI already name the real document,
@@ -116,6 +121,7 @@ struct CodeLensEnvelopeContext<'a> {
     connection_generation: Option<u64>,
     connection_key: Option<&'a ConnectionKey>,
     offset: &'a RegionOffset,
+    text_stamp: Option<&'a str>,
     host_layer: bool,
 }
 
@@ -131,6 +137,7 @@ fn envelope_lens_data(lens: &mut CodeLens, ctx: &CodeLensEnvelopeContext) {
         connection_generation: ctx.connection_generation,
         connection_key: ctx.connection_key.cloned(),
         offset: EnvelopeOffset::from(ctx.offset),
+        text_stamp: ctx.text_stamp.map(str::to_string),
         inner: None,
         host_layer: ctx.host_layer,
     };
@@ -167,6 +174,7 @@ fn re_envelope_lens(lens: &mut CodeLens, envelope: &CodeLensEnvelope) {
         connection_generation: envelope.connection_generation,
         connection_key: envelope.connection_key.as_ref(),
         offset: &RegionOffset::from(&envelope.offset),
+        text_stamp: envelope.text_stamp.as_deref(),
         host_layer: envelope.host_layer,
     };
     envelope_lens_data(lens, &ctx);
@@ -191,6 +199,7 @@ pub(crate) fn envelope_host_code_lenses(
         connection_generation: Some(connection_generation),
         connection_key: Some(connection_key),
         offset: &offset,
+        text_stamp: None,
         host_layer: true,
     };
     for lens in lenses {
@@ -259,6 +268,7 @@ impl LanguageServerPool {
                 build_code_lens_request(virtual_uri, request_id, client_progress_token)
             },
             |response, ctx| {
+                let text_stamp = block_text_stamp(virtual_content);
                 let envelope_ctx = CodeLensEnvelopeContext {
                     server_name,
                     host_uri: &host_uri_string,
@@ -268,6 +278,7 @@ impl LanguageServerPool {
                     connection_generation: Some(connection_generation),
                     connection_key: Some(&connection_key),
                     offset: ctx.offset,
+                    text_stamp: Some(&text_stamp),
                     host_layer: false,
                 };
                 transform_code_lens_response_to_host(
@@ -734,6 +745,7 @@ mod tests {
             connection_generation: None,
             connection_key: None,
             offset,
+            text_stamp: Some("a430d84680aabd0b"),
             host_layer: false,
         }
     }
@@ -763,6 +775,7 @@ mod tests {
             connection_key: Some(key),
             offset: EnvelopeOffset::from(&RegionOffset::new(0, 0)),
             inner: Some(json!({ "token": 1 })),
+            text_stamp: None,
             host_layer: true,
         };
         let upstream_id = UpstreamId::Number(77);

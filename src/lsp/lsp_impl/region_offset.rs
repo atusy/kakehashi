@@ -35,7 +35,9 @@ use super::Kakehashi;
 use crate::document::DocumentStore;
 use crate::language::injection::ResolvedInjection;
 use crate::language::{InjectionResolver, LanguageCoordinator};
-use crate::lsp::bridge::{BridgeCoordinator, EnvelopeOffset, RegionOffset, region_host_end};
+use crate::lsp::bridge::{
+    BridgeCoordinator, EnvelopeOffset, RegionOffset, block_text_stamp, region_host_end,
+};
 
 /// How long a resolve gate waits for the post-edit reparse before it reads the
 /// region as stale. Matches the request handlers' stale-snapshot deadline.
@@ -90,7 +92,8 @@ impl Kakehashi {
     }
 
     /// Whether the injection region a resolve envelope names still resolves
-    /// to the offset snapshot the envelope carries.
+    /// to the offset snapshot the envelope carries, and still has the text the
+    /// item was made for.
     ///
     /// Re-resolves the region from the live parse and compares the WHOLE
     /// effective offset (start line plus every per-line column offset), so a
@@ -100,6 +103,12 @@ impl Kakehashi {
     /// live offset is the same `#offset!`/`#trim!`-adjusted geometry the
     /// envelope was minted from, so regions under those directives (markdown
     /// frontmatter, blockquote prose) compare equal while unchanged.
+    ///
+    /// The offset alone admits an edit that keeps every line and column in
+    /// place, such as a word replaced by one of equal length, so the text is
+    /// compared as well ([`block_text_stamp`]). An edit outside the region
+    /// that does not move it changes neither. An envelope without a stamp (a
+    /// mangled echo) fails closed.
     ///
     /// The code-lens and document-link gates ask exactly this question and
     /// share this one answer, so they cannot drift. Completion, code action
@@ -125,6 +134,7 @@ impl Kakehashi {
         offset: &EnvelopeOffset,
         incarnation: Option<u64>,
         injection_language: &str,
+        text_stamp: Option<&str>,
     ) -> bool {
         let Ok(host_url) = Url::parse(host_uri) else {
             return false;
@@ -136,7 +146,7 @@ impl Kakehashi {
             return false;
         }
         self.wait_for_resolve_parse(&host_url).await;
-        resolve_region_offset(
+        resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
@@ -148,8 +158,12 @@ impl Kakehashi {
         // and an item produced for the old language must not resolve on the
         // server the region now routes to. An envelope with no language
         // (cleared by the client) names no region.
-        .is_some_and(|(live_offset, _, _, live_language)| {
-            live_offset == RegionOffset::from(offset) && live_language == injection_language
+        .is_some_and(|live| {
+            let same_text = text_stamp == Some(block_text_stamp(&live.virtual_content).as_str());
+            let (live_offset, _, _, live_language) = resolved_region_geometry(live);
+            same_text
+                && live_offset == RegionOffset::from(offset)
+                && live_language == injection_language
         })
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{
-    ENVELOPE_KEY, nests_reserved_key, should_envelope, wrap_envelope,
+    ENVELOPE_KEY, block_text_stamp, nests_reserved_key, should_envelope, wrap_envelope,
 };
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,11 @@ pub(crate) struct DocumentLinkEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) connection_key: Option<ConnectionKey>,
     pub(crate) offset: EnvelopeOffset,
+    /// The block's text the link was made for
+    /// ([`block_text_stamp`]). `None` on the host layer, whose links are
+    /// resolved against the document's current text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text_stamp: Option<String>,
     pub(crate) inner: Option<Value>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) host_layer: bool,
@@ -69,6 +74,7 @@ struct DocumentLinkEnvelopeContext<'a> {
     connection_generation: Option<u64>,
     connection_key: Option<&'a ConnectionKey>,
     offset: &'a RegionOffset,
+    text_stamp: Option<&'a str>,
     host_layer: bool,
 }
 
@@ -83,6 +89,7 @@ fn envelope_link_data(link: &mut DocumentLink, ctx: &DocumentLinkEnvelopeContext
         connection_generation: ctx.connection_generation,
         connection_key: ctx.connection_key.cloned(),
         offset: EnvelopeOffset::from(ctx.offset),
+        text_stamp: ctx.text_stamp.map(str::to_string),
         inner: None,
         host_layer: ctx.host_layer,
     };
@@ -113,6 +120,7 @@ fn re_envelope_link(link: &mut DocumentLink, envelope: &DocumentLinkEnvelope) {
             connection_generation: envelope.connection_generation,
             connection_key: envelope.connection_key.as_ref(),
             offset: &offset,
+            text_stamp: envelope.text_stamp.as_deref(),
             host_layer: envelope.host_layer,
         },
     );
@@ -137,6 +145,7 @@ pub(crate) fn envelope_host_document_links(
         connection_generation: Some(connection_generation),
         connection_key: Some(connection_key),
         offset: &offset,
+        text_stamp: None,
         host_layer: true,
     };
     for link in links {
@@ -193,6 +202,7 @@ impl LanguageServerPool {
             upstream_request_id,
             build_document_link_request,
             |response, ctx| {
+                let text_stamp = block_text_stamp(virtual_content);
                 transform_document_link_response_to_host(
                     response,
                     ctx.offset,
@@ -206,6 +216,7 @@ impl LanguageServerPool {
                         connection_generation: Some(connection_generation),
                         connection_key: Some(&connection_key),
                         offset: ctx.offset,
+                        text_stamp: Some(&text_stamp),
                         host_layer: false,
                     },
                 )
@@ -564,6 +575,7 @@ mod tests {
                 connection_generation: Some(4),
                 connection_key: Some(&connection_key),
                 offset,
+                text_stamp: Some("a430d84680aabd0b"),
                 host_layer: false,
             },
         )
@@ -590,6 +602,7 @@ mod tests {
             connection_key: Some(key),
             offset: EnvelopeOffset::from(&RegionOffset::new(0, 0)),
             inner: Some(json!({ "token": 1 })),
+            text_stamp: None,
             host_layer: true,
         };
         let upstream_id = UpstreamId::Number(77);
@@ -961,6 +974,7 @@ mod tests {
                 connection_generation: None,
                 connection_key: None,
                 offset: &offset,
+                text_stamp: Some("a430d84680aabd0b"),
                 host_layer: false,
             },
         );

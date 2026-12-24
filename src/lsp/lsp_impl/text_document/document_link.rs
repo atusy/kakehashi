@@ -66,6 +66,7 @@ impl Kakehashi {
                     &envelope.offset,
                     envelope.incarnation,
                     &envelope.injection_language,
+                    envelope.text_stamp.as_deref(),
                 )
                 .await
         {
@@ -89,10 +90,12 @@ impl Kakehashi {
         );
         // A didChange/didClose/didOpen is allowed to proceed once the resolve
         // was enqueued. Revalidate after the response: the lifetime for both
-        // layers, and for the virt layer the region geometry again (these
-        // envelopes carry no revision stamp), so a command or target resolved
-        // for a region that moved, or for the closed document, is not
-        // surfaced into the current one. The revalidation can wait for a
+        // layers, and for the virt layer the region again, so a target
+        // resolved for a region that moved or whose text changed, or for the
+        // closed document, is not surfaced into the current one. A host item
+        // is not refused for an edit: it has no block, and refusing it for
+        // every edit of the document would leave it unresolvable while the
+        // user types. The revalidation can wait for a
         // reparse, so it sits INSIDE the cancellable future: a cancel that
         // lands during that wait is honoured, not answered with a result.
         let resolve = async {
@@ -108,6 +111,7 @@ impl Kakehashi {
                     &envelope.offset,
                     envelope.incarnation,
                     &envelope.injection_language,
+                    envelope.text_stamp.as_deref(),
                 )
                 .await
             };
