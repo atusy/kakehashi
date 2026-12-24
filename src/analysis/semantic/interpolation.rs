@@ -8,7 +8,7 @@
 //! nothing are not collected in the first place.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::cancel::{CancelToken, is_cancelled_periodically};
@@ -132,7 +132,10 @@ struct CapturedString<'tree> {
 #[derive(Default)]
 pub(super) struct InterpolationFinder<'tree> {
     strings: Vec<CapturedString<'tree>>,
-    delimiters: Vec<Delimiters<'tree>>,
+    /// The shortest match for each start of an opening delimiter, separately for
+    /// delimiters matched alone. Patterns over siblings pair every delimiter with
+    /// all later ones, so keeping all matches would take quadratic memory.
+    delimiters: HashMap<(usize, bool), Delimiters<'tree>>,
 }
 
 impl<'tree> InterpolationFinder<'tree> {
@@ -145,7 +148,14 @@ impl<'tree> InterpolationFinder<'tree> {
     }
 
     pub(super) fn add_delimiters(&mut self, delimiters: Delimiters<'tree>) {
-        self.delimiters.push(delimiters);
+        self.delimiters
+            .entry((delimiters.first.start_byte(), delimiters.is_single()))
+            .and_modify(|shortest| {
+                if delimiters.last.end_byte() < shortest.last.end_byte() {
+                    *shortest = delimiters;
+                }
+            })
+            .or_insert(delimiters);
     }
 
     /// The interpolations lying strictly inside a string, ordered by their first
@@ -165,17 +175,16 @@ impl<'tree> InterpolationFinder<'tree> {
         }
         self.strings
             .sort_unstable_by_key(|s| (s.node.start_byte(), Reverse(s.node.end_byte())));
-        // Only the first match of an opening delimiter counts. Matches that pair
-        // it with a later sibling's closing one come after the match with its
-        // own, and a match of it alone, which spans the whole node, comes last.
-        self.delimiters
-            .sort_by_key(|d| (d.first.start_byte(), d.is_single(), d.last.end_byte()));
+        // A match of an opening delimiter alone spans the whole node, so it comes
+        // after the one that pairs it, and counts only if that one does not.
+        let mut delimiters: Vec<_> = self.delimiters.into_iter().collect();
+        delimiters.sort_unstable_by_key(|(opening, _)| *opening);
 
         let mut strings = self.strings.into_iter().peekable();
         let mut open_strings: Vec<CapturedString> = Vec::new();
         let mut closing_ends = HashSet::new();
         let mut last_opening = None;
-        for delimiters in self.delimiters {
+        for (_, delimiters) in delimiters {
             if is_cancelled_periodically(cancel, work_items) {
                 return None;
             }
