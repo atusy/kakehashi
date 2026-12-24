@@ -1280,12 +1280,10 @@ fn e2e_inlay_hint_range_starting_before_regions_covers_every_intersected_region(
     shutdown_client(&mut client);
 }
 
-/// The editor's work-done progress covers the whole request: every region
-/// routes its downstream's progress into the one lifecycle on the editor's
-/// token, so the progress ends only once every region settles rather than
-/// when the first one does.
+/// Every region's server gets a work-done token of its own from the bridge,
+/// never the editor's, so that the bridge can tell their progress apart.
 #[test]
-fn e2e_inlay_hint_work_done_progress_spans_every_region() {
+fn e2e_inlay_hint_gives_every_region_its_own_work_done_token() {
     let (mut client, _config_dir) =
         init_mock_inlay_hint_client("inlay-hint-resolve", "lua", false, None);
     let uri = "file:///test_inlay_hint_progress.md";
@@ -1329,6 +1327,8 @@ fn e2e_inlay_hint_work_done_progress_spans_every_region() {
             "the downstream gets a bridge token, not the editor's"
         );
     }
+    let token = |hint: &Value| hint["data"]["kakehashi"]["inner"]["receivedWorkDoneToken"].clone();
+    assert_ne!(token(&hints[0]), token(&hints[1]), "{response}");
 
     shutdown_client(&mut client);
 }
