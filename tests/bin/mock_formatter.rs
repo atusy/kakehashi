@@ -214,6 +214,13 @@
 //! - `workspace-folders-static-id-unregister` — like
 //!   `workspace-folders-static-id`, then withdraws that id via
 //!   `client/unregisterCapability` on `initialized` (#1117).
+//! - `edit-until-synced` — advertises two commands. `mock.holds` answers
+//!   whether an open document contains the word `victim`. `mock.edit` replaces
+//!   that word through versioned `workspace/applyEdit` requests computed from
+//!   the text this server holds: with `stale`, one after another, until a
+//!   `didChange` for the document arrives, then with `fresh` until that edit is
+//!   applied. It covers the time between a host edit and its `didChange`
+//!   without the test having to hit it (#1200).
 //!
 //! `--stamp-resolve-process` tags completion/action data and resolved output with
 //! the process ID; `--reject-old-resolve` rejects data from another process.
@@ -237,6 +244,8 @@ fn main() {
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut documents: HashMap<String, String> = HashMap::new();
+    // `edit-until-synced` mode: the version each held document came with.
+    let mut versions: HashMap<String, i64> = HashMap::new();
     // `workspace-folders` mode: every folder URI this server has been told
     // about, via `initialize` params and `workspace/didChangeWorkspaceFolders`.
     let mut workspace_folders: Vec<String> = Vec::new();
@@ -303,6 +312,7 @@ fn main() {
             .unwrap_or_default();
         let id = message.get("id").cloned();
         append_wire_log(method, &message);
+        track_version(&message, &mut versions);
 
         match method {
             "initialize" => {
@@ -317,6 +327,10 @@ fn main() {
                     // the inner method (default `custom/ping`).
                     "peer-caller" => json!({
                         "executeCommandProvider": { "commands": ["mock.peer"] },
+                        "textDocumentSync": 1
+                    }),
+                    "edit-until-synced" => json!({
+                        "executeCommandProvider": { "commands": ["mock.holds", "mock.edit"] },
                         "textDocumentSync": 1
                     }),
                     "range-upper" => json!({
@@ -1567,6 +1581,17 @@ fn main() {
                     );
                     continue;
                 }
+                if command == "mock.holds" {
+                    let holds = documents.values().any(|text| text.contains("victim"));
+                    respond(&mut writer, id, json!(holds));
+                    continue;
+                }
+                if command == "mock.edit" {
+                    let refusals =
+                        edit_until_synced(&mut reader, &mut writer, &mut documents, &mut versions);
+                    respond(&mut writer, id, json!({ "refusals": refusals }));
+                    continue;
+                }
                 if command == "mock.run" {
                     let target_uri = documents.keys().next().cloned().unwrap_or_default();
                     request_with_params(
@@ -2773,6 +2798,96 @@ fn read_response<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, expected_
             _ => {}
         }
     }
+}
+
+/// Remember the version a `didOpen`/`didChange` carries.
+fn track_version(message: &Value, versions: &mut HashMap<String, i64>) {
+    if let (Some(uri), Some(version)) = (
+        message
+            .pointer("/params/textDocument/uri")
+            .and_then(Value::as_str),
+        message
+            .pointer("/params/textDocument/version")
+            .and_then(Value::as_i64),
+    ) {
+        versions.insert(uri.to_string(), version);
+    }
+}
+
+/// `edit-until-synced`'s `mock.edit`; see the module docs. Returns the
+/// distinct reasons given for refused edits, in order of first appearance.
+fn edit_until_synced<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    documents: &mut HashMap<String, String>,
+    versions: &mut HashMap<String, i64>,
+) -> Vec<String> {
+    let uri = documents
+        .iter()
+        .find(|(_, text)| text.contains("victim"))
+        .map(|(uri, _)| uri.clone())
+        .expect("a held document contains `victim`");
+    let first_version = versions[&uri];
+    let mut refusals: Vec<String> = Vec::new();
+    for request_id in 6000.. {
+        let version = versions[&uri];
+        let new_text = if version == first_version {
+            "stale"
+        } else {
+            "fresh"
+        };
+        let (line, character) = documents[&uri]
+            .lines()
+            .enumerate()
+            .find_map(|(line, text)| Some((line, text.find("victim")?)))
+            .expect("the document keeps `victim`");
+        request_with_params(
+            writer,
+            json!(request_id),
+            "workspace/applyEdit",
+            json!({ "edit": { "documentChanges": [{
+                "textDocument": { "uri": uri, "version": version },
+                "edits": [{
+                    "range": {
+                        "start": { "line": line, "character": character },
+                        "end": { "line": line, "character": character + "victim".len() }
+                    },
+                    "newText": new_text
+                }]
+            }] } }),
+        );
+        // Unlike `read_response`, keep the documents current: the didChange
+        // this loop waits for arrives between the answers.
+        let answer = loop {
+            let message = read_message(reader).expect("stdin stays open during `mock.edit`");
+            track_version(&message, versions);
+            match message.get("method").and_then(Value::as_str) {
+                Some("textDocument/didChange") => {
+                    let changed = message["params"]["textDocument"]["uri"].as_str();
+                    let text = message["params"]["contentChanges"][0]["text"].as_str();
+                    if let (Some(changed), Some(text)) = (changed, text) {
+                        documents.insert(changed.to_string(), text.to_string());
+                    }
+                }
+                Some(_) if message.get("id").is_some() => {
+                    respond(writer, message.get("id").cloned(), Value::Null);
+                }
+                Some(_) => {}
+                None if message["id"] == json!(request_id) => break message,
+                None => {}
+            }
+        };
+        if answer["result"]["applied"] == json!(true) {
+            if new_text == "fresh" {
+                break;
+            }
+        } else if let Some(reason) = answer["result"]["failureReason"].as_str()
+            && !refusals.iter().any(|seen| seen == reason)
+        {
+            refusals.push(reason.to_string());
+        }
+    }
+    refusals
 }
 
 /// Send a JSON-RPC notification (server-initiated, no `id`).

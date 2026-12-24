@@ -172,10 +172,18 @@ pub(crate) enum UpstreamRequest {
         reply: oneshot::Sender<Option<tower_lsp_server::ls_types::MessageActionItem>>,
         cancel: ForwardedRequestCancel,
     },
-    /// Forward a `window/showDocument` (URI passed through verbatim, including
-    /// virtual-document URIs); the editor's success flag is relayed back.
+    /// Forward a `window/showDocument`; the editor's success flag is relayed
+    /// back. The forwarding loop translates a virtual-document URI and
+    /// selection back to the host document before the editor sees them.
     ShowDocument {
         params: tower_lsp_server::ls_types::ShowDocumentParams,
+        /// The `(server, root)` connection the request arrived on: a selection
+        /// in a virtual document refers to the text last sent for it on THIS
+        /// connection.
+        connection: ConnectionKey,
+        /// Identifies the process that sent it: a replacement reuses
+        /// `connection` under a newer generation.
+        connection_generation: u64,
         reply: oneshot::Sender<bool>,
         cancel: ForwardedRequestCancel,
     },
@@ -188,12 +196,16 @@ pub(crate) enum UpstreamRequest {
     /// `applied: false` locally (#568).
     ApplyEdit {
         params: tower_lsp_server::ls_types::ApplyWorkspaceEditParams,
-        /// The `(server, root)` connection the request arrived on. Versioned
-        /// `TextDocumentEdit`s in the edit are validated against the version
-        /// the bridge tracks for that virtual document ON THIS CONNECTION
-        /// (each connection's didOpen starts its own counter), so the
-        /// translation must know which connection's version space applies.
+        /// The `(server, root)` connection the request arrived on. An edit of
+        /// a virtual document is checked against the text, and the version if
+        /// it has one, last sent for that document ON THIS CONNECTION (each
+        /// connection's didOpen starts its own counter and each is sent
+        /// updates on its own), so the translation must know which one.
         connection: ConnectionKey,
+        /// Identifies the process that sent it: a replacement reuses
+        /// `connection` under a newer generation. The old process keeps its
+        /// reader until it has shut down, and may have been sent other text.
+        connection_generation: u64,
         reply: oneshot::Sender<tower_lsp_server::ls_types::ApplyWorkspaceEditResponse>,
         cancel: ForwardedRequestCancel,
     },
@@ -291,11 +303,15 @@ pub(crate) struct ServerRequestDeps {
     /// Process opt-in copied at connection creation; explicit for isolated tests.
     pub(crate) experimental_enabled: bool,
     pub(crate) server_name: Option<String>,
-    /// The `(server, root)` key of this connection, carried on forwarded
-    /// `workspace/applyEdit` requests so the translation can validate
-    /// downstream-supplied `TextDocumentEdit.version`s against the version the
-    /// bridge tracks for the virtual document on THIS connection.
+    /// The `(server, root)` key of this connection. Among other uses, it is
+    /// carried on forwarded `workspace/applyEdit` and `window/showDocument`
+    /// requests so the translation can check their positions against what THIS
+    /// connection was last sent for the virtual document.
     pub(crate) connection_key: ConnectionKey,
+    /// The document generation of `connection_key` when this process was
+    /// spawned. A replacement reuses the key under a newer generation, so the
+    /// two together identify the process the requests above come from.
+    pub(crate) connection_generation: u64,
     /// Live downstream slots available to `kakehashi/bridge/peer*` handlers.
     pub(crate) peer_directory: Arc<peer::PeerDirectory>,
     pub(crate) response_tx: mpsc::Sender<OutboundMessage>,
@@ -610,6 +626,7 @@ where
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -707,6 +724,7 @@ async fn reader_loop(
         settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
         server_name: None,
         connection_key: ConnectionKey::for_server("test"),
+        connection_generation: 0,
         peer_directory: Arc::new(peer::PeerDirectory::default()),
         response_tx,
         dynamic_capabilities,
@@ -1337,6 +1355,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: server_name.map(String::from),
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx: tx,
             dynamic_capabilities: caps,
@@ -1476,6 +1495,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: Some("mock-ls".to_string()),
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx: tx,
             dynamic_capabilities: caps,
@@ -1556,6 +1576,7 @@ mod tests {
                 settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
                 server_name: None,
                 connection_key: ConnectionKey::for_server("test"),
+                connection_generation: 0,
                 peer_directory: Arc::new(peer::PeerDirectory::default()),
                 response_tx,
                 dynamic_capabilities: Arc::new(DynamicCapabilityRegistry::new()),
@@ -2013,6 +2034,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -2590,6 +2612,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -2655,6 +2678,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -2747,6 +2771,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -2810,6 +2835,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -2871,6 +2897,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -2933,6 +2960,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3004,6 +3032,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3093,6 +3122,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3153,6 +3183,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3241,6 +3272,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3284,6 +3316,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3343,6 +3376,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3391,6 +3425,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3439,6 +3474,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3493,6 +3529,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: Some("luals".to_string()),
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::new(DynamicCapabilityRegistry::new()),
@@ -3555,6 +3592,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: Some("lua_ls".to_string()),
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::new(DynamicCapabilityRegistry::new()),
@@ -3610,6 +3648,7 @@ mod tests {
                 settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
                 server_name: Some("luals".to_string()),
                 connection_key: ConnectionKey::for_server("test"),
+                connection_generation: 0,
                 peer_directory: Arc::new(peer::PeerDirectory::default()),
                 response_tx,
                 dynamic_capabilities: Arc::new(DynamicCapabilityRegistry::new()),
@@ -3695,6 +3734,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -3739,6 +3779,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -3798,6 +3839,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -3868,6 +3910,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx: response_tx.clone(),
             dynamic_capabilities,
@@ -3933,6 +3976,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities,
@@ -4456,6 +4500,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: Some("mock-ls".to_string()),
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 7,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx,
             dynamic_capabilities: Arc::new(DynamicCapabilityRegistry::new()),
@@ -4589,7 +4634,13 @@ mod tests {
         });
         handle_message(request, &router, "", &deps).await;
 
-        let UpstreamRequest::ShowDocument { params, reply, .. } = request_rx
+        let UpstreamRequest::ShowDocument {
+            params,
+            connection,
+            connection_generation,
+            reply,
+            ..
+        } = request_rx
             .recv()
             .await
             .expect("should forward an UpstreamRequest")
@@ -4597,6 +4648,8 @@ mod tests {
             panic!("expected ShowDocument");
         };
         assert_eq!(params.uri.as_str(), virtual_uri);
+        assert_eq!(connection, ConnectionKey::for_server("test"));
+        assert_eq!(connection_generation, 7);
 
         reply.send(true).expect("reply channel open");
 
@@ -4691,7 +4744,13 @@ mod tests {
         });
         handle_message(request, &router, "", &deps).await;
 
-        let UpstreamRequest::ApplyEdit { params, reply, .. } = request_rx
+        let UpstreamRequest::ApplyEdit {
+            params,
+            connection,
+            connection_generation,
+            reply,
+            ..
+        } = request_rx
             .recv()
             .await
             .expect("should forward an UpstreamRequest")
@@ -4699,6 +4758,8 @@ mod tests {
             panic!("expected ApplyEdit");
         };
         assert_eq!(params.label.as_deref(), Some("organize imports"));
+        assert_eq!(connection, ConnectionKey::for_server("test"));
+        assert_eq!(connection_generation, 7);
 
         // The editor rejected the edit: `applied`, `failureReason`, and
         // `failedChange` must all reach the downstream — it acts on them.
@@ -4910,6 +4971,7 @@ mod tests {
             settings: std::sync::Arc::new(arc_swap::ArcSwapOption::empty()),
             server_name: None,
             connection_key: ConnectionKey::for_server("test"),
+            connection_generation: 0,
             peer_directory: Arc::new(peer::PeerDirectory::default()),
             response_tx: tx,
             dynamic_capabilities: caps,

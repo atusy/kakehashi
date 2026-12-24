@@ -49,7 +49,7 @@ pub(crate) struct CrashedConnection {
 }
 pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
 pub(in crate::lsp::bridge) use document_tracker::DocumentTracker;
-pub(crate) use document_tracker::{OpenedVirtualDoc, VirtualUriObserver};
+pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
 pub(crate) use execute::{NavigationAnswer, SendReceipt};
 pub(crate) use message_sender::{ConnectionHandleSender, MessageSender};
@@ -2001,17 +2001,16 @@ impl LanguageServerPool {
             .await
     }
 
-    /// The version currently tracked for a virtual document on one connection
-    /// (used by the inbound `workspace/applyEdit` version validation). See
-    /// [`DocumentTracker::document_version`].
-    pub(super) async fn virtual_document_version(
+    /// What a connection was last sent for a virtual document it has open. See
+    /// [`DocumentTracker::last_sent`].
+    pub(super) fn last_sent(
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
-    ) -> Option<i32> {
+        connection_generation: u64,
+    ) -> Option<SentContent> {
         self.document_tracker
-            .document_version(virtual_uri, connection_key)
-            .await
+            .last_sent(virtual_uri, connection_key, connection_generation)
     }
 
     /// Find ALL connections (`(server, root)` keys) that have opened a given
@@ -2579,6 +2578,50 @@ impl LanguageServerPool {
             .await
     }
 
+    /// Record a virtual document as opened on `connection_key` with `content`,
+    /// as a confirmed `didOpen` does.
+    #[cfg(test)]
+    pub(crate) async fn open_document_with_content_for_test(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) {
+        self.register_opened_document(host_uri, virtual_uri, connection_key)
+            .await;
+        let generation = self.document_tracker.connection_generation(connection_key);
+        self.document_tracker.record_opened_content(
+            virtual_uri,
+            connection_key,
+            content,
+            generation,
+        );
+    }
+
+    /// Forget the documents of `connection_key`, as replacing its process does.
+    #[cfg(test)]
+    pub(crate) async fn replace_process_for_test(&self, connection_key: &ConnectionKey) {
+        self.document_tracker.purge_connection(connection_key).await;
+    }
+
+    /// Record `content` as sent to `connection_key`, as a confirmed
+    /// `didChange` does; returns the version it was sent with.
+    #[cfg(test)]
+    pub(crate) async fn forward_content_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: &str,
+    ) -> Option<i32> {
+        let version = self
+            .increment_version_if_content_changed(virtual_uri, connection_key, content)
+            .await?;
+        self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
+            .await;
+        Some(version)
+    }
+
     /// Open or synchronize a virtual document from a revision-validated snapshot.
     /// The caller keeps that revision stable until enqueue completes.
     pub(crate) async fn ensure_document_opened_from_snapshot<S: message_sender::MessageSender>(
@@ -2657,7 +2700,7 @@ impl LanguageServerPool {
             sender
                 .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
                 .await?;
-            self.record_sent_content_fingerprint(virtual_uri, connection_key, content)
+            self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
                 .await;
         }
         Ok(())
@@ -2827,8 +2870,9 @@ impl LanguageServerPool {
                 // existed to compare against (#422). Recorded here, before the
                 // transition is released, so a didChange serialized behind it
                 // records its newer content afterwards, and a cancelled caller
-                // cannot skip it. A respawn purge does not wait for this
-                // transition, so the record is taken back if one came first.
+                // cannot skip it. A respawn purge clears the records before it
+                // waits for this transition, so the record is taken back if
+                // that came first.
                 tracker.record_opened_content(
                     &promotion_virtual_uri,
                     &promotion_connection_key,
@@ -3101,7 +3145,7 @@ impl LanguageServerPool {
         )
     }
 
-    /// Record `content`'s fingerprint as sent to this connection — call only after a
+    /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a
     /// confirmed-enqueued didChange (#422). Delegates to
     /// [`DocumentTracker::record_sent_content_fingerprint`].
     pub(super) async fn record_sent_content_fingerprint(
@@ -3109,9 +3153,10 @@ impl LanguageServerPool {
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) {
         self.document_tracker
-            .record_sent_content_fingerprint(virtual_uri, connection_key, content)
+            .record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
             .await
     }
 
@@ -4418,9 +4463,11 @@ impl LanguageServerPool {
             ServerRequestDeps {
                 experimental_enabled: crate::experimental::enabled(),
                 server_name: Some(server_name.to_string()),
-                // The applyEdit version validation scopes downstream-supplied
-                // versions to this connection's version space (PR-L).
                 connection_key: connection_key.clone(),
+                // Every purge that bumps it retires the process and runs under
+                // the `connections` lock held here, so it stays this process's
+                // own for as long as the process is current.
+                connection_generation: self.document_connection_generation(&connection_key),
                 peer_directory: Arc::clone(&self.peer_directory),
                 response_tx: tx.clone(),
                 dynamic_capabilities: Arc::clone(&dynamic_capabilities),
@@ -7086,6 +7133,59 @@ mod tests {
         .expect("the handshake must queue consolidation");
         pool.consolidate_shared_instance("lua").await;
         assert!(!pool.holds_connection(&fallback).await);
+    }
+
+    /// A request must name the process it came from: the generation its
+    /// documents are opened under, which the purge of the previous process set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_respawned_server_sends_requests_under_its_own_generation() {
+        let pool = LanguageServerPool::new();
+        let frame = |message: serde_json::Value| {
+            let body = message.to_string();
+            format!("Content-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let output = frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} }
+        })) + &frame(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "window/showDocument",
+            "params": { "uri": "file:///x.lua" }
+        }));
+        let config = crate::config::settings::BridgeServerConfig {
+            cmd: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "printf %s \"$1\"; cat >/dev/null".into(),
+                "sh".into(),
+                output,
+            ]),
+            ..devnull_config()
+        };
+        let key = pool.connection_key("lua", &config, None);
+        pool.insert_connection(create_handle_with_key(ConnectionState::Failed, key.clone()).await)
+            .await;
+        let mut upstream = pool.take_upstream_request_rx().unwrap();
+
+        pool.get_or_create_connection_wait_ready("lua", &config, None, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let generation = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let UpstreamRequest::ShowDocument {
+                    connection,
+                    connection_generation,
+                    ..
+                } = upstream.recv().await.expect("channel open")
+                {
+                    assert_eq!(connection, key);
+                    break connection_generation;
+                }
+            }
+        })
+        .await
+        .expect("the request must be forwarded");
+        assert_eq!(generation, 1, "the previous process was generation 0");
+        assert_eq!(generation, pool.document_connection_generation(&key));
     }
 
     #[cfg(unix)]

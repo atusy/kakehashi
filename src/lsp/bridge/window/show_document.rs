@@ -93,6 +93,8 @@ pub(in crate::lsp::bridge) fn handle(
         .upstream_request_tx
         .send(UpstreamRequest::ShowDocument {
             params,
+            connection: deps.connection_key.clone(),
+            connection_generation: deps.connection_generation,
             reply: reply_tx,
             cancel,
         })

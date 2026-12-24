@@ -17,6 +17,12 @@
 //! lifetime (incarnation) gate every resolve shares, and the revision gate
 //! the code action resolve adds, live here too.
 //!
+//! The live parse can be ahead of the text a downstream server has, because
+//! the `didChange` goes out after the parse is published. A caller mapping
+//! positions the server chose by itself must therefore compare the region's
+//! text, which [`resolve_region`] returns with the geometry, with what that
+//! server was last sent (`BridgeCoordinator::last_sent`).
+//!
 //! [`ShowDocumentTranslator`]: super::show_document_translation::ShowDocumentTranslator
 //! [`ApplyEditTranslator`]: super::apply_edit_translation::ApplyEditTranslator
 
@@ -249,6 +255,167 @@ pub(super) fn resolved_region_geometry(
         resolved.contiguous,
         resolved.injection_language,
     )
+}
+
+/// A parsed host document with one injected block, for testing the translators
+/// of server-initiated payloads between a host edit and its `didChange`.
+#[cfg(test)]
+pub(super) mod test_support {
+    use super::*;
+    use crate::language::node_tracker::EditInfo;
+    use crate::lsp::bridge::{ConnectionKey, VirtualDocumentUri};
+
+    /// The block's content starts at host line 1, byte 7; `x` is its virtual
+    /// `(0, 6)-(0, 7)`.
+    const TEXT: &str = "```lua\nlocal x = 1\nlocal y = 2\nprint(x)\n```\n";
+
+    pub(in crate::lsp::lsp_impl) struct HostWithBlock {
+        pub(in crate::lsp::lsp_impl) documents: Arc<DocumentStore>,
+        pub(in crate::lsp::lsp_impl) language: Arc<LanguageCoordinator>,
+        pub(in crate::lsp::lsp_impl) bridge: Arc<BridgeCoordinator>,
+        pub(in crate::lsp::lsp_impl) virtual_uri: VirtualDocumentUri,
+        url: Url,
+        text: String,
+        grammar: tree_sitter::Language,
+    }
+
+    impl HostWithBlock {
+        /// The document is parsed; no connection has the block open yet.
+        pub(in crate::lsp::lsp_impl) fn new() -> Self {
+            let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+            let query = tree_sitter::Query::new(
+                &grammar,
+                "(fenced_code_block (info_string (language) @injection.language) \
+                 (code_fence_content) @injection.content)",
+            )
+            .expect("valid injection query");
+            let language = Arc::new(LanguageCoordinator::new());
+            language
+                .language_registry_for_parallel()
+                .register("markdown".to_string(), grammar.clone());
+            language
+                .query_store()
+                .insert_injection_query("markdown".to_string(), Arc::new(query));
+
+            let documents = Arc::new(DocumentStore::new());
+            let bridge = Arc::new(BridgeCoordinator::new());
+            let url = Url::parse("file:///project/doc.md").unwrap();
+            let tree = parse(&grammar, TEXT);
+            let incarnation = documents.insert(
+                url.clone(),
+                TEXT.to_string(),
+                Some("markdown".to_string()),
+                Some(tree.clone()),
+            );
+            let query = language.injection_query("markdown").expect("registered");
+            let block = InjectionResolver::resolve_all(
+                &language,
+                bridge.node_tracker(),
+                &url,
+                &tree,
+                TEXT,
+                &query,
+                incarnation,
+            )
+            .pop()
+            .expect("the block resolves");
+            let virtual_uri = VirtualDocumentUri::new(
+                &crate::lsp::lsp_impl::url_to_uri(&url).unwrap(),
+                &block.injection_language,
+                &block.region.region_id,
+            );
+            Self {
+                documents,
+                language,
+                bridge,
+                virtual_uri,
+                url,
+                text: TEXT.to_string(),
+                grammar,
+            }
+        }
+
+        /// Edit the document and publish its new parse, but send nothing
+        /// downstream: the state a server-initiated message can find.
+        pub(in crate::lsp::lsp_impl) fn edit(
+            &mut self,
+            range: std::ops::Range<usize>,
+            replacement: &str,
+        ) {
+            let invalidated = self.bridge.apply_input_edits(
+                &self.url,
+                &[EditInfo::new(
+                    range.start,
+                    range.end,
+                    range.start + replacement.len(),
+                )],
+            );
+            assert!(
+                invalidated.is_empty(),
+                "the test edit must keep the region alive, or a refusal would not come from the text check"
+            );
+            self.text.replace_range(range, replacement);
+            self.documents.update_document(
+                self.url.clone(),
+                self.text.clone(),
+                Some(parse(&self.grammar, &self.text)),
+            );
+        }
+
+        /// The block's text as of the current parse.
+        fn content(&self) -> String {
+            resolve_region(
+                &self.documents,
+                &self.language,
+                &self.bridge,
+                &self.url,
+                self.virtual_uri.region_id(),
+            )
+            .expect("the block resolves")
+            .virtual_content
+        }
+
+        /// Open the block on `connection` with its current text.
+        pub(in crate::lsp::lsp_impl) async fn open_on(&self, connection: &ConnectionKey) {
+            self.bridge
+                .pool()
+                .open_document_with_content_for_test(
+                    &self.url,
+                    &self.virtual_uri,
+                    connection,
+                    &self.content(),
+                )
+                .await;
+        }
+
+        /// Replace the process of `connection` by one that has the block open
+        /// with its current text.
+        pub(in crate::lsp::lsp_impl) async fn replace_process(&self, connection: &ConnectionKey) {
+            self.bridge
+                .pool()
+                .replace_process_for_test(connection)
+                .await;
+            self.open_on(connection).await;
+        }
+
+        /// Forward the block's current text to `connection`; returns the
+        /// version sent, `None` when the text is unchanged.
+        pub(in crate::lsp::lsp_impl) async fn forward_to(
+            &self,
+            connection: &ConnectionKey,
+        ) -> Option<i32> {
+            self.bridge
+                .pool()
+                .forward_content_for_test(&self.virtual_uri, connection, &self.content())
+                .await
+        }
+    }
+
+    fn parse(grammar: &tree_sitter::Language, text: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(grammar).expect("load grammar");
+        parser.parse(text, None).expect("parse")
+    }
 }
 
 #[cfg(test)]

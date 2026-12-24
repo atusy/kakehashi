@@ -16,43 +16,56 @@
 //! virtual entries removed (a raw virtual URI must never reach the editor,
 //! see [`remove_empty_virtual_entries`]); it is otherwise unchanged. An edit
 //! that touches exactly one virtual document is translated
-//! against that region's live offset (rebuilt exactly as goto/showDocument do,
-//! via [`resolve_region_offset`](super::region_offset::resolve_region_offset)).
+//! against that region's live geometry (rebuilt exactly as goto/showDocument
+//! do, via [`resolve_region`](super::region_offset::resolve_region)).
 //!
-//! **Version validation** (before the nulling): a downstream that versions a
-//! `TextDocumentEdit` for a VIRTUAL document pins the edit to the content
-//! revision it computed against, in the bridge-local version space of the
-//! connection it arrived on. The translation compares that version against the
-//! version the bridge currently tracks for `(connection, virtual doc)`: a
-//! mismatch means the bridge has since replaced the content (stale) — or the
-//! downstream claims a revision the bridge never announced — and the edit's
-//! coordinates cannot be trusted, so it is rejected with `applied: false`
-//! instead of silently un-versioning it. Versions on REAL-file edits are
-//! nulled without validation, as before: they are equally bridge-local (a
-//! host-layer didOpen starts its own counter), but a real-file edit may
-//! target a file the bridge never synced at all (a downstream can edit any
-//! file it knows from disk), and the host-document sync state lives in a
-//! separate tracker (`LanguageServerPool::host_documents`) not exposed to
+//! **Text check**: after a host edit, the new parse is published before the
+//! matching `didChange` goes downstream, so the live geometry can be ahead of
+//! the text the server computed its edit for. The edit is translated only if
+//! the text last sent to the process it came from equals the region's text in
+//! the snapshot that supplies the geometry (a replaced process can still send
+//! while it shuts down, and its successor's text does not count); otherwise it
+//! is rejected with `applied: false` (#1200). The *text* is compared, not the
+//! host revision: a host edit outside the region sends no `didChange` and must
+//! not cause a rejection.
+//!
+//! **Version check** (before the nulling): a downstream that versions a
+//! `TextDocumentEdit` for a VIRTUAL document pins the edit to the text it
+//! computed against, in the bridge-local version space of the connection it
+//! arrived on. The version must be the one the last-sent text went out with.
+//! Both checks use one record ([`SentContent`]), read once per document, so the
+//! version and the text belong to the same send even if a `didChange` lands
+//! between them.
+//!
+//! What the message does not say cannot be checked. An unversioned edit
+//! computed for older text that arrives after the `didChange` was sent passes,
+//! as does a current-version edit whose positions the server took from stale
+//! `workspace/executeCommand` arguments.
+//!
+//! Versions on REAL-file edits are nulled without validation: they are equally
+//! bridge-local (a host-layer didOpen starts its own counter), but a real-file
+//! edit may target a file the bridge never synced at all (a downstream can
+//! edit any file it knows from disk), and the host-document sync state lives
+//! in a separate tracker (`LanguageServerPool::host_documents`) not exposed to
 //! this translator — nulling ("apply without a version check") is the
 //! spec-sanctioned degradation there, and the editor still applies host
 //! edits against its own live buffer. Validating host-document versions
 //! through that tracker is follow-up hardening.
 //!
-//! The validation is a point-in-time read, not a lock: a content-changing
-//! `didChange` can still race in between the check and the editor applying
-//! the edit (exactly as it always could for the unversioned majority shape).
-//! The check narrows the stale window to that race instead of accepting
-//! arbitrarily old revisions; CLOSING it needs a bridge→editor version
-//! mapping so the editor can do the atomic check itself — also follow-up
-//! hardening (see `strip_bridge_local_versions`).
+//! The checks are a point-in-time read, not a lock: the user can still edit
+//! the document between them and the editor applying the edit. CLOSING that
+//! window needs a bridge→editor version mapping so the editor can do the
+//! atomic check itself — follow-up hardening (see
+//! `strip_bridge_local_versions`).
 //!
 //! Unlike `window/showDocument` — which degrades by dropping the selection —
 //! an applyEdit whose coordinates can't be trusted must **not** be forwarded:
 //! a mistranslated edit corrupts the user's buffer. Untranslatable edits
-//! (unknown/stale virtual URI, region invalidated by edits, file operations on
-//! a virtual document, or an edit spanning multiple virtual documents) are
-//! rejected with `Err(failure_reason)`; the caller answers the downstream
-//! `applied: false` locally without contacting the editor.
+//! (unknown/stale virtual URI, region invalidated by edits, text the server was
+//! not sent yet, file operations on a virtual document, or an edit spanning
+//! multiple virtual documents) are rejected with `Err(failure_reason)`; the
+//! caller answers the downstream `applied: false` locally without contacting
+//! the editor.
 //!
 //! `label` and `changeAnnotations` pass through untouched (the transform only
 //! rewrites URIs/ranges/versions).
@@ -70,6 +83,7 @@
 //!
 //! [`transform_workspace_edit_to_host`]: crate::lsp::bridge::transform_workspace_edit_to_host
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{
@@ -80,12 +94,12 @@ use tower_lsp_server::ls_types::{
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
-    BridgeCoordinator, ConnectionKey, RegionOffset, VirtualDocumentUri,
+    BridgeCoordinator, ConnectionKey, RegionOffset, SentContent, VirtualDocumentUri,
     strip_bridge_local_versions, transform_workspace_edit_to_host,
     workspace_edit_preserves_line_prefixes, workspace_edit_within_region,
 };
 
-use super::region_offset::resolve_region_offset;
+use super::region_offset::{resolve_region, resolved_region_geometry};
 
 /// Translates `workspace/applyEdit` params whose edit targets a virtual
 /// document back to the host document + host coordinates. Holds shared
@@ -115,25 +129,28 @@ impl ApplyEditTranslator {
     /// Translate a virtual-document applyEdit to host coordinates; when the
     /// edit touches no virtual URIs, forward `params` with the bridge-local
     /// `TextDocumentEdit.version`s nulled and no-op virtual entries removed
-    /// (otherwise unchanged). `connection` is the
-    /// `(server, root)` key of the downstream connection the request arrived
-    /// on — versioned virtual-document edits are validated against that
-    /// connection's tracked versions before the versions are nulled. `Err`
-    /// carries the `failureReason` for a local `applied: false` answer — the
-    /// edit must not reach the editor. See the module docs for the exact
-    /// behavior.
+    /// (otherwise unchanged). `connection` is the `(server, root)` key of the
+    /// downstream connection the request arrived on, and
+    /// `connection_generation` identifies the process that sent it, because a
+    /// replacement reuses the key. An edit of a virtual document is checked
+    /// against what that process was last sent for it. `Err` carries the
+    /// `failureReason` for a local `applied: false` answer — the edit must not
+    /// reach the editor. See the module docs for the exact behavior.
     pub(super) async fn translate(
         &self,
         mut params: ApplyWorkspaceEditParams,
         connection: &ConnectionKey,
+        connection_generation: u64,
     ) -> Result<ApplyWorkspaceEditParams, String> {
         // A versioned virtual-document edit pins the content revision the
-        // downstream computed against; validate it against the version this
-        // connection currently tracks BEFORE the versions are erased below —
-        // a stale edit's coordinates target content the bridge has since
-        // replaced and must not be applied.
-        self.validate_virtual_document_versions(&params.edit, connection)
-            .await?;
+        // downstream computed against; validate it BEFORE the versions are
+        // erased below — a stale edit's coordinates target content the bridge
+        // has since replaced and must not be applied.
+        let validated = self.validate_virtual_document_versions(
+            &params.edit,
+            connection,
+            connection_generation,
+        )?;
         // Downstream document versions live in the bridge's version space,
         // never the editor's — null them on every forward (see the helper).
         strip_bridge_local_versions(&mut params.edit);
@@ -171,7 +188,17 @@ impl ApplyEditTranslator {
                 "kakehashi: the virtual document's host URI is unmappable: {host_url}"
             ));
         };
-        let Some((offset, region_end, contiguous, _)) = resolve_region_offset(
+        // The record the version was checked against, if there was one: a second
+        // read could pair the old version with newer text. It is read before the
+        // geometry and not checked again afterwards: the edit had already
+        // arrived, so it was not computed for a text sent later, and if the
+        // geometry belongs to this text, the edit is placed right even if
+        // another one was sent and undone in between.
+        let sent = match validated.get(virtual_uri.as_str()) {
+            Some(sent) => *sent,
+            None => self.last_sent(virtual_uri, connection, connection_generation)?,
+        };
+        let Some(resolved) = resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
@@ -186,51 +213,77 @@ impl ApplyEditTranslator {
                     .to_string(),
             );
         };
+        if !sent.is_text(&resolved.virtual_content) {
+            return Err(format!(
+                "kakehashi: the text of {virtual_uri} changed and the server has not been sent \
+                 the current text yet; applying the edit could misplace it"
+            ));
+        }
+        let (offset, region_end, contiguous, _) = resolved_region_geometry(resolved);
         ensure_editable_region(contiguous)?;
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;
         Ok(params)
     }
 
+    /// What `connection` was last sent for `virtual_uri`, or the reason to
+    /// reject an edit when nothing says which text the server has.
+    fn last_sent(
+        &self,
+        virtual_uri: &str,
+        connection: &ConnectionKey,
+        connection_generation: u64,
+    ) -> Result<SentContent, String> {
+        self.bridge
+            .last_sent(virtual_uri, connection, connection_generation)
+            .ok_or_else(|| {
+                format!(
+                    "kakehashi: virtual document {virtual_uri} is not open on this connection, an \
+                     update of it has not been sent yet, or the server process has been replaced; \
+                     the text the edit was computed against cannot be confirmed"
+                )
+            })
+    }
+
     /// Validate every versioned `TextDocumentEdit` targeting a VIRTUAL
-    /// document against the version the bridge tracks for that document on
+    /// document against the version of the text last sent for that document on
     /// `connection` (didOpen = 1, each content-changing didChange bumps it).
+    /// Returns the records validated against, for the text check.
     ///
-    /// `Err` (→ `applied: false`) when the supplied version is STALE (older
-    /// than tracked: the downstream computed the edit against content the
-    /// bridge has since replaced — its coordinates may be misplaced), AHEAD
-    /// (newer than tracked: a revision the bridge never announced on this
-    /// connection — bookkeeping is broken, fail closed), or the document is
-    /// not tracked on this connection at all (closed or purged since the
-    /// downstream saw it — its content basis is gone). Only a version equal
-    /// to the tracked one proceeds.
+    /// `Err` (→ `applied: false`) when the supplied version is STALE (older:
+    /// the downstream computed the edit against content the bridge has since
+    /// replaced — its coordinates may be misplaced), AHEAD (newer: from before
+    /// the document was closed and reopened, which restarts the versions, or
+    /// never announced at all), or there is no such text (see
+    /// [`Self::last_sent`]). Only an equal version proceeds.
     ///
     /// Unversioned edits (`version: null`) and the `changes` map (which
-    /// carries no versions) are not validated — the spec defines a missing
-    /// version as "apply without a version check", and the region-freshness +
-    /// region-bounds guards downstream of this still apply. A VERSIONED entry
+    /// carries no versions) have nothing to validate here — the spec defines a
+    /// missing version as "apply without a version check"; the text check in
+    /// [`Self::translate`] still applies to them. A VERSIONED entry
     /// is validated even with an EMPTY edit vector: per spec the version is a
     /// per-document precondition on the whole apply, so a downstream may send
     /// `edits: []` purely to assert "only apply the rest if this document is
     /// still at version N" — stripping such an entry's version unvalidated
-    /// would erase that precondition (only [`collect_virtual_uris`] ignores
-    /// empty entries, since a no-op needs no coordinate translation).
+    /// would erase that precondition. The text check does not apply to it:
+    /// nothing is placed with its document's geometry (see
+    /// [`collect_virtual_uris`]).
     /// Real-file versions are out of scope here (see the module docs) and are
     /// nulled by `strip_bridge_local_versions`.
     ///
-    /// Entries are grouped per URI BEFORE any tracker read: two entries for
+    /// Entries are grouped per URI BEFORE any record is read: two entries for
     /// the same document claiming different versions are self-contradictory
     /// (at most one can match) and are rejected up front — checking each
-    /// entry with its own awaited read would let a didChange bump the
-    /// tracked version between reads so that versions N and N+1 both pass.
-    /// One read per distinct URI then keeps the equal-version case coherent.
-    async fn validate_virtual_document_versions(
+    /// entry with its own read would let a didChange land between them so that
+    /// versions N and N+1 both pass. One read per distinct URI then keeps the
+    /// equal-version case coherent.
+    fn validate_virtual_document_versions(
         &self,
         edit: &WorkspaceEdit,
         connection: &ConnectionKey,
-    ) -> Result<(), String> {
-        let mut versions_by_uri: std::collections::HashMap<&str, i32> =
-            std::collections::HashMap::new();
+        connection_generation: u64,
+    ) -> Result<HashMap<String, SentContent>, String> {
+        let mut versions_by_uri: HashMap<&str, i32> = HashMap::new();
         for (uri, version) in versioned_virtual_text_document_edits(edit) {
             match versions_by_uri.entry(uri) {
                 std::collections::hash_map::Entry::Occupied(seen) => {
@@ -248,31 +301,28 @@ impl ApplyEditTranslator {
                 }
             }
         }
+        let mut validated = HashMap::new();
         for (uri, version) in versions_by_uri {
-            let Some(tracked) = self.bridge.virtual_document_version(uri, connection).await else {
-                return Err(format!(
-                    "kakehashi: the edit is versioned against virtual document {uri}, \
-                     which is no longer open on this connection; the content it was \
-                     computed against is gone"
-                ));
-            };
-            if version != tracked {
-                return Err(if version < tracked {
+            let sent = self.last_sent(uri, connection, connection_generation)?;
+            let current = sent.version();
+            if version != current {
+                return Err(if version < current {
                     format!(
                         "kakehashi: the edit was computed against version {version} of \
-                         the virtual document, but the bridge's tracked version is now \
-                         {tracked}; applying it could misplace the edit"
+                         the virtual document, but the text last sent has version \
+                         {current}; applying it could misplace the edit"
                     )
                 } else {
                     format!(
                         "kakehashi: the edit claims version {version} of the virtual \
-                         document, but the bridge has only tracked up to version \
-                         {tracked}; the edit cannot be validated"
+                         document, but the text last sent has version {current}; the \
+                         edit cannot be validated"
                     )
                 });
             }
+            validated.insert(uri.to_string(), sent);
         }
-        Ok(())
+        Ok(validated)
     }
 }
 
@@ -489,6 +539,7 @@ fn collect_virtual_uris(edit: &WorkspaceEdit) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::region_offset::test_support::HostWithBlock;
     use super::*;
     use serde_json::json;
     use std::str::FromStr;
@@ -524,6 +575,175 @@ mod tests {
         VirtualDocumentUri::new(&host_uri(), "lua", region_id).to_uri_string()
     }
 
+    fn translator_for(host: &HostWithBlock) -> ApplyEditTranslator {
+        ApplyEditTranslator::new(
+            Arc::clone(&host.documents),
+            Arc::clone(&host.language),
+            Arc::clone(&host.bridge),
+        )
+    }
+
+    /// The shapes a one-character replacement in a virtual document can take.
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        Versioned,
+        Unversioned,
+        ChangesMap,
+    }
+
+    /// Replace the one character at virtual `(0, character)`.
+    fn replace_char(
+        host: &HostWithBlock,
+        shape: Shape,
+        version: i32,
+        character: u32,
+    ) -> ApplyWorkspaceEditParams {
+        let uri = host.virtual_uri.to_uri_string();
+        let edit = json!({
+            "range": {
+                "start": { "line": 0, "character": character },
+                "end": { "line": 0, "character": character + 1 }
+            },
+            "newText": "z"
+        });
+        let version = match shape {
+            Shape::ChangesMap => {
+                return params_with_edit(json!({ "changes": { uri: [edit] } }));
+            }
+            Shape::Versioned => Some(version),
+            Shape::Unversioned => None,
+        };
+        params_with_edit(json!({ "documentChanges": [{
+            "textDocument": { "uri": uri, "version": version },
+            "edits": [edit]
+        }] }))
+    }
+
+    /// Where the single edit of a translated request starts in the host.
+    fn host_start(params: &ApplyWorkspaceEditParams) -> (u32, u32) {
+        let edit = serde_json::to_value(&params.edit).unwrap();
+        let start = match edit["changes"]["file:///project/doc.md"].as_array() {
+            Some(edits) => &edits[0]["range"]["start"],
+            None => {
+                assert_eq!(
+                    edit["documentChanges"][0]["textDocument"]["uri"],
+                    "file:///project/doc.md"
+                );
+                &edit["documentChanges"][0]["edits"][0]["range"]["start"]
+            }
+        };
+        (
+            start["line"].as_u64().unwrap() as u32,
+            start["character"].as_u64().unwrap() as u32,
+        )
+    }
+
+    /// The parse of a host edit is published before the `didChange` goes
+    /// downstream. An edit arriving in between was computed for the old text;
+    /// the new geometry would put it on the space after `x` (#1200).
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn rejects_an_edit_until_the_server_was_sent_the_current_text(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let connection = test_connection();
+        let mut host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        let translator = translator_for(&host);
+        let translated = translator
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect("the server holds the current text");
+        assert_eq!(host_start(&translated), (1, 6));
+
+        // `local x` becomes `lcal x`.
+        host.edit(8..9, "");
+        let reason = translator
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect_err("the edit was computed for text the host no longer has");
+        assert!(
+            reason.contains("has not been sent the current text"),
+            "reason should name the failure: {reason}"
+        );
+
+        assert_eq!(host.forward_to(&connection).await, Some(2));
+        let translated = translator
+            .translate(replace_char(&host, shape, 2, 5), &connection, 0)
+            .await
+            .expect("the server was sent the current text");
+        assert_eq!(host_start(&translated), (1, 5));
+    }
+
+    /// A host edit outside the block sends no `didChange`: the server's text
+    /// stays right and only its place moves.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn accepts_an_edit_after_a_host_edit_outside_the_region(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let connection = test_connection();
+        let mut host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        host.edit(0..0, "# title\n\n");
+        assert_eq!(host.forward_to(&connection).await, None);
+
+        let translated = translator_for(&host)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect("the block's text did not change");
+        assert_eq!(host_start(&translated), (3, 6));
+    }
+
+    /// A process being replaced can still send. Its successor uses the same key
+    /// but was sent other text, which can be the current one.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn rejects_an_edit_of_a_replaced_process(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let connection = test_connection();
+        let mut host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        // `local x` becomes `lcal x`.
+        host.edit(8..9, "");
+        host.replace_process(&connection).await;
+
+        let translator = translator_for(&host);
+        let reason = translator
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect_err("the edit was computed for text only the replaced process was sent");
+        assert!(
+            reason.contains("has been replaced"),
+            "reason should name the failure: {reason}"
+        );
+        let translated = translator
+            .translate(replace_char(&host, shape, 1, 5), &connection, 1)
+            .await
+            .expect("the new process was sent the current text");
+        assert_eq!(host_start(&translated), (1, 5));
+    }
+
+    /// What another connection was sent says nothing about this one's text.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn rejects_an_edit_for_a_document_only_another_connection_has_open(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let host = HostWithBlock::new();
+        host.open_on(&ConnectionKey::for_server("emmylua")).await;
+
+        let reason = translator_for(&host)
+            .translate(replace_char(&host, shape, 1, 6), &test_connection(), 0)
+            .await
+            .expect_err("this connection was never sent the document");
+        assert!(
+            reason.contains("not open on this connection"),
+            "reason should name the failure: {reason}"
+        );
+    }
+
     fn params_with_edit(edit: serde_json::Value) -> ApplyWorkspaceEditParams {
         serde_json::from_value(json!({ "edit": edit })).unwrap()
     }
@@ -548,7 +768,7 @@ mod tests {
         }))
         .unwrap();
         let out = translator()
-            .translate(original.clone(), &test_connection())
+            .translate(original.clone(), &test_connection(), 0)
             .await
             .expect("real-file edit must pass through");
         assert_eq!(out, original);
@@ -569,7 +789,7 @@ mod tests {
         }))
         .unwrap();
         let out = translator()
-            .translate(original, &test_connection())
+            .translate(original, &test_connection(), 0)
             .await
             .expect("real-file edit must pass through");
         match out.edit.document_changes.as_ref().unwrap() {
@@ -590,7 +810,7 @@ mod tests {
         let uri = virtual_uri("01ARZ3NDEKTSV4RRFFQ69G5FAV");
         let original = params_with_edit(json!({ "changes": { uri.clone(): [text_edit(0)] } }));
         let reason = translator()
-            .translate(original, &test_connection())
+            .translate(original, &test_connection(), 0)
             .await
             .expect_err("unknown virtual document must be rejected");
         assert!(
@@ -610,7 +830,7 @@ mod tests {
             }
         }));
         let reason = translator()
-            .translate(original, &test_connection())
+            .translate(original, &test_connection(), 0)
             .await
             .expect_err("multi-region edit must be rejected");
         assert!(
@@ -633,7 +853,7 @@ mod tests {
             }]
         }));
         let reason = translator()
-            .translate(original, &test_connection())
+            .translate(original, &test_connection(), 0)
             .await
             .unwrap_err();
         assert!(
@@ -642,9 +862,8 @@ mod tests {
         );
     }
 
-    /// Bridge with the test virtual document registered on `connection`
-    /// (tracked version starts at 1, as after didOpen), returning the typed
-    /// virtual URI for version bumps.
+    /// Bridge with the test virtual document opened on `connection` at version
+    /// 1, returning the typed virtual URI to forward changes with.
     async fn bridge_with_open_document(
         region_id: &str,
         connection: &ConnectionKey,
@@ -653,7 +872,8 @@ mod tests {
         let host_url = url::Url::parse("file:///project/doc.md").unwrap();
         let typed_uri = VirtualDocumentUri::new(&host_uri(), "lua", region_id);
         bridge
-            .register_opened_document_for_test(&host_url, &typed_uri, connection)
+            .pool()
+            .open_document_with_content_for_test(&host_url, &typed_uri, connection, "text 1")
             .await;
         (bridge, typed_uri)
     }
@@ -661,7 +881,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_stale_virtual_document_version() {
         // The downstream computed the edit against version 2, but the bridge's
-        // tracked version advanced to 3 (a content-changing didChange): the
+        // last-sent version advanced to 3 (a content-changing didChange): the
         // edit's coordinates target replaced content and applying it could
         // misplace the edit. Reject with applied:false, never strip-and-apply.
         let connection = test_connection();
@@ -670,7 +890,8 @@ mod tests {
         for expected in [2, 3] {
             assert_eq!(
                 bridge
-                    .increment_document_version_for_test(&typed_uri, &connection)
+                    .pool()
+                    .forward_content_for_test(&typed_uri, &connection, &format!("text {expected}"))
                     .await,
                 Some(expected)
             );
@@ -683,20 +904,20 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection)
+            .translate(params, &connection, 0)
             .await
             .expect_err("a stale versioned edit must be rejected");
         assert!(
-            reason.contains("version 2") && reason.contains("tracked version is now 3"),
+            reason.contains("version 2") && reason.contains("last sent has version 3"),
             "reason should name both versions: {reason}"
         );
     }
 
     #[tokio::test]
-    async fn rejects_virtual_document_version_ahead_of_tracked() {
-        // A version the bridge never announced on this connection (tracked is
-        // 1, the edit claims 5): bookkeeping is broken somewhere — fail closed
-        // rather than un-version and apply.
+    async fn rejects_virtual_document_version_ahead_of_the_last_sent() {
+        // The document was reopened, which restarts the versions, and the edit
+        // was computed before that (or claims a version never announced): fail
+        // closed rather than un-version and apply.
         let connection = test_connection();
         let (bridge, typed_uri) =
             bridge_with_open_document("01ARZ3NDEKTSV4RRFFQ69G5FAV", &connection).await;
@@ -708,11 +929,11 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection)
+            .translate(params, &connection, 0)
             .await
-            .expect_err("a version ahead of the tracked one must be rejected");
+            .expect_err("a version ahead of the last-sent one must be rejected");
         assert!(
-            reason.contains("version 5") && reason.contains("tracked up to version 1"),
+            reason.contains("version 5") && reason.contains("last sent has version 1"),
             "reason should name both versions: {reason}"
         );
     }
@@ -735,13 +956,13 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &test_connection())
+            .translate(params, &test_connection(), 0)
             .await
             .expect_err(
                 "a versioned edit for a doc this connection no longer has must be rejected",
             );
         assert!(
-            reason.contains("no longer open on this connection"),
+            reason.contains("not open on this connection"),
             "reason should name the failure: {reason}"
         );
     }
@@ -757,7 +978,8 @@ mod tests {
             bridge_with_open_document("01ARZ3NDEKTSV4RRFFQ69G5FAV", &connection).await;
         assert_eq!(
             bridge
-                .increment_document_version_for_test(&typed_uri, &connection)
+                .pool()
+                .forward_content_for_test(&typed_uri, &connection, "text 2")
                 .await,
             Some(2)
         );
@@ -769,7 +991,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection)
+            .translate(params, &connection, 0)
             .await
             .expect_err("empty document store cannot resolve the region");
         assert!(
@@ -804,11 +1026,11 @@ mod tests {
         }));
 
         let reason = translator()
-            .translate(params, &connection)
+            .translate(params, &connection, 0)
             .await
             .expect_err("a versioned no-op entry is a precondition and must be validated");
         assert!(
-            reason.contains("no longer open on this connection"),
+            reason.contains("not open on this connection"),
             "reason should name the failure: {reason}"
         );
     }
@@ -838,7 +1060,7 @@ mod tests {
         }));
 
         let out = translator()
-            .translate(params, &test_connection())
+            .translate(params, &test_connection(), 0)
             .await
             .expect("an unversioned no-op virtual entry must not trip anything");
         assert_eq!(
@@ -877,7 +1099,7 @@ mod tests {
         }));
 
         let out = translator()
-            .translate(params, &test_connection())
+            .translate(params, &test_connection(), 0)
             .await
             .expect("a removable no-op virtual entry must not fail the apply");
         assert_eq!(
@@ -914,7 +1136,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection)
+            .translate(params, &connection, 0)
             .await
             .expect_err("conflicting versions for one document must be rejected");
         assert!(

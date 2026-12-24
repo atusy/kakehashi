@@ -486,6 +486,7 @@ impl LanguageServerPool {
                         &virtual_uri,
                         connection_key,
                         &document.text,
+                        version,
                     )
                     .await;
                 }

@@ -356,21 +356,18 @@ impl BridgeCoordinator {
         self.pool.resolve_virtual_uris(virtual_uris).await
     }
 
-    /// The version currently tracked for a virtual document on one connection
-    /// (didOpen = 1, each content-changing didChange bumps it; the bridge's
-    /// own revision counter, not a delivery receipt — see
-    /// `DocumentTracker::document_version`). `None` when the document is not
-    /// tracked for this connection. Used by the inbound `workspace/applyEdit`
-    /// translation to validate downstream-supplied `TextDocumentEdit.version`s.
-    /// Delegates to the pool.
-    pub(crate) async fn virtual_document_version(
+    /// What a connection was last sent for a virtual document it has open: the
+    /// version and the text of one send. `None` when nothing confirms what the
+    /// server has; see `DocumentTracker::last_sent`. Used to check a
+    /// server-initiated edit against the text its positions refer to.
+    pub(crate) fn last_sent(
         &self,
         virtual_uri: &str,
         connection_key: &crate::lsp::bridge::pool::ConnectionKey,
-    ) -> Option<i32> {
+        connection_generation: u64,
+    ) -> Option<crate::lsp::bridge::SentContent> {
         self.pool
-            .virtual_document_version(virtual_uri, connection_key)
-            .await
+            .last_sent(virtual_uri, connection_key, connection_generation)
     }
 
     /// Access the underlying node tracker.
@@ -681,20 +678,6 @@ impl BridgeCoordinator {
     ) {
         self.pool
             .register_opened_document(host_uri, virtual_uri, connection_key)
-            .await
-    }
-
-    /// Bump a virtual document's tracked version, as a content-changing
-    /// `didChange` forward would (test helper for the applyEdit version
-    /// validation).
-    #[cfg(test)]
-    pub(crate) async fn increment_document_version_for_test(
-        &self,
-        virtual_uri: &crate::lsp::bridge::protocol::VirtualDocumentUri,
-        connection_key: &crate::lsp::bridge::pool::ConnectionKey,
-    ) -> Option<i32> {
-        self.pool
-            .increment_document_version(virtual_uri, connection_key)
             .await
     }
 

@@ -18,7 +18,7 @@ use crate::error::LockResultExt;
 use url::Url;
 
 use super::ConnectionKey;
-use crate::lsp::bridge::protocol::VirtualDocumentUri;
+use crate::lsp::bridge::protocol::{DID_OPEN_VERSION, VirtualDocumentUri};
 
 #[derive(Default)]
 struct VirtualUriProvenance {
@@ -108,14 +108,16 @@ impl VirtualUriObserver {
 }
 
 /// Hash of a virtual document's extracted content, used to skip re-sending an
-/// unchanged `didChange` (#422). Mirrors the host path's fingerprint
-/// (`text_document/host.rs`).
+/// unchanged `didChange` (#422) and to tell whether a server was last sent a given
+/// text. Mirrors the host path's fingerprint (`text_document/host.rs`).
 ///
 /// A 64-bit hash collision (two *different* contents hashing equal — astronomically
 /// unlikely for `DefaultHasher`) would make a genuinely changed region look unchanged
 /// and skip its re-sync: the downstream then analyzes stale content until a *later*
 /// edit happens to hash differently, and if no further edit occurs it stays stale.
-/// This is the standard fingerprint-guard tradeoff, accepted for the collision odds.
+/// It would also let a server's edit computed for the one content be placed in the
+/// other ([`SentContent::is_text`]). This is the standard fingerprint-guard tradeoff,
+/// accepted for the collision odds.
 fn content_fingerprint(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -123,13 +125,29 @@ fn content_fingerprint(content: &str) -> u64 {
     hasher.finish()
 }
 
-/// What a connection last received for one virtual document: the content's
-/// [`content_fingerprint`] and the [`DocumentTracker::sync_sequence`] value
-/// stamped when that send was recorded.
+/// What a connection was last sent for one virtual document: the content's
+/// [`content_fingerprint`], the version it was sent with, and the
+/// [`DocumentTracker::sync_sequence`] value stamped when that send was
+/// recorded. One record, so that a reader never pairs a version with the text
+/// of another send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SentContent {
+pub(crate) struct SentContent {
     fingerprint: u64,
+    version: i32,
     sequence: u64,
+}
+
+impl SentContent {
+    /// The version the content was sent with.
+    pub(crate) fn version(&self) -> i32 {
+        self.version
+    }
+
+    /// Whether the content sent was exactly `content`, up to a collision of
+    /// [`content_fingerprint`].
+    pub(crate) fn is_text(&self, content: &str) -> bool {
+        self.fingerprint == content_fingerprint(content)
+    }
 }
 
 /// Represents an opened virtual document for tracking.
@@ -168,9 +186,11 @@ pub(crate) struct DocumentTracker {
     /// keeping per-root connections distinct.
     document_versions: Mutex<HashMap<ConnectionKey, HashMap<String, i32>>>,
     /// Map of connection key → (virtual document URI → fingerprint of the content
-    /// last sent to that connection, stamped with the [`Self::sync_sequence`] value
-    /// of that send so [`Self::downstream_holds`] can tell whether it preceded a
-    /// request). Lets the virt sync skip re-sending `didChange`
+    /// last sent to that connection, with the version it was sent with and stamped
+    /// with the [`Self::sync_sequence`] value of that send so
+    /// [`Self::downstream_holds`] can tell whether it preceded a request).
+    /// [`Self::last_sent`] reads it to check server-initiated edits. It also
+    /// lets the virt sync skip re-sending `didChange`
     /// when a host edit didn't change a region's extracted content (mirrors the
     /// host path's fingerprint guard in `text_document/host.rs`), so a position-only
     /// edit doesn't re-analyze every region and flicker (#422). An entry is recorded
@@ -339,7 +359,7 @@ impl DocumentTracker {
             {
                 return false;
             }
-            docs.insert(uri_string.clone(), 1);
+            docs.insert(uri_string.clone(), DID_OPEN_VERSION);
             self.open_claims
                 .insert(claim_key, Arc::new(tokio::sync::Notify::new()));
         }
@@ -524,7 +544,7 @@ impl DocumentTracker {
                     versions.get_mut(connection_key).expect("just inserted")
                 }
             };
-            docs.entry(uri_string.clone()).or_insert(1);
+            docs.entry(uri_string.clone()).or_insert(DID_OPEN_VERSION);
         }
 
         // Step 2: Update host_to_virtual (separate lock scope)
@@ -568,60 +588,47 @@ impl DocumentTracker {
         None
     }
 
-    /// The version currently tracked for a virtual document on one connection
-    /// (didOpen = 1, each content-changing didChange bumps it). `None` when the
-    /// document is not tracked for this connection (never opened here, or
-    /// purged on respawn). This is the bridge's own revision counter, not a
-    /// delivery receipt: the bump happens before the didChange enqueue, so a
-    /// dropped notification (queue full) can leave the downstream one revision
-    /// behind the tracked value until the next content change re-syncs.
+    /// What `connection_key` was last sent for a virtual document it has open:
+    /// the version and the text of one send, read together so that no
+    /// `didChange` can land between them. `None` when the document is not open
+    /// on this connection, or when nothing confirms what the server has: an
+    /// update is on its way to the send queue, or it was dropped there. The
+    /// next sync sends again and restores the record.
     ///
-    /// Used by the inbound `workspace/applyEdit` validation: a downstream that
-    /// versions a `TextDocumentEdit` pins the edit to the content revision it
-    /// computed against, and the bridge rejects the edit when that revision is
-    /// no longer the tracked one.
+    /// `connection_generation` is the [`Self::connection_generation`] the asking
+    /// process was spawned under. `None` when it is no longer the current one:
+    /// a replacement reuses the key, and its record says nothing about the text
+    /// of the process it replaced, which can still send while it shuts down.
     ///
-    /// Gated on CONFIRMED opened state, not just the version map:
-    /// `try_claim_for_open` seeds the version at claim time, BEFORE the
-    /// didOpen reaches the FIFO, so reading the bare map would let a versioned
-    /// edit validate against a revision the downstream was never actually
-    /// given. The primary gate is the ABSENCE of a pending pre-send claim
-    /// (checked under the version lock — sound even against the close+reclaim
-    /// interleaving where the prior lifetime's reverse-index membership is
-    /// still visible); the reverse-index check on top is defense in depth.
-    pub(super) async fn document_version(
+    /// It says what was *enqueued*, not what the server has read.
+    ///
+    /// The record, not `document_versions`, is what a server-initiated edit is
+    /// checked against: that map is seeded before the `didOpen` and bumped
+    /// before the `didChange` is sent, so it can name a version the server
+    /// never received.
+    pub(super) fn last_sent(
         &self,
         virtual_uri: &str,
         connection_key: &ConnectionKey,
-    ) -> Option<i32> {
-        let versions = self.document_versions.lock().await;
-        let version = versions.get(connection_key)?.get(virtual_uri).copied()?;
-        // A pending pre-send claim means the version just read was seeded by
-        // `try_claim_for_open` and its didOpen is NOT yet confirmed enqueued —
-        // fail closed. This gate (not the reverse index) is what defeats the
-        // close+reclaim interleaving: the remove paths (`untrack_document`,
-        // `purge_connection`) delete the version entry under this lock and
-        // clean the reverse index only AFTERWARDS, so a reclaim landing in
-        // that gap seeds a fresh version while the PRIOR lifetime's stale
-        // membership is still visible — but the reclaim's claim entry is
-        // visible too (inserted under this same lock, removed by
-        // `mark_open_sent` only once the didOpen is confirmed enqueued, at
-        // which point the seeded version IS the confirmed one), so the read
-        // still answers None.
-        if self
-            .open_claims
-            .contains_key(&(connection_key.clone(), virtual_uri.to_string()))
-        {
+        connection_generation: u64,
+    ) -> Option<SentContent> {
+        let sent = self
+            .document_fingerprints
+            .lock()
+            .recover_poison("DocumentTracker::document_fingerprints")
+            .get(connection_key)?
+            .get(virtual_uri)
+            .copied()?;
+        // Checked after the read: a purge bumps the generation before it clears
+        // the records, so an unchanged one means that the record just read was
+        // not left by a successor of the process asked about.
+        if self.connection_generation(connection_key) != connection_generation {
             return None;
         }
-        // Belt-and-suspenders on top of the claim gate: a version entry with
-        // neither a pending claim nor confirmed-open membership shouldn't
-        // exist, but if bookkeeping ever drifts, fail closed rather than
-        // vouch for it.
-        if !self.is_virtual_doc_open_on_connection(virtual_uri, connection_key) {
-            return None;
-        }
-        Some(version)
+        // Closing a document drops its record only after the didClose is
+        // queued. An ordinary close takes it off this index before that.
+        self.is_virtual_doc_open_on_connection(virtual_uri, connection_key)
+            .then_some(sent)
     }
 
     /// Like [`Self::increment_document_version`], but a no-op (`None`) when
@@ -688,31 +695,40 @@ impl DocumentTracker {
         Some(version)
     }
 
-    /// Record the fingerprint of the content just **successfully enqueued** as a
-    /// `didChange` to this connection, so a later edit leaving the region's content
-    /// identical is skipped (#422). Call this only after the send returns `Queued` —
-    /// recording before the send (or on a dropped send) would mark content the server
-    /// never received, defeating the self-heal on the next edit.
+    /// Record the fingerprint and `version` of the content just **successfully
+    /// enqueued** as a `didChange` to this connection, so a later edit leaving
+    /// the region's content identical is skipped (#422) and a server-initiated
+    /// edit can be checked against it ([`Self::last_sent`]). `version` is the
+    /// one the notification carried. Call this only after the send returns
+    /// `Queued` — recording before the send (or on a dropped send) would mark
+    /// content the server never received, defeating the self-heal on the next
+    /// edit.
     pub(super) async fn record_sent_content_fingerprint(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content);
-        // A respawn purge does not wait for the sender's transition, so it may
-        // have cleared this connection's records between the send and this
-        // record. It drops the version entries before the records, so a
-        // missing entry means the purge came first: take the record back
-        // rather than leave it under a key a replacement process reuses.
-        let still_open = self
+        let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
+        // A purge clears this connection's records before it waits for the
+        // sender's transition, so that may have happened between the send and
+        // this record. It drops the version entries first, so a missing entry
+        // means that the process this was sent to is gone: take the record
+        // back. No replacement has opened the document by now, because it is
+        // spawned only after that wait and senders hold the transition until
+        // this returns. Comparing the version as well is only a partial
+        // safeguard should that ever be violated: it catches a replacement that
+        // is at another version, not one that has counted up to the same.
+        let still_current = self
             .document_versions
             .lock()
             .await
             .get(connection_key)
-            .is_some_and(|docs| docs.contains_key(&uri_string));
-        if !still_open {
+            .and_then(|docs| docs.get(&uri_string))
+            .is_some_and(|current| *current == version);
+        if !still_current {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
     }
@@ -739,8 +755,8 @@ impl DocumentTracker {
 
     /// Record a `didOpen`'s content like [`Self::record_sent_content_fingerprint`],
     /// unless the connection was purged since the open was confirmed for
-    /// `expected_generation`. The purge does not wait for the open, so its
-    /// clearing of this connection's records may come first; a record left
+    /// `expected_generation`. The purge clears this connection's records before
+    /// it waits for the open to finish, so that may come first; a record left
     /// after it would vouch, under a key a replacement process reuses, for a
     /// document that process never received. A purge bumps the generation
     /// before it clears the records, so either it clears this record or the
@@ -753,7 +769,8 @@ impl DocumentTracker {
         expected_generation: u64,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content);
+        let sequence =
+            self.record_sent_content(&uri_string, connection_key, content, DID_OPEN_VERSION);
         if self.connection_generation(connection_key) != expected_generation {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
@@ -765,6 +782,7 @@ impl DocumentTracker {
         uri_string: &str,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
     ) -> u64 {
         let fingerprint = content_fingerprint(content);
         let mut fingerprints = self
@@ -774,6 +792,7 @@ impl DocumentTracker {
         let sequence = self.sync_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let sent = SentContent {
             fingerprint,
+            version,
             sequence,
         };
         // Clone the connection key only when first inserting it (common path: the
@@ -796,7 +815,7 @@ impl DocumentTracker {
         self.sync_sequence.load(Ordering::SeqCst)
     }
 
-    /// Whether `connection` last received exactly `content` for `virtual_uri`,
+    /// Whether `connection` was last sent exactly `content` for `virtual_uri`,
     /// recorded no later than `sent_by` (a [`Self::sync_sequence`] read taken
     /// right before a request was enqueued on that connection). Then the
     /// connection answered that request against `content`. A later send, an
@@ -810,13 +829,16 @@ impl DocumentTracker {
         connection: &ConnectionKey,
         sent_by: u64,
     ) -> bool {
-        let fingerprint = content_fingerprint(content);
-        self.document_fingerprints
+        // Copied out so that `content` is hashed without holding the lock every
+        // connection's syncs share.
+        let sent = self
+            .document_fingerprints
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints")
             .get(connection)
             .and_then(|docs| docs.get(virtual_uri))
-            .is_some_and(|sent| sent.fingerprint == fingerprint && sent.sequence <= sent_by)
+            .copied();
+        sent.is_some_and(|sent| sent.sequence <= sent_by && sent.is_text(content))
     }
 
     /// Remove a document from `document_versions` and `opened_documents`.
@@ -1640,13 +1662,10 @@ mod tests {
         );
     }
 
-    /// `document_version` (the applyEdit validation read) must NOT see a
-    /// pre-send claim: the claim seeds the version map before the didOpen
-    /// reaches the FIFO, but the downstream was never given that revision, so
-    /// a versioned edit must not validate against it. Only a confirmed open
-    /// (reverse-index promotion) exposes the version.
+    /// A claim seeds the version before the didOpen is sent, so it must not
+    /// show as something the server was sent; the confirmed open does.
     #[tokio::test]
-    async fn document_version_hidden_until_open_confirmed() {
+    async fn last_sent_is_absent_until_the_open_is_recorded() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
         let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
@@ -1655,62 +1674,142 @@ mod tests {
 
         assert!(tracker.try_claim_for_open(&virtual_uri, &conn).await);
         assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            None,
-            "a pre-send claim must stay invisible to the applyEdit validation"
+            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
+            None
         );
 
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+        let sent = tracker
+            .last_sent(&uri_string, &conn, tracker.connection_generation(&conn))
+            .expect("recorded");
+        assert_eq!(sent.version(), DID_OPEN_VERSION);
+        assert!(sent.is_text("local x = 1"));
+        assert!(!sent.is_text("local x = 2"));
         assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            Some(1),
-            "a confirmed open exposes the didOpen version"
+            tracker.last_sent(&uri_string, &ConnectionKey::for_server("other"), 0),
+            None,
+            "another connection was sent nothing"
         );
     }
 
-    /// The close+reclaim interleaving (CodeRabbit, PR #679): the remove paths
-    /// delete the version entry, then a reclaim seeds a fresh version + claim
-    /// BEFORE the prior lifetime's reverse-index membership is cleaned up.
-    /// Stale membership must not vouch for the unconfirmed reclaimed version —
-    /// the pending-claim gate answers None.
+    /// The version moves on before the didChange is sent. Between the two,
+    /// and for good when the send is dropped, nothing may be vouched for:
+    /// neither the old text nor the version that never went out.
     #[tokio::test]
-    async fn document_version_rejects_reclaim_behind_stale_membership() {
+    async fn last_sent_pairs_the_version_with_its_own_text() {
         let tracker = DocumentTracker::new();
         let host_uri = Url::parse("file:///test/doc.md").unwrap();
         let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
         let conn = ConnectionKey::for_server("lua");
         let uri_string = virtual_uri.to_uri_string();
-
-        // Confirmed open in the prior lifetime.
         tracker
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
-        // First half of untrack/purge: the version entry is removed under the
-        // lock; reverse-index cleanup has NOT happened yet.
-        tracker
-            .document_versions
-            .lock()
-            .await
-            .get_mut(&conn)
-            .expect("connection tracked")
-            .remove(&uri_string);
-        // A reclaim lands in the gap: fresh version 1 + pending claim, didOpen
-        // not yet confirmed enqueued.
-        assert!(
-            tracker.try_claim_for_open(&virtual_uri, &conn).await,
-            "reclaim must win the claim (version entry was removed)"
-        );
-        assert!(
-            tracker.is_virtual_doc_open_on_connection(&uri_string, &conn),
-            "precondition: the prior lifetime's stale membership is still visible"
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
         );
 
+        let dropped = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+            .await;
+        assert_eq!(dropped, Some(2));
         assert_eq!(
-            tracker.document_version(&uri_string, &conn).await,
-            None,
-            "stale membership must not vouch for the unconfirmed reclaimed version"
+            tracker.last_sent(&uri_string, &conn, tracker.connection_generation(&conn)),
+            None
+        );
+
+        let version = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 3")
+            .await
+            .expect("content changed");
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 3", version)
+            .await;
+        let sent = tracker
+            .last_sent(&uri_string, &conn, tracker.connection_generation(&conn))
+            .expect("recorded");
+        assert_eq!(sent.version(), 3);
+        assert!(sent.is_text("local x = 3"));
+    }
+
+    /// The transition lock keeps a replacement process from opening the document
+    /// before an earlier send is recorded. Should that ever fail, a record with
+    /// another version than the replacement is at must not pass for text it was
+    /// sent.
+    #[tokio::test]
+    async fn last_sent_does_not_vouch_for_a_send_from_before_a_respawn() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        let version = tracker
+            .increment_version_if_content_changed(&virtual_uri, &conn, "local x = 2")
+            .await
+            .expect("content changed");
+
+        tracker.purge_connection(&conn).await;
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2", version)
+            .await;
+
+        assert_eq!(
+            tracker.last_sent(
+                &virtual_uri.to_uri_string(),
+                &conn,
+                tracker.connection_generation(&conn)
+            ),
+            None
+        );
+    }
+
+    /// A close takes the document off the connection before its record goes.
+    #[tokio::test]
+    async fn last_sent_is_absent_once_the_document_is_being_closed() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/doc.md").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "lua", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("lua");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            tracker.connection_generation(&conn),
+        );
+
+        tracker.remove_host_virtual_docs(&host_uri).await;
+        assert_eq!(
+            tracker.last_sent(
+                &virtual_uri.to_uri_string(),
+                &conn,
+                tracker.connection_generation(&conn)
+            ),
+            None
         );
     }
 
@@ -1828,7 +1927,7 @@ mod tests {
             "first didChange sends and bumps the version"
         );
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", 2)
             .await;
         // Same content now recorded-as-sent → skip (no bump, no re-send).
         assert_eq!(
@@ -1864,7 +1963,7 @@ mod tests {
             .await;
 
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
         let sent_by = tracker.sync_sequence();
         assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by));
@@ -1874,7 +1973,7 @@ mod tests {
         );
 
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
         assert!(
             !tracker.downstream_holds(&uri, "local x = 1", &conn, sent_by),
@@ -1893,7 +1992,7 @@ mod tests {
             .register_opened_document(&host_uri, &virtual_uri, &conn)
             .await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 1", DID_OPEN_VERSION)
             .await;
 
         // A change to new content is about to be sent; until its send is
@@ -1947,7 +2046,7 @@ mod tests {
         // A didChange was enqueued, then the purge ran before its record.
         tracker.purge_connection(&conn).await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2")
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "local x = 2", 2)
             .await;
         assert!(
             !tracker.downstream_holds(&uri, "local x = 2", &conn, tracker.sync_sequence()),
@@ -1969,10 +2068,20 @@ mod tests {
                 .await;
         }
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &lagging, "local x = 1")
+            .record_sent_content_fingerprint(
+                &virtual_uri,
+                &lagging,
+                "local x = 1",
+                DID_OPEN_VERSION,
+            )
             .await;
         tracker
-            .record_sent_content_fingerprint(&virtual_uri, &current, "local x = 2")
+            .record_sent_content_fingerprint(
+                &virtual_uri,
+                &current,
+                "local x = 2",
+                DID_OPEN_VERSION,
+            )
             .await;
         let sent_by = tracker.sync_sequence();
 

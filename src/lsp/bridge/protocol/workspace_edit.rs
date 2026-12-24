@@ -217,7 +217,7 @@ fn transform_text_document_edit(
 /// cross-boundary protection (the spaces differ, so pre-strip it rejected
 /// EVERYTHING), and the majority shape (`changes` map) carries no version at
 /// all. On the applyEdit path, versioned VIRTUAL-document edits are validated
-/// against the connection's tracked version BEFORE this strip runs (see
+/// against the version last sent to the connection BEFORE this strip runs (see
 /// `ApplyEditTranslator::validate_virtual_document_versions`), so the erase
 /// only ever launders a version the bridge has confirmed current. What
 /// remains unvalidated is real-file versions (see the applyEdit translation
