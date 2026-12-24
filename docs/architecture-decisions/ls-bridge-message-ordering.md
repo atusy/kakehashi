@@ -409,6 +409,10 @@ The rule compares texts inside the bridge. It does not cover:
 - **A parser install that changes where a block ends.** It does not make earlier
   requests outdated, so one of them can send the previous extent. The next request
   or edit corrects it.
+- **An edit that is forwarded while a document is being opened.** The forwarding
+  looks up the servers that have the document open or are opening it. At the
+  moment one changes to the other it can miss that server, which then keeps the
+  text it was opened with until the next edit, save or current request.
 - **A block that is removed.** Its `didClose` can come between the text and the
   request.
 - **Other blocks.** A server may still hold old text for a block the request is
