@@ -183,7 +183,7 @@ pipe backpressure to the downstream instead of ever dropping silently.
 
 | Operation Type | Queue Full Behavior | Rationale |
 |---------------|-------------------|-----------|
-| **Notifications** (didChange, didSave, etc.) | Drop with telemetry | Extreme backpressure; a dropped `didChange` is sent again by the next edit or request |
+| **Notifications** (didChange, didSave, etc.) | Drop with telemetry | Extreme backpressure; a dropped `didChange` is sent again by the next edit, or by the next request for that block and the current text |
 | **Requests** | Explicit error | Return `REQUEST_FAILED` |
 
 **Notification Drop Telemetry:**
@@ -373,6 +373,8 @@ closed since the request read it.
 - The first row holds however old the request is. If the server already has the
   request's text, an edit in another block, or one that was undone, does not cost
   the request its answer.
+- A request also fails if the `didChange` or `didOpen` ahead of it cannot be
+  queued.
 - A request that fails here counts as a failure of that one server. Another
   server or layer can still answer, and the bridge does not take the failure for
   that server's empty answer. The client cannot always tell the two apart: with no
@@ -602,7 +604,7 @@ awaits only cancel-safe primitives.
 **Notification Dropping Under Extreme Backpressure:**
 - Notifications can be dropped if queue full (4096+ operations at the admission threshold)
 - Only under extreme conditions
-- A dropped `didChange` is recoverable via the next edit or request; until then the server keeps old text
+- A dropped `didChange` is recoverable via the next edit, or the next request for that block and the current text; until then the server keeps old text
 
 **No Bridge-Level Superseding:**
 - Rapid-fire requests all forwarded to server
