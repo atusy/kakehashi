@@ -322,10 +322,11 @@ A parse that ended without a tree, with no older tree published, leaves a
 tree-less snapshot whose
 `parsed_version` equals the content version, so the parse wait alone classifies
 it as settled. The sweep does not use that currency as proof of an empty
-injection set: `bridge_injections` reports an undeterminable result for it, and
+injection set: if the document has a host language and its injections could
+reach the connection, `bridge_injections` reports an undeterminable result, and
 `done` reports incomplete. The placeholder of a settings reload trails the
-document instead, so the sweep waits for the reparse, and reports incomplete if
-that does not land within its budget.
+document instead, so unless configuration rules the document out, the sweep waits
+for the reparse, and reports incomplete if that does not land within its budget.
 
 Commands observing this incomplete result fail soft. Once the sender drops,
 the registry retires that completed barrier when a waiter observes it; a
