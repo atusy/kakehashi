@@ -93,8 +93,8 @@ pub(super) fn detect_document_language(
     }
 }
 
-/// Load the language the document was opened as, so that
-/// [`detect_document_language`], which sees only loaded languages, can find it.
+/// Load the document's stored language, so that [`detect_document_language`],
+/// which sees only loaded languages, can find it.
 /// A settings load retires every language that was loaded on demand.
 ///
 /// Cheap once the language is loaded or known to be missing.
