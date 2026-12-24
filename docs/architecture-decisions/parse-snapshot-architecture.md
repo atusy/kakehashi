@@ -80,8 +80,8 @@ gates:
   edit sent at once behind it, they are therefore answered for the text with that
   edit. The per-URI `edit_lock` no longer
   protects the text. It still serializes the work around it that awaits: opening
-  and closing a lifetime, sending to language servers, and storing results that
-  `didClose` clears.
+  and closing a lifetime, sending to language servers, and publishing
+  diagnostics.
 - **Language detection is split by layer.** The input `language_id` starts as the
   client-declared LSP `languageId` that `didOpen` records. In the current
   store-backed path, an open parse can still write the detected language back to
