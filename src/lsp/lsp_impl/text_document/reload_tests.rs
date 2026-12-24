@@ -81,7 +81,7 @@ fn params(uri: &Url) -> SelectionRangeParams {
 #[rstest::rstest]
 #[case::one_reload(false)]
 #[case::another_reload_while_waiting(true)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn selection_range_waits_for_the_reparse_after_a_reload(#[case] reload_again: bool) {
     let uri = Url::parse("file:///selection_reload.rs").unwrap();
     let service = reloading_server(&uri);
@@ -114,7 +114,7 @@ async fn selection_range_reports_a_reparse_slower_than_the_wait() {
 #[rstest::rstest]
 #[case::whole_document(false)]
 #[case::range(true)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn formatting_waits_for_the_reparse_after_a_reload(#[case] range: bool) {
     let uri = Url::parse("file:///format_reload.rs").unwrap();
     let service = reloading_server(&uri);
@@ -160,7 +160,7 @@ async fn formatting_waits_for_the_reparse_after_a_reload(#[case] range: bool) {
 
 /// The reload raises the token generation once more after it has invalidated
 /// the documents, while the request already waits for the reparse.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn semantic_tokens_requested_during_the_reload_are_answered() {
     let uri = Url::parse("file:///tokens_reload.rs").unwrap();
     let service = reloading_server(&uri);
@@ -190,7 +190,7 @@ async fn semantic_tokens_requested_during_the_reload_are_answered() {
     assert_eq!(tokens.data.len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn semantic_tokens_range_asks_for_a_refresh_after_the_reload() {
     let uri = Url::parse("file:///range_tokens_reload.rs").unwrap();
     let service = reloading_server(&uri);
