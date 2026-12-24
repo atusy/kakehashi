@@ -7,8 +7,8 @@ use std::time::Duration;
 use tower_lsp_server::LspService;
 use tower_lsp_server::ls_types::{
     DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, Position, Range,
-    SelectionRangeParams, SemanticTokensParams, SemanticTokensRangeParams, SemanticTokensResult,
-    TextDocumentIdentifier,
+    SelectionRangeParams, SemanticTokensDeltaParams, SemanticTokensFullDeltaResult,
+    SemanticTokensParams, SemanticTokensRangeParams, SemanticTokensResult, TextDocumentIdentifier,
 };
 use url::Url;
 
@@ -160,8 +160,11 @@ async fn formatting_waits_for_the_reparse_after_a_reload(#[case] range: bool) {
 
 /// The reload raises the token generation once more after it has invalidated
 /// the documents, while the request already waits for the reparse.
+#[rstest::rstest]
+#[case::full(false)]
+#[case::delta(true)]
 #[tokio::test(start_paused = true)]
-async fn semantic_tokens_requested_during_the_reload_are_answered() {
+async fn semantic_tokens_requested_during_the_reload_are_answered(#[case] delta: bool) {
     let uri = Url::parse("file:///tokens_reload.rs").unwrap();
     let service = reloading_server(&uri);
     let server = service.inner();
@@ -172,21 +175,43 @@ async fn semantic_tokens_requested_during_the_reload_are_answered() {
         .query_store()
         .insert_highlight_query("rust".to_string(), Arc::new(query));
 
-    let request = server.semantic_tokens_full_impl(SemanticTokensParams {
-        text_document: document(&uri),
-        work_done_progress_params: Default::default(),
-        partial_result_params: Default::default(),
-    });
+    let request = async {
+        if delta {
+            // No baseline is stored under this id, so all tokens come back.
+            let result = server
+                .semantic_tokens_full_delta_impl(SemanticTokensDeltaParams {
+                    text_document: document(&uri),
+                    previous_result_id: "unknown".to_string(),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await;
+            match result.unwrap() {
+                Some(SemanticTokensFullDeltaResult::Tokens(tokens)) => Some(tokens),
+                _ => None,
+            }
+        } else {
+            let result = server
+                .semantic_tokens_full_impl(SemanticTokensParams {
+                    text_document: document(&uri),
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                })
+                .await;
+            match result.unwrap() {
+                Some(SemanticTokensResult::Tokens(tokens)) => Some(tokens),
+                _ => None,
+            }
+        }
+    };
     let reload = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         server.cache.bump_semantic_token_generation();
         land_reparse(server, &uri);
     };
-    let (result, ()) = tokio::join!(request, reload);
+    let (tokens, ()) = tokio::join!(request, reload);
 
-    let Some(SemanticTokensResult::Tokens(tokens)) = result.unwrap() else {
-        panic!("the request should be answered with tokens");
-    };
+    let tokens = tokens.expect("the request should be answered with tokens");
     assert_eq!(tokens.data.len(), 1);
 }
 
