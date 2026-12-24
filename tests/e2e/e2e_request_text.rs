@@ -287,11 +287,10 @@ fn e2e_a_diagnostic_pull_right_behind_an_edit_reports_on_the_edited_text() {
 }
 
 /// A diagnostic pull waits for a starting server, so an edit can overtake it.
-/// If the pull lost its link to that edit, it would open the server with the
-/// old text and report on it. Whether it is refused does not show here, as the
-/// server also gets background pulls; unit tests cover that.
+/// The pull is outdated then and must not reach that server, neither for its
+/// own text nor for the edited one.
 #[test]
-fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() {
+fn e2e_a_diagnostic_pull_overtaken_by_an_edit_is_refused() {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("request_text.toml");
     std::fs::write(&config_path, "").expect("write config");
@@ -316,10 +315,16 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "rootUri": null,
             "capabilities": { "textDocument": { "diagnostic": {} } },
             "workspaceFolders": null,
-            "initializationOptions": { "languageServers": {
-                "mock-open": mock("open-documents", &["yaml"]),
-                "mock-diagnostics": starting
-            }}
+            "initializationOptions": {
+                "languageServers": {
+                    "mock-ready": mock("diagnostics-held-text", &["yaml"]),
+                    "mock-starting": starting
+                },
+                // Without background pulls, only the pull below asks.
+                "languages": { "markdown": { "layers": { "aggregation": {
+                    "textDocument/publishDiagnostics": { "priorities": [] }
+                }}}}
+            }
         }),
     );
     client.send_notification("initialized", json!({}));
@@ -329,19 +334,19 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "uri": MARKDOWN_URI,
             "languageId": "markdown",
             "version": 1,
-            "text": "```yaml\nlast: 0\n```\n"
+            "text": "```yaml\nfirst: 0\n```\n\n```yaml\nlast: 0\n```\n"
         }}),
     );
     // No block is opened before all servers of the document have started, so
     // the block of the starting server comes only now.
-    wait_until_received(&config_dir, "textDocument/didOpen", 1);
-    let top = json!({ "line": 0, "character": 0 });
+    wait_until_received(&config_dir, "textDocument/didOpen", 2);
+    let between = json!({ "line": 4, "character": 0 });
     client.send_notification(
         "textDocument/didChange",
         json!({
             "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
             "contentChanges": [{
-                "range": { "start": top, "end": top },
+                "range": { "start": between, "end": between },
                 "text": "```lua\nlocal target = 0\n```\n\n"
             }]
         }),
@@ -350,10 +355,9 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
         "textDocument/diagnostic",
         json!({ "textDocument": { "uri": MARKDOWN_URI } }),
     );
-    // Nothing tells when the pull has read the text and waits for the server.
-    // If this is too short, it reads the new text and the test shows nothing,
-    // but it does not fail.
-    std::thread::sleep(Duration::from_millis(500));
+    // A pull builds the requests for all blocks before it sends any, so once
+    // `first` is asked, the one for the starting server has the old text.
+    wait_until_received(&config_dir, "textDocument/diagnostic", 1);
     let append = |line: u64, character: u64| {
         let end = json!({ "line": line, "character": character });
         json!({ "range": { "start": end, "end": end }, "text": "1" })
@@ -362,11 +366,12 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
         "textDocument/didChange",
         json!({
             "textDocument": { "uri": MARKDOWN_URI, "version": 3 },
-            "contentChanges": [append(1, 16), append(5, 7)]
+            "contentChanges": [append(5, 16), append(9, 7)]
         }),
     );
-    // Blocks are forwarded in order, so by now the first block's new text is
-    // recorded. Before that, a late request may open the document with its own.
+    // Blocks are forwarded in order, so by now the new text of the block above
+    // `last` is recorded. Before that, a late request may open the document
+    // with its own.
     wait_until_received(&config_dir, "textDocument/didChange", 1);
     assert!(
         !gate.with_extension("expired").exists(),
@@ -379,10 +384,13 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
         .pointer("/result/items")
         .and_then(Value::as_array)
         .unwrap_or_else(|| panic!("a full report: {response}"));
+    let messages: Vec<_> = items
+        .iter()
+        .filter_map(|item| item["message"].as_str())
+        .collect();
+    assert!(messages.contains(&"first: 0\n"), "{response}");
     assert!(
-        items
-            .iter()
-            .all(|item| item["message"] != "local target = 0\n"),
+        !messages.iter().any(|message| message.contains("target")),
         "{response}"
     );
     shutdown_client(&mut client);
