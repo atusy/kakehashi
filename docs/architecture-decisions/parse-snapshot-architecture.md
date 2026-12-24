@@ -64,11 +64,18 @@ inputs and returns, never awaiting or gating on a parse. `content_version` is a
 Two input-side concerns are explicitly **retained**, because they are not parse
 gates:
 
-- The per-URI **`edit_lock`** still serializes the non-atomic
-  read-old-text → apply-range → persist cycle within `didChange` (and against
-  `didClose`). Removing it reopens the stale-base race that pre-clamping panicked
-  on in `replace_range`; "mutates inputs and returns" must not be read as
-  dropping it.
+- **Edits of one document apply one after the other**, each to the text the
+  previous one left. The ingress gate does this: it changes the text inside its
+  synchronous `call`, in the order the messages arrive, without waiting for a
+  lock (`TextIngress`). A request can therefore never be answered for a text
+  without an edit that was sent before it. Before an edit, the gate runs the
+  messages that arrived ahead of it up to their first wait, so a request takes its
+  snapshot before an edit behind it is applied. A request that has to wait for a
+  snapshot, or that arrives while the transport is full, can still be answered for
+  a later text. The per-URI `edit_lock` no longer
+  protects the text. It still serializes the work around it that awaits: opening
+  and closing a lifetime, sending to language servers, and storing results that
+  `didClose` clears.
 - **Language detection is split by layer.** The input `language_id` starts as the
   client-declared LSP `languageId` that `didOpen` records. In the current
   store-backed path, an open parse can still write the detected language back to
@@ -410,12 +417,13 @@ The decision therefore **separates three concerns that today all ride the tracke
   batch — reusing an existing id by position, minting a fresh one for a
   genuinely new region — with the latch re-checked under the tracker entry's
   exclusive lock, the same lock the `didChange` edit-shift takes. The latch is
-  necessary but not sufficient on its own: `didChange` shifts the tracker
-  BEFORE it bumps `content_version`, so the pass captures the latch **and**
-  validates liveness + lifetime + currency (incarnation and
-  `parsed_version == content_version`) in one critical section under
-  `edit_lock` (`populate_injections_on_pool`) — atomic against the shift/bump
-  pair — and everything landing after that section is what the latch re-check
+  necessary but not sufficient on its own: it must belong to the version the
+  pass works on. `didChange` shifts the tracker and bumps `content_version`
+  under one guard of the document (`DocumentStore::apply_edit`), and the pass
+  captures the latch **and** validates liveness + lifetime + currency
+  (incarnation and `parsed_version == content_version`) under one guard too
+  (`mint_epoch_at_revision`). It therefore never sees half an edit, and
+  everything landing after that read is what the latch re-check
   inside the batch mint/commit catches. A batch that passes is *correct-at-birth* — a later edit
   shifts its ids like any live entry — so there is no purge machinery; a batch
   the latch refuses minted **nothing**: the stale pass withholds every

@@ -98,10 +98,12 @@ completion — at once. The unbounded install can delay only the **virt** and
 On `didChange`, persist the post-delta text to the store **before** scheduling
 the parse, and let host forwards read that text. Applying a delta to the text is
 a cheap string operation; the parse (incremental tree-sitter plus injection
-reprocessing) is the expensive part the host tier must not wait on. The store's
-existing per-URI `edit_lock` continues to serialize the read-old-text →
-apply-delta → persist cycle against a concurrent `didClose` (the resurrection
-guard), exactly as today.
+reprocessing) is the expensive part the host tier must not wait on. The delta is
+applied as the message arrives, before any later message is looked at
+(`TextIngress`), so edits need no lock among themselves. It never inserts a
+document, so an edit cannot bring back one that a `didClose` removed. An edit
+that arrives while the `didOpen` before it still waits for the previous
+lifetime's teardown is kept with that open and applied together with it.
 
 ### Ordering invariant: open-before-change survives hoisting
 

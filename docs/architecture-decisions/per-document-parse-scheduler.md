@@ -61,7 +61,9 @@ couples concerns that are hard to reason about independently:
   re-parses *after* the parser file is written — a second entry point into the
   parse path.
 - `did_change_impl` serializes the non-atomic read-old-text → reparse → persist
-  cycle with a per-URI `edit_lock` (`src/document/store.rs`).
+  cycle with a per-URI `edit_lock` (`src/document/store.rs`). (Since then the
+  parse moved out of the handler, and the text changes without that lock as the
+  message arrives; see [parse-snapshot architecture](parse-snapshot-architecture.md).)
 - `reload_language_after_install` can re-insert and re-parse a document after a
   network/compile delay; if the document was closed meanwhile, that late
   re-parse resurrects a closed document.
@@ -370,9 +372,9 @@ enforcing the incarnation axis on store writes — still has to guard the reader
 fallbacks, which bypass the actor, so the actor would relocate that work rather
 than remove it. Owning the text was expected to make incremental parsing cleaner;
 in practice incremental parsing was achieved without it. The `edit_lock`-shedding
-and `skip_parse` state-machine simplifications are real, but they are the *only*
-gains unique to the actor — internal-structure simplifications, not user-visible —
-and do not justify the extra structure. Recorded here as the considered
+and `skip_parse` state-machine simplifications are real, but they are internal
+structure and do not justify the extra one. The first was later reached without
+an actor, by applying the text at ingress in message order. Recorded here as the considered
 alternative, not as planned work; the one motivation that might have outweighed
 its cost (a cleaner incremental parse under single text ownership) did not
 materialize.
