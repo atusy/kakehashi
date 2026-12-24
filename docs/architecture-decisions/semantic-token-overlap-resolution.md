@@ -200,10 +200,18 @@ Stage 2 (`apply_none_preprocessing`):
 - **Interpolations located from their delimiters.** Within a `@string` or
   `@string.*` capture, the code reaches from the first to the last
   `@punctuation.special` of a query match. If a match has only one, the code is
-  the node that the delimiter opens, unless this node has text other than
-  whitespace that belongs to none of its children. That is usually text of the
-  string, as around the bare `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If
-  several matches share their first delimiter, a pair is preferred to the
+  the node that the delimiter opens, unless one of these shows that the node is
+  a part of the string:
+  - The node has text other than whitespace that belongs to none of its children.
+    That is usually text of the string, as after the bare `$` in CMake's
+    `"$ORIGIN/lib"`.
+  - The next child of the node begins with another delimiter of the same kind.
+    Then the first delimiter is text, as the first `$` in CMake's `"$${name}"`,
+    `"$ ${name}"` or `"$$"`. This does not hold if the two delimiters open
+    different nodes of the same kind, because that is code nested in code, as
+    `${${name}}` in properties files or `$$name` in Fish.
+
+  If several matches share their first delimiter, a pair is preferred to the
   delimiter alone, and of the pairs the shortest one counts, because a pattern
   over siblings also pairs an opening delimiter with the closing ones of later
   interpolations. Delimiters within located code, including its closing one, do
@@ -220,8 +228,21 @@ or the whole interpolation as a string, or matches them one by one although a
 part of the code has no node. This is the case for the default value in
 `${port:8080}` in properties files, and for the `> ` of a quoted code block if a
 line breaks directly inside an interpolation, as after `${` in JavaScript.
-Conversely, a literal delimiter without text around it is taken for the start of
-an interpolation, as the first `$` in CMake's `"$${name}"` or `"$$"`.
+
+Whether a lone delimiter is text cannot always be told either. A literal one is
+taken for the start of an interpolation if it starts a node that goes on after
+it, this node has no text of its own other than whitespace, and no other
+delimiter of the same kind follows directly. The tree then has the same shape as
+for code. This is the case for the `$` in CMake's `"$\n"`, where an escape
+sequence follows, and in `"$ "`. It can also happen if a query captures
+delimiters of different kinds at the position that follows, because only one
+match there is compared, which can be the one of another kind. Upstream's
+queries do not do that in code without syntax errors.
+
+Conversely, a real interpolation is taken for text if its code directly begins
+with the same delimiter, unless that one opens a nested node of the same kind.
+The delimiter of a real interpolation also stays in the string if the parser
+puts it into an error node of its own, as the second `$` in Puppet's `"$$name"`.
 
 A cut has no effect on a token that it reaches out of. This happens, also with
 `@none`, if an interpolation starts a line and its opening delimiter is a named

@@ -55,13 +55,24 @@ impl<'tree> Delimiters<'tree> {
     ///
     /// Queries that match the delimiters one by one, or that have only an
     /// opening one (`$name`), leave the extent to the node that it opens.
-    /// `string` is an ancestor of the first delimiter.
-    fn range(&self, string: Node<'tree>, text: &str) -> Option<CaptureRange> {
+    /// `string` is an ancestor of the first delimiter, and `next` is the
+    /// first delimiter of the match after this one.
+    fn range(
+        &self,
+        string: Node<'tree>,
+        next: Option<Node<'tree>>,
+        text: &str,
+    ) -> Option<CaptureRange> {
         if self.is_single() {
+            // Literal delimiters nested in each other would take quadratic time, but no
+            // known grammar nests them. CMake's stand side by side in one node.
             let node = parent_within(string, self.first)?;
             let is_opened = node.start_byte() == self.first.start_byte()
                 && node.end_byte() > self.first.end_byte();
-            (is_opened && !has_text_of_its_own(&node, text)).then(|| range_between(&node, &node))
+            let is_code = is_opened
+                && !next.is_some_and(|next| is_literal_before(self.first, next, node))
+                && !has_text_of_its_own(&node, text);
+            is_code.then(|| range_between(&node, &node))
         } else {
             Some(range_between(&self.first, &self.last))
         }
@@ -83,6 +94,20 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
         }
         parent = child;
     }
+}
+
+/// Whether `delimiter`, which starts `node`, is text because the next child of
+/// `node` begins with `next`, another delimiter of its kind, as in CMake's
+/// `"$${name}"`, `"$ ${name}"` or `"$$"`. Both are code if they open nested nodes
+/// of one kind, as in `${${name}}` in properties files, even if the inner one has
+/// no code yet, as in an unfinished `"$$"` in Fish.
+fn is_literal_before(delimiter: Node, next: Node, node: Node) -> bool {
+    next.kind_id() == delimiter.kind_id()
+        && node
+            .child(1)
+            .is_some_and(|child| child.start_byte() == next.start_byte())
+        && parent_within(node, next)
+            .is_some_and(|opened| opened == node || opened.kind_id() != node.kind_id())
 }
 
 /// Whether `node` has text other than whitespace that belongs to none of its
@@ -170,11 +195,11 @@ impl<'tree> InterpolationFinder<'tree> {
         let mut strings = self.strings.into_iter().peekable();
         // Each with the end of the last interpolation located in it.
         let mut open_strings: Vec<(Node, usize)> = Vec::new();
-        for (_, delimiters) in delimiters {
+        for (index, (_, current)) in delimiters.iter().enumerate() {
             if is_cancelled_periodically(cancel, work_items) {
                 return None;
             }
-            let opening = delimiters.first.byte_range();
+            let opening = current.first.byte_range();
             while let Some(string) = strings.next_if(|s| s.start_byte() <= opening.start) {
                 if is_cancelled_periodically(cancel, work_items) {
                     return None;
@@ -202,7 +227,11 @@ impl<'tree> InterpolationFinder<'tree> {
             }
             let string = *string;
 
-            let Some(range) = delimiters.range(string, text) else {
+            // One match is enough here, although others can capture delimiters of other
+            // kinds at the same position. Upstream's queries do that only in unclosed
+            // code, where the parser inserts a closing delimiter of no width.
+            let next = delimiters.get(index + 1).map(|(_, next)| next.first);
+            let Some(range) = current.range(string, next, text) else {
                 continue;
             };
             // Delimiters of the string itself yield the whole string.
@@ -474,6 +503,48 @@ mod tests {
         let tokens = collect(&tree_sitter_python::LANGUAGE.into(), &query, text);
 
         assert_eq!(cut(&tokens, text), [""; 0]);
+    }
+
+    /// Several kinds of JavaScript nodes start with `(`, like those of CMake with
+    /// `$`: `"$${name}"` is `(quoted_element "$" (variable_ref (normal_var "$" ..)))`.
+    #[rstest]
+    #[case::literal_before_an_interpolation("[((a) => b)]", &["(a)"])]
+    #[case::literal_and_space_before_an_interpolation("[( (a) => b)]", &["(a)"])]
+    #[case::two_literal_ones("[``]", &[])]
+    #[case::nested_nodes_of_one_kind("[((a))]", &["((a))"])]
+    #[case::nested_with_a_node_between("[((a).b)]", &["((a).b)"])]
+    #[case::nested_without_code("function* f() { [yield yield] }", &["yield yield"])]
+    #[case::one_after_another("[(a)(b)]", &["(a)", "(b)"])]
+    #[case::code_before_the_next("[(a, (b) => c)]", &["(a, (b) => c)"])]
+    #[case::next_of_another_kind("[([a])]", &["([a])"])]
+    fn lone_delimiter_directly_before_another_is_text_unless_nodes_of_one_kind_nest(
+        #[case] text: &str,
+        #[case] expected: &[&str],
+    ) {
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            r#"(array) @string ["(" "[" "`" "yield"] @punctuation.special"#,
+            text,
+        );
+
+        assert_eq!(cut(&tokens, text), expected);
+    }
+
+    #[rstest]
+    #[case::not_captured("", "((a) => b)")]
+    #[case::captured_in_a_pair(
+        r#"(formal_parameters "(" @punctuation.special ")" @punctuation.special)"#,
+        "(a)"
+    )]
+    fn delimiter_after_a_lone_one_counts_if_captured(#[case] next: &str, #[case] expected: &str) {
+        let text = "[((a) => b)]";
+        let query = format!(
+            r#"(array) @string (parenthesized_expression "(" @punctuation.special) {next}"#
+        );
+
+        let tokens = collect(&tree_sitter_javascript::LANGUAGE.into(), &query, text);
+
+        assert_eq!(cut(&tokens, text), [expected]);
     }
 
     #[test]
