@@ -33,6 +33,10 @@ pub(crate) struct HostRevision {
 ///
 /// Not a number: the envelope travels through the editor as JSON, and an editor
 /// that reads numbers as doubles would return a 64-bit hash rounded.
+///
+/// Not the fingerprint that the request's text already has: the resolve has
+/// only the block's text, so both sides call this one function instead. It
+/// costs one pass over the block per server reply, not per item.
 pub(crate) fn block_text_stamp(virtual_content: &str) -> String {
     format!("{:016x}", crate::text::fnv1a_hash(virtual_content))
 }
