@@ -9012,11 +9012,14 @@ mod tests {
         rule.pool
             .record_latest_virtual_content(&rule.host_uri, 1, "lua", TEST_ULID_LUA_0, "A");
         assert_eq!(rule.request("older", Superseded).await, refused());
-        assert_eq!(
-            rule.request("A", Current).await,
-            sent(&[OPEN_A]),
+        assert!(
+            rule.pool
+                .document_tracker
+                .open_claim_waiter(&rule.virtual_uri, &rule.key)
+                .is_none(),
             "the refused request gave its claim back"
         );
+        assert_eq!(rule.request("A", Current).await, sent(&[OPEN_A]));
     }
 
     /// Nothing says that the block itself changed. If it did and is still there,
