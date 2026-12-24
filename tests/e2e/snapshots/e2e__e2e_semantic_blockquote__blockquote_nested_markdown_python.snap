@@ -167,9 +167,9 @@ expression: snapshot
   {
     "line": 4,
     "start": 2,
-    "length": 6,
+    "length": 5,
     "type": "string",
-    "text": "  foo{"
+    "text": "  foo"
   },
   {
     "line": 4,
@@ -180,13 +180,6 @@ expression: snapshot
   },
   {
     "line": 4,
-    "start": 9,
-    "length": 1,
-    "type": "string",
-    "text": " "
-  },
-  {
-    "line": 4,
     "start": 10,
     "length": 1,
     "type": "operator",
@@ -194,24 +187,10 @@ expression: snapshot
   },
   {
     "line": 4,
-    "start": 11,
-    "length": 1,
-    "type": "string",
-    "text": " "
-  },
-  {
-    "line": 4,
     "start": 12,
     "length": 1,
     "type": "number",
     "text": "2"
-  },
-  {
-    "line": 4,
-    "start": 13,
-    "length": 1,
-    "type": "string",
-    "text": "}"
   },
   {
     "line": 5,

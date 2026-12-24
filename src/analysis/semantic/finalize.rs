@@ -633,13 +633,16 @@ fn split_host_token_around_regions(
     fragments
 }
 
-/// Split parent tokens around `@none` regions (nvim-treesitter convention).
+/// Split parent tokens around `@none` regions (nvim-treesitter convention) and
+/// around code interpolated into strings, which is collected like `@none`.
 ///
 /// `@none` punches holes in parent highlighting (e.g., `(interpolation) @none`
 /// removes `@string` coverage from f-string interpolation slots). Tokens whose
 /// `node_byte_len` is strictly larger than the `@none` token (ancestor nodes)
 /// are split around `@none` intervals; child tokens (smaller `node_byte_len`)
 /// are preserved unchanged. `@none` tokens themselves are discarded.
+/// Interpolated code only splits the string and the tokens around it, so its
+/// `node_byte_len` is just below that of the string.
 fn apply_none_preprocessing(
     tokens: Vec<RawToken>,
     cancel: Option<&crate::cancel::CancelToken>,
@@ -683,13 +686,14 @@ fn apply_none_preprocessing(
         if let Some(line_intervals) = none_intervals.get(&token.line) {
             // Find @none intervals that are within this token AND have
             // smaller node_byte_len (meaning @none is on a child node).
-            let dominated: Vec<(usize, usize)> = line_intervals
+            // Looking only at those that start inside the token matters on
+            // long lines, such as minified code, with many of both.
+            let token_end = token.column + token.length;
+            let first = line_intervals.partition_point(|(start, ..)| *start < token.column);
+            let dominated: Vec<(usize, usize)> = line_intervals[first..]
                 .iter()
-                .filter(|(start, end, none_len)| {
-                    *none_len < token.node_byte_len
-                        && *start >= token.column
-                        && *end <= token.column + token.length
-                })
+                .take_while(|(start, ..)| *start < token_end)
+                .filter(|(_, end, none_len)| *none_len < token.node_byte_len && *end <= token_end)
                 .map(|(start, end, _)| (*start, *end))
                 .collect();
 

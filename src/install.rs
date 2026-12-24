@@ -96,11 +96,12 @@ pub mod test_support {
 
     /// Languages whose parsers and queries every kakehashi test relies on.
     ///
-    /// Tests that open lua / markdown / rust / yaml documents expect
+    /// Tests that open documents in these languages expect
     /// parsers and highlight queries to already be present; without
     /// them, semantic-tokens and similar end-to-end tests come back
     /// empty.
     pub const TEST_LANGUAGES: &[&str] = &[
+        "javascript",
         "lua",
         "markdown",
         "markdown_inline",
@@ -122,8 +123,9 @@ pub mod test_support {
     }
 
     /// Install every language in [`TEST_LANGUAGES`] into `data_dir` if
-    /// the `.installed` marker is missing, writing the marker only when
-    /// every required install succeeded.
+    /// the `.installed` marker does not list exactly these languages, writing
+    /// the marker only when every required install succeeded. Listing them
+    /// lets a data dir from before a language was added pick it up.
     ///
     /// Serves the same purpose as `make deps/tree-sitter/.installed` for the
     /// in-process test suite, over an overlapping but not identical language
@@ -138,7 +140,8 @@ pub mod test_support {
     /// So the marker is written only after all installs succeed.
     pub fn ensure_test_languages_installed(data_dir: &Path) -> std::io::Result<()> {
         let marker = data_dir.join(".installed");
-        if marker.exists() {
+        let languages = TEST_LANGUAGES.join("\n");
+        if std::fs::read_to_string(&marker).is_ok_and(|installed| installed == languages) {
             return Ok(());
         }
         let options = super::LanguageInstallOptions {
@@ -167,7 +170,7 @@ pub mod test_support {
             }
         }
         if all_ok {
-            std::fs::write(&marker, "")?;
+            std::fs::write(&marker, languages)?;
         }
         Ok(())
     }

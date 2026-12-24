@@ -3,11 +3,15 @@
 //! This module handles the collection of raw tokens from a single document's
 //! highlight query, including multiline token handling and byte-to-UTF16 conversion.
 
+use std::cell::OnceCell;
+
 use crate::cancel::is_cancelled_periodically;
 use crate::config::CaptureMappings;
+use crate::language::query_directives::CaptureRange;
 use crate::text::position::Utf16LineIndex;
 use tree_sitter::{Node, Query, QueryCursor, StreamingIterator, Tree};
 
+use super::interpolation::{CaptureRole, Delimiters, Interpolation, InterpolationFinder};
 use super::legend::{CaptureResult, resolve_capture};
 
 /// Check whether an effective capture span is strictly contained within any
@@ -58,13 +62,14 @@ fn cached_line_index<'a>(
     cache[row].get_or_insert_with(|| Utf16LineIndex::new(line_text))
 }
 
+/// The priority of a pattern without `#set! priority`.
+const DEFAULT_PRIORITY: u32 = 100;
+
 /// Extract the `#set! priority N` value for a pattern, defaulting to 100.
 ///
 /// Only pattern-level settings (where `capture_id` is `None`) are considered.
 /// Per-capture priority (`capture_id: Some(_)`) is ignored — no shipped queries use it.
 fn parse_priority_for_pattern(query: &Query, pattern_index: usize) -> u32 {
-    const DEFAULT_PRIORITY: u32 = 100;
-
     for prop in query.property_settings(pattern_index) {
         if prop.key.as_ref() == "priority"
             && prop.capture_id.is_none()
@@ -103,11 +108,26 @@ pub(crate) enum TokenKind {
     MappedUnknown(Box<str>),
     /// Transparent breakpoint-only token — not emitted as a semantic token.
     Transparent,
-    /// `@none` capture — punches holes in parent tokens during pre-processing.
+    /// `@none` capture, or code interpolated into a string — punches holes in
+    /// parent tokens during pre-processing.
     NoneCapture,
 }
 
 impl TokenKind {
+    /// The kind of token a resolved capture is collected as, or `None` when
+    /// it is not collected.
+    fn of_capture(result: CaptureResult) -> Option<Self> {
+        match result {
+            CaptureResult::Suppressed => None,
+            CaptureResult::Mapped(token_type, modifiers) => {
+                Some(Self::Mapped(token_type, modifiers))
+            }
+            CaptureResult::MappedUnknown(name) => Some(Self::MappedUnknown(name)),
+            CaptureResult::Transparent => Some(Self::Transparent),
+            CaptureResult::NoneCapture => Some(Self::NoneCapture),
+        }
+    }
+
     /// Returns `true` for tokens that compete for winner selection in the sweep
     /// line. `MappedUnknown` competes (historical behavior) but is dropped at
     /// encode time, so it is included here.
@@ -136,7 +156,9 @@ pub(crate) struct RawToken {
     /// Priority from `#set! priority N` directive (default 100).
     /// Higher values win during overlap resolution.
     pub priority: u32,
-    /// Byte length of the tree-sitter node that produced this token.
+    /// Byte length of the tree-sitter node that produced this token. For code
+    /// interpolated into a string, one less than that of the string, so that
+    /// only the string and larger nodes count as its ancestors.
     ///
     /// Encodes node specificity (smaller nodes are more specific than larger
     /// ancestor nodes). Used in two places:
@@ -328,6 +350,170 @@ fn effective_prefix_widths(node: &Node, prefix_byte_widths: &[usize]) -> Vec<usi
     prefix_widths
 }
 
+/// Turns capture ranges into tokens in host document coordinates.
+struct TokenEmitter<'a> {
+    host_lines: &'a [&'a str],
+    content_lines: Vec<&'a str>,
+    content_start_line: usize,
+    content_start_col: usize,
+    supports_multiline: bool,
+    /// Lazily-built byte->UTF-16 lookup per content line, shared across every
+    /// range emitted. See `cached_line_index`.
+    utf16_cache: Vec<Option<Utf16LineIndex>>,
+    cancel: Option<&'a crate::cancel::CancelToken>,
+}
+
+impl TokenEmitter<'_> {
+    /// Append `token` to `out`, positioned at `range`; a range over several
+    /// lines may become one token per line, starting after the byte widths that
+    /// `prefix_widths` gives for each.
+    ///
+    /// Returns `false` when cancelled, leaving `out` incomplete.
+    fn emit<W: AsRef<[usize]>>(
+        &mut self,
+        range: &CaptureRange,
+        prefix_widths: impl FnOnce() -> W,
+        token: RawToken,
+        work_items: &mut usize,
+        out: &mut Vec<RawToken>,
+    ) -> bool {
+        let start_pos = range.start_point;
+        let end_pos = range.end_point;
+
+        // A trailing-newline range is only normalized early when raw
+        // multiline identity is not requested. Top-level host collection
+        // keeps that endpoint so finalize can recognize an exact injection
+        // span before converting it back to single-line LSP tokens.
+        let is_single_line = start_pos.row == end_pos.row;
+        let is_trailing_newline = end_pos.row == start_pos.row + 1 && end_pos.column == 0;
+
+        if is_single_line || (is_trailing_newline && !self.supports_multiline) {
+            // Single-line token: emit as before
+            let host_line = self.content_start_line + start_pos.row;
+            let host_line_text = self.host_lines.get(host_line).unwrap_or(&"");
+
+            let byte_offset_in_host = if start_pos.row == 0 {
+                self.content_start_col + start_pos.column
+            } else {
+                start_pos.column
+            };
+            let line_index =
+                cached_line_index(&mut self.utf16_cache, start_pos.row, host_line_text);
+            let start_utf16 = line_index.byte_to_utf16(byte_offset_in_host);
+
+            // For trailing newline case, use the line length as end position
+            let end_byte_offset_in_host = if is_trailing_newline {
+                host_line_text.len()
+            } else if start_pos.row == 0 {
+                self.content_start_col + end_pos.column
+            } else {
+                end_pos.column
+            };
+            let end_utf16 = line_index.byte_to_utf16(end_byte_offset_in_host);
+
+            out.push(RawToken {
+                line: host_line,
+                column: start_utf16,
+                length: end_utf16 - start_utf16,
+                ..token
+            });
+        } else {
+            let prefix_widths = prefix_widths();
+            let prefix_widths = prefix_widths.as_ref();
+
+            if self.supports_multiline && prefix_widths.is_empty() {
+                // Multiline token with client support AND no prefix widths:
+                // emit a single token spanning multiple lines.
+                let host_start_line = self.content_start_line + start_pos.row;
+                let host_end_line = self.content_start_line + end_pos.row;
+
+                let host_start_line_text = self.host_lines.get(host_start_line).unwrap_or(&"");
+                let start_byte_offset = if start_pos.row == 0 {
+                    self.content_start_col + start_pos.column
+                } else {
+                    start_pos.column
+                };
+                let start_utf16 =
+                    cached_line_index(&mut self.utf16_cache, start_pos.row, host_start_line_text)
+                        .byte_to_utf16(start_byte_offset);
+
+                let mut total_length_utf16 = 0usize;
+                for row in start_pos.row..=end_pos.row {
+                    if is_cancelled_periodically(self.cancel, work_items) {
+                        return false;
+                    }
+                    let host_row = self.content_start_line + row;
+                    let line_text = self.host_lines.get(host_row).unwrap_or(&"");
+                    let content_line_len =
+                        self.content_lines.get(row).map(|l| l.len()).unwrap_or(0);
+
+                    let (line_start, line_end) = calculate_line_byte_offsets(
+                        row,
+                        start_pos,
+                        end_pos,
+                        self.content_start_col,
+                        content_line_len,
+                        prefix_widths,
+                    );
+
+                    let line_index = cached_line_index(&mut self.utf16_cache, row, line_text);
+                    let line_start_utf16 = line_index.byte_to_utf16(line_start);
+                    let line_end_utf16 = line_index.byte_to_utf16(line_end);
+                    total_length_utf16 += line_end_utf16 - line_start_utf16;
+
+                    if row < end_pos.row {
+                        total_length_utf16 += 1;
+                    }
+                }
+
+                log::trace!(
+                    target: "kakehashi::semantic",
+                    "[MULTILINE_TOKEN] kind={:?} lines={}..{} host_lines={}..{} length={}",
+                    token.kind, start_pos.row, end_pos.row,
+                    host_start_line, host_end_line, total_length_utf16
+                );
+
+                out.push(RawToken {
+                    line: host_start_line,
+                    column: start_utf16,
+                    length: total_length_utf16,
+                    ..token
+                });
+            } else {
+                // Either no multiline support OR prefix widths present:
+                // split into per-line tokens.
+                for row in start_pos.row..=end_pos.row {
+                    if is_cancelled_periodically(self.cancel, work_items) {
+                        return false;
+                    }
+                    let host_row = self.content_start_line + row;
+                    let host_line_text = self.host_lines.get(host_row).unwrap_or(&"");
+                    let content_line_len =
+                        self.content_lines.get(row).map(|l| l.len()).unwrap_or(0);
+
+                    let (line_start_byte, line_end_byte) = calculate_line_byte_offsets(
+                        row,
+                        start_pos,
+                        end_pos,
+                        self.content_start_col,
+                        content_line_len,
+                        prefix_widths,
+                    );
+
+                    let line_index = cached_line_index(&mut self.utf16_cache, row, host_line_text);
+                    let start_utf16 = line_index.byte_to_utf16(line_start_byte);
+                    let end_utf16 = line_index.byte_to_utf16(line_end_byte);
+
+                    if end_utf16 > start_utf16 {
+                        out.push(token.with_span(host_row, start_utf16, end_utf16 - start_utf16));
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Collect tokens from a single document's highlight query (no injection processing),
 /// mapping positions from content-local to host document coordinates.
 ///
@@ -384,12 +570,21 @@ pub(super) fn collect_host_tokens(
             .copied()
             .unwrap_or(0);
 
-    // Split content text into lines for byte offset calculations
-    let content_lines: Vec<&str> = text.lines().collect();
+    let mut emitter = TokenEmitter {
+        host_lines,
+        content_lines: text.lines().collect(),
+        content_start_line,
+        content_start_col,
+        supports_multiline,
+        utf16_cache: Vec::new(),
+        cancel,
+    };
 
-    // Lazily-built byte->UTF-16 lookup per host line, shared across every
-    // capture below. See `cached_line_index`.
-    let mut utf16_cache: Vec<Option<Utf16LineIndex>> = Vec::new();
+    // A document repeats a few capture names many times, and resolving one
+    // hashes it once per mapping layer.
+    let captures = vec![OnceCell::new(); query.capture_names().len()];
+
+    let mut interpolations = InterpolationFinder::default();
 
     // Collect tokens from this document's highlight query
     let mut cursor = QueryCursor::new();
@@ -401,6 +596,7 @@ pub(super) fn collect_host_tokens(
         }
         let priority = parse_priority_for_pattern(query, m.pattern_index);
         let filtered_captures = crate::language::filter_captures(query, m, text);
+        let mut delimiters = None;
 
         for c in filtered_captures {
             if is_cancelled_periodically(cancel, &mut work_items) {
@@ -409,29 +605,20 @@ pub(super) fn collect_host_tokens(
             let node = c.node;
             let capture_range =
                 crate::language::query_directives::capture_range(query, m, c.index, node, text);
-            let start_pos = capture_range.start_point;
-            let end_pos = capture_range.end_point;
 
             // Node byte length for specificity: smaller nodes win in sweep line
             let node_byte_len = node.end_byte() - node.start_byte();
 
-            // A trailing-newline capture is only normalized early when raw
-            // multiline identity is not requested. Top-level host collection
-            // keeps that endpoint so finalize can recognize an exact injection
-            // span before converting it back to single-line LSP tokens.
-            let is_single_line = start_pos.row == end_pos.row;
-            let is_trailing_newline = end_pos.row == start_pos.row + 1 && end_pos.column == 0;
-
-            // Get the mapped capture name early to avoid repeated mapping
-            let capture_name = &query.capture_names()[c.index as usize];
-            let kind = match resolve_capture(capture_name, filetype, capture_mappings) {
-                CaptureResult::Suppressed => continue,
-                CaptureResult::Mapped(token_type, modifiers) => {
-                    TokenKind::Mapped(token_type, modifiers)
-                }
-                CaptureResult::MappedUnknown(name) => TokenKind::MappedUnknown(name),
-                CaptureResult::Transparent => TokenKind::Transparent,
-                CaptureResult::NoneCapture => TokenKind::NoneCapture,
+            let (role, kind) = captures[c.index as usize].get_or_init(|| {
+                let name = query.capture_names()[c.index as usize];
+                let resolved = resolve_capture(name, filetype, capture_mappings);
+                (CaptureRole::of(name), TokenKind::of_capture(resolved))
+            });
+            if *role == CaptureRole::Delimiter {
+                delimiters = Some(Delimiters::extended(delimiters, node));
+            }
+            let Some(kind) = kind else {
+                continue;
             };
 
             // Skip captures that fall within a child injection region
@@ -442,145 +629,85 @@ pub(super) fn collect_host_tokens(
                 continue;
             }
 
-            if is_single_line || (is_trailing_newline && !supports_multiline) {
-                // Single-line token: emit as before
-                let host_line = content_start_line + start_pos.row;
-                let host_line_text = host_lines.get(host_line).unwrap_or(&"");
-
-                let byte_offset_in_host = if start_pos.row == 0 {
-                    content_start_col + start_pos.column
-                } else {
-                    start_pos.column
-                };
-                let line_index = cached_line_index(&mut utf16_cache, start_pos.row, host_line_text);
-                let start_utf16 = line_index.byte_to_utf16(byte_offset_in_host);
-
-                // For trailing newline case, use the line length as end position
-                let end_byte_offset_in_host = if is_trailing_newline {
-                    host_line_text.len()
-                } else if start_pos.row == 0 {
-                    content_start_col + end_pos.column
-                } else {
-                    end_pos.column
-                };
-                let end_utf16 = line_index.byte_to_utf16(end_byte_offset_in_host);
-
-                all_tokens.push(RawToken {
-                    line: host_line,
-                    column: start_utf16,
-                    length: end_utf16 - start_utf16,
-                    kind,
-                    depth,
-                    pattern_index: m.pattern_index,
-                    priority,
-                    node_byte_len,
-                });
-            } else {
-                // Compute effective prefix widths: injection-level widths
-                // are passed in; HOST-level nodes detect structural prefix
-                // children to avoid spanning line-leading prefixes.
-                let prefix_widths = effective_prefix_widths(&node, prefix_byte_widths);
-
-                if supports_multiline && prefix_widths.is_empty() {
-                    // Multiline token with client support AND no prefix widths:
-                    // emit a single token spanning multiple lines.
-                    let host_start_line = content_start_line + start_pos.row;
-                    let host_end_line = content_start_line + end_pos.row;
-
-                    let host_start_line_text = host_lines.get(host_start_line).unwrap_or(&"");
-                    let start_byte_offset = if start_pos.row == 0 {
-                        content_start_col + start_pos.column
-                    } else {
-                        start_pos.column
-                    };
-                    let start_utf16 =
-                        cached_line_index(&mut utf16_cache, start_pos.row, host_start_line_text)
-                            .byte_to_utf16(start_byte_offset);
-
-                    let mut total_length_utf16 = 0usize;
-                    for row in start_pos.row..=end_pos.row {
-                        if is_cancelled_periodically(cancel, &mut work_items) {
-                            return false;
-                        }
-                        let host_row = content_start_line + row;
-                        let line_text = host_lines.get(host_row).unwrap_or(&"");
-                        let content_line_len = content_lines.get(row).map(|l| l.len()).unwrap_or(0);
-
-                        let (line_start, line_end) = calculate_line_byte_offsets(
-                            row,
-                            start_pos,
-                            end_pos,
-                            content_start_col,
-                            content_line_len,
-                            &prefix_widths,
-                        );
-
-                        let line_index = cached_line_index(&mut utf16_cache, row, line_text);
-                        let line_start_utf16 = line_index.byte_to_utf16(line_start);
-                        let line_end_utf16 = line_index.byte_to_utf16(line_end);
-                        total_length_utf16 += line_end_utf16 - line_start_utf16;
-
-                        if row < end_pos.row {
-                            total_length_utf16 += 1;
-                        }
-                    }
-
-                    log::trace!(
-                        target: "kakehashi::semantic",
-                        "[MULTILINE_TOKEN] capture={} lines={}..{} host_lines={}..{} length={}",
-                        capture_name, start_pos.row, end_pos.row,
-                        host_start_line, host_end_line, total_length_utf16
-                    );
-
-                    all_tokens.push(RawToken {
-                        line: host_start_line,
-                        column: start_utf16,
-                        length: total_length_utf16,
-                        kind,
-                        depth,
-                        pattern_index: m.pattern_index,
-                        priority,
-                        node_byte_len,
-                    });
-                } else {
-                    // Either no multiline support OR prefix widths present:
-                    // split into per-line tokens.
-                    for row in start_pos.row..=end_pos.row {
-                        if is_cancelled_periodically(cancel, &mut work_items) {
-                            return false;
-                        }
-                        let host_row = content_start_line + row;
-                        let host_line_text = host_lines.get(host_row).unwrap_or(&"");
-                        let content_line_len = content_lines.get(row).map(|l| l.len()).unwrap_or(0);
-
-                        let (line_start_byte, line_end_byte) = calculate_line_byte_offsets(
-                            row,
-                            start_pos,
-                            end_pos,
-                            content_start_col,
-                            content_line_len,
-                            &prefix_widths,
-                        );
-
-                        let line_index = cached_line_index(&mut utf16_cache, row, host_line_text);
-                        let start_utf16 = line_index.byte_to_utf16(line_start_byte);
-                        let end_utf16 = line_index.byte_to_utf16(line_end_byte);
-
-                        if end_utf16 > start_utf16 {
-                            all_tokens.push(RawToken {
-                                line: host_row,
-                                column: start_utf16,
-                                length: end_utf16 - start_utf16,
-                                kind: kind.clone(),
-                                depth,
-                                pattern_index: m.pattern_index,
-                                priority,
-                                node_byte_len,
-                            });
-                        }
-                    }
-                }
+            if *role == CaptureRole::String {
+                interpolations.add_string(node);
             }
+
+            let token = RawToken {
+                line: 0,
+                column: 0,
+                length: 0,
+                kind: kind.clone(),
+                depth,
+                pattern_index: m.pattern_index,
+                priority,
+                node_byte_len,
+            };
+            // Compute effective prefix widths: injection-level widths
+            // are passed in; HOST-level nodes detect structural prefix
+            // children to avoid spanning line-leading prefixes.
+            let prefix_widths = || effective_prefix_widths(&node, prefix_byte_widths);
+            if !emitter.emit(
+                &capture_range,
+                prefix_widths,
+                token,
+                &mut work_items,
+                all_tokens,
+            ) {
+                return false;
+            }
+        }
+        if let Some(delimiters) = delimiters {
+            interpolations.add_delimiters(delimiters);
+        }
+    }
+
+    let Some(interpolations) = interpolations.find(text, cancel, &mut work_items) else {
+        return false;
+    };
+    // The strings around the current interpolation, with their prefix widths.
+    let mut open_strings: Vec<(Node, Vec<usize>)> = Vec::new();
+    for Interpolation { string, range } in interpolations {
+        if is_cancelled_periodically(cancel, &mut work_items) {
+            return false;
+        }
+        if is_in_exclusion_range(range.start_byte..range.end_byte, exclusion_ranges) {
+            continue;
+        }
+        // Code is not string text, so treat it like an explicit `@none`.
+        let token = RawToken {
+            line: 0,
+            column: 0,
+            length: 0,
+            kind: TokenKind::NoneCapture,
+            depth,
+            pattern_index: 0,
+            priority: DEFAULT_PRIORITY,
+            // Cuts reach the tokens of larger nodes. Those smaller than the string
+            // are inside it, like a variable with a computed name.
+            node_byte_len: string.byte_range().len() - 1,
+        };
+        let emitted = emitter.emit(
+            &range,
+            // Further lines have to start where those of the string token start.
+            || {
+                // The widths go by line of the document, so keeping those of
+                // every string would take memory quadratic in the length of the document.
+                open_strings.retain(|(open, _)| open.end_byte() > range.start_byte);
+                let known = open_strings.iter().position(|(open, _)| *open == string);
+                let index = known.unwrap_or_else(|| {
+                    let widths = effective_prefix_widths(&string, prefix_byte_widths);
+                    open_strings.push((string, widths));
+                    open_strings.len() - 1
+                });
+                &open_strings[index].1
+            },
+            token,
+            &mut work_items,
+            all_tokens,
+        );
+        if !emitted {
+            return false;
         }
     }
 

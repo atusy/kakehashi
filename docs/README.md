@@ -11,6 +11,22 @@ Provides LSP semantic tokens based on Tree-sitter `highlights.scm` queries. Work
 - Supports language injection (e.g., SQL in JavaScript template strings, code blocks in Markdown)
 - Uses nvim-treesitter query files for compatibility
 - Supports Neovim's query modelines: `; inherits:` (e.g., TypeScript inherits from `ecma`) and `;; extends` overlays
+- Keeps code interpolated into strings, such as `{ name }` in Python's `f"hello { name }"`, out of the `string` token
+
+  Interpolated code is recognized by its delimiters: `@punctuation.special`
+  captures inside a `@string` or `@string.*` capture, whatever the punctuation is
+  mapped to.
+  - Format placeholders whose delimiters are captured the same way lose the
+    `string` token too, e.g. the `@` signs of Meson's `@0@`.
+  - Interpolations whose delimiters the query captures differently stay `string`.
+    So do some whose delimiters are captured by separate patterns, e.g. those with
+    a default value in properties files, `${port:8080}`. To change that, capture
+    both delimiters in one pattern as `@punctuation.special`, or the whole
+    interpolation as `@none`, in your own query.
+
+  `@none` captures are cut out of the tokens around them as well. In either case,
+  text inside that gets no token from another capture has none, e.g. `:>10.2f` in
+  Python's `f"{price:>10.2f}"`.
 
 ### Selection Range
 

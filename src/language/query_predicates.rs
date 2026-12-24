@@ -478,11 +478,11 @@ fn check_has_ancestor(args: &[tree_sitter::QueryPredicateArg], node: tree_sitter
 /// (one call per query match on every semantic-tokens request) avoids a
 /// per-match heap allocation. `QueryCapture` is `Copy`, so yielding owned
 /// values is free.
-pub(crate) fn filter_captures<'a>(
+pub(crate) fn filter_captures<'a, 'tree: 'a>(
     query: &'a Query,
-    match_: &'a QueryMatch<'a, 'a>,
+    match_: &'a QueryMatch<'a, 'tree>,
     text: &'a str,
-) -> impl Iterator<Item = QueryCapture<'a>> + 'a {
+) -> impl Iterator<Item = QueryCapture<'tree>> + 'a {
     match_
         .captures()
         .iter()

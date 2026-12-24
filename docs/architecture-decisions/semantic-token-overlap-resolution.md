@@ -178,12 +178,69 @@ semantic.rs::handle_semantic_tokens_full
         +-- retain(length > 0)
         +-- Stage 1: injection region exclusion for non-exact hosts
         +-- Add normalized fragments from preserved exact hosts
+        +-- apply_none_preprocessing (cut out `@none` and interpolated code)
         +-- Stage 2: split_overlapping_tokens (sweep line)
         |     +-- merge_adjacent_fragments
         +-- Delta encoding -> SemanticTokensResult
 ```
 
 Note: The `exclusion_ranges` parameter in `collect_host_tokens` is still used for **nested injection exclusion** within `process_injection_sync` -- it prevents a parent injection from emitting tokens in regions covered by its child injections. This is distinct from the host-level exclusion in Stage 1.
+
+### Interpolated Code in Strings
+
+The unified principle leaves a parent token wherever no child token is. That is
+wrong for code interpolated into a string: its punctuation is unmapped by
+default and its spaces are never captured, so both would come out as `string`.
+
+Two kinds of holes are cut out of the enclosing tokens between Stage 1 and
+Stage 2 (`apply_none_preprocessing`):
+
+- **`@none` captures**, which nvim-treesitter used for this purpose until it
+  removed them in December 2026 because they have no effect in Neovim.
+- **Interpolations located from their delimiters.** Within a `@string` or
+  `@string.*` capture, the code reaches from the first to the last
+  `@punctuation.special` of a query match. If a match has only one, the code is
+  the node that the delimiter opens, unless this node has text other than
+  whitespace that belongs to none of its children. That is usually text of the
+  string, as around the bare `$` in CMake's `"$ORIGIN/lib"` or `"^(a|b)$"`. If
+  several matches share their first delimiter, a pair is preferred to the
+  delimiter alone, and of the pairs the shortest one counts, because a pattern
+  over siblings also pairs an opening delimiter with the closing ones of later
+  interpolations. Delimiters within located code, including its closing one, do
+  not locate further code of the same string. The code is cut out of the string
+  and the tokens around it, but not out of tokens inside the string, such as the
+  variable `${name}` in Perl, whose braces are delimiters.
+
+The rule relies on capture names and tree shape only, so it needs no knowledge of
+languages. It looks at names rather than mapped types because the punctuation is
+mapped to nothing by default. It works within one query run: delimiters in an
+injected language are related to strings of that language only, not to those of
+its host. It also cannot help where a query captures the delimiters differently
+or the whole interpolation as a string, or matches them one by one although a
+part of the code has no node. This is the case for the default value in
+`${port:8080}` in properties files, and for the `> ` of a quoted code block if a
+line breaks directly inside an interpolation, as after `${` in JavaScript.
+Conversely, a literal delimiter without text around it is taken for the start of
+an interpolation, as the first `$` in CMake's `"$${name}"` or `"$$"`.
+
+A cut has no effect on a token that it reaches out of. This happens, also with
+`@none`, if an interpolation starts a line and its opening delimiter is a named
+node, as in C#: the string token starts after the delimiter, which is mistaken
+for a line prefix.
+
+The code is looked up in the node of a string, even if `#offset!` shortens its
+capture. An interpolation left out by that is still cut out of the tokens around
+the string.
+
+Rejected ways to locate interpolations:
+
+- *Let captures mapped to `""` block the tokens around them*: misses the spaces,
+  and changes `markup.*` and users' own `""` mappings.
+- *Cut out every child of a string that contains other captures*: some grammars
+  wrap literal text and code in a common child, so literal text is lost.
+- *Match node names or ship additional queries*: a list to maintain per language.
+- *Rewrite queries at install time*: misses queries that are already installed or
+  that users wrote.
 
 ### Multiline Token Handling
 
