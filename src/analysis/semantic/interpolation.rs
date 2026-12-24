@@ -90,9 +90,8 @@ fn parent_within<'tree>(within: Node<'tree>, node: Node<'tree>) -> Option<Node<'
 /// string often has no node, so a node with such text is a part of a string.
 fn has_text_of_its_own(node: &Node, text: &str) -> bool {
     let is_blank = |range: Range<usize>| {
-        text.as_bytes()
-            .get(range)
-            .is_none_or(|bytes| bytes.trim_ascii().is_empty())
+        text.get(range)
+            .is_none_or(|text| text.trim_start().is_empty())
     };
     let mut end = node.start_byte();
     for child in node.children(&mut node.walk()) {
@@ -645,6 +644,22 @@ mod tests {
         );
 
         assert_eq!(covered(tokens, text), ["`a ", "${ b }", "`"]);
+    }
+
+    #[test]
+    fn no_break_spaces_in_an_interpolation_are_not_string_text() {
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            EACH_DELIMITER,
+            "`a ${\u{a0}b\u{a0}}`",
+        );
+
+        let cuts: Vec<_> = tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::NoneCapture)
+            .map(|token| (token.column, token.length))
+            .collect();
+        assert_eq!(cuts, [(3, 6)]);
     }
 
     /// Like the whole `${name}` in Perl, where only the braces are delimiters.
