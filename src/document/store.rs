@@ -575,6 +575,9 @@ impl DocumentStore {
         if let Some(doc) = self.documents.get(uri)
             && doc.incarnation() == expected_incarnation
             && doc.content_version() == parsed_version
+            // Every successful reparse comes here too: do not build a snapshot
+            // that the slot refuses.
+            && !doc.has_current_tree()
         {
             doc.publish_snapshot(&doc.bare_snapshot(None));
         }
