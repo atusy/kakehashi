@@ -2020,7 +2020,8 @@ fn range_intersects_region(range: &Range, region_start: Position, region_end: Po
 mod tests {
     use super::*;
     use crate::config::settings::{
-        AggregationConfig, AggregationStrategy, BridgeLanguageConfig, LanguageSettings,
+        AggregationConfig, AggregationStrategy, BridgeLanguageConfig, BridgeServerConfig,
+        LanguageSettings,
     };
 
     #[tokio::test]
@@ -3563,5 +3564,105 @@ mod tests {
         });
 
         assert!(is_empty_layer_value(&value));
+    }
+
+    /// A context whose token no edit cancels would let its late request take
+    /// the server back to old text, and nothing about the answer would show it.
+    #[tokio::test]
+    async fn an_edit_supersedes_the_contexts_built_before_it() {
+        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            r#"((fenced_code_block (code_fence_content) @injection.content)
+                (#set! injection.language "lua"))"#,
+        )
+        .expect("valid query");
+        server
+            .language
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), grammar.clone());
+        server
+            .settings_manager
+            .apply_settings(crate::config::WorkspaceSettings {
+                auto_install: false,
+                language_servers: HashMap::from([(
+                    "lua-server".to_string(),
+                    BridgeServerConfig {
+                        cmd: Some(vec!["never-started".to_string()]),
+                        languages: Some(vec!["lua".to_string()]),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            });
+
+        let uri = url::Url::parse("file:///superseded.md").unwrap();
+        let lsp_uri = crate::lsp::lsp_impl::url_to_uri(&uri).unwrap();
+        let text = "```lua\nlocal x\n```\n";
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        server.documents.insert(
+            uri.clone(),
+            text.to_string(),
+            Some("markdown".to_string()),
+            Some(tree),
+        );
+
+        let position = Position::new(1, 0);
+        let at_position = server
+            .resolve_bridge_contexts(&lsp_uri, position, "textDocument/hover")
+            .await
+            .expect("the block has a server");
+        let mut contexts = vec![("position", at_position.document)];
+        for context in server
+            .resolve_bridge_contexts_for_all_overlapping_regions(
+                &lsp_uri,
+                Range::new(position, position),
+                "textDocument/codeAction",
+            )
+            .await
+        {
+            contexts.push(("overlap", context.document));
+        }
+        let pull = server
+            .diagnostic_scheduler()
+            .prepare_diagnostic_snapshot(&uri)
+            .expect("the block has a server");
+        for context in pull.virt_contexts {
+            contexts.push(("background pull", context));
+        }
+        let superseded = |contexts: &[(&'static str, DocumentRequestContext)]| {
+            contexts
+                .iter()
+                .map(|(kind, context)| (*kind, context.superseded.is_cancelled()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            superseded(&contexts),
+            [
+                ("position", false),
+                ("overlap", false),
+                ("background pull", false)
+            ]
+        );
+        server
+            .documents
+            .apply_edit(&uri, "```lua\nlocal xy\n```\n".to_string(), &[]);
+        assert_eq!(
+            superseded(&contexts),
+            [
+                ("position", true),
+                ("overlap", true),
+                ("background pull", true)
+            ]
+        );
     }
 }
