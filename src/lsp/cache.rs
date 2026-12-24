@@ -691,10 +691,9 @@ impl CacheCoordinator {
         self.served_semantic_versions.get(uri).map(|v| *v)
     }
 
-    /// Snapshot the current settings generation. Take this at the TOP of a token
-    /// handler — before reading ANY settings-dependent tokenization input
-    /// (language resolution, `ensure_language_loaded`, highlight query, capture
-    /// mappings) — and pass it to [`cache_key_for`](Self::cache_key_for) once the
+    /// Snapshot the current settings generation. Take this in a token handler
+    /// before reading ANY settings-dependent tokenization input
+    /// (`ensure_language_loaded`, highlight query, capture mappings), and pass it to [`cache_key_for`](Self::cache_key_for) once the
     /// text is available. A reload that bumps the generation after this snapshot
     /// leaves the request's stored key on the old generation, invisible to
     /// post-reload requests (which compute the new-generation key) — so a request

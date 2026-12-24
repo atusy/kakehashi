@@ -7,7 +7,8 @@ use std::time::Duration;
 use tower_lsp_server::LspService;
 use tower_lsp_server::ls_types::{
     DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, Position, Range,
-    SelectionRangeParams, SemanticTokensRangeParams, TextDocumentIdentifier,
+    SelectionRangeParams, SemanticTokensParams, SemanticTokensRangeParams, SemanticTokensResult,
+    TextDocumentIdentifier,
 };
 use url::Url;
 
@@ -155,6 +156,38 @@ async fn formatting_waits_for_the_reparse_after_a_reload(#[case] range: bool) {
 
     assert!(result.is_ok(), "{result:?}");
     assert!(answered_after_reparse);
+}
+
+/// The reload raises the token generation once more after it has invalidated
+/// the documents, while the request already waits for the reparse.
+#[tokio::test]
+async fn semantic_tokens_requested_during_the_reload_are_answered() {
+    let uri = Url::parse("file:///tokens_reload.rs").unwrap();
+    let service = reloading_server(&uri);
+    let server = service.inner();
+    let query =
+        tree_sitter::Query::new(&tree_sitter_rust::LANGUAGE.into(), "\"fn\" @keyword").unwrap();
+    server
+        .language
+        .query_store()
+        .insert_highlight_query("rust".to_string(), Arc::new(query));
+
+    let request = server.semantic_tokens_full_impl(SemanticTokensParams {
+        text_document: document(&uri),
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let reload = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.cache.bump_semantic_token_generation();
+        land_reparse(server, &uri);
+    };
+    let (result, ()) = tokio::join!(request, reload);
+
+    let Some(SemanticTokensResult::Tokens(tokens)) = result.unwrap() else {
+        panic!("the request should be answered with tokens");
+    };
+    assert_eq!(tokens.data.len(), 1);
 }
 
 #[tokio::test]
