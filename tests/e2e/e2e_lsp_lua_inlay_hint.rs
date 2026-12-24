@@ -1464,6 +1464,13 @@ fn finish_held_progress_request(
             record_progress(&message, kinds);
         }
     }
+    // A further End would follow the first one closely; give it time to show.
+    let quiet_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while let Some(message) =
+        client.receive_any_message(quiet_until.saturating_duration_since(std::time::Instant::now()))
+    {
+        record_progress(&message, kinds);
+    }
     response.expect("answered")
 }
 
