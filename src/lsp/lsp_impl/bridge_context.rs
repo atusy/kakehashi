@@ -1856,6 +1856,9 @@ impl Kakehashi {
         let Ok(uri) = uri_to_url(lsp_uri) else {
             return Vec::new();
         };
+        // Read before the query, so that regions resolved under newer settings
+        // are not taken for this query's.
+        let generation = self.cache.semantic_token_generation();
         let Some(snapshot) = self.documents.get(&uri).and_then(|d| d.snapshot()) else {
             return Vec::new();
         };
@@ -1885,33 +1888,32 @@ impl Kakehashi {
         let Some(range) = normalize_range_endpoints(&mapper, range) else {
             return Vec::new();
         };
-        // Only the regions the range can touch are materialized (virtual
-        // content, offsets, region id), though the injection query still runs
-        // over the whole document. The exact per-region intersection is
-        // `clamp_range_to_region` below.
-        let host_bytes = mapper.position_to_byte_clamped(range.start)
-            ..mapper.position_to_byte_clamped(range.end);
-        let regions = crate::language::InjectionResolver::resolve_intersecting(
-            &self.language,
-            self.bridge.node_tracker(),
-            &uri,
-            snapshot.tree(),
-            snapshot.text(),
-            injection_query.as_ref(),
-            snapshot.incarnation(),
-            host_bytes,
-        );
+        // The parse resolved the regions already, normally: running the
+        // injection query again would block this worker thread for the whole
+        // document. The regions come with the text and tree of `snapshot`, so
+        // an edit cannot pair them with another version.
+        let regions = snapshot.resolved_regions(generation).unwrap_or_else(|| {
+            std::sync::Arc::new(crate::language::InjectionResolver::resolve_all(
+                &self.language,
+                self.bridge.node_tracker(),
+                &uri,
+                snapshot.tree(),
+                snapshot.text(),
+                injection_query.as_ref(),
+                snapshot.incarnation(),
+            ))
+        });
 
         let touched: Vec<_> = regions
-            .into_iter()
+            .iter()
             .filter(|resolved| {
                 resolved.contiguous || !method_requires_contiguous_injection(method_name)
             })
             // Clamp to the region so the translated range is in-region; skip a
             // region the range never touches.
             .filter_map(|resolved| {
-                let clamped = clamp_range_to_region(&resolved, &range, &mapper)?;
-                Some((resolved, clamped))
+                let clamped = clamp_range_to_region(resolved, &range, &mapper)?;
+                Some((resolved.clone(), clamped))
             })
             .collect();
         let incapable = self
