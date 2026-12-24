@@ -266,6 +266,84 @@ fn downstream_sees_the_dedented_document_and_maps_back() {
     );
 }
 
+/// One inlay hint request over two prepared regions: each server request
+/// carries the part of the range in its own region, in that region's
+/// prepared coordinates, and each hint comes back through its own map.
+#[test]
+fn inlay_hints_of_every_prepared_region_map_through_their_own_documents() {
+    let (mut client, _dir) = Setup {
+        echo: "inlay-hint-resolve",
+        ..Setup::default()
+    }
+    .start();
+    let uri = "file:///prepare/hints.md";
+    // The regions are dedented by two and by four columns, and the second
+    // loses the blank line at its start.
+    let text = "# t\n\n```lua\n  local x = 1\n  print(x)\n```\n\n\
+                ```lua\n\n    local y = 2\n    print(y)\n```\n";
+    open(&mut client, uri, text);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let hints = loop {
+        let response = client.send_request(
+            "textDocument/inlayHint",
+            json!({
+                "textDocument": { "uri": uri },
+                // From `print(x)` to the end of `local` in the second region.
+                "range": {
+                    "start": { "line": 4, "character": 4 },
+                    "end": { "line": 9, "character": 9 }
+                }
+            }),
+        );
+        let hints = response["result"].as_array().cloned().unwrap_or_default();
+        if hints.len() == 2 {
+            break hints;
+        }
+        assert!(Instant::now() < deadline, "no two hints: {response}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    // The mock hints at (0, 1) of each document it holds.
+    let observed: Vec<_> = hints
+        .iter()
+        .map(|hint| {
+            json!({
+                "position": hint["position"],
+                "location": hint["label"][0]["location"]["range"],
+                "asked": hint["data"]["kakehashi"]["inner"]["receivedRange"],
+            })
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            json!({
+                "position": { "line": 3, "character": 3 },
+                "location": {
+                    "start": { "line": 3, "character": 2 },
+                    "end": { "line": 3, "character": 3 }
+                },
+                "asked": {
+                    "start": { "line": 1, "character": 2 },
+                    "end": { "line": 2, "character": 0 }
+                },
+            }),
+            json!({
+                "position": { "line": 9, "character": 5 },
+                "location": {
+                    "start": { "line": 9, "character": 4 },
+                    "end": { "line": 9, "character": 5 }
+                },
+                "asked": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 5 }
+                },
+            }),
+        ]
+    );
+}
+
 #[test]
 fn formatting_is_not_offered_on_a_prepared_document() {
     let (mut client, _dir) = Setup::default().start();
