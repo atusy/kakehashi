@@ -35,19 +35,27 @@ impl Kakehashi {
         // Without a parser there is no parse worth waiting for. Load the
         // language instead of only looking it up: `didOpen` may not have
         // loaded it yet, and a settings reload retires it until the reparse.
-        let stored = load_document_language(&self.language, &self.documents, &uri).await;
-        // Only the caller that runs a load gets its messages.
-        self.notifier().log_language_events(&stored.events).await;
-        let loaded = stored.success
-            || match self.document_language(&uri) {
-                Some(name) => {
-                    self.language
-                        .ensure_language_loaded_async(&name)
-                        .await
-                        .success
+        let deadline = tokio::time::Instant::now() + SELECTION_RANGE_WAIT;
+        let load = async {
+            let stored = load_document_language(&self.language, &self.documents, &uri).await;
+            // Only the caller that runs a load gets its messages.
+            self.notifier().log_language_events(&stored.events).await;
+            stored.success
+                || match self.document_language(&uri) {
+                    Some(name) => {
+                        self.language
+                            .ensure_language_loaded_async(&name)
+                            .await
+                            .success
+                    }
+                    None => false,
                 }
-                None => false,
-            };
+        };
+        // A load that outlasts the deadline goes on without this request. The
+        // loop below then answers from what is there, without waiting.
+        let loaded = tokio::time::timeout_at(deadline, load)
+            .await
+            .unwrap_or(true);
         if !loaded {
             return Ok(None);
         }
@@ -57,7 +65,6 @@ impl Kakehashi {
         // live text, so a trailing snapshot cannot answer it (ADR §3
         // staleness-reject, with the explicit-action wait). This replaces the
         // former reader on-demand parse: readers never parse inline.
-        let deadline = tokio::time::Instant::now() + SELECTION_RANGE_WAIT;
         let snapshot = loop {
             // Subscribe BEFORE checking (lost-wakeup guard, see
             // snapshot_for_tokens), then re-resolve per iteration

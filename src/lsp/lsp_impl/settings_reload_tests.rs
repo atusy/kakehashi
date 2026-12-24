@@ -624,6 +624,41 @@ fn selection_range_rejects_a_document_reopened_during_its_load() {
     });
 }
 
+/// The load belongs to the short wait of the request: nobody wants an
+/// expand-selection that takes effect much later.
+#[test]
+fn selection_range_does_not_wait_for_a_slow_load() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let _ = server
+            .language
+            .load_settings(&search_path_settings(search_path.path()));
+        let uri = Url::parse("file:///settings-reload/slow.lua").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "local x = 1\n".into(),
+            Some("lua".into()),
+            None,
+        );
+        server.documents.invalidate_all_parses();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            server.selection_range_impl(selection_range_params(&uri)),
+        )
+        .await;
+        drop(release);
+
+        assert_eq!(
+            result.expect("the request should not wait for the load"),
+            Err(crate::error::content_modified_error())
+        );
+        client.abort();
+    });
+}
+
 /// The reload retires a language that was loaded on demand, so looking it up
 /// would answer `null` until the reparse has loaded it again.
 #[tokio::test]
