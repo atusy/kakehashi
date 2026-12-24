@@ -1792,8 +1792,8 @@ async fn serve_lsp() {
     let service = RequestIdCapture::with_cancel_forwarder(service, cancel_forwarder);
 
     // Outermost: assign per-document sequence tickets in wire order so
-    // didChange/didClose apply strictly ordered and semanticTokens requests
-    // observe every edit that preceded them on the wire (#342).
+    // didChange/didClose apply strictly ordered and requests observe the edits
+    // that preceded them on the wire (#342).
     let service = IngressOrderGate::new(service);
 
     // Lift tower-lsp's default 4-message `buffer_unordered` cap: editors fire

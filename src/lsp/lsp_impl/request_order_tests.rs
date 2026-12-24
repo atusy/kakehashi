@@ -1,0 +1,386 @@
+//! A request sees the text the editor had when it sent the request, also when
+//! the `didChange` in front of it cannot be applied at once.
+//!
+//! The messages go through [`IngressOrderGate`]. Notifications reach the real
+//! handlers. A request is answered at once with the text it finds, so that the
+//! tests depend neither on a parser nor on a language server.
+
+use super::*;
+use crate::lsp::IngressOrderGate;
+use futures::future::{Either, select};
+use futures::{FutureExt, StreamExt};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::result::Result;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tower::Service;
+use tower_lsp_server::LspService;
+use tower_lsp_server::jsonrpc::{Request, Response};
+
+const URI: &str = "file:///request-order/edited.rs";
+const OTHER_URI: &str = "file:///request-order/other.rs";
+
+type Reply = Pin<Box<dyn Future<Output = Result<Option<Response>, Infallible>> + Send>>;
+
+struct Handlers(Arc<LspService<Kakehashi>>);
+
+impl Service<Request> for Handlers {
+    type Response = Option<Response>;
+    type Error = Infallible;
+    type Future = Reply;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request) -> Reply {
+        let service = Arc::clone(&self.0);
+        Box::pin(async move {
+            let server = service.inner();
+            let (method, id, params) = request.into_parts();
+            let params = params.unwrap_or_default();
+            if let Some(id) = id {
+                let uri = params.pointer("/textDocument/uri").and_then(Value::as_str);
+                let text = uri.and_then(|uri| text_of(server, uri));
+                return Ok(Some(Response::from_ok(id, json!(text))));
+            }
+            // Like the real router, run no handler when the params are malformed.
+            macro_rules! notify {
+                ($handler:ident) => {
+                    if let Ok(params) = serde_json::from_value(params) {
+                        server.$handler(params).await;
+                    }
+                };
+            }
+            match method.as_ref() {
+                "textDocument/didOpen" => notify!(did_open),
+                "textDocument/didChange" => notify!(did_change),
+                "textDocument/didSave" => notify!(did_save),
+                "textDocument/didClose" => notify!(did_close),
+                other => panic!("no handler for {other}"),
+            }
+            Ok(None)
+        })
+    }
+}
+
+fn text_of(server: &Kakehashi, uri: &str) -> Option<String> {
+    let document = server.documents.get(&Url::parse(uri).unwrap())?;
+    Some(document.text().to_string())
+}
+
+/// An editor's side of the connection. A message is on the wire once the method
+/// returns; polling the returned future runs its handler.
+struct Editor {
+    gate: IngressOrderGate<Handlers>,
+    service: Arc<LspService<Kakehashi>>,
+    stop_reading: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Editor {
+    /// Open each document with the text `old`.
+    async fn with_open_documents(uris: &[&str]) -> Self {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        // Unread messages to the editor block the handlers that log.
+        let (stop_reading, mut stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            while let Either::Left((Some(_), _)) = select(socket.next(), &mut stopped).await {}
+            std::future::pending::<()>().await;
+        });
+        service
+            .inner()
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), tree_sitter_rust::LANGUAGE.into());
+        let service = Arc::new(service);
+        let mut editor = Self {
+            gate: IngressOrderGate::new(Handlers(Arc::clone(&service))),
+            service,
+            stop_reading: Some(stop_reading),
+        };
+        for uri in uris {
+            editor.open(uri, "old").await.unwrap();
+        }
+        editor
+    }
+
+    fn notify(&mut self, method: &'static str, params: Value) -> Reply {
+        self.gate
+            .call(Request::build(method).params(params).finish())
+    }
+
+    fn open(&mut self, uri: &str, text: &str) -> Reply {
+        self.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": uri, "languageId": "rust", "version": 1, "text": text
+            }}),
+        )
+    }
+
+    fn edit(&mut self, uri: &str, text: &str) -> Reply {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": text }]
+            }),
+        )
+    }
+
+    fn save(&mut self, uri: &str) -> Reply {
+        self.notify(
+            "textDocument/didSave",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    fn close(&mut self, uri: &str) -> Reply {
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    fn request(&mut self, method: &'static str, params: Value) -> Reply {
+        self.gate
+            .call(Request::build(method).params(params).id(1).finish())
+    }
+
+    fn hover(&mut self, uri: &str) -> Reply {
+        self.request(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": uri } }),
+        )
+    }
+
+    /// Keep the writes to `uri` from being applied while the guard lives, as
+    /// the forwarding of the previous edit or a diagnostic publish does.
+    async fn hold_writes(&self, uri: &str) -> impl Drop + use<> {
+        let lock = self
+            .service
+            .inner()
+            .documents
+            .edit_lock(&Url::parse(uri).unwrap());
+        lock.lock_owned().await
+    }
+}
+
+/// Poll once, as the transport does when it has read the message. Whether the
+/// message is dealt with then.
+fn poll(reply: &mut Reply) -> bool {
+    let Some(done) = reply.now_or_never() else {
+        return false;
+    };
+    *reply = Box::pin(std::future::ready(done));
+    true
+}
+
+/// The text that a request was answered for.
+async fn text(reply: Reply) -> String {
+    let response = reply.await.unwrap().expect("a request is answered");
+    let text = response.result().and_then(Value::as_str);
+    text.expect("the document is open").to_string()
+}
+
+#[tokio::test]
+async fn a_request_behind_an_edit_sees_the_edited_text() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+    poll(&mut edit);
+    poll(&mut request);
+    drop(held);
+
+    let (_, seen) = tokio::join!(edit, text(request));
+
+    assert_eq!(seen, "new");
+}
+
+#[tokio::test]
+async fn every_request_that_names_a_document_waits_for_the_edit_before_it() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let _held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    poll(&mut edit);
+
+    for method in [
+        "textDocument/hover",
+        "textDocument/completion",
+        "textDocument/onTypeFormatting",
+        "textDocument/willSaveWaitUntil",
+        "kakehashi/textDocument/someMethod",
+    ] {
+        let mut request = editor.request(method, json!({ "textDocument": { "uri": URI } }));
+        assert!(!poll(&mut request), "{method} overtook the edit");
+    }
+
+    let mut request = editor.request("workspace/symbol", json!({ "query": "" }));
+    assert!(poll(&mut request), "it is about no document");
+}
+
+#[tokio::test]
+async fn a_request_runs_on_the_old_text_when_the_edit_stays_blocked() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let _held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+
+    tokio::time::pause();
+    poll(&mut edit);
+    poll(&mut request);
+    tokio::time::advance(Duration::from_millis(199)).await;
+    assert!(!poll(&mut request), "gave up too early");
+    tokio::time::advance(Duration::from_millis(2)).await;
+    assert!(
+        poll(&mut request),
+        "a request must not wait longer than 200 ms for an edit"
+    );
+
+    assert_eq!(text(request).await, "old");
+}
+
+#[tokio::test]
+async fn an_edit_that_ends_without_being_applied_releases_the_request() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+
+    let malformed = editor.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    let mut request = editor.hover(URI);
+    assert!(!poll(&mut request));
+    malformed.await.unwrap();
+    assert!(poll(&mut request), "still waits for a malformed didChange");
+
+    let cancelled = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+    assert!(!poll(&mut request));
+    drop(cancelled);
+    assert!(poll(&mut request), "still waits for a cancelled didChange");
+}
+
+/// `didChange` logs to the editor after it applied the edit, and is stuck there
+/// while the editor reads nothing. The text is up to date by then.
+#[tokio::test]
+async fn a_request_does_not_wait_for_the_handler_of_an_applied_edit() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    editor.stop_reading.take();
+
+    for n in 0..20 {
+        let new = format!("new{n}");
+        let mut edit = editor.edit(URI, &new);
+        let mut request = editor.hover(URI);
+        while !poll(&mut edit) {
+            if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
+                assert!(poll(&mut request), "waits for more than the edit");
+                assert_eq!(text(request).await, new);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    panic!("no didChange got stuck");
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_for_an_edit_that_arrives_after_it() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let _held = editor.hold_writes(URI).await;
+    let mut request = editor.hover(URI);
+    let mut edit = editor.edit(URI, "new");
+    poll(&mut edit);
+
+    assert!(poll(&mut request));
+    assert_eq!(text(request).await, "old");
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_for_an_edit_of_another_document() {
+    let mut editor = Editor::with_open_documents(&[URI, OTHER_URI]).await;
+    let _held = editor.hold_writes(OTHER_URI).await;
+    let mut edit = editor.edit(OTHER_URI, "new");
+    let mut request = editor.hover(URI);
+    poll(&mut edit);
+
+    assert!(poll(&mut request));
+}
+
+#[tokio::test]
+async fn a_request_does_not_wait_for_a_save_after_the_last_edit() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    editor.edit(URI, "new").await.unwrap();
+    let _held = editor.hold_writes(URI).await;
+    let mut save = editor.save(URI);
+    let mut request = editor.hover(URI);
+    assert!(!poll(&mut save));
+
+    assert!(poll(&mut request));
+    assert_eq!(text(request).await, "new");
+}
+
+/// The edit takes its turn behind the save, and the request behind the edit.
+#[tokio::test]
+async fn a_request_waits_for_its_edit_behind_a_save() {
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let held = editor.hold_writes(URI).await;
+    let mut save = editor.save(URI);
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+    assert!(!poll(&mut save));
+    poll(&mut edit);
+    assert!(!poll(&mut request));
+    drop(held);
+    save.await.unwrap();
+
+    let (_, seen) = tokio::join!(edit, text(request));
+
+    assert_eq!(seen, "new");
+}
+
+/// Closing resets the document's order. An edit of the earlier lifetime must
+/// neither hold back nor release a request of the next one.
+#[tokio::test]
+async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
+    // Reopened while the close is still queued.
+    let mut editor = Editor::with_open_documents(&[URI]).await;
+    let held = editor.hold_writes(URI).await;
+    let mut queued = vec![
+        editor.edit(URI, "new"),
+        editor.close(URI),
+        editor.open(URI, "reopened"),
+        editor.edit(URI, "newer"),
+    ];
+    let mut request = editor.hover(URI);
+    for message in &mut queued {
+        poll(message);
+    }
+    poll(&mut request);
+    drop(held);
+    let (_, seen) = tokio::join!(futures::future::join_all(queued), text(request));
+    assert_eq!(seen, "newer");
+
+    // Reopened after the close is done.
+    editor.close(URI).await.unwrap();
+    editor.open(URI, "reopened").await.unwrap();
+    let mut request = editor.hover(URI);
+    assert!(poll(&mut request), "there is no edit to wait for");
+    assert_eq!(text(request).await, "reopened");
+
+    let held = editor.hold_writes(URI).await;
+    let mut edit = editor.edit(URI, "new");
+    let mut request = editor.hover(URI);
+    poll(&mut edit);
+    assert!(
+        !poll(&mut request),
+        "released by the closed document's edit"
+    );
+    drop(held);
+    let (_, seen) = tokio::join!(edit, text(request));
+    assert_eq!(seen, "new");
+}

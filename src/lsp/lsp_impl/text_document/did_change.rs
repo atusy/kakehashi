@@ -108,6 +108,9 @@ impl Kakehashi {
         // scratch (#348).
         let ticket = crate::lsp::current_writer_ticket();
         self.documents.apply_edit(&uri, text, &edits);
+        // The requests behind this edit can read the document now; the rest of
+        // this handler does not change its text.
+        crate::lsp::mark_current_edit_applied();
 
         // NOTE: We intentionally do NOT invalidate the semantic token cache here.
         // The cached tokens (with their result_id) are needed for delta calculations.

@@ -446,6 +446,10 @@ scheduler keeps the text in the store in the first place.
   reader-observes-preceding-writes guarantee is carried by the epoch watermark
   instead. The writer stamps its effect from within the gated critical section, so
   the watermark order still equals wire order.
+- Requests that do not read the watermark, such as hover and completion, wait at
+  the gate until the `didChange` before them is applied to the text, for at most
+  200 ms. They wait neither for the parse nor, unless that edit is itself queued
+  behind one, for a save.
 - Host-tier work is out of scope here — it neither needs the tree nor waits on the
   parse; see parse-decoupled-document-lifecycle.
 
