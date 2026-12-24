@@ -227,6 +227,10 @@ A cut has no effect on a token that it reaches out of. This happens, also with
 node, as in C#: the string token starts after the delimiter, which is mistaken
 for a line prefix.
 
+The code is looked up in the node of a string, even if `#offset!` shortens its
+capture. An interpolation left out by that is still cut out of the tokens around
+the string.
+
 Rejected ways to locate interpolations:
 
 - *Let captures mapped to `""` block the tokens around them*: misses the spaces,

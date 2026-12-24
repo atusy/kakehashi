@@ -120,18 +120,10 @@ pub(super) struct Interpolation<'tree> {
     pub(super) range: CaptureRange,
 }
 
-/// A string and what its capture covers of it, which `#offset!` may shorten.
-#[derive(Clone, Copy)]
-struct CapturedString<'tree> {
-    node: Node<'tree>,
-    start_byte: usize,
-    end_byte: usize,
-}
-
 /// Gathers the captures of one query run that locate interpolations.
 #[derive(Default)]
 pub(super) struct InterpolationFinder<'tree> {
-    strings: Vec<CapturedString<'tree>>,
+    strings: Vec<Node<'tree>>,
     /// The shortest match for each start of an opening delimiter, separately for
     /// delimiters matched alone. Patterns over siblings pair every delimiter with
     /// all later ones, so keeping all matches would take quadratic memory.
@@ -139,12 +131,8 @@ pub(super) struct InterpolationFinder<'tree> {
 }
 
 impl<'tree> InterpolationFinder<'tree> {
-    pub(super) fn add_string(&mut self, node: Node<'tree>, captured: &CaptureRange) {
-        self.strings.push(CapturedString {
-            node,
-            start_byte: captured.start_byte,
-            end_byte: captured.end_byte,
-        });
+    pub(super) fn add_string(&mut self, node: Node<'tree>) {
+        self.strings.push(node);
     }
 
     pub(super) fn add_delimiters(&mut self, delimiters: Delimiters<'tree>) {
@@ -174,14 +162,14 @@ impl<'tree> InterpolationFinder<'tree> {
             return Some(found);
         }
         self.strings
-            .sort_unstable_by_key(|s| (s.node.start_byte(), Reverse(s.node.end_byte())));
+            .sort_unstable_by_key(|string| (string.start_byte(), Reverse(string.end_byte())));
         // A match of an opening delimiter alone spans the whole node, so it comes
         // after the one that pairs it, and counts only if that one does not.
         let mut delimiters: Vec<_> = self.delimiters.into_iter().collect();
         delimiters.sort_unstable_by_key(|(opening, _)| *opening);
 
         let mut strings = self.strings.into_iter().peekable();
-        let mut open_strings: Vec<CapturedString> = Vec::new();
+        let mut open_strings: Vec<Node> = Vec::new();
         let mut closing_ends = HashSet::new();
         let mut last_opening = None;
         for (_, delimiters) in delimiters {
@@ -198,31 +186,29 @@ impl<'tree> InterpolationFinder<'tree> {
                 continue;
             }
 
-            while let Some(string) = strings.next_if(|s| s.node.start_byte() <= opening.start) {
+            while let Some(string) = strings.next_if(|s| s.start_byte() <= opening.start) {
                 while open_strings
-                    .pop_if(|outer| outer.node.end_byte() <= string.node.start_byte())
+                    .pop_if(|outer| outer.end_byte() <= string.start_byte())
                     .is_some()
                 {}
                 open_strings.push(string);
             }
             while open_strings
-                .pop_if(|string| string.node.end_byte() < opening.end)
+                .pop_if(|string| string.end_byte() < opening.end)
                 .is_some()
             {}
-            let Some(&captured) = open_strings
+            let Some(&string) = open_strings
                 .iter()
-                .rfind(|string| string.node.byte_range().len() > opening.len())
+                .rfind(|string| string.byte_range().len() > opening.len())
             else {
                 continue;
             };
 
-            let string = captured.node;
             let Some(range) = delimiters.range(string, text) else {
                 continue;
             };
             // Delimiters of the string itself yield the whole string.
-            if range.start_byte >= captured.start_byte
-                && range.end_byte <= captured.end_byte
+            if range.end_byte <= string.end_byte()
                 && range.end_byte - range.start_byte < string.byte_range().len()
             {
                 last_opening = Some(opening.start);
@@ -416,22 +402,6 @@ mod tests {
         "#,
         "[[longer, than, the, pair, true], b, false]",
         &[]
-    )]
-    #[case::outside_of_a_shortened_string(
-        r#"
-        ((template_string) @string (#offset! @string 0 0 0 -7))
-        (template_substitution ["${" "}"] @punctuation.special)
-        "#,
-        "`a ${ b }`",
-        &[]
-    )]
-    #[case::inside_a_shortened_string(
-        r#"
-        ((template_string) @string (#offset! @string 0 1 0 -1))
-        (template_substitution ["${" "}"] @punctuation.special)
-        "#,
-        "`a ${ b }`",
-        &["${ b }"]
     )]
     #[case::next_to_a_string(
         r#"

@@ -629,7 +629,7 @@ pub(super) fn collect_host_tokens(
             }
 
             if *role == CaptureRole::String {
-                interpolations.add_string(node, &capture_range);
+                interpolations.add_string(node);
             }
 
             let token = RawToken {
