@@ -378,8 +378,9 @@ closed since the request read it.
 - A request that fails here counts as a failure of that one server. Another
   server or layer can still answer, and the bridge does not take the failure for
   that server's empty answer. The client cannot always tell the two apart: with no
-  other answer, a hover is `null`, and a diagnostic pull reports without that
-  block's items until the next pull.
+  other answer, a request for a position, such as a hover or `prepareRename`, is
+  `null`, and a result put together from several blocks, such as diagnostics,
+  links or formatting, lacks that block until the client asks again.
 - The rule usually adds no `didChange`: the forwarding finds the text already sent
   and skips it. It adds one when a request needs text whose forwarding would have
   been skipped in favor of a newer edit, or was dropped, and possibly another when
