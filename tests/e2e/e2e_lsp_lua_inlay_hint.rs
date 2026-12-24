@@ -1355,8 +1355,8 @@ const HELD_REGION_TEXT: &str =
 /// Open the two-fence document whose first fence the `inlay-hint-progress`
 /// mock holds, warm both regions, and send a whole-document request carrying
 /// the editor's work-done token. Returns the request id once the server holds
-/// the slow region's request, the fast region's Begin and Report reached the
-/// editor, and a quiet window showed no End and no answer.
+/// the slow region's request, the fast region's server sent all its progress,
+/// and a quiet window showed no End and no answer.
 fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<String>) {
     client.send_notification(
         "textDocument/didOpen",
@@ -1383,13 +1383,18 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
     );
     let mut kinds = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut parked = false;
-    while !parked || !kinds.iter().any(|kind| kind == "report") {
+    let (mut parked, mut sent) = (false, false);
+    while !(parked && sent && kinds.iter().any(|kind| kind == "report")) {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let message = client.receive_any_message(remaining).unwrap_or_else(|| {
             panic!("the fast region must report while the other is held: {kinds:?}, held: {parked}")
         });
         parked |= parked_inlay_hint_request(&message).is_some();
+        // Follows the server's own End on the same pipe, so the bridge has
+        // read that End too.
+        sent |= message["params"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("inlay-hint-progress-sent"));
         assert_ne!(
             message["id"],
             json!(id),
@@ -1397,9 +1402,9 @@ fn start_held_progress_request(client: &mut LspClient, uri: &str) -> (i64, Vec<S
         );
         record_progress(&message, &mut kinds);
     }
-    // The fast region has reported and sent its own End; its answer follows
-    // on the same pipe. A lifecycle that relayed that End, or that was tied to
-    // that region, would end now, while the other region is held.
+    // The fast region's answer follows its own End on the same pipe. A
+    // lifecycle that relayed that End, or that was tied to that region, would
+    // end now, while the other region is held.
     let quiet_until = std::time::Instant::now() + std::time::Duration::from_millis(700);
     loop {
         let remaining = quiet_until.saturating_duration_since(std::time::Instant::now());
