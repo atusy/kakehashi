@@ -41,11 +41,12 @@
 //!   request observes every edit that preceded it on the wire — without
 //!   serializing its computation against later edits or other documents.
 //! - **Every other request that names a document** (hover, completion,
-//!   on-type formatting, ...) waits only until the last `didChange` before it is
-//!   *applied*, and for at most [`EDIT_WAIT_LIMIT`]. Without this, a `didChange`
-//!   that finds the document's `edit_lock` taken is suspended, and the request
-//!   behind it is answered from the text before the edit. However short the
-//!   lock is held, that can happen, because both are polled in the same round.
+//!   on-type formatting, ...) waits only until the closest `didChange` in front
+//!   of it is *applied*, and for at most [`EDIT_WAIT_LIMIT`]. Without this, a
+//!   `didChange` that finds the document's `edit_lock` taken is suspended, and the
+//!   request behind it can be answered from the text before the edit. However
+//!   short the lock is held, that can happen, because both are polled in the same
+//!   round.
 //!   Unlike a reader, such a request does not wait for the rest of the
 //!   `didChange` handler, nor for a save, an open or a close that no edit
 //!   follows. An edit takes its turn behind earlier writers, though, so a request
