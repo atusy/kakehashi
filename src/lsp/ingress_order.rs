@@ -71,10 +71,12 @@ use crate::lsp::bridge::envelope::ENVELOPE_KEY;
 /// How long a request waits for the edit in front of it. Past that, it runs on
 /// the text there is, as it would without the wait.
 ///
-/// An edit is normally applied within microseconds, or milliseconds behind the
-/// pass that forwards the previous edit. The limit is for whoever holds the
-/// `edit_lock` much longer: re-opening the documents of a respawned server waits,
-/// with that lock held, for host requests to be answered, which can take 30 s.
+/// An edit is normally applied within microseconds, or within tens of
+/// milliseconds behind the pass that forwards the previous edit. The limit is for
+/// an edit that is late for much longer. Re-opening the documents of a respawned
+/// server holds the `edit_lock` until host requests are answered, which can take
+/// 30 s. An edit can also be queued behind a save that waits for a parse, or
+/// behind a slow open or close.
 const EDIT_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 tokio::task_local! {
