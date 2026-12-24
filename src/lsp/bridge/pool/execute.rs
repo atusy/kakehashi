@@ -934,6 +934,56 @@ mod tests {
         );
     }
 
+    /// The server only records what it is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_current_request_goes_out_behind_its_own_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let wire = dir.path().join("wire");
+        let key = ConnectionKey::for_server("test-server");
+        let command = format!("cat > '{}'", wire.display());
+        let handle = create_handle_with_command(
+            ConnectionState::Ready,
+            key.clone(),
+            vec!["sh".to_string(), "-c".to_string(), command],
+            None,
+        )
+        .await
+        .0;
+        let pool = Arc::new(LanguageServerPool::new());
+        pool.insert_connection(Arc::clone(&handle)).await;
+
+        let host_uri = test_host_uri("doc");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap(),
+            "lua",
+            TEST_ULID_LUA_0,
+        );
+        // `start_observed_request` asks about "print('hello')".
+        pool.open_document_with_content_for_test(&host_uri, &virtual_uri, &key, "print('hell')")
+            .await;
+        let (request, _) =
+            start_observed_request(Arc::clone(&pool), handle, host_uri, UpstreamId::Number(1));
+
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let sent = std::fs::read_to_string(&wire).unwrap_or_default();
+                if sent.contains("test/request") {
+                    return sent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request must be sent");
+        request.abort();
+
+        let (ahead, _) = sent.split_once("test/request").unwrap();
+        assert!(ahead.contains("textDocument/didChange"), "{sent}");
+        assert!(ahead.contains("print('hello')"), "{sent}");
+    }
+
     /// The server never replies, so a request that was sent would run into the
     /// timeout here.
     #[rstest::rstest]
