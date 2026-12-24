@@ -198,10 +198,9 @@ async fn a_request_behind_an_edit_sees_the_edited_text() {
     poll(&mut edit);
     poll(&mut request);
     drop(held);
+    edit.await.unwrap();
 
-    let (_, seen) = tokio::join!(edit, text(request));
-
-    assert_eq!(seen, "new");
+    assert_eq!(text(request).await, "new");
 }
 
 #[tokio::test]
@@ -339,10 +338,9 @@ async fn a_request_waits_for_its_edit_behind_a_save() {
     assert!(!poll(&mut request));
     drop(held);
     save.await.unwrap();
+    edit.await.unwrap();
 
-    let (_, seen) = tokio::join!(edit, text(request));
-
-    assert_eq!(seen, "new");
+    assert_eq!(text(request).await, "new");
 }
 
 /// Closing resets the document's order. An edit of the earlier lifetime must
@@ -359,13 +357,23 @@ async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
         editor.edit(URI, "newer"),
     ];
     let mut request = editor.hover(URI);
+    // The request's limit must not run out while the messages are dealt with.
+    tokio::time::pause();
     for message in &mut queued {
         poll(message);
     }
     poll(&mut request);
     drop(held);
-    let (_, seen) = tokio::join!(futures::future::join_all(queued), text(request));
-    assert_eq!(seen, "newer");
+    queued.remove(0).await.unwrap();
+    assert!(
+        !poll(&mut request),
+        "released by the closed document's edit"
+    );
+    for message in queued {
+        message.await.unwrap();
+    }
+    assert_eq!(text(request).await, "newer");
+    tokio::time::resume();
 
     // Reopened after the close is done.
     editor.close(URI).await.unwrap();
@@ -378,13 +386,10 @@ async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
     let mut edit = editor.edit(URI, "new");
     let mut request = editor.hover(URI);
     poll(&mut edit);
-    assert!(
-        !poll(&mut request),
-        "released by the closed document's edit"
-    );
+    assert!(!poll(&mut request), "the closed document's edits count");
     drop(held);
-    let (_, seen) = tokio::join!(edit, text(request));
-    assert_eq!(seen, "new");
+    edit.await.unwrap();
+    assert_eq!(text(request).await, "new");
 }
 
 /// The editor gets the answer for a cancelled request once the wait is over.
