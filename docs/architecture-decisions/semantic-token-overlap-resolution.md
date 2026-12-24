@@ -217,6 +217,8 @@ or the whole interpolation as a string, or matches them one by one although a
 part of the code has no node. This is the case for the default value in
 `${port:8080}` in properties files, and for the `> ` of a quoted code block if a
 line breaks directly inside an interpolation, as after `${` in JavaScript.
+Conversely, a literal delimiter without text around it is taken for the start of
+an interpolation, as the first `$` in CMake's `"$${name}"` or `"$$"`.
 
 A cut has no effect on a token that it reaches out of. This happens, also with
 `@none`, if an interpolation starts a line and its opening delimiter is a named
