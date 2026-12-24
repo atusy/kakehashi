@@ -5840,7 +5840,7 @@ mod reopen_order_tests {
             match host {
                 ReopenHost::InvalidationPlaceholder => {
                     server.documents.invalidate_all_parses();
-                    assert!(server.injection_coordinator().snapshot_is_current(&uri));
+                    assert!(!server.injection_coordinator().snapshot_is_current(&uri));
                     assert!(
                         server
                             .documents
@@ -5877,8 +5877,9 @@ mod reopen_order_tests {
             Some(context),
         );
         // Await the producer's own signal, including the false result for a
-        // version-current placeholder. No test-supplied completion can mask a
-        // sweep that accidentally treats the missing tree as zero regions.
+        // placeholder whose reparse never lands. No test-supplied completion
+        // can mask a sweep that accidentally treats the missing tree as zero
+        // regions.
         tokio::time::timeout(std::time::Duration::from_secs(15), completion.changed())
             .await
             .expect("reopen task must finish")

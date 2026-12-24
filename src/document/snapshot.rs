@@ -40,8 +40,8 @@ pub(crate) const CLOSED_INCARNATION: u64 = u64::MAX;
 ///   a tree the await backstop or a stale parser generation discarded.
 /// - **A placeholder that is not a parse result at all.**
 ///   `Document::invalidate_parse` publishes one on a settings/grammar reload,
-///   stamped at the bumped `content_version` so it reads as current until the
-///   replacement parse lands.
+///   at a version older than the document's, so it reads as trailing, like the
+///   last snapshot after an edit, until the reparse lands.
 ///
 /// `language` is independently `None` when no language was detected.
 pub(crate) struct ParseSnapshot {
@@ -154,11 +154,9 @@ impl SnapshotSlot {
     /// 2. no snapshot yet (bootstrap), **or** strictly newer `parsed_version`
     ///    (an equal-version double-publish must not swap the `Tree` under an
     ///    already-issued `result_id`) that does not **tree-downgrade**
-    ///    (`Some → None`: no parse pass legitimately publishes tree-less over
-    ///    a tree at a newer version — the reparse give-up paths are
-    ///    bootstrap-gated, so such a publish can only be a give-up racing a
-    ///    slower successful parse, and admitting it would strip serve-stale
-    ///    readers of a usable tree until the next edit), **or** an
+    ///    (`Some → None`: a parse that ended without a tree adds nothing over
+    ///    an older tree, and admitting it would strip serve-stale readers of
+    ///    a usable tree until the next edit), **or** an
     ///    equal-version **tree upgrade** (`None → Some`): a give-up publish
     ///    (tree-less, releases parked first-parse waiters) must not block
     ///    the real parse of the same version that a later successful install

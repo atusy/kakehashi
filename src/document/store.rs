@@ -556,6 +556,25 @@ impl DocumentStore {
         doc.publish_snapshot(&doc.bare_snapshot(None));
     }
 
+    /// Publish that the parse of `parsed_version` ended without a tree, so
+    /// that readers waiting for it stop waiting. Only while that version is
+    /// live: the edit or reload that overtook the parse schedules another,
+    /// and readers wait for that one. A published tree stays (see
+    /// [`SnapshotSlot::admits`]).
+    pub(crate) fn publish_treeless_parse(
+        &self,
+        uri: &Url,
+        expected_incarnation: u64,
+        parsed_version: u64,
+    ) {
+        if let Some(doc) = self.documents.get(uri)
+            && doc.incarnation() == expected_incarnation
+            && doc.content_version() == parsed_version
+        {
+            doc.publish_snapshot(&doc.bare_snapshot(None));
+        }
+    }
+
     /// The CURRENT snapshot's fully resolved injection regions, or `None` when
     /// there is no current snapshot, its populate pass didn't derive them, or
     /// they were derived under a different settings generation (a reload can
@@ -657,9 +676,9 @@ pub(crate) struct ParseInstall {
     /// the slot admitted it.
     pub(crate) published: bool,
     /// The publish was the equal-version tree upgrade: a tree landing over a
-    /// tree-less placeholder or give-up of the same version. Read under the
-    /// same entry guard as the publish, so a reparse's refresh gate needs no
-    /// probe of its own that a racing give-up could invalidate.
+    /// tree-less result of the same version. Read under the same entry guard as
+    /// the publish, so a reparse's refresh gate needs no probe of its own that
+    /// a racing give-up could invalidate.
     pub(crate) tree_upgrade: bool,
     /// This current publish replaced an existing label with a detected grammar.
     /// An already opened host must be reconciled even if an edit overtakes
@@ -1706,12 +1725,14 @@ mod tests {
             "a pre-reload parse must not land its snapshot"
         );
 
-        let document = store.get(&uri).unwrap();
-        assert!(document.tree().is_none());
-        assert_eq!(document.content_version(), 1);
-        let snapshot = document.latest_snapshot_slot().snapshot.unwrap();
-        assert_eq!(snapshot.parsed_version, 1);
-        assert!(snapshot.tree.is_none());
+        let view = store.latest_snapshot(&uri).unwrap();
+        assert!(store.get(&uri).unwrap().tree().is_none());
+        let placeholder = view.slot.snapshot.unwrap();
+        assert!(placeholder.tree.is_none());
+        assert!(
+            placeholder.parsed_version < view.content_version,
+            "a reader must see that a parse is still to come"
+        );
     }
 
     mod snapshot_cell {
@@ -1765,6 +1786,80 @@ mod tests {
                 0,
                 "give-up is a no-op once any snapshot exists"
             );
+        }
+
+        fn held_after_treeless_parse(
+            store: &DocumentStore,
+            uri: &Url,
+            incarnation: u64,
+            parsed_version: u64,
+        ) -> (Arc<ParseSnapshot>, u64) {
+            store.publish_treeless_parse(uri, incarnation, parsed_version);
+            let view = store.latest_snapshot(uri).unwrap();
+            (view.slot.snapshot.unwrap(), view.content_version)
+        }
+
+        #[test]
+        fn a_reparse_without_a_tree_replaces_the_reload_placeholder() {
+            let store = DocumentStore::new();
+            let uri = Url::parse("file:///reload-no-tree.rs").unwrap();
+            let incarnation = store.insert(uri.clone(), "a".into(), Some("rust".into()), None);
+            store.invalidate_all_parses();
+            let live = store.get(&uri).unwrap().content_version();
+
+            let (held, content_version) =
+                held_after_treeless_parse(&store, &uri, incarnation, live);
+
+            assert!(held.tree.is_none());
+            assert_eq!(held.parsed_version, content_version);
+        }
+
+        /// The edit or the second reload schedules a parse of its own, so
+        /// readers must keep waiting for that one.
+        #[test]
+        fn an_overtaken_parse_without_a_tree_keeps_readers_waiting() {
+            for second_reload in [false, true] {
+                let store = DocumentStore::new();
+                let uri = Url::parse("file:///reload-overtaken.rs").unwrap();
+                let incarnation = store.insert(uri.clone(), "a".into(), Some("rust".into()), None);
+                store.invalidate_all_parses();
+                let overtaken = store.get(&uri).unwrap().content_version();
+                if second_reload {
+                    store.invalidate_all_parses();
+                } else {
+                    store.update_document(uri.clone(), "ab".into(), None);
+                }
+
+                let (held, content_version) =
+                    held_after_treeless_parse(&store, &uri, incarnation, overtaken);
+
+                assert!(
+                    held.parsed_version < content_version,
+                    "second_reload={second_reload}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_parse_without_a_tree_keeps_an_older_tree() {
+            let store = DocumentStore::new();
+            let uri = Url::parse("file:///timed-out.rs").unwrap();
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .unwrap();
+            let incarnation = store.insert(
+                uri.clone(),
+                "fn a() {}".into(),
+                Some("rust".into()),
+                parser.parse("fn a() {}", None),
+            );
+            store.update_document(uri.clone(), "fn ab() {}".into(), None);
+            let live = store.get(&uri).unwrap().content_version();
+
+            let (held, _) = held_after_treeless_parse(&store, &uri, incarnation, live);
+
+            assert!(held.tree.is_some());
         }
 
         #[test]

@@ -1954,7 +1954,7 @@ impl DiagnosticPublisher {
             return None; // open but tree pending: geometry unknown, defer
         };
         let Some(tree) = current.tree.as_ref() else {
-            return None; // reload placeholder / parse without a tree: defer
+            return None; // parse without a tree: defer
         };
         let settled_language = current.language.clone();
         let stored_language = self

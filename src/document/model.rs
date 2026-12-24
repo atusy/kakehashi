@@ -377,18 +377,23 @@ impl Document {
         self.publish_snapshot(&self.bare_snapshot(Some(new_tree)));
     }
 
-    /// Publish a tree-less placeholder at the bumped version on a
-    /// settings/grammar reload (see `ParseSnapshot`), which is what takes the
-    /// tree away from readers, and forbid seeding from any pre-reload tree.
+    /// Take the published tree away on a settings/grammar reload (see
+    /// `ParseSnapshot`), and forbid seeding from any pre-reload tree. Readers
+    /// see what they see after an edit: a snapshot that trails the document
+    /// until its reparse lands.
     pub(crate) fn invalidate_parse(&mut self) {
         // Grammar/query settings are parse inputs even when text is unchanged.
-        // Advancing the internal version makes every pre-reload parse result
-        // stale and lets the scheduled current-generation snapshot supersede it.
+        // The placeholder takes a version of its own, between the last one a
+        // pre-reload parse can have read and the one the reparse will read.
+        // At the older of those, a pre-reload parse still running would land
+        // as its tree upgrade; at the newer, readers would take the
+        // placeholder for the reparse's result.
+        self.advance_input_version();
+        self.snapshot_tx
+            .send_replace(self.slot_with(self.bare_snapshot(None)));
         self.advance_input_version();
         self.seed_edits.clear();
         self.seed_floor = self.content_version;
-        self.snapshot_tx
-            .send_replace(self.slot_with(self.bare_snapshot(None)));
     }
 
     /// Record a parse result's `language` (`None` for a no-language parse)

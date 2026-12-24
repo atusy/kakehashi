@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const URI: &str = "file:///settings_reload.lua";
+const CONTENT_MODIFIED: i64 = -32801;
 
 fn open_lua_document(client: &mut LspClient, text: &str) {
     client.send_request(
@@ -83,4 +84,32 @@ fn a_settings_change_keeps_an_unedited_document_parsed() {
             .is_some_and(|data| !data.is_empty()),
         "highlighting should come back without an edit: {tokens}"
     );
+}
+
+#[test]
+fn a_settings_change_never_answers_as_if_the_document_had_no_tree() {
+    let mut client = LspClient::new();
+    open_lua_document(&mut client, &"local x = 1\n".repeat(500));
+
+    for round in 1..=5 {
+        push_setting(&mut client, round);
+        for _ in 0..20 {
+            let selection =
+                client.send_request("textDocument/selectionRange", selection_range_params());
+            assert!(
+                selection["result"].is_array() || selection["error"]["code"] == CONTENT_MODIFIED,
+                "selectionRange should wait for the reparse, round {round}: {selection}"
+            );
+            let tokens = client.send_request(
+                "textDocument/semanticTokens/full",
+                json!({ "textDocument": { "uri": URI } }),
+            );
+            assert!(
+                tokens["result"]["data"]
+                    .as_array()
+                    .is_none_or(|data| !data.is_empty()),
+                "highlighting should not go away, round {round}: {tokens}"
+            );
+        }
+    }
 }

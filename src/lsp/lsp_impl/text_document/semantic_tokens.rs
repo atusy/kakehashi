@@ -1126,6 +1126,9 @@ impl Kakehashi {
         if snapshot.incarnation != view.slot.current_incarnation
             || snapshot.parsed_version != view.content_version
         {
+            // Register token interest, as the full request does when it rejects,
+            // so that the parse this request ran ahead of asks for a refresh.
+            self.cache.record_served_semantic_version(&uri, 0);
             return Err(crate::error::content_modified_error());
         }
         let snapshot_identity = SemanticSnapshotIdentity {

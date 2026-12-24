@@ -5,7 +5,7 @@ use tower_lsp_server::ls_types::{SelectionRange, SelectionRangeParams};
 
 use crate::analysis::handle_selection_range;
 
-use super::super::{Kakehashi, uri_to_url};
+use super::super::{Kakehashi, load_document_language, uri_to_url};
 
 /// The explicit-action bounded wait (parse-snapshot ADR §3): `selectionRange`
 /// is keyboard-triggered expand/shrink — a silent no-op on a consciously
@@ -28,17 +28,22 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        // Get language for document
-        let Some(language_name) = self.document_language(&uri) else {
-            return Ok(None);
-        };
-
-        // Ensure language is loaded (handles race condition with didOpen)
-        let load_result = self
-            .language
-            .ensure_language_loaded_async(&language_name)
-            .await;
-        if !load_result.success {
+        // Without a parser there is no parse worth waiting for. Load the
+        // language instead of only looking it up: `didOpen` may not have
+        // loaded it yet, and a settings reload retires it until the reparse.
+        let loaded = load_document_language(&self.language, &self.documents, &uri)
+            .await
+            .success
+            || match self.document_language(&uri) {
+                Some(name) => {
+                    self.language
+                        .ensure_language_loaded_async(&name)
+                        .await
+                        .success
+                }
+                None => false,
+            };
+        if !loaded {
             return Ok(None);
         }
 
@@ -65,8 +70,9 @@ impl Kakehashi {
                     break std::sync::Arc::clone(snapshot);
                 }
                 _ => {
-                    // No snapshot yet (first parse in flight) or trailing an
-                    // edit: wait for the next publish, bounded by the deadline.
+                    // No snapshot yet (first parse in flight), or trailing an
+                    // edit or a settings reload: wait for the next publish,
+                    // bounded by the deadline.
                     let wait = tokio::time::timeout_at(deadline, receiver.changed()).await;
                     match wait {
                         // A publish (or close) landed — loop and re-resolve.
@@ -89,11 +95,7 @@ impl Kakehashi {
             }
         };
 
-        // A resolved-but-tree-less snapshot cannot produce selection ranges. See
-        // `ParseSnapshot` for the causes — they include a settings-reload
-        // placeholder that reads as current, so this is not only a failure path:
-        // the wait above breaks on that placeholder and answers `null` instead
-        // of settling for its reparse (#923).
+        // The parse ended without a tree, so there are no selection ranges.
         if snapshot.tree.is_none() {
             return Ok(None);
         }

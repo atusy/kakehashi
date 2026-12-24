@@ -1203,10 +1203,10 @@ impl ParseCoordinator {
         };
 
         let Some(language_name) = language_name else {
-            // Give-up: release a parked first-parse waiter with a tree-less
-            // snapshot (bootstrap-gated inside) rather than letting every
-            // request burn the full first-parse backstop.
-            self.documents.publish_giveup_snapshot(uri, incarnation);
+            // Release the readers waiting for this parse rather than letting
+            // every request burn its full wait.
+            self.documents
+                .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
             return;
         };
@@ -1216,7 +1216,8 @@ impl ParseCoordinator {
             .await;
         events.extend(load_result.events);
         if !load_result.success {
-            self.documents.publish_giveup_snapshot(uri, incarnation);
+            self.documents
+                .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
             self.notifier().log_language_events(&events).await;
             return;
@@ -1305,9 +1306,9 @@ impl ParseCoordinator {
             //   already reparsing newer text, whose own publish re-evaluates);
             // - some client actually consumes this document's semantic tokens
             //   (a served-version mark exists) AND its last served tokens
-            //   predate this snapshot, OR it served the reload's current
-            //   tree-less placeholder that this publish upgrades at the same
-            //   version (otherwise its own didChange-driven request caught up).
+            //   predate this snapshot, OR it served the tree-less result that
+            //   this publish upgrades at the same version (otherwise its own
+            //   didChange-driven request caught up).
             // Net: at most one refresh per settle, none mid-burst, none for
             // documents nobody highlights. Emitted from the parse loop, never
             // didChange (synchronous clients can't answer a server request
@@ -1328,9 +1329,10 @@ impl ParseCoordinator {
         }
 
         // Covers the parse-produced-no-tree path (timeout / parser
-        // unavailable): a no-op after a successful publish (bootstrap gate),
-        // otherwise it releases a parked first-parse waiter.
-        self.documents.publish_giveup_snapshot(uri, incarnation);
+        // unavailable), where readers still wait for this parse. A no-op once
+        // the tree is published.
+        self.documents
+            .publish_treeless_parse(uri, incarnation, content_version);
         advance_watermark();
         self.notifier().log_language_events(&events).await;
     }
@@ -1651,5 +1653,23 @@ mod tests {
         let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let parsed = parse_text_with_deadline(&mut parser, &text, None, future, None);
         assert!(parsed.is_some(), "a live deadline parses normally");
+    }
+
+    #[tokio::test]
+    async fn a_reload_reparse_without_a_language_releases_waiting_readers() {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///test/no-language.unknown-923").unwrap();
+        server
+            .documents
+            .insert(uri.clone(), "plain text".into(), None, None);
+        server.documents.invalidate_all_parses();
+
+        server.parse_coordinator().reparse_latest(&uri, None).await;
+
+        let view = server.documents.latest_snapshot(&uri).unwrap();
+        let held = view.slot.snapshot.unwrap();
+        assert!(held.tree.is_none());
+        assert_eq!(held.parsed_version, view.content_version);
     }
 }
