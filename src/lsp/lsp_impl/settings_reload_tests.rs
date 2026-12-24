@@ -505,6 +505,43 @@ async fn a_language_missing_after_a_reload_is_reported(#[case] selection_range: 
     .expect("the client should be told that the parser is missing");
 }
 
+/// The reload retires a language that was loaded on demand, so looking it up
+/// would answer `null` until the reparse has loaded it again.
+#[tokio::test]
+async fn selection_range_waits_although_the_reload_retired_the_language() {
+    let Some(parser) = lua_parser() else {
+        eprintln!("skipping: lua parser not built");
+        return;
+    };
+    let search_path = tempfile::tempdir().unwrap();
+    install_lua_parser(search_path.path(), &parser);
+    let (service, client) = server_with_builtin_rust();
+    let server = service.inner();
+    let settings = search_path_settings(search_path.path());
+    server
+        .apply_raw_settings(RawWorkspaceSettings::default(), settings.clone())
+        .await;
+    let uri = open_and_wait_for_tree(server, "retired.lua", "lua").await;
+
+    // A reload whose reparse never runs.
+    let _ = server.language.load_settings(&settings);
+    server.documents.invalidate_all_parses();
+    assert_eq!(server.document_language(&uri), None);
+    let result = server
+        .selection_range_impl(tower_lsp_server::ls_types::SelectionRangeParams {
+            text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+                uri: url_to_uri(&uri).unwrap(),
+            },
+            positions: vec![Default::default()],
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .await;
+
+    assert_eq!(result, Err(crate::error::content_modified_error()));
+    client.abort();
+}
+
 /// `didOpen` loads the language and then parses in a task of its own. A reload
 /// between the two retires the language again.
 #[tokio::test]
