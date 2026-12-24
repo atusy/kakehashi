@@ -371,9 +371,28 @@ impl LanguageServerPool {
             lifecycle: &lifecycle,
         };
         for injection in injections {
-            let _edit_guard = match revision.as_ref() {
-                Some(revision) => Some(revision.edit_lock.lock().await),
-                None => None,
+            // Hold the host cache guard through didOpen. didClose/reopen replaces
+            // this entry, so it either linearizes after this open (and closes the
+            // tracked virtual document) or wins first and makes this stale batch
+            // stop without opening old content.
+            // EXCLUSIVE: this opens virtual documents, so it must linearize
+            // against close/reopen the same way the transitions do.
+            //
+            // A host request or another server's handshake can hold it for as
+            // long as `INIT_TIMEOUT_SECS`. A repair must not wait for it while it
+            // holds the edit lock: the document's parses, saves and diagnostics
+            // would wait as long. The two are therefore taken together or not at
+            // all; open and close take them in the same order.
+            let (_edit_guard, lifecycle_guard) = match revision.as_ref() {
+                Some(revision) => loop {
+                    let edit_guard = revision.edit_lock.lock().await;
+                    if let Ok(lifecycle_guard) = lifecycle.try_write() {
+                        break (Some(edit_guard), lifecycle_guard);
+                    }
+                    drop(edit_guard);
+                    drop(lifecycle.write().await);
+                },
+                None => (None, lifecycle.write().await),
             };
             if let Some(revision) = &revision
                 && (revision.read)()
@@ -384,13 +403,6 @@ impl LanguageServerPool {
             {
                 return OpenOutcome::NotOpened;
             }
-            // Hold the host cache guard through didOpen. didClose/reopen replaces
-            // this entry, so it either linearizes after this open (and closes the
-            // tracked virtual document) or wins first and makes this stale batch
-            // stop without opening old content.
-            // EXCLUSIVE: this opens virtual documents, so it must linearize
-            // against close/reopen the same way the transitions do.
-            let lifecycle_guard = lifecycle.write().await;
             let current_incarnation = self.current_host_incarnation(host_uri);
             if current_incarnation != Some(expected_incarnation) {
                 drop(lifecycle_guard);
@@ -1051,6 +1063,67 @@ mod tests {
             edit_lock.try_lock().is_ok(),
             "repair must release the edit lock"
         );
+    }
+
+    #[tokio::test]
+    async fn repair_does_not_hold_the_edit_lock_while_a_host_request_runs() {
+        let pool = std::sync::Arc::new(LanguageServerPool::new());
+        let key = crate::lsp::bridge::ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(handle).await;
+        let host_uri = test_host_uri("repair_behind_request");
+        let uri = url_to_uri(&host_uri);
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let edit_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
+        let lifecycle = pool.host_lifecycle_lock(&host_uri);
+        let host_request = lifecycle.read().await;
+        let repair = tokio::spawn({
+            let (pool, edit_lock) = (pool.clone(), edit_lock.clone());
+            async move {
+                let read = || {
+                    Some(crate::lsp::bridge::HostRevision {
+                        incarnation: 1,
+                        content_version: 1,
+                    })
+                };
+                pool.eager_open_virtual_documents(
+                    "test-server",
+                    &devnull_config(),
+                    &host_uri,
+                    &uri,
+                    OpenExpectation {
+                        incarnation: 1,
+                        connection: Some(&key),
+                        expected_connection: None,
+                        revision: Some(super::OpenRevision {
+                            content_version: 1,
+                            edit_lock: &edit_lock,
+                            read: &read,
+                        }),
+                    },
+                    vec![super::super::super::coordinator::BridgeInjection {
+                        language: "lua".into(),
+                        region_id: TEST_ULID_LUA_0.into(),
+                        content: "print('repaired')".into(),
+                    }],
+                )
+                .await
+            }
+        });
+        // A second reader is refused once the repair queues for the write side.
+        while lifecycle.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        drop(
+            tokio::time::timeout(std::time::Duration::from_secs(1), edit_lock.lock())
+                .await
+                .expect("the edit lock must stay free while the repair waits for the request"),
+        );
+
+        drop(host_request);
+        assert_eq!(repair.await.unwrap(), OpenOutcome::Opened);
     }
 
     /// Test that eager_open_virtual_documents marks virtual documents as opened.
