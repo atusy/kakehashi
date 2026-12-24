@@ -5,7 +5,8 @@
 //! `window/showDocument` ([`ShowDocumentTranslator`]) and `workspace/applyEdit`
 //! ([`ApplyEditTranslator`]) — and by the `*/resolve` staleness gates
 //! (completion, code action, code lens, document link, inlay hint), which
-//! compare the rebuilt offset against the snapshot their envelope carries,
+//! compare the rebuilt offset against the snapshot their envelope carries
+//! (code lens and document link compare the region's text as well),
 //! and by the cross-region navigation mapping, which translates goto and
 //! references hits in other regions through the rebuilt geometry.
 //! The offset is rebuilt exactly as the goto request path does (`region_id →

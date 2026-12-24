@@ -65,8 +65,9 @@ impl Kakehashi {
             return Ok(lens);
         };
 
-        // Fail-soft staleness gate: resolving against a moved or invalidated
-        // region would translate coordinates with a stale offset and bind the
+        // Fail-soft staleness gate: resolving against a region that moved, was
+        // invalidated or has other text by now would translate coordinates
+        // with a stale offset, or bind the
         // lens to content the user has since edited.
         if !envelope.is_host_layer()
             && !self
