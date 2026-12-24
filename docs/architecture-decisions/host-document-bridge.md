@@ -137,8 +137,9 @@ Partially implemented:
   the document revision, and only on the virtual layer. The revision would
   refuse them after every edit anywhere in the document, although lenses and
   links can stay on screen while the user types outside their block. The text
-  stamp refuses them after any edit of the block; the geometry alone admits one
-  that leaves the block's start and line prefixes in place. For a virtual item the region is rebuilt
+  stamp refuses them while the block's text differs from the one they were
+  listed for; the geometry alone admits an edit that leaves the block's start
+  and line prefixes in place. For a virtual item the region is rebuilt
   and compared again after the reply. A host item has no block: its only text
   is the whole document, so it carries no stamp, re-checks the lifetime, and is
   resolved against the current text, which the resolve sends first.
