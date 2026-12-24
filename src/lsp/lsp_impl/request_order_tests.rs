@@ -222,7 +222,10 @@ async fn every_request_that_names_a_document_waits_for_the_edit_before_it() {
     }
 
     let mut request = editor.request("workspace/symbol", json!({ "query": "" }));
-    assert!(poll(&mut request), "it is about no document");
+    assert!(
+        poll(&mut request),
+        "workspace/symbol names no document but waits"
+    );
 }
 
 #[tokio::test]
@@ -277,7 +280,10 @@ async fn a_request_does_not_wait_for_the_handler_of_an_applied_edit() {
         let new = format!("new{n}");
         let mut edit = editor.edit(URI, &new);
         let mut request = editor.hover(URI);
+        let mut polls = 0;
         while !poll(&mut edit) {
+            assert!(polls < 1000, "the edit is not applied");
+            polls += 1;
             if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
                 assert!(poll(&mut request), "waits for more than the edit");
                 assert_eq!(text(request).await, new);
