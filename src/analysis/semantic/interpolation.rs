@@ -629,6 +629,24 @@ mod tests {
         assert_eq!(covered(tokens, text), ["`a ", "${ b }", "`"]);
     }
 
+    /// Like the whole `${name}` in Perl, where only the braces are delimiters.
+    #[test]
+    fn token_around_the_interpolation_is_kept_inside_the_string() {
+        let text = "`a ${[b]} c`";
+
+        let tokens = collect(
+            &tree_sitter_javascript::LANGUAGE.into(),
+            r#"
+            (template_string) @string
+            (template_substitution) @variable
+            (array "[" @punctuation.special "]" @punctuation.special)
+            "#,
+            text,
+        );
+
+        assert_eq!(covered(tokens, text), ["`a ", "${[b]}", " c`"]);
+    }
+
     /// The interpolation looks like a line prefix to the string, but not to the
     /// statement.
     #[test]

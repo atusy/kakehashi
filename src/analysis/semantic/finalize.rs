@@ -641,6 +641,8 @@ fn split_host_token_around_regions(
 /// `node_byte_len` is strictly larger than the `@none` token (ancestor nodes)
 /// are split around `@none` intervals; child tokens (smaller `node_byte_len`)
 /// are preserved unchanged. `@none` tokens themselves are discarded.
+/// Interpolated code only splits the string and the tokens around it, so its
+/// `node_byte_len` is just below that of the string.
 fn apply_none_preprocessing(
     tokens: Vec<RawToken>,
     cancel: Option<&crate::cancel::CancelToken>,

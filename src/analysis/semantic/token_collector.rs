@@ -682,7 +682,9 @@ pub(super) fn collect_host_tokens(
             depth,
             pattern_index: 0,
             priority: DEFAULT_PRIORITY,
-            node_byte_len: range.end_byte - range.start_byte,
+            // Cuts reach the tokens of larger nodes. Those smaller than the string
+            // are inside it, like a variable with a computed name.
+            node_byte_len: string.byte_range().len() - 1,
         };
         let emitted = emitter.emit(
             &range,
