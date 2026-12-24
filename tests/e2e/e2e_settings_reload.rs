@@ -48,11 +48,12 @@ fn wait_for_selection_range(client: &mut LspClient) -> Option<()> {
     })
 }
 
+fn full_tokens_params() -> Value {
+    json!({ "textDocument": { "uri": URI } })
+}
+
 fn full_tokens(client: &mut LspClient) -> Value {
-    client.send_request(
-        "textDocument/semanticTokens/full",
-        json!({ "textDocument": { "uri": URI } }),
-    )
+    client.send_request("textDocument/semanticTokens/full", full_tokens_params())
 }
 
 fn is_highlighted(tokens: &Value) -> bool {
@@ -69,6 +70,34 @@ fn push_setting(client: &mut LspClient, round: u64) {
         json!({ "settings": { "kakehashi": {
             "features": { "textDocument/publishDiagnostics": { "debounceMs": 400 + round } }
         }}}),
+    );
+}
+
+/// Send 20 requests right after a settings change and check each answer, then
+/// make sure that the change has been applied. Requests may overtake it, so
+/// without this a later check could pass on the tree from before the reload.
+fn check_during_reload(
+    client: &mut LspClient,
+    method: &str,
+    params: Value,
+    check: impl Fn(&Value),
+) {
+    const APPLIED: &str = "Configuration updated!";
+    let mut applied = false;
+    for _ in 0..20 {
+        let id = client.send_request_async(method, params.clone());
+        let (response, logs) =
+            client.receive_response_for_id_watching_notifications(id, &["window/logMessage"]);
+        applied |= logs.iter().any(|(_, log)| {
+            log["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(APPLIED))
+        });
+        check(&response);
+    }
+    assert!(
+        applied || client.wait_for_log_message(APPLIED, Duration::from_secs(10)),
+        "the settings change should be applied"
     );
 }
 
@@ -103,30 +132,38 @@ fn a_settings_change_never_answers_as_if_the_document_had_no_tree() {
     // request gets reloads of its own.
     for round in 1..=5 {
         push_setting(&mut client, 2 * round);
-        for _ in 0..20 {
-            let tokens = full_tokens(&mut client);
-            // `null` tells the client that the reload overtook the request.
-            assert!(
-                is_highlighted(&tokens)
-                    || tokens["error"]["code"] == CONTENT_MODIFIED
-                    || (tokens["error"].is_null() && tokens["result"].is_null()),
-                "highlighting should not go away, round {round}: {tokens}"
-            );
-        }
+        check_during_reload(
+            &mut client,
+            "textDocument/semanticTokens/full",
+            full_tokens_params(),
+            |tokens| {
+                // `null` tells the client that the reload overtook the request.
+                assert!(
+                    is_highlighted(tokens)
+                        || tokens["error"]["code"] == CONTENT_MODIFIED
+                        || (tokens["error"].is_null() && tokens["result"].is_null()),
+                    "highlighting should not go away, round {round}: {tokens}"
+                );
+            },
+        );
         let landed = poll_until(20, 50, || {
             is_highlighted(&full_tokens(&mut client)).then_some(())
         });
         assert!(landed.is_some(), "the reparse should land, round {round}");
 
         push_setting(&mut client, 2 * round + 1);
-        for _ in 0..20 {
-            let selection =
-                client.send_request("textDocument/selectionRange", selection_range_params());
-            assert!(
-                selection["result"].is_array() || selection["error"]["code"] == CONTENT_MODIFIED,
-                "selectionRange should wait for the reparse, round {round}: {selection}"
-            );
-        }
+        check_during_reload(
+            &mut client,
+            "textDocument/selectionRange",
+            selection_range_params(),
+            |selection| {
+                assert!(
+                    selection["result"].is_array()
+                        || selection["error"]["code"] == CONTENT_MODIFIED,
+                    "selectionRange should wait for the reparse, round {round}: {selection}"
+                );
+            },
+        );
         assert!(
             wait_for_selection_range(&mut client).is_some(),
             "the reparse should land, round {round}"
