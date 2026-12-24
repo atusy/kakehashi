@@ -22,8 +22,8 @@ use tower::Service;
 use tower_lsp_server::jsonrpc::{ErrorCode, Request, Response, Result as LspResult};
 use tower_lsp_server::{LanguageServer, LspService};
 
-const URI: &str = "file:///request-order/edited.rs";
-const OTHER_URI: &str = "file:///request-order/other.rs";
+const URI: &str = "file:///request-order/edited.txt";
+const OTHER_URI: &str = "file:///request-order/other.txt";
 
 type Reply = Pin<Box<dyn Future<Output = Result<Option<Response>, Infallible>> + Send>>;
 
@@ -92,11 +92,12 @@ impl Editor {
             while let Either::Left((Some(_), _)) = select(socket.next(), &mut stopped).await {}
             std::future::pending::<()>().await;
         });
-        service
-            .inner()
-            .language
-            .language_registry_for_parallel()
-            .register("rust".into(), tree_sitter_rust::LANGUAGE.into());
+        // Opening a document must not go and install a parser.
+        let settings = &service.inner().settings_manager;
+        settings.apply_settings(WorkspaceSettings {
+            auto_install: false,
+            ..Default::default()
+        });
         let service = Arc::new(service);
         let mut editor = Self {
             gate: IngressOrderGate::new(Handlers(Arc::clone(&service))),
@@ -118,7 +119,7 @@ impl Editor {
         self.notify(
             "textDocument/didOpen",
             json!({ "textDocument": {
-                "uri": uri, "languageId": "rust", "version": 1, "text": text
+                "uri": uri, "languageId": "text", "version": 1, "text": text
             }}),
         )
     }
