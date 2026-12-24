@@ -1223,6 +1223,28 @@ impl Kakehashi {
         preamble: PreambleResult,
         method_name: &str,
     ) -> Option<DocumentRequestContext> {
+        // Drop servers already known (a live, `Ready` connection) NOT to support
+        // this method, so the fan-out never spawns a task + connection lookup
+        // only to hit the per-handler capability gate and return empty
+        // (capability-prefilter-fanout).
+        let incapable = self
+            .incapable_virt_servers(
+                &preamble.language_name,
+                std::iter::once(preamble.resolved.injection_language.as_str()),
+                method_name,
+            )
+            .await;
+        self.preamble_to_capable_document_context(preamble, method_name, &incapable)
+    }
+
+    /// [`Self::preamble_to_document_context`] with the servers to drop already
+    /// known, so a request over many regions asks the pool once for all.
+    fn preamble_to_capable_document_context(
+        &self,
+        preamble: PreambleResult,
+        method_name: &str,
+        incapable: &std::collections::HashSet<String>,
+    ) -> Option<DocumentRequestContext> {
         if !self.virt_layer_enabled(&preamble.language_name, method_name) {
             log::debug!(
                 "{}: virt layer disabled for {} via layers.aggregation priorities",
@@ -1246,17 +1268,6 @@ impl Kakehashi {
             return None;
         }
 
-        // Drop servers already known (a live, `Ready` connection) NOT to support
-        // this method, so the fan-out never spawns a task + connection lookup
-        // only to hit the per-handler capability gate and return empty
-        // (capability-prefilter-fanout).
-        let incapable = self
-            .incapable_virt_servers(
-                &preamble.language_name,
-                std::iter::once(preamble.resolved.injection_language.as_str()),
-                method_name,
-            )
-            .await;
         if !incapable.is_empty() {
             configs.retain(|c| !incapable.contains(&c.server_name));
             if configs.is_empty() {
@@ -1891,17 +1902,30 @@ impl Kakehashi {
             host_bytes,
         );
 
-        let mut contexts = Vec::new();
-        for resolved in regions {
-            if !resolved.contiguous && method_requires_contiguous_injection(method_name) {
-                continue;
-            }
+        let touched: Vec<_> = regions
+            .into_iter()
+            .filter(|resolved| {
+                resolved.contiguous || !method_requires_contiguous_injection(method_name)
+            })
             // Clamp to the region so the translated range is in-region; skip a
             // region the range never touches.
-            let Some(clamped) = clamp_range_to_region(&resolved, &range, &mapper) else {
-                continue;
-            };
+            .filter_map(|resolved| {
+                let clamped = clamp_range_to_region(&resolved, &range, &mapper)?;
+                Some((resolved, clamped))
+            })
+            .collect();
+        let incapable = self
+            .incapable_virt_servers(
+                &language_name,
+                touched
+                    .iter()
+                    .map(|(resolved, _)| resolved.injection_language.as_str()),
+                method_name,
+            )
+            .await;
 
+        let mut contexts = Vec::new();
+        for (resolved, clamped) in touched {
             let preamble = PreambleResult {
                 uri: uri.clone(),
                 region_end: crate::lsp::bridge::region_host_end(
@@ -1918,9 +1942,8 @@ impl Kakehashi {
                 content_version: snapshot.content_version(),
             };
             // A region that resolves to no bridge config contributes nothing.
-            let Some(document) = self
-                .preamble_to_document_context(preamble, method_name)
-                .await
+            let Some(document) =
+                self.preamble_to_capable_document_context(preamble, method_name, &incapable)
             else {
                 continue;
             };
