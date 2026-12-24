@@ -1221,6 +1221,8 @@ fn e2e_virtual_document_link_in_a_blockquote_resolves() {
         json!({ "line": 1, "character": 2 }),
         "the block starts behind the prefix"
     );
+    // The FNV-1a hash of "local x = 1\nlocal y = 2\n".
+    assert_eq!(link["data"]["kakehashi"]["text_stamp"], "59de34901306e57f");
 
     let response = client.send_request("documentLink/resolve", link);
     assert_eq!(
