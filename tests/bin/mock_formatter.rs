@@ -3067,15 +3067,16 @@ fn append_wire_log(method: &str, message: &Value) {
     let _ = file.write_all(format!("{method}\t{uri}\n").as_bytes());
 }
 
-/// Return once `path` exists, or after 30 s, so that a failed test leaves no
-/// process behind.
+/// Return once `path` exists. After 20 s, before kakehashi stops waiting for the
+/// server, give up and leave a `.expired` file beside it.
 fn wait_for_file(path: &Path) {
-    for _ in 0..1500 {
+    for _ in 0..1000 {
         if path.exists() {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let _ = std::fs::write(path.with_extension("expired"), "");
 }
 
 /// True exactly once per test run, across process incarnations: the first

@@ -317,7 +317,7 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "capabilities": { "textDocument": { "diagnostic": {} } },
             "workspaceFolders": null,
             "initializationOptions": { "languageServers": {
-                "mock-open": mock("open-documents", &["lua"]),
+                "mock-open": mock("open-documents", &["yaml"]),
                 "mock-diagnostics": starting
             }}
         }),
@@ -329,10 +329,23 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
             "uri": MARKDOWN_URI,
             "languageId": "markdown",
             "version": 1,
-            "text": "```lua\nlocal target = 0\n```\n"
+            "text": "```yaml\nlast: 0\n```\n"
         }}),
     );
+    // No block is opened before all servers of the document have started, so
+    // the block of the starting server comes only now.
     wait_until_received(&config_dir, "textDocument/didOpen", 1);
+    let top = json!({ "line": 0, "character": 0 });
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": { "start": top, "end": top },
+                "text": "```lua\nlocal target = 0\n```\n\n"
+            }]
+        }),
+    );
     let pull = client.send_request_async(
         "textDocument/diagnostic",
         json!({ "textDocument": { "uri": MARKDOWN_URI } }),
@@ -341,22 +354,24 @@ fn e2e_a_diagnostic_pull_overtaken_by_an_edit_does_not_report_on_the_old_text() 
     // If this is too short, it reads the new text and the test shows nothing,
     // but it does not fail.
     std::thread::sleep(Duration::from_millis(500));
+    let append = |line: u64, character: u64| {
+        let end = json!({ "line": line, "character": character });
+        json!({ "range": { "start": end, "end": end }, "text": "1" })
+    };
     client.send_notification(
         "textDocument/didChange",
         json!({
-            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
-            "contentChanges": [{
-                "range": {
-                    "start": { "line": 1, "character": 16 },
-                    "end": { "line": 1, "character": 16 }
-                },
-                "text": "1"
-            }]
+            "textDocument": { "uri": MARKDOWN_URI, "version": 3 },
+            "contentChanges": [append(1, 16), append(5, 7)]
         }),
     );
-    // The other server has the new text, so it is recorded as forwarded. Before
-    // that, a late request may open a document with its own text.
+    // Blocks are forwarded in order, so by now the first block's new text is
+    // recorded. Before that, a late request may open the document with its own.
     wait_until_received(&config_dir, "textDocument/didChange", 1);
+    assert!(
+        !gate.with_extension("expired").exists(),
+        "the server started before the edit"
+    );
     std::fs::write(&gate, "").expect("open the gate");
 
     let response = client.receive_response_for_id_public(pull);
