@@ -307,14 +307,31 @@ pub(super) async fn apply_shared_settings(
 }
 
 /// The synchronous language half of a settings application: swap the
-/// parsers and queries, invalidate open documents' parses if the trigger
-/// asks for it, and fence every generation-stamped product built across the
-/// swap. Returns the load summary and the documents to reparse.
+/// parsers and queries, and invalidate open documents' parses if the trigger
+/// asks for it. Returns the load summary and the documents to reparse.
 fn reload_languages_locked(
     language_state: &ReloadLanguageState<'_>,
     cache: &CacheCoordinator,
     settings: &WorkspaceSettings,
 ) -> (crate::language::events::LanguageLoadSummary, Vec<Url>) {
+    swap_languages(language_state.parser_pool, cache, || {
+        let summary = language_state.language.load_settings(settings);
+        let reparse_uris = if language_state.trigger.invalidates_documents() {
+            language_state.documents.invalidate_all_parses()
+        } else {
+            Vec::new()
+        };
+        (summary, reparse_uris)
+    })
+}
+
+/// Run `swap`, which replaces parsers and queries that are in use, and fence
+/// every generation-stamped product built across it.
+fn swap_languages<T>(
+    parser_pool: &std::sync::Mutex<DocumentParserPool>,
+    cache: &CacheCoordinator,
+    swap: impl FnOnce() -> T,
+) -> T {
     // TRANSITIONAL generation bump BEFORE any query/config mutation: from
     // this instant, every generation-stamped product built from the OLD
     // queries (snapshot-riding discovery/bridge/resolved regions, layer
@@ -326,13 +343,8 @@ fn reload_languages_locked(
     // built MID-swap against a half-updated query set.
     cache.bump_semantic_token_generation();
     crate::analysis::semantic::invalidate_thread_local_parser_caches();
-    let parser_reload = ParserReloadGuard::begin(language_state.parser_pool);
-    let summary = language_state.language.load_settings(settings);
-    let reparse_uris = if language_state.trigger.invalidates_documents() {
-        language_state.documents.invalidate_all_parses()
-    } else {
-        Vec::new()
-    };
+    let parser_reload = ParserReloadGuard::begin(parser_pool);
+    let swapped = swap();
     // Second bump IMMEDIATELY after the query swap, before any await and
     // BEFORE the reload guard is released: a request that started after the
     // transitional bump above but before the swap computed against the OLD
@@ -348,7 +360,7 @@ fn reload_languages_locked(
     // registry and query stores were being replaced.
     drop(parser_reload);
     crate::analysis::semantic::invalidate_thread_local_parser_caches();
-    (summary, reparse_uris)
+    swapped
 }
 
 pub(super) async fn apply_shared_settings_locked(
