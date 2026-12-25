@@ -578,6 +578,133 @@ mod tests {
         assert!(place(&origin("python")).is_none());
     }
 
+    /// The text stamp of a code lens or document link does not reopen what
+    /// preparing closes: an item listed from a prepared text, or any item of a
+    /// region prepared by now, is refused though the block's text is the same.
+    #[tokio::test]
+    async fn an_equal_text_stamp_does_not_make_a_prepared_region_fresh() {
+        use std::sync::Arc;
+        let pool = Arc::new(crate::lsp::bridge::LanguageServerPool::preparing());
+        let (service, _socket) = tower_lsp_server::LspService::new(|client| {
+            crate::lsp::lsp_impl::Kakehashi::with_cancel_forwarder(
+                client,
+                Arc::clone(&pool),
+                crate::lsp::CancelForwarder::new(Arc::clone(&pool)),
+            )
+        });
+        let server = service.inner();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), language.clone());
+        server.language.query_store().insert_injection_query(
+            "rust".into(),
+            Arc::new(
+                tree_sitter::Query::new(
+                    &language,
+                    r#"((string_literal) @injection.content (#set! injection.language "rust"))"#,
+                )
+                .unwrap(),
+            ),
+        );
+        server
+            .bridge
+            .prepare_settings_changed(&Arc::new(crate::config::WorkspaceSettings {
+                auto_install: false,
+                language_servers: [(
+                    "peer".to_string(),
+                    crate::lsp::bridge::test_helpers::devnull_config_for_language("rust"),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }));
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let uri = url::Url::parse("file:///resolved.rs").unwrap();
+        let text = r#"fn main() { let x = "a"; }"#;
+        server.documents.insert(
+            uri.clone(),
+            text.into(),
+            Some("rust".into()),
+            parser.parse(text, None),
+        );
+        let region = server
+            .injection_coordinator()
+            .resolve_injection_data(&uri, "rust")
+            .unwrap()
+            .remove(0);
+        let incarnation = server
+            .documents
+            .get(&uri)
+            .map(|document| document.incarnation())
+            .unwrap();
+        server
+            .bridge
+            .pool_arc()
+            .open_host_incarnation(&uri, incarnation)
+            .await;
+        let resolved = resolve_region(
+            &server.documents,
+            &server.language,
+            &server.bridge,
+            &uri,
+            &region.region_id,
+        )
+        .unwrap();
+        let block_text = resolved.virtual_content.clone();
+        let live = resolved_region_geometry(resolved).0;
+        let as_is = EnvelopeOffset::from(&live);
+        let from_prepared = EnvelopeOffset {
+            prepared: true,
+            ..EnvelopeOffset::from(&live)
+        };
+        let stamp = block_text_stamp(&block_text);
+        let fresh = async |offset: &EnvelopeOffset, stamp: &str| {
+            server
+                .region_is_fresh(
+                    uri.as_str(),
+                    &region.region_id,
+                    offset,
+                    Some(incarnation),
+                    "rust",
+                    Some(stamp),
+                )
+                .await
+        };
+        assert!(fresh(&as_is, &stamp).await);
+        assert!(!fresh(&as_is, &block_text_stamp("other text")).await);
+        assert!(!fresh(&from_prepared, &stamp).await);
+
+        // Prepared since (the pair gained its peer): not rebuilt.
+        let target = server.bridge.prepare_target("rust", "rust").unwrap();
+        let answer =
+            serde_json::from_value(serde_json::json!({"segments": [{"type": "content"}]})).unwrap();
+        server.bridge.answer_prepare_for_test(
+            &target,
+            crate::lsp::bridge::PrepareInput {
+                host_uri: &uri,
+                host_language: "rust",
+                injection_language: "rust",
+                region_id: &region.region_id,
+                virtual_text: &block_text,
+                gaps: &[],
+            },
+            crate::lsp::bridge::PrepareAnswer::Prepared(Arc::new(
+                crate::lsp::bridge::apply_prepare_result(
+                    &block_text,
+                    &crate::lsp::bridge::VirtualLayout::single(&block_text),
+                    Some(answer),
+                )
+                .unwrap(),
+            )),
+            true,
+        );
+        assert!(!fresh(&as_is, &stamp).await);
+        assert!(!fresh(&from_prepared, &stamp).await);
+    }
+
     #[test]
     fn geometry_uses_virtual_content_end_not_raw_node_end() {
         let resolved = ResolvedInjection {
