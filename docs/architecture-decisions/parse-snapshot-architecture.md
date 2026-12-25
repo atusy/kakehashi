@@ -385,10 +385,10 @@ The decision therefore **separates three concerns that today all ride the tracke
   fold), keeping the token `generation` as entry metadata checked at read, not
   as a key component. The key **must stay stable
   across edits** for reuse to work, so it must not include anything that turns over
-  per edit; the `generation` here is the **config/settings epoch** (bumped only on a
-  settings reload, the #530 discipline — *not* the per-edit parse-run counter), so a
-  byte-identical region reuses across edits and is invalidated only on a real config
-  change. Two snapshots' byte-identical regions thus reuse tokens without any stable
+  per edit; the `generation` here is the **epoch of the settings and queries** (bumped by
+  a settings reload and by every finished install, the #530 discipline — *not* the
+  per-edit parse-run counter), so a byte-identical region reuses across edits and is
+  invalidated only by one of these. Two snapshots' byte-identical regions thus reuse tokens without any stable
   id. That in turn reworks **eviction** — and this companion decision is now
   **implemented**: the key is `(uri, validity_hash)` (content ⊕ resolved
   language, one shared fold), spatial `invalidate_for_edits` is deleted
