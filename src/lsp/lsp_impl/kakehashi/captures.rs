@@ -848,11 +848,13 @@ impl Kakehashi {
             incarnation: computed.incarnation,
             generation: computed.generation,
         };
-        self.if_snapshot_is_current(&uri, entry_snapshot, || {
+        // The replaced lineage leaves the closure, so that a large one is not
+        // freed under the document's guard, which arriving edits need.
+        let stored = self.if_snapshot_is_current(&uri, entry_snapshot, || {
             let mut entry = self.captures_cache.entry((uri.clone(), kind)).or_default();
-            entry[usize::from(injection)] = Some((result_id, computed.matches));
-        })
-        .is_some()
+            entry[usize::from(injection)].replace((result_id, computed.matches))
+        });
+        stored.is_some()
     }
 
     /// Handler for `kakehashi/captures/full/delta`.
@@ -1461,7 +1463,8 @@ impl Kakehashi {
             // The final currency check and the memo installation are one step
             // for didChange/didClose. This prevents a close from clearing the
             // memo between our check and insert, then having this old winner
-            // recreate state for the dead document lifetime.
+            // recreate state for the dead document lifetime. The replaced memo
+            // is freed after the step, see `store_lineage`.
             let stored = self.if_snapshot_is_current(&uri, identity, || {
                 self.captures_walk_cache.insert(
                     key,
@@ -1471,7 +1474,7 @@ impl Kakehashi {
                         generation,
                         result: result.clone(),
                     },
-                );
+                )
             });
             if stored.is_none() {
                 return Ok(None);
