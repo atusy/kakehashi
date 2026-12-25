@@ -50,8 +50,8 @@ impl ClientLayers {
     }
 
     /// Record a pull answer in place of the previous one: `Some` is the
-    /// client's configuration for the scope asked, `None` an answer that holds
-    /// nothing for kakehashi. Returns whether the layers changed.
+    /// client's configuration for the scope asked, `None` an empty
+    /// answer. Returns whether the layers changed.
     ///
     /// The answer lands at its own arrival, above every push before it, not
     /// where the previous answer sat: it is the newest statement of the

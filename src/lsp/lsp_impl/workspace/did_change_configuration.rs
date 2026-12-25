@@ -499,7 +499,7 @@ impl Kakehashi {
 
     /// Put a pull answer in place of the previous one and rebuild the
     /// settings: `parsed` is the client's configuration for the root
-    /// `asked_at`, or `None` for an answer holding nothing for kakehashi.
+    /// `asked_at`, or `None` for an empty answer.
     ///
     /// Rebuilt from the retained layers rather than merged onto the snapshot
     /// in effect, because the snapshot still holds the previous answer and the
