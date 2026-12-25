@@ -254,6 +254,16 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
     };
     assert!(execute(&mut client).is_null(), "the re-open is still held");
 
+    // A command sent before the server saw the crash starts no replacement; the
+    // crash recovery does so a little later.
+    let replaced = |wire: &str| wire.matches("initialize\t").count() > 1;
+    let opened = |wire: &str| wire.matches("textDocument/didOpen").count() > 1;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !replaced(&std::fs::read_to_string(&wire).unwrap()) {
+        assert!(Instant::now() < deadline, "the mock never came back");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     install.finish();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -263,11 +273,9 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
             break;
         }
     }
-    let replaced = |wire: &str| wire.matches("initialize\t").count() > 1;
-    let opened = |wire: &str| wire.matches("textDocument/didOpen").count() > 1;
     let held = std::fs::read_to_string(&wire).unwrap();
     assert!(
-        replaced(&held) && !opened(&held),
+        !opened(&held),
         "the install must end while the re-open is held:\n{held}"
     );
     let deadline = Instant::now() + Duration::from_secs(30);
