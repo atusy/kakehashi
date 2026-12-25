@@ -582,7 +582,8 @@ impl DiagnosticPublisher {
         // an old-surface result must not vouch for the editor's re-pull, and
         // (unlike the lineage discard below) nothing else is guaranteed to
         // re-pull after it, so committing the possibly-narrower result is
-        // skipped too.
+        // skipped too. The coverage reported below makes the editor pull again;
+        // one without refresh support does so at its next trigger.
         if lineage.surface != self.snapshot_preparer.surface_generation() {
             log::debug!(
                 target: LOG_TARGET,
