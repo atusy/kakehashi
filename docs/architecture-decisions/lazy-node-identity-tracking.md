@@ -89,7 +89,7 @@ The parse pass then knows every region of the new tree. Its batch (`OtherNamedLa
 
 START plays no part here. It can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment. And it can stay although the text is another block's: when a block is pasted at the first byte of another one, the first part has the old START, while the old text is in the last.
 
-A block that lost text at an edge may have been split, or its opener or closer may have moved. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once. So does deleting the first line of a block in a quote, whose `> ` stays in front.
+A block that lost text at an edge may have been split, or its opener or closer may have moved. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once. So does adding or deleting the first line of a block in a quote, where a `> ` stays in front.
 
 Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload replaced the query it read.
 
