@@ -53,7 +53,9 @@ impl Kakehashi {
             // An edit is parsed before the servers are sent it. A command right
             // behind it (accepting a completion does that) would overtake it and
             // work on the text from before the edit. A command does not say which
-            // document it is about, so this waits for all of them.
+            // document it is about, so this waits for all of them. An edit that is
+            // itself still waiting for a `didOpen` is not seen here; if the command
+            // overtakes it, an unversioned edit from the command is refused.
             self.parse_scheduler
                 .wait_for_running(FORWARD_WAIT_LIMIT)
                 .await;
