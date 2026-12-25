@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::helpers::lsp_client::{LspClient, test_data_dir};
+use crate::helpers::reopen_hold::ReopenHold;
 
 const URI: &str = "file:///install_reload.md";
 
@@ -231,15 +232,14 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
 fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
     let install = HeldInstall::new();
     let wire = install.dir.path().join("wire.log");
-    // Offering the actions, the mock exits once. The re-open is then held for
-    // longer than a command waits for it (2 s).
+    // Offering the actions, the mock exits once.
+    let hold = ReopenHold::new();
     let (mut client, actions) = open_before_install(
         &install,
         "code-action-reopen-order",
         &[
             ("MOCK_LSP_WIRE_LOG", wire.to_str().unwrap()),
-            // The install needs a fraction of a second of it.
-            ("KAKEHASHI_E2E_STALL_REOPEN_MS", "8000"),
+            (ReopenHold::ENV, hold.dir().to_str().unwrap()),
         ],
     );
     let command = actions
@@ -255,16 +255,9 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
         response["result"].clone()
     };
     assert!(execute(&mut client).is_null(), "the re-open is still held");
-
     // A command sent before the server saw the crash starts no replacement; the
     // crash recovery does so a little later.
-    let replaced = |wire: &str| wire.matches("initialize\t").count() > 1;
-    let opened = |wire: &str| wire.matches("textDocument/didOpen").count() > 1;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !replaced(&std::fs::read_to_string(&wire).unwrap()) {
-        assert!(Instant::now() < deadline, "the mock never came back");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    hold.wait_until_held();
 
     install.finish();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -275,11 +268,13 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
             break;
         }
     }
-    let held = std::fs::read_to_string(&wire).unwrap();
+    // The wire cannot tell whether the re-open is still held: the eager open of
+    // the document's own didOpen may come late and reach the replacement.
     assert!(
-        !opened(&held),
-        "the install must end while the re-open is held:\n{held}"
+        execute(&mut client).is_null(),
+        "the install let a command pass the held re-open"
     );
+    hold.release();
     let deadline = Instant::now() + Duration::from_secs(30);
     while execute(&mut client).is_null() {
         assert!(Instant::now() < deadline, "the command never went through");

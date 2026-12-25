@@ -19,6 +19,7 @@
 use std::time::Duration;
 
 use crate::helpers::lsp_client::LspClient;
+use crate::helpers::reopen_hold::ReopenHold;
 use crate::helpers::wire_log::replacement_segment;
 use serde_json::{Value, json};
 
@@ -213,32 +214,32 @@ fn assert_advertised(init_response: &Value) {
 }
 
 /// Drive the reopen-order mock: an appended wire log shared by every
-/// incarnation, plus a stall that holds the respawn re-open before any
-/// `didOpen` goes out.
+/// incarnation.
 ///
-/// `stall_ms` selects which half of the barrier contract is under test.
-/// Longer than the pool's 2 s `REOPEN_WAIT` forces the withholding path;
-/// `0` exercises the ordinary sweep over multiple open documents.
+/// `hold` selects which half of the barrier contract is under test. Holding the
+/// respawn re-open before any `didOpen` goes out forces the withholding path;
+/// `None` exercises the ordinary sweep over multiple open documents.
 fn init_client_reopen_order(
     log: &std::path::Path,
-    stall_ms: u32,
+    hold: Option<&ReopenHold>,
 ) -> (LspClient, tempfile::TempDir) {
     let bin = mock_formatter_bin();
     let config_dir = tempfile::TempDir::new().expect("Failed to create config temp dir");
     let config_path = config_dir.path().join("code_action.toml");
     std::fs::write(&config_path, "").expect("Failed to write config");
 
-    let mut client = LspClient::builder()
+    let mut builder = LspClient::builder()
         .arg("--config-file")
         .arg(config_path.to_str().expect("temp path should be UTF-8"))
         // Inherited by every downstream kakehashi spawns, incl. the respawn.
         .env(
             "MOCK_LSP_WIRE_LOG",
             log.to_str().expect("temp path should be UTF-8"),
-        )
-        .env("KAKEHASHI_E2E_STALL_REOPEN_MS", stall_ms.to_string())
-        // (see the stall_ms doc above for why the withhold case needs slack)
-        .build();
+        );
+    if let Some(hold) = hold {
+        builder = builder.env(ReopenHold::ENV, hold.dir().to_string_lossy());
+    }
+    let mut client = builder.build();
 
     client.send_request(
         "initialize",
@@ -374,10 +375,10 @@ fn open_second_host_on_the_predecessor(client: &mut LspClient, log: &std::path::
 /// respawned downstream must not overtake the `didOpen` that re-opens the
 /// document its arguments reference (execute-command-routing-token).
 ///
-/// The stall makes the barrier load-bearing instead of raced. While the
-/// re-open is held (5 s > REOPEN_WAIT), a correct kakehashi DROPS the
-/// command (fail-soft null; nothing on the wire); one that signals early,
-/// ignores the unsettled wait, or never waits sends it ahead of the didOpen —
+/// The hold makes the barrier load-bearing instead of raced. While the
+/// re-open is held, a correct kakehashi DROPS the command (fail-soft null;
+/// nothing on the wire); one that signals early, ignores the unsettled wait, or
+/// never waits sends it ahead of the didOpen —
 /// and the replacement-segment wire order catches every one of those shapes.
 /// This is the class of bug that appeared five times in review and that unit
 /// tests structurally cannot catch (they drive the completion signal by hand).
@@ -385,11 +386,12 @@ fn open_second_host_on_the_predecessor(client: &mut LspClient, log: &std::path::
 fn a_command_does_not_overtake_the_reopen_of_a_respawned_downstream() {
     let log_dir = tempfile::TempDir::new().expect("Failed to create log temp dir");
     let log = log_dir.path().join("wire.log");
-    // 5 s, not the 2 s bound plus a hair: the stall starts when the re-open is
-    // SERVICED, while the barrier's 2 s starts when the command begins waiting,
-    // and those are independently scheduled. A 500 ms margin makes a correct
-    // barrier fail this test whenever the command is dispatched late under load.
-    let (mut client, _config_dir) = init_client_reopen_order(&log, 5000);
+    // Not a fixed time: it starts when the re-open is SERVICED, while the
+    // barrier's 2 s start when the command begins waiting, and those are
+    // independently scheduled. Any margin makes a correct barrier fail this
+    // test once the command is dispatched late enough under load.
+    let hold = ReopenHold::new();
+    let (mut client, _config_dir) = init_client_reopen_order(&log, Some(&hold));
     open_markdown(&mut client);
 
     // Surface the routed command; the mock then exits once (crash marker), so
@@ -405,31 +407,31 @@ fn a_command_does_not_overtake_the_reopen_of_a_respawned_downstream() {
         .to_string();
     let fire = json!({ "command": routed, "arguments": [] });
 
-    // First attempt: the respawn's re-open is stalled past REOPEN_WAIT, so the
-    // barrier CANNOT settle in time. The only correct outcome is a fail-soft
-    // null — a non-null result means the command executed while the document
-    // was provably not open yet.
-    let first = client.send_request("workspace/executeCommand", fire.clone());
-    assert!(
-        first["result"].is_null(),
-        "a command whose re-open is still in flight must fail soft, got: {first:?}"
-    );
-
-    // Retry until it goes through: the stall ends at ~5 s, the barrier
-    // settles, and a retry then waits it out and sends AFTER the didOpen.
-    let mut delivered = false;
-    for _ in 0..40 {
+    // The respawn's re-open is held, so the barrier CANNOT settle. The only
+    // correct outcome is a fail-soft null — a non-null result means the command
+    // executed while its re-open was still in flight. Twice, because the first
+    // attempt starts the replacement but also gets null when the server has not
+    // noticed the crash yet; the second one certainly meets the barrier.
+    for _ in 0..2 {
         let response = client.send_request("workspace/executeCommand", fire.clone());
-        if !response["result"].is_null() {
-            delivered = true;
-            break;
-        }
+        assert!(
+            response.get("error").is_none() && response["result"].is_null(),
+            "a command whose re-open is still in flight must fail soft, got: {response:?}"
+        );
+        hold.wait_until_held();
+    }
+
+    // Retry until it goes through: the barrier settles, and a retry then waits
+    // it out and sends AFTER the didOpen.
+    hold.release();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while client.send_request("workspace/executeCommand", fire.clone())["result"].is_null() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the command must succeed once the re-open finished"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(
-        delivered,
-        "the command must succeed once the re-open finished"
-    );
 
     let wire = std::fs::read_to_string(&log).expect("the mock wrote a wire log");
     assert!(
@@ -471,7 +473,7 @@ fn a_command_does_not_overtake_the_reopen_of_a_respawned_downstream() {
 fn a_respawned_command_follows_the_derived_reopen() {
     let log_dir = tempfile::TempDir::new().expect("Failed to create log temp dir");
     let log = log_dir.path().join("wire.log");
-    let (mut client, _config_dir) = init_client_reopen_order(&log, 0);
+    let (mut client, _config_dir) = init_client_reopen_order(&log, None);
     open_markdown(&mut client);
 
     // Bystanders: markdown with no fence, so they resolve no injections and
