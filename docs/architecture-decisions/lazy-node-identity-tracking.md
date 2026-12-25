@@ -85,11 +85,11 @@ An edit alone does not say whether text put at an edge belongs to the region. Fo
 The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
 
 1. by exact key;
-2. otherwise a region and a key that both lack a partner, if they overlap each other and no other region, and if the block lost no text at its end. Every region counts as another one, whatever its kind and language and also if it has a partner. Text is lost if more than whitespace lies between the end of the region and the end of its key.
+2. otherwise a region and a key that both lack a partner, if they overlap each other and no other region, and if the block lost no text at either edge. Every region counts as another one, whatever its kind and language and also if it has a partner. Text is lost if more than whitespace lies between an edge of the region and that of its key.
 
 START plays no part here. It can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment. And it can stay although the text is another block's: when a block is pasted at the first byte of another one, the first part has the old START, while the old text is in the last.
 
-A block that lost text at its end may have been split. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once.
+A block that lost text at an edge may have been split, or its opener or closer may have moved. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once. So does deleting the first line of a block in a quote, whose `> ` stays in front.
 
 Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload replaced the query it read.
 
@@ -289,7 +289,7 @@ More text
 - **START shifts outside range**: Nodes whose START shifts due to earlier edits are preserved
 - **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone, and a lookup after the reparse matches only a node at exactly that key. A node id whose node the tree has elsewhere stays tracked until `didClose` but resolves to nothing. A bridge region that the batch cannot pair gets a new ID, and no edit names the old one. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
 - **Splitting or joining blocks ends their IDs**: typing the closing fence of a new block does this once, because the unclosed block had run into the text behind it
-- **Regions pair by position, not content**: a block whose text is replaced by several edits, or nearly all of it by one, keeps its ID. Its server receives the new text as a change of the document
+- **Regions pair by position, not content**: a block whose text is replaced by several edits, or nearly all of it by one, keeps its ID. It is enough that the last line break stays, as when the lines are selected without it. Its server receives the new text as a change of the document
 - **A refused batch can cost an ID**: a request then resolves the regions by exact key. If text was put at an edge of a block and the tree has it outside, that mints a new ID before a pass can pair the old one
 - **Injection region reordering**: When code blocks are inserted or deleted above tracked injection regions, those regions' container nodes are preserved (START unchanged), but their ordinal position changes. Systems relying on positional region IDs (e.g., `region-0`, `region-1`) must handle URI changes via close/reopen cycles
 
