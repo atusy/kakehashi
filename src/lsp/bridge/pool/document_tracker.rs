@@ -317,6 +317,18 @@ impl DocumentTracker {
         self.document_versions.lock().await
     }
 
+    /// Keep a `didOpen` that is being confirmed from entering the opened index
+    /// for as long as the returned guard lives. Its thread blocks meanwhile.
+    #[cfg(test)]
+    pub(super) fn hold_opened_index_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> impl Sized + '_ {
+        let uri = virtual_uri.to_uri_string();
+        self.virtual_to_servers.entry(uri.clone()).or_default();
+        self.virtual_to_servers.get(&uri).expect("just inserted")
+    }
+
     /// Check if a virtual document is opened on a downstream server.
     ///
     /// Fast, synchronous check used by request handlers and didChange
@@ -394,11 +406,15 @@ impl DocumentTracker {
             .is_some_and(|keys| keys.contains(connection_key))
     }
 
-    pub(super) fn connections_opening_or_opened(
+    /// The connections that have the document open or are opening it.
+    pub(super) async fn connections_opening_or_opened(
         &self,
         virtual_uri: &VirtualDocumentUri,
     ) -> Vec<ConnectionKey> {
         let uri = virtual_uri.to_uri_string();
+        // `mark_open_sent` moves a connection from the claims to the index under
+        // this lock. Without it, one that moves meanwhile is found in neither.
+        let _versions = self.document_versions.lock().await;
         let mut connections = self
             .virtual_to_servers
             .get(&uri)

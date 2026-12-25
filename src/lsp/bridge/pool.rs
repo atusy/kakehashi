@@ -2050,12 +2050,13 @@ impl LanguageServerPool {
             .get_all_connections_for_virtual_uri(virtual_uri)
     }
 
-    pub(super) fn connections_opening_or_opened(
+    pub(super) async fn connections_opening_or_opened(
         &self,
         virtual_uri: &VirtualDocumentUri,
     ) -> Vec<ConnectionKey> {
         self.document_tracker
             .connections_opening_or_opened(virtual_uri)
+            .await
     }
 
     pub(super) fn open_transition_lock(
@@ -2600,6 +2601,38 @@ impl LanguageServerPool {
         self.document_tracker
             .register_opened_document(host_uri, virtual_uri, connection_key)
             .await
+    }
+
+    /// See [`DocumentTracker::hold_opened_index_for_test`].
+    #[cfg(test)]
+    pub(crate) fn hold_opened_index_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> impl Sized + '_ {
+        self.document_tracker
+            .hold_opened_index_for_test(virtual_uri)
+    }
+
+    /// See [`Self::latest_virtual_content`].
+    #[cfg(test)]
+    pub(crate) fn latest_virtual_content_for_test(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> Option<Arc<str>> {
+        self.latest_virtual_content(host_uri, virtual_uri)
+    }
+
+    /// Whether a `didOpen` of the document is claimed but not yet confirmed.
+    #[cfg(test)]
+    pub(crate) fn is_opening_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+    ) -> bool {
+        self.document_tracker
+            .open_claim_waiter(virtual_uri, connection_key)
+            .is_some()
     }
 
     /// Record a virtual document as opened on `connection_key` with `content`,

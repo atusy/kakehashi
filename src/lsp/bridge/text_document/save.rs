@@ -77,7 +77,7 @@ impl LanguageServerPool {
             );
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
-            let connection_keys = self.connections_opening_or_opened(&virtual_uri);
+            let connection_keys = self.connections_opening_or_opened(&virtual_uri).await;
 
             for connection_key in connection_keys {
                 // Keep the current-generation map guard through transition,
