@@ -223,7 +223,8 @@ Partially implemented:
     settle expires, the document advances, or the `didChange` enqueue fails, it
     drops the virtual `didSave` instead of running a save hook on stale or later
     unsaved fragment text. The saved text and version are captured as the
-    message arrives, before a later `didChange` is looked at. A save does not
+    message arrives, before a later `didChange` is looked at, or, behind a `didOpen`
+    that has not stored its text, as soon as it has. A save does not
     hold back the text of that `didChange`: a request behind it would then be
     answered for the text without it. **A `didChange` that arrives before the saved
     text is parsed, or while the pass over its regions right after the parse still
