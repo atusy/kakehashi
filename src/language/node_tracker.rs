@@ -31,8 +31,11 @@ pub(crate) enum OtherNamedLayers<'a> {
     ///
     /// `is_live` says whether the query the pass read is still the current one; if
     /// not, the batch is refused. It is asked under the entry lock, so it must not
-    /// touch the tracker.
-    Retire { is_live: &'a dyn Fn() -> bool },
+    /// touch the tracker. `text` is the one the pass found the regions in.
+    Retire {
+        is_live: &'a dyn Fn() -> bool,
+        text: &'a str,
+    },
 }
 
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
@@ -217,11 +220,11 @@ impl UriEntries {
     /// at coordinates an edit has already shifted.
     ///
     /// Regions pair within one kind and layer if they overlap each other and no
-    /// other of that kind. Of two regions one was split into, neither takes the
-    /// id, whatever their languages: with it would go diagnostics that can be
-    /// about the text of the other. Regions of another kind do not count, because
-    /// the prose behind a fence is one, and closing the fence uncovers it.
-    fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
+    /// other, and if the region did not lose `text` at its end. When a region is
+    /// split, no part takes the id: with it would go diagnostics that can be
+    /// about the text of another part. While the split is typed, that part can be
+    /// no region for a few keys, so its text is all there is to tell.
+    fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64, text: &str) {
         let batch: HashSet<PositionKey> = batch.iter().copied().collect();
         let mut old = Vec::new();
         self.forward.retain(|key, tracked| {
@@ -238,7 +241,7 @@ impl UriEntries {
         if old.is_empty() {
             return;
         }
-        for (key, tracked) in only_overlaps(old, batch) {
+        for (key, tracked) in only_overlaps(old, batch, text) {
             // A region that has an id keeps that one.
             let _ = self.insert(key, tracked);
         }
@@ -369,24 +372,35 @@ impl PositionKey {
     }
 }
 
+/// Whether more than whitespace is between the end of the `new` region and where
+/// the `old` one could reach. Whitespace moves out of a block with each line that
+/// an editor indents in front of its closer.
+fn lost_text_at_its_end(old: &PositionKey, new: &PositionKey, text: &str) -> bool {
+    new.end_byte < old.end_byte
+        && text
+            .get(new.end_byte..old.end_byte)
+            .is_none_or(|lost| !lost.trim().is_empty())
+}
+
 /// The `new` regions with the ids of the `old` ones they pair with: of one kind
-/// and layer, overlapping each other and no other region of their kind, in any
-/// layer.
+/// and layer, overlapping each other and no other region, of any kind or layer,
+/// and without a loss of `text` at the end.
 fn only_overlaps(
     old: impl IntoIterator<Item = (PositionKey, TrackedUlid)>,
     new: impl IntoIterator<Item = PositionKey>,
+    text: &str,
 ) -> Vec<(PositionKey, TrackedUlid)> {
     let mut regions: Vec<(PositionKey, Option<TrackedUlid>)> =
         old.into_iter().map(|(key, id)| (key, Some(id))).collect();
     regions.extend(new.into_iter().map(|key| (key, None)));
-    regions.sort_unstable_by_key(|(key, _)| (key.kind, key.start_byte, key.end_byte));
+    regions.sort_unstable_by_key(|(key, _)| (key.start_byte, key.end_byte));
 
     // Regions that overlap directly or through others, up to where the last ends.
     let mut group_end = 0;
     regions
         .chunk_by(|(previous, _), (key, _)| {
             group_end = previous.end_byte.max(group_end);
-            let overlaps = previous.kind == key.kind && key.start_byte < group_end;
+            let overlaps = key.start_byte < group_end;
             if !overlaps {
                 group_end = 0;
             }
@@ -394,7 +408,8 @@ fn only_overlaps(
         })
         .filter_map(|group| match *group {
             [(old, Some(id)), (new, None)] | [(new, None), (old, Some(id))]
-                if old.layer == new.layer =>
+                if (old.kind, old.layer) == (new.kind, new.layer)
+                    && !lost_text_at_its_end(&old, &new, text) =>
             {
                 Some((new, id))
             }
@@ -1420,12 +1435,11 @@ impl NodeTracker {
         if (entry.shift_gen, epoch) != expected || incarnation < entry.latest_incarnation {
             return None;
         }
-        if let OtherNamedLayers::Retire { is_live } = other_layers
-            && !is_live()
-        {
-            return None;
-        }
-        let retires = matches!(other_layers, OtherNamedLayers::Retire { .. });
+        let text = match other_layers {
+            OtherNamedLayers::Keep => None,
+            OtherNamedLayers::Retire { is_live, .. } if !is_live() => return None,
+            OtherNamedLayers::Retire { text, .. } => Some(text),
+        };
         let mut active = HashSet::new();
         // Discovery sorts by this, so distinct keys need no set to prove it.
         let mut previous = None;
@@ -1433,7 +1447,7 @@ impl NodeTracker {
         let keys: Vec<_> = keys
             .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
-                if retires {
+                if text.is_some() {
                     active.insert((pattern_index, language));
                     let region = (start, end, pattern_index, language);
                     is_distinct &= previous
@@ -1445,12 +1459,12 @@ impl NodeTracker {
                 Some(PositionKey::new(start, end, kind, layer))
             })
             .collect::<Option<_>>()?;
-        if retires {
+        if let Some(text) = text {
             if is_distinct && let Some(ids) = entry.predicted_regions(&keys, incarnation) {
                 entry.free_unnamed_layers(&active);
                 return Some(ids);
             }
-            entry.reconcile_regions(&keys, incarnation);
+            entry.reconcile_regions(&keys, incarnation, text);
             entry.free_unnamed_layers(&active);
         }
         keys.into_iter()
@@ -1834,7 +1848,10 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    OtherNamedLayers::Retire { is_live: &|| true },
+                    OtherNamedLayers::Retire {
+                        is_live: &|| true,
+                        text: BLANK,
+                    },
                     [(0, 4, "word", 0, "javascript")],
                 )
                 .is_none()
@@ -1846,6 +1863,12 @@ mod tests {
                 .is_none_or(|entry| entry.named_layers.is_empty())
         );
     }
+
+    /// Text in which no region loses anything that counts.
+    const BLANK: &str = match str::from_utf8(&[b' '; 100]) {
+        Ok(text) => text,
+        Err(_) => unreachable!(),
+    };
 
     /// Mint `keys` as the region batch of a parse pass.
     fn mint_regions(
@@ -1859,7 +1882,10 @@ mod tests {
                 uri,
                 tracker.mint_epoch(uri),
                 incarnation,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 keys.iter()
                     .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
             )
@@ -1882,6 +1908,7 @@ mod tests {
             incarnation,
             OtherNamedLayers::Retire {
                 is_live: &|| is_live,
+                text: BLANK,
             },
             [(30, 40, "code", 0, "python")],
         );
@@ -2074,7 +2101,10 @@ mod tests {
                 &uri,
                 tracker.mint_epoch(&uri),
                 1,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 // The other block keeps the layer of the region in use.
                 [(0, 5, "code", 0, "lua"), (10, 25, kind, 0, language)],
             )
@@ -2120,15 +2150,43 @@ mod tests {
         assert_eq!(tracker.lookup_node(&uri, &region), None);
     }
 
-    /// Blocks count in every language, but not the prose that closing a fence
-    /// uncovers.
+    /// Text put in front of the rest can hide that there is a rest.
     #[rstest::rstest]
-    #[case::another_language("code", "python", false)]
-    #[case::another_kind("prose", "lua", true)]
-    fn a_split_leaves_the_id_only_without_another_part_of_the_kind(
+    #[case::blank(" \n\t", true)]
+    #[case::nothing_but("", true)]
+    #[case::code("  x", false)]
+    #[case::unknown_because_the_text_is_shorter("?", false)]
+    fn a_region_that_lost_text_at_its_end_gets_a_new_id(#[case] lost: &str, #[case] keeps: bool) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("lost_at_end");
+        let end = 20 + if lost == "?" { 5 } else { lost.len() };
+        let region = mint_regions(&tracker, &uri, 1, &[(10, end, "code")])[0];
+        let text = format!("{}{lost}", "x".repeat(20));
+        let text = if lost == "?" { &text[..20] } else { &text };
+
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text,
+                },
+                // Not the predicted key, also where nothing was lost.
+                [(9, 20, "code", 0, "lua")],
+            )
+            .unwrap();
+
+        assert_eq!(after == [region], keeps);
+    }
+
+    #[rstest::rstest]
+    #[case::another_language("code", "python")]
+    #[case::another_kind("prose", "lua")]
+    fn a_part_of_another_kind_or_language_leaves_the_split_ambiguous(
         #[case] kind: &'static str,
         #[case] language: &str,
-        #[case] keeps: bool,
     ) {
         let tracker = NodeTracker::new();
         let uri = test_uri("split_kind_layer");
@@ -2139,13 +2197,15 @@ mod tests {
                 &uri,
                 tracker.mint_epoch(&uri),
                 1,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 [(10, 18, "code", 0, "lua"), (20, 30, kind, 0, language)],
             )
             .unwrap();
 
-        assert_eq!(after[0] == region, keeps);
-        assert_ne!(after[1], region);
+        assert!(!after.contains(&region));
     }
 
     /// The swallowed block counts even if it was the last one of its language.
@@ -2159,7 +2219,10 @@ mod tests {
                 &uri,
                 tracker.mint_epoch(&uri),
                 1,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 [(10, 20, "code", 0, "lua"), (30, 40, "code", 0, "python")],
             )
             .unwrap();
@@ -2218,7 +2281,10 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 [(0, 4, "word", 0, "old-language")],
             )
             .unwrap()[0];
@@ -2228,7 +2294,10 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire { is_live: &|| true },
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: BLANK,
+                },
                 [(0, 4, "word", 0, "new-language")],
             )
             .unwrap();
