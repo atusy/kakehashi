@@ -344,9 +344,8 @@ async fn a_request_does_not_wait_for_an_edit_that_arrives_after_it() {
 async fn a_request_does_not_wait_for_an_edit_of_another_document() {
     let mut editor = Editor::with_open_documents(&[URI, OTHER_URI]).await;
     let _held = editor.hold_writes(OTHER_URI).await;
-    let mut edit = editor.edit(OTHER_URI, "new");
+    let _queued = editor.reopen_and_edit(OTHER_URI, "new");
     let mut request = editor.hover(URI);
-    poll(&mut edit);
 
     assert!(poll(&mut request));
 }
