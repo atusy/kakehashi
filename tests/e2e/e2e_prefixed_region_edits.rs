@@ -318,8 +318,8 @@ fn resolving_a_completion_keeps_the_lines_it_brings_indented_once() {
                 .and_then(|items| items.first().cloned())
         },
     );
-    // The server answers the first resolve with the edits it was sent and
-    // one more, the second without any, the third with what it was sent. The
+    // The server answers the first resolve with the edit it was sent, given
+    // another line, the second without any, the third with what it was sent. The
     // editor keeps the edits it has when an answer brings none. Each time the
     // server must be sent what it wrote, and the editor hold it placed.
     let mut resolved = Vec::new();
