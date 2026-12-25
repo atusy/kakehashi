@@ -105,12 +105,13 @@ fn updated_settings_after_install(
         // Raw settings are re-expanded by everything that reads them — a
         // pushed `didChangeConfiguration` merges onto this snapshot and
         // converts it again (a pull answer instead rebuilds from the retained
-        // layers, which do not hold this directory; see #948) — so the directory has to be spelled so that expanding it gives
-        // it back. A literal `$` takes the documented escape; a leading `~`
-        // (reachable with a quoted `--data-dir '~/data'`, naming a directory
-        // actually called `~`) is put out of reach of tilde expansion by a `./`
-        // prefix, since the escape does not apply to it. The expanded copy above
-        // keeps the real name either way.
+        // layers, which do not hold this directory; see #948) — so the
+        // directory has to be spelled so that expanding it gives it back. A
+        // literal `$` takes the documented escape; a leading `~` (reachable
+        // with a quoted `--data-dir '~/data'`, naming a directory actually
+        // called `~`) is put out of reach of tilde expansion by a `./` prefix,
+        // since the escape does not apply to it. The expanded copy above keeps
+        // the real name either way.
         let mut raw_data_dir = data_dir_str.replace('$', "$$");
         if raw_data_dir.starts_with('~') {
             raw_data_dir.insert_str(0, "./");
