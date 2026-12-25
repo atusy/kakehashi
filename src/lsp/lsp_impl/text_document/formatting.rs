@@ -40,7 +40,6 @@ use crate::config::settings::AggregationStrategy;
 use crate::config::settings::{LayerSource, PRIORITIES_WILDCARD};
 use crate::error::LockResultExt;
 use crate::language::InjectionResolver;
-#[cfg(test)]
 use crate::language::injection::ResolvedInjection;
 use crate::lsp::aggregation::region::collect_region_results_with_cancel;
 use crate::lsp::aggregation::server::FanInResult;
@@ -240,6 +239,29 @@ impl Kakehashi {
         Ok(result)
     }
 
+    /// The document's injection regions: those the current parse resolved, or
+    /// else those of `snapshot`.
+    pub(super) fn regions_to_format(
+        &self,
+        uri: &url::Url,
+        snapshot: &crate::document::model::DocumentSnapshot,
+        injection_query: &tree_sitter::Query,
+    ) -> Arc<Vec<ResolvedInjection>> {
+        self.documents
+            .current_resolved_regions(uri, self.cache.semantic_token_generation())
+            .unwrap_or_else(|| {
+                Arc::new(InjectionResolver::resolve_all(
+                    &self.language,
+                    self.bridge.node_tracker(),
+                    uri,
+                    snapshot.tree(),
+                    snapshot.text(),
+                    injection_query,
+                    snapshot.incarnation(),
+                ))
+            })
+    }
+
     /// Format every safe bridge virtual document (the **virt** layer): resolve
     /// from the parsed snapshot, skip non-contiguous groups, format each
     /// remaining document, and concatenate its disjoint edits.
@@ -258,21 +280,7 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        let all_regions = match self
-            .documents
-            .current_resolved_regions(uri, self.cache.semantic_token_generation())
-        {
-            Some(regions) => regions,
-            None => std::sync::Arc::new(InjectionResolver::resolve_all(
-                &self.language,
-                self.bridge.node_tracker(),
-                uri,
-                snapshot.tree(),
-                snapshot.text(),
-                injection_query.as_ref(),
-                snapshot.incarnation(),
-            )),
-        };
+        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref());
 
         if all_regions.is_empty() {
             return Ok(None);
