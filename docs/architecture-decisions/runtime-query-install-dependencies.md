@@ -81,6 +81,10 @@ queries, bindings, and captures kinds remain outside installer discovery.
   completeness check. Otherwise auto-install can incorrectly skip repair.
 - Failed dependency preparation must not replace the requested language's
   existing parser or queries.
+- Only a 404 may be read as "upstream does not have this file". Any other
+  failure to download a query file, optional ones included, must fail the
+  install. Otherwise the language counts as complete and nothing fetches the
+  file later.
 - Managed dependencies must retain the existing protection against concurrent
   install/uninstall. External user edits are not serialized by those locks;
   pre-publication checks detect changes already visible then, not future edits.

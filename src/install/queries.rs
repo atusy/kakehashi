@@ -1335,7 +1335,13 @@ fn stage_queries_recursive(
                         other => Err(other),
                     };
                 }
-                // Log but continue for optional files
+                // Only a 404 says upstream does not have the file. After any
+                // other failure it may well exist, and going on would publish
+                // a language that counts as complete, so nothing would fetch
+                // the file later.
+                if !matches!(e, QueryInstallError::HttpStatus { code: 404, .. }) {
+                    return Err(e);
+                }
                 eprintln!(
                     "Note: {} not available for {} ({})",
                     query_file, language, e
@@ -2364,13 +2370,13 @@ fn download_file(url: &str, http_policy: QueryHttpPolicy) -> Result<String, Quer
         ureq::Error::RequireHttpsOnly(_) => QueryInstallError::HttpsOnly {
             url: url.to_string(),
         },
-        e => QueryInstallError::HttpError(e.to_string()),
+        e => QueryInstallError::HttpError(format!("{e} for {url}")),
     })?;
 
     response
         .body_mut()
         .read_to_string()
-        .map_err(|e| QueryInstallError::HttpError(e.to_string()))
+        .map_err(|e| QueryInstallError::HttpError(format!("{e} for {url}")))
 }
 
 #[cfg(test)]
@@ -3235,11 +3241,30 @@ mod tests {
 
     /// Serve canned query files over HTTP from an OS-assigned local port.
     fn spawn_query_file_server(routes: Vec<(&str, &str)>) -> String {
+        spawn_http_response_server(
+            routes
+                .into_iter()
+                .map(|(path, body)| (path, ok_response(body)))
+                .collect(),
+        )
+    }
+
+    fn ok_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// Serve complete HTTP responses, status line included, so a test can also
+    /// make a download fail. A path without a route gets a 404.
+    fn spawn_http_response_server(routes: Vec<(&str, String)>) -> String {
         use std::io::{BufRead, BufReader, Write};
 
         let routes: Vec<(String, String)> = routes
             .into_iter()
-            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .map(|(path, response)| (path.to_string(), response))
             .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local server");
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -3266,11 +3291,7 @@ mod tests {
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or("");
                 let response = match routes.iter().find(|(p, _)| p == path) {
-                    Some((_, body)) => format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    ),
+                    Some((_, response)) => response.clone(),
                     None => {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .to_string()
@@ -4633,6 +4654,200 @@ mod tests {
             !queries_parent.join("raced_lang").exists(),
             "uninstall tombstone must prevent restoring canonical queries"
         );
+    }
+
+    const UNAVAILABLE_RESPONSE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    /// What is under `queries/` apart from the lock files, which are reused
+    /// infrastructure and not install residue.
+    fn published_or_staged(data_dir: &Path) -> Vec<String> {
+        fs::read_dir(data_dir.join("queries"))
+            .expect("read queries parent")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect()
+    }
+
+    /// Published without the file, the language would count as complete and
+    /// nothing would fetch it later.
+    #[test]
+    fn an_unavailable_optional_query_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/busy_lang/highlights.scm",
+                ok_response("(identifier) @variable\n"),
+            ),
+            (
+                "/busy_lang/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "busy_lang",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, url })
+                    if url.ends_with("/busy_lang/injections.scm")
+            ),
+            "the install must fail with the real error, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    /// Not every temporary failure has a status code.
+    #[test]
+    fn an_interrupted_optional_query_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/cut_lang/highlights.scm",
+                ok_response("(identifier) @variable\n"),
+            ),
+            (
+                "/cut_lang/injections.scm",
+                "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n(comm"
+                    .to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "cut_lang",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpError(message))
+                    if message.contains(&format!("{base_url}/cut_lang/injections.scm"))
+            ),
+            "a cut connection must fail the install and name the file, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_optional_query_upstream_lacks_does_not_fail_the_install() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_query_file_server(vec![(
+            "/plain_lang/highlights.scm",
+            "(identifier) @variable\n",
+        )]);
+
+        let installed = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "plain_lang",
+            temp.path(),
+            false,
+        )
+        .expect("a 404 for an optional file means upstream does not have it");
+
+        assert_eq!(installed.files_downloaded, ["highlights.scm"]);
+        let queries_dir = temp.path().join("queries").join("plain_lang");
+        assert!(queries_dir.join(QUERY_INSTALL_COMPLETE_MARKER).is_file());
+        assert!(!queries_dir.join("injections.scm").exists());
+    }
+
+    /// The parent's files are as load-bearing as the language's own.
+    #[test]
+    fn an_unavailable_optional_query_of_a_parent_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/calm_child/highlights.scm",
+                ok_response("; inherits: busy_parent\n(identifier) @variable\n"),
+            ),
+            (
+                "/calm_child/injections.scm",
+                ok_response("; inherits: busy_parent\n"),
+            ),
+            (
+                "/busy_parent/highlights.scm",
+                ok_response("(comment) @comment\n"),
+            ),
+            (
+                "/busy_parent/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "calm_child",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, url })
+                    if url.ends_with("/busy_parent/injections.scm")
+            ),
+            "the parent's error must fail the install, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn force_reinstall_preserves_existing_queries_on_optional_download_failure() {
+        let temp = TempDir::new().unwrap();
+        let queries_dir = temp.path().join("queries").join("stable_lang");
+        fs::create_dir_all(&queries_dir).unwrap();
+        fs::write(queries_dir.join("highlights.scm"), "working highlights").unwrap();
+        fs::write(queries_dir.join("injections.scm"), "working injections").unwrap();
+        write_install_marker(&queries_dir).unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/stable_lang/highlights.scm",
+                ok_response("newer highlights"),
+            ),
+            (
+                "/stable_lang/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "stable_lang",
+            temp.path(),
+            true,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, .. })
+            ),
+            "the install must fail with the real error, got {:?}",
+            result.err()
+        );
+        assert_eq!(
+            fs::read_to_string(queries_dir.join("highlights.scm")).unwrap(),
+            "working highlights"
+        );
+        assert_eq!(
+            fs::read_to_string(queries_dir.join("injections.scm")).unwrap(),
+            "working injections"
+        );
+        assert!(queries_dir.join(QUERY_INSTALL_COMPLETE_MARKER).is_file());
+        assert_eq!(published_or_staged(temp.path()), ["stable_lang"]);
     }
 
     #[test]
