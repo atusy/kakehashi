@@ -221,7 +221,7 @@ impl UriEntries {
     /// at coordinates an edit has already shifted.
     ///
     /// Regions pair within one kind and layer if they overlap each other and no
-    /// other, and if the region did not lose `text` at its end. When a region is
+    /// other, and if the region did not lose `text` at an edge. When a region is
     /// split, no part takes the id: with it would go diagnostics that can be
     /// about the text of another part. While the split is typed, that part can be
     /// no region for a few keys, so its text is all there is to tell.
@@ -374,19 +374,26 @@ impl PositionKey {
     }
 }
 
-/// Whether more than whitespace is between the end of the `new` region and where
-/// the `old` one could reach. Whitespace moves out of a block with each line that
-/// an editor indents in front of its closer.
-fn lost_text_at_its_end(old: &PositionKey, new: &PositionKey, text: &str) -> bool {
-    new.end_byte < old.end_byte
-        && text
-            .get(new.end_byte..old.end_byte)
-            .is_none_or(|lost| !lost.trim().is_empty())
+/// Whether more than whitespace is left outside the `new` region at either edge of
+/// where the `old` one could reach. Whitespace moves out of a block with each line
+/// that an editor indents in front of its closer.
+fn lost_text(old: &PositionKey, new: &PositionKey, text: &str) -> bool {
+    [
+        (old.start_byte, new.start_byte),
+        (new.end_byte, old.end_byte),
+    ]
+    .into_iter()
+    .any(|(start, end)| {
+        start < end
+            && text
+                .get(start..end)
+                .is_none_or(|lost| !lost.trim().is_empty())
+    })
 }
 
 /// The `new` regions with the ids of the `old` ones they pair with: of one kind
 /// and layer, overlapping each other and no other region, of any kind or layer,
-/// and without a loss of `text` at the end.
+/// and without a loss of `text` at either edge.
 fn only_overlaps(
     old: impl IntoIterator<Item = (PositionKey, TrackedUlid)>,
     new: impl IntoIterator<Item = PositionKey>,
@@ -411,7 +418,7 @@ fn only_overlaps(
         .filter_map(|group| match *group {
             [(old, Some(id)), (new, None)] | [(new, None), (old, Some(id))]
                 if (old.kind, old.layer) == (new.kind, new.layer)
-                    && !lost_text_at_its_end(&old, &new, text) =>
+                    && !lost_text(&old, &new, text) =>
             {
                 Some((new, id))
             }
@@ -2232,6 +2239,32 @@ mod tests {
             resolved
         );
         assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
+    /// The opener of a block moved behind its first lines, say.
+    #[rstest::rstest]
+    #[case::blank(" \n\t", true)]
+    #[case::code("  x", false)]
+    fn a_region_that_lost_text_at_its_start_gets_a_new_id(#[case] lost: &str, #[case] keeps: bool) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("lost_at_start");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+        let text = format!("{}{lost}{}", "x".repeat(10), "x".repeat(7));
+
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: &text,
+                },
+                [(13, 20, "code", 0, "lua")],
+            )
+            .unwrap();
+
+        assert_eq!(after == [region], keeps);
     }
 
     /// Text put in front of the rest can hide that there is a rest.
