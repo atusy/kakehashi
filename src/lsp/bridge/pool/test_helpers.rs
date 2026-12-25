@@ -354,7 +354,7 @@ pub(in crate::lsp::bridge) async fn create_silent_handle_with_key(
     (handle, server)
 }
 
-pub(in crate::lsp::bridge) async fn create_handle_with_command(
+pub(crate) async fn create_handle_with_command(
     state: ConnectionState,
     key: ConnectionKey,
     command: Vec<String>,

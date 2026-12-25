@@ -35,6 +35,7 @@ use super::completion::{
     EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
     transform_completion_item,
 };
+use super::did_open::LifecycleCleanup;
 use super::host::{HostDocument, sync_host_document};
 use crate::config::settings::WorkspaceSettings;
 use crate::config::{
@@ -55,7 +56,34 @@ pub(crate) struct CompletionResolveDocument {
     pub(crate) edit_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// The document is being opened, closed or reopened on a server right now, or
+/// such a change is waiting its turn, so the resolve was not sent. No lock is
+/// held any more: [`LanguageServerPool::wait_for_host_lifecycle`] and dispatch
+/// again with a newly captured document.
+#[derive(Debug)]
+pub(crate) struct LifecycleBusy;
+
 impl LanguageServerPool {
+    /// Wait until the lifecycle changes of `host_uri` that are running or
+    /// already queued are done. Another one can follow at once, so this
+    /// promises nothing about what the caller finds afterwards.
+    ///
+    /// The caller must not hold the document's edit lock: close takes that
+    /// lock first and then waits for the same lifecycle lock.
+    pub(crate) async fn wait_for_host_lifecycle(&self, host_uri: &Url) {
+        let Some(lifecycle) = self.existing_host_lifecycle_lock(host_uri) else {
+            return;
+        };
+        // A close that finishes during the wait leaves the lock behind,
+        // because this wait still refers to it.
+        let _cleanup = LifecycleCleanup {
+            pool: self,
+            host_uri,
+            lifecycle: &lifecycle,
+        };
+        drop(lifecycle.read().await);
+    }
+
     /// Route a `completionItem/resolve` request to the origin downstream server.
     ///
     /// Strips the Kakehashi envelope to identify the origin server, looks up
@@ -66,16 +94,17 @@ impl LanguageServerPool {
     /// envelope, server not configured), the item is returned as-is.
     /// `document` captures current text and geometry after connection setup;
     /// the edit guard is consumed by transport and released after enqueue.
+    /// `Err` leaves it to the caller whether to try again.
     pub(crate) async fn dispatch_completion_resolve(
         &self,
         mut item: CompletionItem,
         settings: &WorkspaceSettings,
         upstream_id: Option<UpstreamId>,
         document: impl Future<Output = Option<CompletionResolveDocument>>,
-    ) -> CompletionItem {
+    ) -> Result<CompletionItem, LifecycleBusy> {
         // Extract envelope — if absent, this item wasn't produced by Kakehashi
         let Some(envelope) = strip_envelope(&mut item) else {
-            return item;
+            return Ok(item);
         };
 
         // Look up the server config for the origin server. A server that is
@@ -85,7 +114,7 @@ impl LanguageServerPool {
         // resolve_with_wildcard's full config clone/merge.
         if !crate::config::is_server_spawnable(&settings.language_servers, &envelope.origin) {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         }
         let Some(config) = resolve_with_wildcard(
             &settings.language_servers,
@@ -98,7 +127,7 @@ impl LanguageServerPool {
             // specific missing) can't happen here. Kept as a defensive
             // fallback rather than an unwrap.
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
 
         // Host-layer items are already in host coordinates — route their
@@ -127,7 +156,7 @@ impl LanguageServerPool {
         envelope: KakehashiEnvelope,
         upstream_id: Option<UpstreamId>,
         document: impl Future<Output = Option<CompletionResolveDocument>>,
-    ) -> CompletionItem {
+    ) -> Result<CompletionItem, LifecycleBusy> {
         let server_name = &envelope.origin;
         // `host_uri` comes from client-supplied `data` (the resolve params echo
         // the item's envelope), so an unparseable value fails soft rather than
@@ -146,7 +175,7 @@ impl LanguageServerPool {
                 envelope.host_uri
             );
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
         let handle = match self
             .get_or_create_connection(server_name, server_config, Some(&host_url))
@@ -159,7 +188,7 @@ impl LanguageServerPool {
                     "completionItem/resolve (host): failed to connect to {server_name}: {e}"
                 );
                 re_envelope_item(&mut item, &envelope);
-                return item;
+                return Ok(item);
             }
         };
         if !handle.has_capability("completionItem/resolve") {
@@ -183,12 +212,12 @@ impl LanguageServerPool {
                 );
             }
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         }
 
         let Some(document) = document.await else {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
         // Host coordinates throughout: the item goes out as served (minus the
         // envelope, already stripped) and the resolved reply needs no
@@ -201,15 +230,15 @@ impl LanguageServerPool {
                 &envelope,
                 document,
             )
-            .await
+            .await?
         {
             Some(mut resolved) => {
                 re_envelope_item(&mut resolved, &envelope);
-                resolved
+                Ok(resolved)
             }
             None => {
                 re_envelope_item(&mut item, &envelope);
-                item
+                Ok(item)
             }
         }
     }
@@ -227,7 +256,7 @@ impl LanguageServerPool {
         envelope: KakehashiEnvelope,
         upstream_id: Option<UpstreamId>,
         document: impl Future<Output = Option<CompletionResolveDocument>>,
-    ) -> CompletionItem {
+    ) -> Result<CompletionItem, LifecycleBusy> {
         let server_name = &envelope.origin;
         // Route to the SAME `(server, root)` connection the completion request
         // ran on (#382): the envelope carries the originating host URI, which
@@ -240,14 +269,14 @@ impl LanguageServerPool {
         // item; only if it died in between does this respawn.
         let Ok(host_uri) = Url::parse(&envelope.host_uri) else {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
         if envelope
             .incarnation
             .is_some_and(|expected| self.current_host_incarnation(&host_uri) != Some(expected))
         {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         }
         let handle = match self
             .get_or_create_virtual_connection(
@@ -267,7 +296,7 @@ impl LanguageServerPool {
                     server_name, e
                 );
                 re_envelope_item(&mut item, &envelope);
-                return item;
+                return Ok(item);
             }
         };
 
@@ -292,16 +321,16 @@ impl LanguageServerPool {
                 );
             }
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         }
 
         let Some(document) = document.await else {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
         let Some((offset, region_end)) = document.geometry.clone() else {
             re_envelope_item(&mut item, &envelope);
-            return item;
+            return Ok(item);
         };
 
         // The original host-coordinate `item` is kept untouched for the
@@ -316,7 +345,7 @@ impl LanguageServerPool {
 
         match self
             .send_completion_resolve_on_handle(&handle, outgoing, upstream_id, &envelope, document)
-            .await
+            .await?
         {
             Some(mut resolved) => {
                 if transform_completion_item(&mut resolved, &offset, region_end, None) {
@@ -327,7 +356,7 @@ impl LanguageServerPool {
                     resolved_envelope.offset = (&offset).into();
                     resolved_envelope.region_end = Some((region_end.line, region_end.character));
                     re_envelope_item(&mut resolved, &resolved_envelope);
-                    resolved
+                    Ok(resolved)
                 } else {
                     // The resolved primary edit is unsafe for the injection
                     // region — serve the original (already host-translated,
@@ -338,21 +367,21 @@ impl LanguageServerPool {
                         server_name
                     );
                     re_envelope_item(&mut item, &envelope);
-                    item
+                    Ok(item)
                 }
             }
             None => {
                 re_envelope_item(&mut item, &envelope);
-                item
+                Ok(item)
             }
         }
     }
 
     /// Transport half of `completionItem/resolve`, shared by the virt and host
     /// paths: register for cancel forwarding, send `outgoing` on `handle`, and
-    /// parse the reply. `None` on every failure (registration, send, transport,
-    /// error/malformed response) — the callers own the fail-soft policy of
-    /// returning the unresolved item with its envelope restored.
+    /// parse the reply. `Ok(None)` on every failure (registration, send,
+    /// transport, error/malformed response) — the callers own the fail-soft
+    /// policy of returning the unresolved item with its envelope restored.
     ///
     /// The upstream registry entry is removed on every `return` here, but that
     /// is NOT RAII — a future dropped at the response await skips it. The
@@ -366,19 +395,24 @@ impl LanguageServerPool {
         upstream_id: Option<UpstreamId>,
         envelope: &KakehashiEnvelope,
         document: CompletionResolveDocument,
-    ) -> Option<CompletionItem> {
+    ) -> Result<Option<CompletionItem>, LifecycleBusy> {
         // Route per-connection cancel state by this handle's pool key (#382) —
         // the same connection the completion ran on, recovered from the
         // envelope's host URI by the caller.
         let connection_key = handle.key();
         // The edit lock must not park behind a lifecycle writer waiting for
         // another downstream reply. Reordering these locks would conflict
-        // with close (edit -> lifecycle); contention therefore fails soft.
-        let lifecycle = self.existing_host_lifecycle_lock(&document.host_uri)?;
-        let lifecycle = lifecycle.try_read_owned().ok()?;
+        // with close (edit -> lifecycle); contention therefore gives the edit
+        // lock back and leaves the waiting to the caller.
+        let Some(lifecycle) = self.existing_host_lifecycle_lock(&document.host_uri) else {
+            return Ok(None);
+        };
+        let Ok(lifecycle) = lifecycle.try_read_owned() else {
+            return Err(LifecycleBusy);
+        };
         if self.current_host_incarnation(&document.host_uri) != Some(document.revision.incarnation)
         {
-            return None;
+            return Ok(None);
         }
 
         // Register in the upstream request registry FIRST for cancel lookup.
@@ -398,7 +432,7 @@ impl LanguageServerPool {
                 if let Some(ref id) = upstream_id {
                     self.unregister_upstream_request(id, connection_key);
                 }
-                return None;
+                return Ok(None);
             }
         };
 
@@ -506,7 +540,7 @@ impl LanguageServerPool {
             if let Some(ref id) = upstream_id {
                 self.unregister_upstream_request(id, connection_key);
             }
-            return None;
+            return Ok(None);
         }
 
         let response = handle.wait_for_response(request_id, response_rx).await;
@@ -520,13 +554,13 @@ impl LanguageServerPool {
         match response {
             // A matched reply remains usable even if its connection retired.
             // The handler still checks document freshness before returning it.
-            Ok(response) => parse_completion_resolve_response(response),
+            Ok(response) => Ok(parse_completion_resolve_response(response)),
             Err(e) => {
                 warn!(
                     target: "kakehashi::bridge",
                     "completionItem/resolve failed on {connection_key:?}: {e}"
                 );
-                None
+                Ok(None)
             }
         }
     }
@@ -679,7 +713,10 @@ mod tests {
         )
         .await
         .expect("a lifecycle writer must not park resolve while it holds the edit lock");
-        assert!(response.is_none());
+        assert!(
+            response.is_err(),
+            "the caller must learn that it can try again"
+        );
         assert!(edit_lock.try_lock().is_ok());
     }
 
@@ -784,7 +821,7 @@ mod tests {
             "result": { "label": "resolved" }
         }));
 
-        assert_eq!(request.await.unwrap().unwrap().label, "resolved");
+        assert_eq!(request.await.unwrap().unwrap().unwrap().label, "resolved");
     }
 
     /// The parse may already be current while deferred forwarding has not
@@ -870,7 +907,7 @@ mod tests {
             let ids = handle.router().lookup_downstream_ids(&upstream);
             assert_eq!(ids.len(), 1);
             assert_eq!(handle.router().route(json!({"jsonrpc": "2.0", "id": ids[0].as_i64(), "result": {"label": "x", "detail": "resolved"}})), crate::lsp::bridge::RouteResult::Delivered);
-            assert_eq!(reply.await.unwrap().detail.as_deref(), Some("resolved"));
+            assert_eq!(reply.await.unwrap().unwrap().detail.as_deref(), Some("resolved"));
         }).await.expect("sync and enqueue must not wait for the reply");
     }
 
@@ -1077,6 +1114,7 @@ mod tests {
                 let (pool, settings) = pool_with_capability_less_origin().await;
                 pool.dispatch_completion_resolve(item, &settings, None, async { None })
                     .await
+                    .unwrap()
             }));
         });
         (resolved.expect("dispatch ran"), warnings)
@@ -1099,7 +1137,8 @@ mod tests {
 
         let result = pool
             .dispatch_completion_resolve(item.clone(), &settings, None, async { None })
-            .await;
+            .await
+            .unwrap();
         assert_eq!(result.label, "plain");
         assert_eq!(result.data, Some(json!({"custom": true})));
     }
@@ -1113,7 +1152,8 @@ mod tests {
         let item = enveloped_item("nonexistent-ls");
         let result = pool
             .dispatch_completion_resolve(item, &settings, None, async { None })
-            .await;
+            .await
+            .unwrap();
 
         // Should be re-enveloped (routing info preserved for future attempts)
         let envelope = extract_envelope(&result).expect("should have envelope");
@@ -1139,7 +1179,8 @@ mod tests {
         let item = enveloped_item("lua-ls");
         let result = pool
             .dispatch_completion_resolve(item, &settings, None, async { None })
-            .await;
+            .await
+            .unwrap();
 
         let envelope = extract_envelope(&result).expect("should have envelope");
         assert_eq!(
@@ -1183,7 +1224,8 @@ mod tests {
 
         let result = pool
             .dispatch_completion_resolve(item, &settings, None, async { None })
-            .await;
+            .await
+            .unwrap();
 
         let envelope = extract_envelope(&result).expect("should have envelope");
         assert_eq!(envelope.origin, "tsudoi-ls");
@@ -1222,7 +1264,8 @@ mod tests {
         let item = enveloped_item("lua-ls");
         let result = pool
             .dispatch_completion_resolve(item, &settings, None, async { None })
-            .await;
+            .await
+            .unwrap();
 
         let envelope = extract_envelope(&result).expect("should have envelope");
         assert_eq!(
