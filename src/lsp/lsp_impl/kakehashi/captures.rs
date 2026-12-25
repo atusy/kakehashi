@@ -1463,28 +1463,6 @@ impl Kakehashi {
             // memo between our check and insert, then having this old winner
             // recreate state for the dead document lifetime.
             let stored = self.if_snapshot_is_current(&uri, identity, || {
-                if let Some((scopes, unresolved)) = scopes {
-                    // Keep reload publication out of the final generation check
-                    // and retirement, just as the document guard excludes
-                    // didChange.
-                    let pool = self
-                        .parser_pool
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if !walk_cancel.is_cancelled()
-                        && !pool.reload_in_progress()
-                        && self.cache.semantic_token_generation() == generation
-                    {
-                        self.bridge.node_tracker().retain_tree_scopes(
-                            &uri,
-                            entry_mint_epoch,
-                            incarnation,
-                            &scopes,
-                            &unresolved,
-                            generation,
-                        );
-                    }
-                }
                 self.captures_walk_cache.insert(
                     key,
                     CachedCapturesWalk {
@@ -1497,6 +1475,29 @@ impl Kakehashi {
             });
             if stored.is_none() {
                 return Ok(None);
+            }
+            // Not under the document's guard: arriving edits need that, and an
+            // edit or a close in between changes what the tracker checks itself.
+            if let Some((scopes, unresolved)) = scopes {
+                // Keep reload publication out of the final generation check
+                // and retirement.
+                let pool = self
+                    .parser_pool
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !walk_cancel.is_cancelled()
+                    && !pool.reload_in_progress()
+                    && self.cache.semantic_token_generation() == generation
+                {
+                    self.bridge.node_tracker().retain_tree_scopes(
+                        &uri,
+                        entry_mint_epoch,
+                        incarnation,
+                        &scopes,
+                        &unresolved,
+                        generation,
+                    );
+                }
             }
             if let Some(guard) = flight_guard.as_mut() {
                 guard.complete();
