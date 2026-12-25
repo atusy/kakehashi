@@ -430,10 +430,10 @@ async fn a_request_waits_for_its_edit_behind_a_save() {
     assert_eq!(text(request).await, "new");
 }
 
-/// Closing resets the document's order. An edit of the earlier lifetime must
-/// neither hold back nor release a request of the next one.
+/// Closing resets the document's order. An edit from before the close must not
+/// pass for one that follows the reopening.
 #[tokio::test]
-async fn a_request_waits_for_the_edits_of_the_reopened_document_only() {
+async fn a_request_waits_for_the_edit_that_follows_a_reopening() {
     // Reopened while the close is still queued.
     let mut editor = Editor::with_open_documents(&[URI]).await;
     let held = editor.hold_writes(URI).await;
