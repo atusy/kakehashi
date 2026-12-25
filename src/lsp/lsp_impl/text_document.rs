@@ -30,6 +30,8 @@ mod prepare_rename;
 pub(crate) mod publish_diagnostic;
 mod range_formatting;
 mod references;
+#[cfg(test)]
+mod reload_tests;
 mod rename;
 mod selection_range;
 mod semantic_tokens;

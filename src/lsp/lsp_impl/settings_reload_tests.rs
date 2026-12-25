@@ -397,6 +397,8 @@ async fn identical_reload_tracks_edits_to_a_discovered_language_query() {
         .apply_raw_settings(RawWorkspaceSettings::default(), settings)
         .await;
     assert_full_reload_work(&edited, &uri);
+    // The reload retired the language, and no request loads it here.
+    wait_for_tree(server, &uri).await;
     client.abort();
 }
 
@@ -444,6 +446,326 @@ async fn identical_reload_reparses_when_a_missing_parser_appeared() {
 
     assert_full_reload_work(&outcome, &uri);
     client.abort();
+}
+
+/// Run `test` on a runtime whose blocking pool, where languages are loaded, does
+/// nothing until the test sends or drops the given sender.
+fn with_held_loads<F: Future<Output = ()>>(test: impl FnOnce(std::sync::mpsc::Sender<()>) -> F) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (release, held) = std::sync::mpsc::channel();
+    runtime.block_on(async {
+        tokio::task::spawn_blocking(move || held.recv());
+        test(release).await;
+    });
+}
+
+/// A missing language is looked for once per settings load, and everyone after
+/// that gets the remembered failure without a message. So whoever runs the
+/// load has to say why highlighting is gone.
+#[rstest::rstest]
+#[case::reparse(false, false)]
+#[case::reparse_of_a_closed_document(false, true)]
+#[case::selection_range(true, false)]
+fn a_language_missing_after_a_reload_is_reported(
+    #[case] selection_range: bool,
+    #[case] close_during_load: bool,
+) {
+    with_held_loads(|release| async move {
+        use futures::StreamExt;
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let settings = search_path_settings(search_path.path());
+        let _ = server.language.load_settings(&settings);
+        let uri = Url::parse("file:///settings-reload/gone.lua").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "local x = 1\n".into(),
+            Some("lua".into()),
+            None,
+        );
+        server.documents.invalidate_all_parses();
+
+        let request = async {
+            if selection_range {
+                // The request drops a load that outlasts its short wait, and
+                // the message with it. The paused clock stands still while the
+                // load runs, however slow the machine is.
+                tokio::time::pause();
+                drop(release);
+                let _ = server
+                    .selection_range_impl(selection_range_params(&uri))
+                    .await;
+            } else {
+                let parse = server.parse_coordinator();
+                let mut reparse = std::pin::pin!(parse.reparse_latest(&uri, None));
+                if close_during_load {
+                    assert!(futures::poll!(reparse.as_mut()).is_pending());
+                    server.documents.remove(&uri);
+                }
+                drop(release);
+                reparse.await;
+            }
+            std::future::pending::<()>().await
+        };
+        let reported = async {
+            let mut messages = std::pin::pin!(socket);
+            while let Some(message) = messages.next().await {
+                let params = message.params().map(ToString::to_string);
+                if message.method() == "window/logMessage"
+                    && params.is_some_and(|params| params.contains("lua"))
+                {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                () = request => {}
+                () = reported => {}
+            }
+        })
+        .await
+        .expect("the client should be told that the parser is missing");
+    });
+}
+
+/// The reparse loads a language before it reads the document. If the document
+/// is reopened in between, the reparse must leave the new lifetime to the parse
+/// of its own `didOpen`, which knows the language the client gave.
+#[test]
+fn a_reparse_leaves_a_document_reopened_during_its_load_alone() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let _ = server
+            .language
+            .load_settings(&search_path_settings(search_path.path()));
+        let uri = Url::parse("file:///settings-reload/reopened.rs").unwrap();
+        let open = |language: &str| {
+            server.documents.insert(
+                uri.clone(),
+                "fn main() {}".into(),
+                Some(language.into()),
+                None,
+            )
+        };
+        open("old-dialect");
+        server.documents.invalidate_all_parses();
+
+        let parse = server.parse_coordinator();
+        let mut reparse = std::pin::pin!(parse.reparse_latest(&uri, None));
+        assert!(futures::poll!(reparse.as_mut()).is_pending());
+        server.documents.remove(&uri);
+        open("new-dialect");
+        drop(release);
+        reparse.await;
+
+        let view = server.documents.latest_snapshot(&uri).unwrap();
+        assert!(
+            view.slot.snapshot.is_none(),
+            "the path's grammar must not be installed for a language still loading"
+        );
+        client.abort();
+    });
+}
+
+fn selection_range_params(uri: &Url) -> tower_lsp_server::ls_types::SelectionRangeParams {
+    tower_lsp_server::ls_types::SelectionRangeParams {
+        text_document: tower_lsp_server::ls_types::TextDocumentIdentifier {
+            uri: url_to_uri(uri).unwrap(),
+        },
+        positions: vec![Default::default()],
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    }
+}
+
+/// The positions were chosen in the document that was open when the request
+/// came in, so a document opened in its place must not answer them.
+#[test]
+fn selection_range_rejects_a_document_reopened_during_its_load() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let _ = server
+            .language
+            .load_settings(&search_path_settings(search_path.path()));
+        let uri = Url::parse("file:///settings-reload/reopened.rs").unwrap();
+        let open = |tree| {
+            server.documents.insert(
+                uri.clone(),
+                "fn main() {}".into(),
+                Some("dialect".into()),
+                tree,
+            )
+        };
+        open(None);
+        server.documents.invalidate_all_parses();
+
+        let mut request = std::pin::pin!(server.selection_range_impl(selection_range_params(&uri)));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        server.documents.remove(&uri);
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        open(parser.parse("fn main() {}", None));
+        drop(release);
+
+        assert_eq!(request.await, Err(crate::error::content_modified_error()));
+        client.abort();
+    });
+}
+
+/// The load belongs to the short wait of the request: nobody wants an
+/// expand-selection that takes effect much later.
+#[test]
+fn selection_range_does_not_wait_for_a_slow_load() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let _ = server
+            .language
+            .load_settings(&search_path_settings(search_path.path()));
+        let uri = Url::parse("file:///settings-reload/slow.lua").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "local x = 1\n".into(),
+            Some("lua".into()),
+            None,
+        );
+        server.documents.invalidate_all_parses();
+
+        // The clock stands still while the load is held, so only the 500 ms
+        // below pass: not enough for a wait for the load and one for the parse.
+        tokio::time::pause();
+        let mut request = std::pin::pin!(server.selection_range_impl(selection_range_params(&uri)));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(501)).await;
+        let answer = futures::poll!(request.as_mut());
+        drop(release);
+
+        assert_eq!(
+            answer,
+            std::task::Poll::Ready(Err(crate::error::content_modified_error()))
+        );
+        client.abort();
+    });
+}
+
+/// The reload retires a language that was loaded on demand, so looking it up
+/// would answer `null` until the reparse has loaded it again.
+#[tokio::test]
+async fn selection_range_waits_although_the_reload_retired_the_language() {
+    let Some(parser) = lua_parser() else {
+        eprintln!("skipping: lua parser not built");
+        return;
+    };
+    let search_path = tempfile::tempdir().unwrap();
+    install_lua_parser(search_path.path(), &parser);
+    let (service, client) = server_with_builtin_rust();
+    let server = service.inner();
+    let settings = search_path_settings(search_path.path());
+    server
+        .apply_raw_settings(RawWorkspaceSettings::default(), settings.clone())
+        .await;
+    let uri = open_and_wait_for_tree(server, "retired.lua", "lua").await;
+
+    // A reload whose reparse never runs.
+    let _ = server.language.load_settings(&settings);
+    server.documents.invalidate_all_parses();
+    assert_eq!(server.document_language(&uri), None);
+    let result = server
+        .selection_range_impl(selection_range_params(&uri))
+        .await;
+
+    assert_eq!(result, Err(crate::error::content_modified_error()));
+    client.abort();
+}
+
+/// `didOpen` loads the language and then parses in a task of its own. A reload
+/// between the two retires the language again.
+#[tokio::test]
+async fn reload_between_the_load_and_the_parse_of_an_open_keeps_the_language() {
+    let Some(parser) = lua_parser() else {
+        eprintln!("skipping: lua parser not built");
+        return;
+    };
+    let search_path = tempfile::tempdir().unwrap();
+    install_lua_parser(search_path.path(), &parser);
+    let (service, client) = server_with_builtin_rust();
+    let server = service.inner();
+    let settings = search_path_settings(search_path.path());
+    let _ = server.language.load_settings(&settings);
+    let uri = Url::parse("file:///settings-reload/opening.lua").unwrap();
+    let incarnation = server.documents.insert(
+        uri.clone(),
+        "local x = 1\n".into(),
+        Some("lua".into()),
+        None,
+    );
+    assert!(
+        server
+            .language
+            .ensure_language_loaded_async("lua")
+            .await
+            .success
+    );
+
+    let _ = server.language.load_settings(&settings);
+    server.documents.invalidate_all_parses();
+    server
+        .parse_coordinator()
+        .parse_document(uri.clone(), Some("lua"), None, Some(incarnation))
+        .await;
+
+    let document = server.documents.get(&uri).unwrap();
+    assert_eq!(document.language_id(), Some("lua"));
+    assert!(document.has_current_tree());
+    drop(document);
+    client.abort();
+}
+
+/// The load of an opened document can overlap a whole reload. What it found then
+/// is outdated, and the reload's own reparse still needs the stored language.
+#[test]
+fn reload_during_the_load_of_an_open_keeps_the_language() {
+    with_held_loads(|release| async move {
+        let search_path = tempfile::tempdir().unwrap();
+        let (service, client) = server_with_builtin_rust();
+        let server = service.inner();
+        let settings = search_path_settings(search_path.path());
+        let _ = server.language.load_settings(&settings);
+        let uri = Url::parse("file:///settings-reload/opening.lua").unwrap();
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            "local x = 1\n".into(),
+            Some("lua".into()),
+            None,
+        );
+
+        let parse = server.parse_coordinator();
+        let mut open =
+            std::pin::pin!(parse.parse_document(uri.clone(), Some("lua"), None, Some(incarnation)));
+        assert!(futures::poll!(open.as_mut()).is_pending());
+        let _ = server.language.load_settings(&settings);
+        server.documents.invalidate_all_parses();
+        drop(release);
+        open.await;
+
+        let document = server.documents.get(&uri).unwrap();
+        assert_eq!(document.language_id(), Some("lua"));
+        drop(document);
+        client.abort();
+    });
 }
 
 /// A configured language derived from a discovered one registers on every

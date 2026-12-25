@@ -76,6 +76,7 @@ mod e2e_semantic_blockquote;
 mod e2e_semantic_interpolation;
 mod e2e_semantic_tokens_refresh;
 mod e2e_server_edit_staleness;
+mod e2e_settings_reload;
 mod e2e_shared_instance;
 mod e2e_stable_region_id;
 mod e2e_synthetic_push_diagnostic;

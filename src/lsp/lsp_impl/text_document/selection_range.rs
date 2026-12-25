@@ -5,7 +5,7 @@ use tower_lsp_server::ls_types::{SelectionRange, SelectionRangeParams};
 
 use crate::analysis::handle_selection_range;
 
-use super::super::{Kakehashi, uri_to_url};
+use super::super::{Kakehashi, load_document_language, uri_to_url};
 
 /// The explicit-action bounded wait (parse-snapshot ADR §3): `selectionRange`
 /// is keyboard-triggered expand/shrink — a silent no-op on a consciously
@@ -28,17 +28,35 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        // Get language for document
-        let Some(language_name) = self.document_language(&uri) else {
+        let Some(opened) = self.documents.get(&uri).map(|doc| doc.incarnation()) else {
             return Ok(None);
         };
 
-        // Ensure language is loaded (handles race condition with didOpen)
-        let load_result = self
-            .language
-            .ensure_language_loaded_async(&language_name)
-            .await;
-        if !load_result.success {
+        // Without a parser there is no parse worth waiting for. Load the
+        // language instead of only looking it up: `didOpen` may not have
+        // loaded it yet, and a settings reload retires it until the reparse.
+        let deadline = tokio::time::Instant::now() + SELECTION_RANGE_WAIT;
+        let load = async {
+            let stored = load_document_language(&self.language, &self.documents, &uri).await;
+            // Only the caller that runs a load gets its messages.
+            self.notifier().log_language_events(&stored.events).await;
+            stored.success
+                || match self.document_language(&uri) {
+                    Some(name) => {
+                        self.language
+                            .ensure_language_loaded_async(&name)
+                            .await
+                            .success
+                    }
+                    None => false,
+                }
+        };
+        // A load that outlasts the deadline goes on without this request. The
+        // loop below then answers from what is there, without waiting.
+        let loaded = tokio::time::timeout_at(deadline, load)
+            .await
+            .unwrap_or(true);
+        if !loaded {
             return Ok(None);
         }
 
@@ -47,12 +65,11 @@ impl Kakehashi {
         // live text, so a trailing snapshot cannot answer it (ADR §3
         // staleness-reject, with the explicit-action wait). This replaces the
         // former reader on-demand parse: readers never parse inline.
-        let deadline = tokio::time::Instant::now() + SELECTION_RANGE_WAIT;
         let snapshot = loop {
             // Subscribe BEFORE checking (lost-wakeup guard, see
             // snapshot_for_tokens), then re-resolve per iteration
-            // (per-request re-resolution rule): a close/reopen between
-            // wakeups is observed here, never served.
+            // (per-request re-resolution rule), so that a close or reopen
+            // between wakeups is seen.
             let Some(mut receiver) = self.documents.subscribe_snapshots(&uri) else {
                 return Ok(None);
             };
@@ -60,13 +77,19 @@ impl Kakehashi {
                 // Unregistered or closed.
                 return Ok(None);
             };
+            if view.slot.current_incarnation != opened {
+                // Reopened during the load or the wait: the positions belong
+                // to the document that was open before.
+                return Err(crate::error::content_modified_error());
+            }
             match &view.slot.snapshot {
                 Some(snapshot) if snapshot.parsed_version == view.content_version => {
                     break std::sync::Arc::clone(snapshot);
                 }
                 _ => {
-                    // No snapshot yet (first parse in flight) or trailing an
-                    // edit: wait for the next publish, bounded by the deadline.
+                    // No snapshot yet (first parse in flight), or trailing an
+                    // edit or a settings reload: wait for the next publish,
+                    // bounded by the deadline.
                     let wait = tokio::time::timeout_at(deadline, receiver.changed()).await;
                     match wait {
                         // A publish (or close) landed — loop and re-resolve.
@@ -89,11 +112,8 @@ impl Kakehashi {
             }
         };
 
-        // A resolved-but-tree-less snapshot cannot produce selection ranges. See
-        // `ParseSnapshot` for the causes — they include a settings-reload
-        // placeholder that reads as current, so this is not only a failure path:
-        // the wait above breaks on that placeholder and answers `null` instead
-        // of settling for its reparse (#923).
+        // The parse ended without a tree, or an install released the waiting
+        // readers before the parse: there is nothing to select in.
         if snapshot.tree.is_none() {
             return Ok(None);
         }

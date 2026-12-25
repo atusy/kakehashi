@@ -266,14 +266,6 @@ impl Kakehashi {
         // superseded request stops mid-flight instead of running to completion.
         let (request_id, cancel_token) = self.cache.start_request(&uri);
 
-        // Snapshot the settings generation NOW, before reading any
-        // settings-dependent tokenization input (language resolution, queries,
-        // capture mappings) below. Folded into the cache key once the text is
-        // available; pinning it here means a settings reload racing this request
-        // leaves our stored tokens on the old generation — invisible to
-        // post-reload requests — so we can't poison the cache (see `cache_key_for`).
-        let token_generation = self.cache.semantic_token_generation();
-
         log::debug!(
             target: "kakehashi::semantic",
             "[SEMANTIC_TOKENS] START uri={} req={}",
@@ -341,6 +333,15 @@ impl Kakehashi {
                 return Ok(None);
             }
         };
+        // Snapshot the settings generation NOW: before reading any
+        // settings-dependent tokenization input (queries, capture mappings)
+        // below, and not before the wait above, because a request that waited
+        // out a settings reload reads all of them after it. Folded into the
+        // cache key once the text is available; pinning it here means a settings
+        // reload racing this request leaves our stored tokens on the old
+        // generation — invisible to post-reload requests — so we can't poison
+        // the cache (see `cache_key_for`).
+        let token_generation = self.cache.semantic_token_generation();
         let (Some(language_name), Some(tree)) = (snapshot.language.clone(), snapshot.tree.clone())
         else {
             // No detectable language, or resolved-but-tree-less (see
@@ -394,7 +395,7 @@ impl Kakehashi {
         // together with the query above, with no `.await` in between — so a
         // settings reload can't split them into an inconsistent mix (e.g. old
         // query + new capture mappings). All are consistent with the
-        // `token_generation` snapshotted at the top.
+        // `token_generation` snapshotted above.
         let capture_mappings = self.language.capture_mappings();
         let supports_multiline = self.settings_manager.supports_multiline_tokens();
 
@@ -437,8 +438,8 @@ impl Kakehashi {
             return Ok(Some(SemanticTokensResult::Tokens(cached)));
         }
 
-        // Validity key for the snapshot's text under the generation captured at
-        // the top: keys both the unchanged-document cache short-circuit below
+        // Validity key for the snapshot's text under the generation captured
+        // above: keys both the unchanged-document cache short-circuit below
         // and the store of the freshly computed tokens. Keying off the
         // snapshot's own text hash means a compute racing a fresh edit stores
         // under its own text's hash, which a post-edit request never looks up.
@@ -488,9 +489,9 @@ impl Kakehashi {
             let coordinator = std::sync::Arc::clone(&self.language);
 
             // Enable per-region injection-token reuse (#529). The generation is
-            // the one snapshotted at the top of the handler (same value folded
-            // into `cache_key`), so a config reload racing this request can't make
-            // it serve or store stale-query tokens.
+            // the one snapshotted above (same value folded into `cache_key`), so a
+            // config reload racing this request can't make it serve or store
+            // stale-query tokens.
             let injection_cache = Some(crate::analysis::semantic::InjectionCacheParams {
                 uri: uri.clone(),
                 tracker: self.bridge.node_tracker_arc(),
@@ -656,11 +657,6 @@ impl Kakehashi {
         // steady-state typing path where the pile-up is worst.
         let (request_id, cancel_token) = self.cache.start_request(&uri);
 
-        // Snapshot the settings generation NOW, before any settings-dependent
-        // tokenization input is read below (same reload-race safety as
-        // semanticTokens/full; folded into the cache key once the text is known).
-        let token_generation = self.cache.semantic_token_generation();
-
         log::debug!(
             target: "kakehashi::semantic",
             "[SEMANTIC_TOKENS_DELTA] START uri={} req={}",
@@ -728,6 +724,11 @@ impl Kakehashi {
                 return Ok(None);
             }
         };
+        // Snapshot the settings generation NOW, after the wait and before any
+        // settings-dependent tokenization input is read below (same reload-race
+        // safety as semanticTokens/full; folded into the cache key once the text
+        // is known).
+        let token_generation = self.cache.semantic_token_generation();
         let (Some(language_name), Some(tree)) = (snapshot.language.clone(), snapshot.tree.clone())
         else {
             self.cache
@@ -829,8 +830,8 @@ impl Kakehashi {
             )));
         }
 
-        // Validity key for the snapshot's text under the generation captured at
-        // the top (see semanticTokens/full for why snapshot-text keying makes
+        // Validity key for the snapshot's text under the generation captured
+        // above (see semanticTokens/full for why snapshot-text keying makes
         // a compute racing a fresh edit cache-safe).
         let cache_key = self.cache.cache_key_for(&text, token_generation);
 
@@ -886,7 +887,7 @@ impl Kakehashi {
 
                 // Enable per-region injection-token reuse (#529) on the delta
                 // path too — this is the steady-state typing path the cache
-                // targets. Generation pinned to the top-of-handler snapshot.
+                // targets. Generation pinned to the snapshot taken after the wait.
                 let injection_cache = Some(crate::analysis::semantic::InjectionCacheParams {
                     uri: uri.clone(),
                     tracker: self.bridge.node_tracker_arc(),
@@ -1126,6 +1127,13 @@ impl Kakehashi {
         if snapshot.incarnation != view.slot.current_incarnation
             || snapshot.parsed_version != view.content_version
         {
+            // Register token interest, as the full request does when it rejects,
+            // so that the parse this request ran ahead of asks for a refresh.
+            // Tokens served for a range later do not move the mark. They cover
+            // one viewport, and a rejected request for another one, or for the
+            // whole document, still needs the refresh. The price is that a
+            // client which has caught up in time can get one it does not need.
+            self.cache.record_served_semantic_version(&uri, 0);
             return Err(crate::error::content_modified_error());
         }
         let snapshot_identity = SemanticSnapshotIdentity {

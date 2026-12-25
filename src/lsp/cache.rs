@@ -291,8 +291,8 @@ impl CacheCoordinator {
         // stale-query region set with the *new* generation, which the consumer's
         // generation gate would then wrongly accept. Read first, a raced
         // discovery carries the *old* generation and the post-reload consumer
-        // re-discovers inline — the "snapshot generation at the top" discipline
-        // the token handlers use.
+        // re-discovers inline — the token handlers likewise read the generation
+        // before anything that depends on it.
         let generation = self.semantic_token_generation();
         // Entry half of the mint reconciliation (parse-snapshot ADR §3):
         // populate runs before the parse is installed, on the tree value, but
@@ -691,11 +691,11 @@ impl CacheCoordinator {
         self.served_semantic_versions.get(uri).map(|v| *v)
     }
 
-    /// Snapshot the current settings generation. Take this at the TOP of a token
-    /// handler — before reading ANY settings-dependent tokenization input
-    /// (language resolution, `ensure_language_loaded`, highlight query, capture
-    /// mappings) — and pass it to [`cache_key_for`](Self::cache_key_for) once the
-    /// text is available. A reload that bumps the generation after this snapshot
+    /// Snapshot the current settings generation. Take this in a token handler
+    /// before reading ANY settings-dependent tokenization input
+    /// (`ensure_language_loaded`, highlight query, capture mappings), and pass
+    /// it to [`cache_key_for`](Self::cache_key_for) once the text is available.
+    /// A reload that bumps the generation after this snapshot
     /// leaves the request's stored key on the old generation, invisible to
     /// post-reload requests (which compute the new-generation key) — so a request
     /// racing a `didChangeConfiguration` can never poison the cache, regardless of

@@ -261,7 +261,7 @@ preference order:
     tree and discovery-carrying snapshot in one `install_parse`; there is no window
     in which the snapshot exists without its discovery, and discovery is never
     served against the wrong tree (the cell admits, per lifetime, a newer version
-    or a same-version tree upgrade over a tree-less placeholder, never a
+    or a same-version tree upgrade over a tree-less snapshot, never a
     same-version tree swap — so a given tree-bearing version has exactly one
     tree, and readers derive theirs from it).
 - **Alternative — a parse epoch.** If coupling into the parse result is too

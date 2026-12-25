@@ -93,6 +93,25 @@ pub(super) fn detect_document_language(
     }
 }
 
+/// Load the document's stored language, so that [`detect_document_language`],
+/// which sees only loaded languages, can find it.
+/// A settings load retires every language that was loaded on demand.
+///
+/// Cheap once the language is loaded or known to be missing.
+pub(super) async fn load_document_language(
+    language: &std::sync::Arc<LanguageCoordinator>,
+    documents: &DocumentStore,
+    uri: &Url,
+) -> crate::language::events::LanguageLoadResult {
+    let stored = documents
+        .get(uri)
+        .and_then(|doc| doc.language_id().map(str::to_string));
+    match stored {
+        Some(name) => language.ensure_language_loaded_async(&name).await,
+        None => crate::language::events::LanguageLoadResult::default(),
+    }
+}
+
 pub(super) fn bridge_configs_for_injection_language(
     bridge: &BridgeCoordinator,
     settings_manager: &SettingsManager,

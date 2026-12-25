@@ -8,7 +8,7 @@ use crate::text::terminal::escape_terminal_controls;
 use tower_lsp_server::Client;
 use url::Url;
 
-use crate::lsp::lsp_impl::{Kakehashi, build_notifier};
+use crate::lsp::lsp_impl::{Kakehashi, build_notifier, load_document_language};
 use crate::lsp::settings_manager::SettingsManager;
 
 /// The document revision whose parse may drive downstream work. Enriching
@@ -752,8 +752,6 @@ impl ParseCoordinator {
         ticket: Option<u64>,
         expected_incarnation: Option<u64>,
     ) -> Option<ParseLineage> {
-        let mut events = Vec::new();
-
         // Read the text the registering didOpen already stored (a refcount bump, not
         // a copy), together with the open lifetime's **incarnation**. A missing
         // document stops **without** touching the watermark: the
@@ -775,6 +773,16 @@ impl ParseCoordinator {
                     doc.version_cancel_token(),
                 ))
             })?;
+
+        // A settings reload since `didOpen` loaded the language has retired it.
+        // Without a language this parse would record "none" over the label the
+        // client gave, and the reload's own reparse could not load it either.
+        // Load after the read above: if another reload invalidates the document
+        // during this load, the version read there is outdated, and nothing is
+        // recorded.
+        let mut events = load_document_language(&self.language, &self.documents, &uri)
+            .await
+            .events;
 
         // Publish the watermark on whichever path resolves the parse below, but
         // **only if this lifetime is still current**: a close + reopen re-seeds the
@@ -1133,6 +1141,16 @@ impl ParseCoordinator {
     /// it diffs cached token arrays by `result_id` (never `changed_ranges`), so as
     /// long as the seed keeps this reparse cheap the delta stays cheap too.
     pub(crate) async fn reparse_latest(&self, uri: &Url, ticket: Option<u64>) {
+        let Some(opened) = self.documents.get(uri).map(|doc| doc.incarnation()) else {
+            return;
+        };
+        // As `didOpen` does before its parse. Without this, the reparse that
+        // follows a settings reload finds no language and leaves the document
+        // without a tree until it is parsed again with the language loaded.
+        let mut events = load_document_language(&self.language, &self.documents, uri)
+            .await
+            .events;
+
         // Re-read the latest text + detect the language under one read guard. A
         // missing document means a `didClose` ran — stop without touching the
         // watermark (no resurrection). Advancing it here would be unsafe: the
@@ -1140,15 +1158,21 @@ impl ParseCoordinator {
         // channel, a plain advance with this prior-lifetime ticket would inflate it
         // and prematurely release a new-lifetime reader — and it is also
         // unnecessary, since a genuine close drops the channel and wakes its readers
-        // (they fall back). The incarnation isn't known on this path, but it isn't
-        // needed: only the post-read paths below (which captured it) advance, and
-        // they gate on it. `language_id` is captured so the tree write can reject a
+        // (they fall back). Only the post-read paths below advance, and they gate
+        // on the incarnation. `language_id` is captured so the tree write can reject a
         // reopen that changed the language while this parse was in flight. The
         // `incremental_seed` is the published tree (a cheap `Tree` clone) with the
         // edits logged since replayed; `None` after a full-text sync or for a
         // never-parsed document, in which case we parse from scratch.
         let (language_name, language_id, text, seed, incarnation, content_version, version_cancel) = {
-            let Some(doc) = self.documents.get(uri) else {
+            // Reopened during the load: the parse of that `didOpen` covers it, and
+            // detection here could miss a language that is still loading.
+            let Some(doc) = self
+                .documents
+                .get(uri)
+                .filter(|doc| doc.incarnation() == opened)
+            else {
+                self.notifier().log_language_events(&events).await;
                 return;
             };
             // `text_arc()` is a refcount bump, not a full copy of the document text
@@ -1192,23 +1216,25 @@ impl ParseCoordinator {
         };
 
         let Some(language_name) = language_name else {
-            // Give-up: release a parked first-parse waiter with a tree-less
-            // snapshot (bootstrap-gated inside) rather than letting every
-            // request burn the full first-parse backstop.
-            self.documents.publish_giveup_snapshot(uri, incarnation);
+            // Release the readers waiting for this parse rather than letting
+            // every request burn its full wait. Does nothing while an older tree
+            // is still published.
+            self.documents
+                .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
+            self.notifier().log_language_events(&events).await;
             return;
         };
         let load_result = self
             .language
             .ensure_language_loaded_async(&language_name)
             .await;
+        events.extend(load_result.events);
         if !load_result.success {
-            self.documents.publish_giveup_snapshot(uri, incarnation);
+            self.documents
+                .publish_treeless_parse(uri, incarnation, content_version);
             advance_watermark();
-            self.notifier()
-                .log_language_events(&load_result.events)
-                .await;
+            self.notifier().log_language_events(&events).await;
             return;
         }
 
@@ -1251,7 +1277,6 @@ impl ParseCoordinator {
             )
             .await;
 
-        let mut events = load_result.events;
         if let Some(tree) = parsed {
             // The publish is the one `install_parse` under the entry guard;
             // readers derive the tree from it. Language + the snapshot's own
@@ -1296,9 +1321,9 @@ impl ParseCoordinator {
             //   already reparsing newer text, whose own publish re-evaluates);
             // - some client actually consumes this document's semantic tokens
             //   (a served-version mark exists) AND its last served tokens
-            //   predate this snapshot, OR it served the reload's current
-            //   tree-less placeholder that this publish upgrades at the same
-            //   version (otherwise its own didChange-driven request caught up).
+            //   predate this snapshot, OR it served the tree-less result that
+            //   this publish upgrades at the same version (otherwise its own
+            //   didChange-driven request caught up).
             // Net: at most one refresh per settle, none mid-burst, none for
             // documents nobody highlights. Emitted from the parse loop, never
             // didChange (synchronous clients can't answer a server request
@@ -1319,9 +1344,10 @@ impl ParseCoordinator {
         }
 
         // Covers the parse-produced-no-tree path (timeout / parser
-        // unavailable): a no-op after a successful publish (bootstrap gate),
-        // otherwise it releases a parked first-parse waiter.
-        self.documents.publish_giveup_snapshot(uri, incarnation);
+        // unavailable), where readers still wait for this parse. A no-op once
+        // the tree is published.
+        self.documents
+            .publish_treeless_parse(uri, incarnation, content_version);
         advance_watermark();
         self.notifier().log_language_events(&events).await;
     }
@@ -1642,5 +1668,38 @@ mod tests {
         let future = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let parsed = parse_text_with_deadline(&mut parser, &text, None, future, None);
         assert!(parsed.is_some(), "a live deadline parses normally");
+    }
+
+    #[rstest::rstest]
+    #[case::no_language(None)]
+    #[case::parse_ended_without_a_tree(Some("rust"))]
+    #[tokio::test]
+    async fn a_reload_reparse_without_a_tree_releases_waiting_readers(
+        #[case] language: Option<&str>,
+    ) {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), tree_sitter_rust::LANGUAGE.into());
+        let uri = Url::parse("file:///test/no-tree.unknown-923").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "fn main() {}".into(),
+            language.map(str::to_string),
+            None,
+        );
+        server.documents.invalidate_all_parses();
+        // Makes a parse give up as a timeout does.
+        let live = server.documents.get(&uri).unwrap().version_cancel_token();
+        live.cancel();
+
+        server.parse_coordinator().reparse_latest(&uri, None).await;
+
+        let view = server.documents.latest_snapshot(&uri).unwrap();
+        let held = view.slot.snapshot.unwrap();
+        assert!(held.tree.is_none());
+        assert_eq!(held.parsed_version, view.content_version);
     }
 }
