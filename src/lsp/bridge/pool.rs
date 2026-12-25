@@ -2718,7 +2718,7 @@ impl LanguageServerPool {
     /// If an edit lands after the text was found current, its `didChange` comes
     /// behind the request, because the pass that sends it needs `connections`
     /// as well.
-    async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
+    pub(super) async fn ensure_document_holds_request_text<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
         host_uri: &Url,

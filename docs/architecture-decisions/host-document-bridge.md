@@ -125,8 +125,10 @@ Partially implemented:
   resolve on its own connection. After connection acquisition and the bounded
   parse wait, completion captures the current text and geometry under the host's
   side effect lock. It keeps that lock through sync and request enqueue, using the
-  existing host sync or virtual content fingerprint/version tracking, and
-  releases it before waiting for the reply. This closes the deferred-forwarding
+  same sync as ordinary requests on that layer, and releases it before waiting
+  for the reply. As for a code action, that sync opens the document on a process
+  that does not have it yet, and only on a server that current settings still
+  select. This closes the deferred-forwarding
   window in #1053 without adding a second revision watermark. A failed sync
   suppresses the resolve. When the lifecycle lock is contended, the document is
   being opened, closed, or reopened on a server, typically because that server
