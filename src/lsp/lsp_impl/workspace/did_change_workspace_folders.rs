@@ -326,15 +326,32 @@ mod tests {
         LspService<Kakehashi>,
         Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     ) {
-        initialized_server_holding_answers(workspace_folders, answers, None).await
+        let answers = answers.into_iter().map(section).collect();
+        initialized_server_holding_answers(workspace_folders, None, answers, None).await
     }
 
-    /// [`initialized_server_answering`], but the first pull is answered only
-    /// once `release_first` is notified — so a test can move the session
-    /// while that answer is in flight.
+    /// What the client sends back for a pull: the whole `result`, or an error
+    /// response.
+    type PullResponse = Result<serde_json::Value, tower_lsp_server::jsonrpc::Error>;
+
+    /// A client answering its `kakehashi` section with `answer`.
+    fn section(answer: serde_json::Value) -> PullResponse {
+        Ok(serde_json::json!([answer]))
+    }
+
+    /// A client that fails to read its configuration.
+    fn failure() -> PullResponse {
+        Err(tower_lsp_server::jsonrpc::Error::internal_error())
+    }
+
+    /// [`initialized_server_answering`], with the `initializationOptions` and
+    /// each whole response spelled out, and the first pull answered only once
+    /// `release_first` is notified — so a test can move the session while
+    /// that answer is in flight.
     async fn initialized_server_holding_answers(
         workspace_folders: serde_json::Value,
-        answers: Vec<serde_json::Value>,
+        initialization_options: Option<serde_json::Value>,
+        answers: Vec<PullResponse>,
         release_first: Option<Arc<tokio::sync::Notify>>,
     ) -> (
         LspService<Kakehashi>,
@@ -364,16 +381,16 @@ mod tests {
                     {
                         release.notified().await;
                     }
-                    let answer = answers
+                    answers
                         .get(count - 1)
                         .or(answers.last())
                         .cloned()
-                        .unwrap_or_default();
-                    serde_json::json!([answer])
+                        .expect("a pull needs an answer")
                 } else {
-                    serde_json::Value::Null
+                    Ok(serde_json::Value::Null)
                 };
-                if responses.send(Response::from_ok(id, result)).await.is_err() {
+                let response = Response::from_parts(id, result);
+                if responses.send(response).await.is_err() {
                     return;
                 }
             }
@@ -388,6 +405,7 @@ mod tests {
                     "workspaceFolders": true,
                 } },
                 "workspaceFolders": workspace_folders,
+                "initializationOptions": initialization_options,
             }))
             .id(1)
             .finish();
@@ -674,6 +692,31 @@ mod tests {
         assert!(has_language_server(server, "old-server"));
     }
 
+    /// An error response says nothing about the client's configuration, so
+    /// the last known answer stays in effect.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn a_failed_pull_keeps_the_previous_answer() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let first = tempfile::tempdir().expect("failed to create workspace dir");
+
+        let (service, pulls) = initialized_server_holding_answers(
+            serde_json::json!([folder(first.path(), "first")]),
+            None,
+            vec![section(language_server("old-server")), failure()],
+            None,
+        )
+        .await;
+        let server = service.inner();
+
+        pull_now(server).await;
+        pull_now(server).await;
+
+        assert_eq!(pulls.lock().unwrap().len(), 2, "precondition: asked twice");
+        assert!(has_language_server(server, "old-server"));
+    }
+
     /// The newest answer is the newest statement of the client's
     /// configuration, so it lands above pushes that arrived before it rather
     /// than back where the previous answer sat.
@@ -724,9 +767,12 @@ mod tests {
 
         let (service, pulls) = initialized_server_holding_answers(
             serde_json::json!([folder(first.path(), "first")]),
+            None,
+            // The root change's own pull fails, so nothing it applies could
+            // cover up the stale answer.
             vec![
-                serde_json::json!({ "searchPaths": ["./stale"] }),
-                serde_json::Value::Null,
+                section(serde_json::json!({ "searchPaths": ["./stale"] })),
+                failure(),
             ],
             Some(Arc::clone(&release_first)),
         )
@@ -906,9 +952,10 @@ mod tests {
 
         let (service, pulls) = initialized_server_holding_answers(
             serde_json::Value::Null,
+            None,
             vec![
-                serde_json::json!({ "searchPaths": ["/stale"] }),
-                serde_json::Value::Null,
+                section(serde_json::json!({ "searchPaths": ["/stale"] })),
+                failure(),
             ],
             Some(Arc::clone(&release_first)),
         )
