@@ -299,9 +299,13 @@ fn e2e_first_resolve_on_a_replacement_opens_its_document(
     // that meets the dead process or the handshake may fail; one that starts
     // on the ready replacement may not.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut last_seen_unready = std::time::Instant::now();
     let response = loop {
+        let looked_at = std::time::Instant::now();
         let ready = received(&server.wire(), "initialized") >= 2;
-        if ready {
+        if !ready {
+            last_seen_unready = looked_at;
+        } else {
             // `initialized` is on the wire slightly before the connection
             // counts as ready.
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -317,7 +321,14 @@ fn e2e_first_resolve_on_a_replacement_opens_its_document(
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
+    // The wire looks the same if the resolve waits for the sweep to open the
+    // document. The sweep is held from when the replacement is ready.
+    let answered_after = last_seen_unready.elapsed();
     let wire = server.wire();
+    assert!(
+        answered_after < stall,
+        "the answer took {answered_after:?}, so the sweep may have opened the document:\n{wire}"
+    );
     assert!(
         is_resolved(&response, completion),
         "the first resolve on the replacement failed: {response}\n{wire}"
