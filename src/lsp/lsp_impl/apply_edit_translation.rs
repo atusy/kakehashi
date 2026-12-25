@@ -197,7 +197,7 @@ impl ApplyEditTranslator {
             Some(sent) => *sent,
             None => self.last_sent(virtual_uri, connection, connection_generation)?,
         };
-        let Some(resolved) = resolve_region(
+        let Some(live) = resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
@@ -212,13 +212,13 @@ impl ApplyEditTranslator {
                     .to_string(),
             );
         };
-        if !sent.is_text(&resolved.virtual_content) {
+        if !sent.is_text(&live.resolved.virtual_content) {
             return Err(format!(
                 "kakehashi: the text of {virtual_uri} changed and the server has not been sent \
                  the current text yet; applying the edit could misplace it"
             ));
         }
-        let (offset, region_end, contiguous, _) = resolved_region_geometry(resolved);
+        let (offset, region_end, contiguous, _) = resolved_region_geometry(live);
         ensure_editable_region(contiguous)?;
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;

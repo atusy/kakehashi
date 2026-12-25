@@ -228,7 +228,7 @@ impl Kakehashi {
                 )
                 .pop()
                 .flatten()?;
-                let text = std::sync::Arc::from(region.virtual_content.as_str());
+                let text = std::sync::Arc::from(region.resolved.virtual_content.as_str());
                 let (offset, end, contiguous, language) = resolved_region_geometry(region);
                 if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
                     return None;

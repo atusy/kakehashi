@@ -146,7 +146,11 @@ where
                 ctx.resolved.region.line_range.start,
                 ctx.resolved.line_column_offsets.clone(),
             )
-            .with_line_prefixes(ctx.resolved.line_prefixes.clone()),
+            .with_host_text(
+                &ctx.host_text,
+                ctx.resolved.region.byte_range.clone(),
+                virtual_content.text_arc(),
+            ),
             virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),
