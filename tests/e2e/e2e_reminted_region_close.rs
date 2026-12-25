@@ -193,6 +193,59 @@ fn e2e_an_edited_block_keeps_its_virtual_document(
     assert_eq!(uri_after, uri_before);
 }
 
+/// Two blocks pasted into one: neither may take over its document, whose
+/// diagnostics would then be shown on text the server reported nothing about.
+#[test]
+fn e2e_blocks_split_from_one_get_new_virtual_documents() {
+    let (mut client, _config_dir) = init_client();
+    let uri = "file:///test_region_split.md";
+    let (host_text, line, block_text) = FENCE;
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "markdown",
+                "version": 1,
+                "text": host_text
+            }
+        }),
+    );
+    let before = expect_single_document(&mut client, uri, (line, 4), block_text);
+
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": line, "character": 0 },
+                    "end": { "line": line, "character": 0 }
+                },
+                "text": "return 5\n```\n\n```lua\n"
+            }]
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = downstream_state(&mut client, uri, (line, 4));
+        if let Some((held, open)) = &state
+            && held == "return 5\n"
+            && open.len() == 2
+            && !open.contains(&before)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{before} must be closed; last {state:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    shutdown(&mut client);
+}
+
 /// The new text has nothing of the old one, so the server gets it as another
 /// document.
 #[test]
