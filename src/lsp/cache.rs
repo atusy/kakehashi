@@ -325,7 +325,9 @@ impl CacheCoordinator {
                 // clobber state the newer text's own populate maintains). A
                 // refused clear aborts the pass (`None`): reporting a result
                 // while the old entries survive would leave them unreclaimed
-                // until another parse.
+                // until another parse. The regions keep their ids: a reload
+                // removes a language's queries before it installs them again,
+                // so this can be a gap rather than the end of the regions.
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -374,6 +376,15 @@ impl CacheCoordinator {
                 // epoch-gated like the commit below, and aborting (`None`)
                 // on refusal like it too: ran-and-empty must only be
                 // reported after the clear actually landed.
+                tracker.mint_named_batch_if_unshifted_for_incarnation(
+                    uri,
+                    entry_mint_epoch,
+                    incarnation,
+                    OtherNamedLayers::Retire {
+                        is_live: &|| self.semantic_token_generation() == generation,
+                    },
+                    std::iter::empty(),
+                )?;
                 tracker.commit_if_unshifted(uri, entry_mint_epoch, incarnation, || {
                     self.injection_map.clear(uri);
                     self.injection_token_cache.clear_document(uri);
@@ -1199,6 +1210,34 @@ mod tests {
         assert_eq!(document.populate(text), None);
 
         assert_eq!(document.populate(text), Some(regions));
+    }
+
+    #[test]
+    fn a_pass_that_finds_no_regions_retires_them_all() {
+        let document = FencedDocument::new();
+        let regions = document.populate("```lua\nprint(1)\n```\n").unwrap();
+        let region = regions[0].parse().unwrap();
+
+        assert_eq!(document.populate("no fences\n"), Some(Vec::new()));
+
+        assert_eq!(document.tracker.lookup_node(&document.uri, &region), None);
+    }
+
+    /// A reload removes a language's queries before it installs them again.
+    #[test]
+    fn a_pass_between_two_queries_keeps_the_regions() {
+        let document = FencedDocument::new();
+        let text = "```lua\nprint(1)\n```\n";
+        let regions = document.populate(text);
+
+        document
+            .coordinator
+            .query_store()
+            .remove_queries("markdown");
+        document.populate(text);
+        document.install_query();
+
+        assert_eq!(document.populate(text), regions);
     }
 
     /// The token readers consume the discovery and the tree, never the

@@ -12,16 +12,16 @@ use tree_scope::{TREE_SCOPE_BASE, TreeScopes};
 use crate::language::injection::REGION_IDENTITY_LAYER_BASE;
 use dashmap::DashMap;
 use log::{error, warn};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use ulid::Ulid;
 use url::Url;
 
-/// What a named batch does with the layers of the languages it does not name.
+/// What a region batch does with the regions it does not name.
 #[derive(Clone, Copy)]
 pub(crate) enum OtherNamedLayers<'a> {
     Keep,
-    /// Drop them and their ids. Only for the parse pass, which derives the regions
+    /// Drop them and their ids: the batch names every region of the current tree. Only for the parse pass, which derives the regions
     /// anew for each tree. Anyone else can hold regions of an older query: a
     /// reload after an installation changes the queries, but not the text, so the
     /// latch does not refuse them.
@@ -167,7 +167,7 @@ impl UriEntries {
         Some(slot)
     }
 
-    fn reconcile_named_layers(&mut self, active: &std::collections::HashSet<(usize, &str)>) {
+    fn reconcile_named_layers(&mut self, active: &HashSet<(usize, &str)>) {
         let mut retired = Vec::new();
         self.named_layers.retain(|pattern, languages| {
             languages.retain(|language, slot| {
@@ -182,7 +182,7 @@ impl UriEntries {
         if retired.is_empty() {
             return;
         }
-        let retired_layers: std::collections::HashSet<_> = retired
+        let retired_layers: HashSet<_> = retired
             .iter()
             .filter_map(|slot| REGION_IDENTITY_LAYER_BASE.checked_add(*slot))
             .collect();
@@ -222,6 +222,21 @@ impl UriEntries {
         self.reverse
             .insert(ulid, TrackedPosition { key, incarnation });
         Some(ulid)
+    }
+
+    /// Drop every region key outside `batch`, which names all regions of the
+    /// current tree. Nothing else would name them again: an edit moves a key, but
+    /// the tree can have the region somewhere else, and a request can add a key
+    /// at coordinates an edit has already shifted.
+    fn reconcile_regions(&mut self, batch: &[PositionKey]) {
+        let batch: HashSet<&PositionKey> = batch.iter().collect();
+        self.forward.retain(|key, tracked| {
+            let keep = !key.is_region() || batch.contains(key);
+            if !keep {
+                self.reverse.remove(&tracked.ulid);
+            }
+            keep
+        });
     }
 
     /// Returns the number of (key, ulid) pairs currently tracked.
@@ -313,6 +328,11 @@ impl PositionKey {
             kind,
             layer,
         }
+    }
+
+    /// Whether the key names a bridge region rather than a node.
+    fn is_region(&self) -> bool {
+        self.layer >= REGION_IDENTITY_LAYER_BASE
     }
 
     /// Create a position key with adjusted positions (for edit operations).
@@ -1048,7 +1068,7 @@ impl NodeTracker {
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        current: &std::collections::HashSet<NodeTreeScope>,
+        current: &HashSet<NodeTreeScope>,
         unresolved: &[UnresolvedTreeScope],
         generation: u64,
     ) {
@@ -1302,20 +1322,28 @@ impl NodeTracker {
         {
             return None;
         }
+        let names_all = matches!(other_layers, OtherNamedLayers::Retire { .. });
         let keys: Vec<_> = keys.into_iter().collect();
-        if matches!(other_layers, OtherNamedLayers::Retire { .. }) {
+        if names_all {
             let active = keys
                 .iter()
                 .map(|(_, _, _, pattern, language)| (*pattern, *language))
                 .collect();
             entry.reconcile_named_layers(&active);
         }
-        keys.into_iter()
+        let keys: Vec<_> = keys
+            .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = REGION_IDENTITY_LAYER_BASE.checked_add(slot)?;
-                entry.get_or_insert(PositionKey::new(start, end, kind, layer), incarnation)
+                Some(PositionKey::new(start, end, kind, layer))
             })
+            .collect::<Option<_>>()?;
+        if names_all {
+            entry.reconcile_regions(&keys);
+        }
+        keys.into_iter()
+            .map(|key| entry.get_or_insert(key, incarnation))
             .collect()
     }
 
@@ -1752,6 +1780,63 @@ mod tests {
             tracker.lookup_position(&uri, &region),
             Some((10, 20, "code", 2))
         );
+    }
+
+    /// Mint `keys` as a request does, which need not name every region.
+    fn resolve_regions(
+        tracker: &NodeTracker,
+        uri: &Url,
+        incarnation: u64,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                tracker.mint_epoch(uri),
+                incarnation,
+                OtherNamedLayers::Keep,
+                keys.iter()
+                    .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+            )
+            .expect("an unshifted latch mints")
+    }
+
+    #[test]
+    fn only_a_parse_pass_retires_the_regions_it_does_not_name() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("retire_regions");
+        let gone = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        resolve_regions(&tracker, &uri, 1, &[(30, 40, "code")]);
+        assert!(tracker.lookup_node(&uri, &gone).is_some());
+
+        mint_regions(&tracker, &uri, 1, &[(30, 40, "code")]);
+        assert_eq!(tracker.lookup_node(&uri, &gone), None);
+    }
+
+    /// The pass knows all regions, but not which nodes a client has ids of.
+    #[test]
+    fn a_region_batch_keeps_node_ids() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_batch_keeps_nodes");
+        tracker.open_incarnation(&uri, 1);
+        let host = tracker
+            .get_or_create_for_incarnation(&uri, 0, 4, "word", 1)
+            .unwrap();
+        let injected = tracker
+            .mint_tree_batch(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                Some(&scope(&[(10, 20)])),
+                [(12, 14, "word")],
+            )
+            .unwrap()[0];
+
+        mint_regions(&tracker, &uri, 1, &[(10, 20, "code")]);
+
+        assert!(tracker.lookup_node(&uri, &host).is_some());
+        assert!(tracker.lookup_node(&uri, &injected).is_some());
     }
 
     #[test]
