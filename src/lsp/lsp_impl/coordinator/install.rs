@@ -688,8 +688,9 @@ impl InstallCoordinator {
         expected_incarnation: Option<u64>,
         mut claim: Option<&mut InstallResult>,
     ) -> Option<super::parse::ParseLineage> {
-        // Once it is on disk, the install has to reach the languages, the
-        // waiters and the client even if the request that owns it is cancelled.
+        // From here on, the install reaches the languages, the waiters and the
+        // client even if the request that owns it is cancelled. Cancelled
+        // earlier, it leaves the reload to a waiter or to the next need.
         let task = {
             let this = self.clone();
             let language = language.to_string();
