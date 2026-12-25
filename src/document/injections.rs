@@ -67,7 +67,7 @@ pub(crate) struct DiscoveredRegion {
 }
 
 /// The complete owned injection discovery for one parse of a document: every
-/// top-level single region plus the settings `generation` it was resolved under.
+/// top-level single region plus the token `generation` it was resolved under.
 ///
 /// Stored by the off-ingress write-back with unresolvable regions DROPPED
 /// (their injected language has no parser; the inline path would produce no
@@ -83,7 +83,7 @@ pub(crate) struct DiscoveredRegion {
 /// persisting an incomplete set.
 #[derive(Clone)]
 pub(crate) struct DiscoveredInjections {
-    /// Settings generation at discovery time. The reader skips reuse when it no
+    /// Token generation at discovery time. The reader skips reuse when it no
     /// longer matches the current generation — a reload rebuilt the injection /
     /// highlight queries, so the owned contexts (and the language resolution
     /// behind them) may be stale. One integer compare; the same discipline the

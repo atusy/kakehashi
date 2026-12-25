@@ -186,7 +186,7 @@ fn position_value(position: tower_lsp_server::ls_types::Position) -> Value {
 
 /// A memoized full-mode captures walk result, tagged with the exact inputs
 /// it was computed from: the snapshot identity `(parsed_version,
-/// incarnation)` and the settings `generation`. Named fields (three adjacent
+/// incarnation)` and the token `generation`. Named fields (three adjacent
 /// `u64`s as a tuple invited a silent swap).
 pub(in crate::lsp::lsp_impl) struct CachedCapturesWalk {
     pub(in crate::lsp::lsp_impl) parsed_version: u64,
@@ -1176,7 +1176,7 @@ impl Kakehashi {
         // (parse-snapshot ADR §4). Everything moved in is an owned snapshot
         // piece or a cheap Arc clone; `None` from the pool (work-unit panic)
         // degrades to the protocol's `null`.
-        // Settings generation for the kind-query compile cache — the same
+        // Token generation for the kind-query compile cache — the same
         // reload discipline the token caches use.
         let generation = self.cache.semantic_token_generation();
 
@@ -1415,7 +1415,7 @@ impl Kakehashi {
                             ),
                         )
                     });
-                    // Settings-generation gate (the DiscoveredInjections
+                    // Token-generation gate (the DiscoveredInjections
                     // pattern): an injected-grammar auto-install bumps the
                     // generation without a new snapshot, so cached trees
                     // would keep an embedded layer empty long after its

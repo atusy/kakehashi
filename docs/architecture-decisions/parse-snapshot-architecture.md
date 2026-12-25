@@ -189,7 +189,7 @@ currency verdict, recording the former once in a `OnceLock` outside the compute
 work unit so a contained panic after the hand-off cannot lose it.
 
 The bridge and whole-document region views are one `ResolvedRegions` value
-with one settings generation. They become available together; independent
+with one token generation. They become available together; independent
 optional fields would permit partial publication and conflicting stamps that
 no populate pass produces. `None` means unavailable (also after skipped or
 cancelled resolution), not a promise that a later publish will complete it.
@@ -202,7 +202,7 @@ pair the old text/tree with new regions. Generation mismatch preserves inline
 fallback rather than turning an unavailable result into a definitive empty one.
 
 Whole-document requests also check that the host parser is published and no
-query reload is in progress, then recheck the reload flag and settings generation
+query reload is in progress, then recheck the reload flag and token generation
 after reading or resolving regions. This applies to cached regions too: a parse
 can publish old-query regions under a transitional generation. An unavailable
 read makes the one-shot virtual layer return `ContentModified`. Under `preferred`,
@@ -377,10 +377,10 @@ The decision therefore **separates three concerns that today all ride the tracke
   and is not claimed to be — an edit that inserts a region renumbers ordinals.
 - **Cross-edit token reuse** (the injection-token-cache-reuse benefit): the cache
   is already content-validated at read (its entry carries `validity_hash` = content
-  ⊕ language, and the settings `generation`), but its *key* is today the tracker
+  ⊕ language, and the token `generation`), but its *key* is today the tracker
   ULID. The change is to **drop `region_id` from the key** — key on the content
   identity (implemented as `(uri, validity_hash)`, the content ⊕ resolved-language
-  fold), keeping the settings `generation` as entry metadata checked at read, not
+  fold), keeping the token `generation` as entry metadata checked at read, not
   as a key component. The key **must stay stable
   across edits** for reuse to work, so it must not include anything that turns over
   per edit; the `generation` here is the **config/settings epoch** (bumped only on a

@@ -99,14 +99,14 @@ Per request, in `collect_injection_tokens_parallel`:
    tree's `NodeTracker` — not the cached `InjectionMap`; see the `NodeTracker`
    obligation below), check
    `InjectionTokenCache` for a still-valid entry: its `content_hash` matches the
-   region's current content **and** it was stored under the current settings
+   region's current content **and** it was stored under the current token
    generation (see Hazard 2).
 2. **Hit**: re-anchor the cached region-local `RawToken`s to the region's
    *current* host position (re-anchor formula below) and skip re-parsing /
    re-querying that region.
 3. **Miss**: compute the region's tokens as today, then store them in
    region-local coordinates keyed by `(uri, region_id)`, with `content_hash` and
-   the settings generation as the validity check.
+   the token generation as the validity check.
 4. Merge cached-and-recomputed injection tokens with freshly computed host
    tokens and run the existing `finalize_tokens` sweep line over the union.
 
@@ -147,7 +147,7 @@ self-selects regardless of which language is injected.
 
 **v1 scope: cache only regions satisfying the predicate; recompute the rest.**
 v1 stores **region-local `RawToken`s** (per Decision step 3) keyed by
-`(uri, region_id)`, validated by `content_hash` + settings generation. On a hit
+`(uri, region_id)`, validated by `content_hash` + token generation. On a hit
 it re-anchors to the region's *current* host position:
 `host_line = region.line_range.start + token.line`, and
 `host_col = token.column` — the row-0 `start_column` term is 0 for every
@@ -274,7 +274,7 @@ preference order:
   equals the snapshot's. An epoch is exact (no collision) and distinct across an
   `A→B→A` cycle.
 
-Either way the settings `generation` still gates the injected-query / highlight
+Either way the token `generation` still gates the injected-query / highlight
 validity (a reload must miss; see correctness surface 7 for the reload-ordering
 obligation), and parse ordering (below) affects only hit-rate.
 
@@ -345,7 +345,7 @@ trivial for eligible column-0 fences (no children to exclude), but a real
 
 **Why this is the same safety philosophy as the rest of this ADR.** Reuse is only
 ever served for discovery bound to the *exact tree* the request is tokenizing
-(coupled to the parse result, or epoch-confirmed) under the current settings
+(coupled to the parse result, or epoch-confirmed) under the current token
 `generation` — so a structural change (added / removed / moved fence) produces a
 new tree the old discovery is not bound to, and re-discovers. There is no "trust a
 stale tracked set" — the deeper commitment the naïve framing required is never
@@ -393,7 +393,7 @@ semantic settle waits on.
 the semantic path *only* under the tree-identity binding (parse-result coupling or
 epoch match), which is the whole point of that binding; (2) `highlight_query` /
 registry must be looked up fresh at reuse
-(don't persist the `Arc<Query>` across a possible reload — the settings
+(don't persist the `Arc<Query>` across a possible reload — the token
 generation already keys the token cache, but the discovery cache must not serve
 contexts built under an old query, so the generation has to gate the discovery
 cache too); (3) combined groups are stored whole; (4) gated by the same region
@@ -419,7 +419,7 @@ everywhere the existing `injection_map` / `injection_token_cache` are —
 owned structure (the `included_ranges` / prefix / exclusion vectors) beyond the
 token half's per-region token vector, bounded by the same `clear_document` / close
 path (see Consequences/Neutral). (7) **Generation / registry
-should be one atomic config epoch (narrow reload race).** The settings `generation`
+should be one atomic config epoch (narrow reload race).** The token `generation`
 gate already handles the common reload: a bump means the cached discovery's
 generation no longer matches, so it misses and re-discovers. What it does *not*
 cover by itself is a `populate_injections` running *concurrently* with the reload:
@@ -517,7 +517,7 @@ paths; an audit surfaced four the original design did not address:
    (PR #530) clears the whole-doc cache but never touches `InjectionTokenCache`,
    which has no generation in its key. A query/settings reload with unchanged
    text would serve tokens computed under the *old* highlight query.
-   **Mitigation:** fold the settings generation into the entry's validity, the
+   **Mitigation:** fold the token generation into the entry's validity, the
    same fix PR #530 applied to the whole-doc cache (where the inner cache takes a
    derived `cache_key`). This is preferred for a concrete correctness reason, not
    just neatness: a bare global `clear()` on reload has a store-after-clear race —
@@ -593,11 +593,11 @@ two showstopper mitigations are the price of correctness, not optional polish.
 
 The per-region token reuse half (Option A) is **implemented and merged (PR #540)**:
 `InjectionTokenCache::{store, get}` are production code keyed by `(uri, region_id)`
-with the validity (`validity_hash` = content ⊕ language, plus settings
+with the validity (`validity_hash` = content ⊕ language, plus token
 `generation`) in the value; `collect_injection_tokens_parallel` resolves hits
 before the Rayon fan-out and re-anchors them, scoped to the language-agnostic
 translation predicate (re-evaluated at read time), region-count-gated, with the
-two showstopper mitigations in place (combined groups excluded; settings
+two showstopper mitigations in place (combined groups excluded; token
 generation folded into validity). The whole-document layer (Option C) shipped as
 PR #530.
 

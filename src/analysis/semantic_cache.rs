@@ -167,7 +167,7 @@ impl SemanticTokenCache {
     }
 
     /// Get cached tokens if they were computed for this exact `language` under
-    /// this `cache_key` — i.e. the resolved language, document text, AND settings
+    /// this `cache_key` — i.e. the resolved language, document text, AND token
     /// generation are unchanged since they were cached, so re-tokenizing would
     /// reproduce them. Returns None on a mismatch (language switch, text edit, or
     /// config reload) or no entry.
@@ -502,7 +502,7 @@ impl InjectionTokenCache {
     }
 
     /// Store region-local tokens under the region's content-addressed
-    /// `validity_hash`, tagged with the settings `generation` they were
+    /// `validity_hash`, tagged with the token `generation` they were
     /// computed under. Overwrites any prior entry for the same content —
     /// byte-identical regions (including duplicates within one document)
     /// share the entry.

@@ -744,7 +744,7 @@ impl CacheCoordinator {
     }
 
     /// Return the cached range tokens iff they were computed for this exact
-    /// viewport `range` and `language` under this `cache_key` (same text + settings
+    /// viewport `range` and `language` under this `cache_key` (same text + token
     /// generation), letting the caller skip the range re-tokenization. None on a
     /// scroll, a language switch, a text edit, a settings reload, or no entry.
     pub(crate) fn get_current_range_tokens(
@@ -771,7 +771,7 @@ impl CacheCoordinator {
         self.semantic_cache.get_if_current(uri, language, cache_key)
     }
 
-    /// Return cached full tokens for the exact parse snapshot and settings
+    /// Return cached full tokens for the exact parse snapshot and token
     /// generation before rebuilding the full-document content hash key.
     pub(crate) fn get_current_tokens_for_snapshot(
         &self,
