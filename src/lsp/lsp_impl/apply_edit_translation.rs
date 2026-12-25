@@ -230,7 +230,10 @@ impl ApplyEditTranslator {
             ));
         };
         // Read ahead of everything that depends on the text, and compared at the
-        // end: if it is still the same, the edit was placed in this one.
+        // end: if it is still the same, the edit was placed in this one. The
+        // geometry comes from one snapshot, but the block is found in it by the
+        // tracked position of its node. An edit that moves the node meanwhile can
+        // make it look like another block, even one with the same text.
         let host_text = self.host_text(&host_url);
         // The record the version was checked against, if there was one: a second
         // read could pair the old version with newer text. It is read before the
@@ -277,14 +280,13 @@ impl ApplyEditTranslator {
         ensure_editable_region(contiguous)?;
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;
+        let Some(host_text) = host_text.filter(|text| self.host_text(&host_url) == Some(*text))
+        else {
+            return Err(
+                "kakehashi: the document changed while the edit was being placed in it".to_string(),
+            );
+        };
         if self.editor_takes_versions {
-            let Some(host_text) = host_text.filter(|text| self.host_text(&host_url) == Some(*text))
-            else {
-                return Err(
-                    "kakehashi: the document changed while the edit was being placed in it"
-                        .to_string(),
-                );
-            };
             pin_to_host_version(&mut params.edit, &host_uri, host_text.version);
         }
         Ok(params)
