@@ -170,6 +170,10 @@ impl TextIngress {
     /// Let a document notification take effect. `ticket` is its place among
     /// the notifications of the document. `None` for a message that does not
     /// concern the text, or one that is malformed and never gets to a handler.
+    ///
+    /// A message behind a `shutdown` gets to no handler either, but still changes
+    /// the text. Nobody can read that any more: every later request is refused,
+    /// and the reparse loop stops.
     pub(crate) fn arrive(&self, request: &Request, ticket: u64) -> Option<Arrival> {
         if request.id().is_some() {
             // Sent as a request, which these methods are not.
