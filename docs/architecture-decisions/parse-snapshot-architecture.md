@@ -434,7 +434,9 @@ The decision therefore **separates three concerns that today all ride the tracke
   (incarnation and `parsed_version == content_version`) under one guard too
   (`mint_epoch_at_revision`). It therefore never sees half an edit, and
   everything landing after that read is what the latch re-check
-  inside the batch mint/commit catches. A batch that passes is *correct-at-birth* — a later edit
+  inside the batch mint/commit catches. A resolution outside the parse pass
+  (`resolve_from_regions_at_epoch`) mints under the same latch, but may not name
+  every region, so it neither re-keys nor retires. A batch that passes is *correct-at-birth* — a later edit
   shifts its ids like any live entry — so there is no purge machinery; a batch
   the latch refuses minted **nothing**: the stale pass withholds every
   region-id-bearing product and defers identity to the next current pass, the

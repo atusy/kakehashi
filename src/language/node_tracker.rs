@@ -25,8 +25,10 @@ pub(crate) enum OtherNamedLayers<'a> {
     ///
     /// The regions can be those of an older query: a reload after an installation
     /// changes the queries, but not the text, so the latch does not refuse them.
-    /// At worst they leave ids that the next parse pass drops. A refusal could
-    /// cost a diagnostics pull that no parse would repeat.
+    /// The next parse pass drops the ids they leave, or, after an edit at such a
+    /// region's end, may hand one to a longer region at its start, which
+    /// lazy-node-identity-tracking accepts. A refusal could cost a diagnostics
+    /// pull that no parse would repeat.
     Keep,
     /// The batch names every region of the current tree: re-key the regions the
     /// tree moved, and drop all others with their ids. Only for the parse pass,
@@ -54,8 +56,7 @@ pub(crate) enum OtherNamedLayers<'a> {
 /// - reverse (`Ulid -> (PositionKey, incarnation)`) for resolving a held ULID back to a node
 ///   range (used by `kakehashi/node/text` and future navigation methods).
 ///
-/// Both directions are kept in sync across `get_or_create`, `apply_input_edits`
-/// and `apply_text_diff`, the
+/// Both directions are kept in sync across `get_or_create`, `apply_input_edits`, the
 /// region batch's re-key and retirement, layer and scope reconciliation, and
 /// `cleanup`, so an invalidated ULID becomes indistinguishable from a
 /// never-issued one (per lazy-node-identity-tracking "no tombstone" rule).
@@ -103,12 +104,13 @@ struct UriEntries {
     /// comparison alone cannot: with two mid-pass edits, an entry minted
     /// between them is shifted by the second yet still missed the first).
     shift_gen: u64,
-    /// Settings generation of the last region batch this index accepted. A
+    /// Settings generation of the last parse pass's region batch
+    /// ([`OtherNamedLayers::Retire`]) this index accepted. A
     /// moved region is re-keyed only by a batch of that same generation: a
     /// replaced injection query can capture another node at a region's start
     /// with no edit at all, and that node is not the region grown.
     region_generation: Option<u64>,
-    /// Region ids an edit began at the end of since the last region batch.
+    /// Region ids an edit began at the end of since that batch.
     /// Only those may be re-keyed: an edit at a node's end is what a key
     /// adjusted from the edit alone mispredicts, while a longer node at the
     /// same start with no such edit is another node the query now captures.
