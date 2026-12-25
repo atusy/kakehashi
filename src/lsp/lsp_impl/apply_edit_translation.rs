@@ -99,7 +99,7 @@ use crate::lsp::bridge::{
     workspace_edit_preserves_line_prefixes, workspace_edit_within_region,
 };
 
-use super::region_offset::{resolve_region, resolved_region_geometry};
+use super::region_offset::{held_region_geometry, resolve_region};
 
 /// Translates `workspace/applyEdit` params whose edit targets a virtual
 /// document back to the host document + host coordinates. Holds shared
@@ -141,6 +141,7 @@ impl ApplyEditTranslator {
         mut params: ApplyWorkspaceEditParams,
         connection: &ConnectionKey,
         connection_generation: u64,
+        held: Option<&crate::lsp::diagnostic_cache::HeldStamp>,
     ) -> Result<ApplyWorkspaceEditParams, String> {
         // A versioned virtual-document edit pins the content revision the
         // downstream computed against; validate it BEFORE the versions are
@@ -195,7 +196,7 @@ impl ApplyEditTranslator {
         // geometry belongs to this text, the edit is placed right even if
         // another one was sent and undone in between.
         let sent = match validated.get(virtual_uri.as_str()) {
-            Some(sent) => *sent,
+            Some(sent) => sent.clone(),
             None => self.last_sent(virtual_uri, connection, connection_generation)?,
         };
         let Some(resolved) = resolve_region(
@@ -219,8 +220,30 @@ impl ApplyEditTranslator {
                  the current text yet; applying the edit could misplace it"
             ));
         }
-        let (offset, region_end, contiguous, _) = resolved_region_geometry(resolved);
+        // Through the text the connection held as the request was read, where a
+        // prepared one is or was involved.
+        let Some((offset, region_end, contiguous, _)) = held_region_geometry(
+            &self.bridge,
+            &host_url,
+            &region_id,
+            virtual_uri,
+            resolved,
+            held,
+        ) else {
+            return Err(
+                "kakehashi: the injected region changed before the edit could be applied"
+                    .to_string(),
+            );
+        };
         ensure_editable_region(contiguous)?;
+        if offset.prepared().is_some() {
+            // No edit is mapped back through a prepared document.
+            return Err(
+                "kakehashi: the edit targets a prepared virtual document; it cannot be \
+                 applied to the host document"
+                    .to_string(),
+            );
+        }
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;
         Ok(params)
@@ -651,7 +674,7 @@ mod tests {
         host.open_on(&connection).await;
         let translator = translator_for(&host);
         let translated = translator
-            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0, None)
             .await
             .expect("the server holds the current text");
         assert_eq!(host_start(&translated), (1, 6));
@@ -659,7 +682,7 @@ mod tests {
         // `local x` becomes `lcal x`.
         host.edit(8..9, "");
         let reason = translator
-            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0, None)
             .await
             .expect_err("the edit was computed for text the host no longer has");
         assert!(
@@ -669,7 +692,7 @@ mod tests {
 
         assert_eq!(host.forward_to(&connection).await, Some(2));
         let translated = translator
-            .translate(replace_char(&host, shape, 2, 5), &connection, 0)
+            .translate(replace_char(&host, shape, 2, 5), &connection, 0, None)
             .await
             .expect("the server was sent the current text");
         assert_eq!(host_start(&translated), (1, 5));
@@ -689,7 +712,7 @@ mod tests {
         assert_eq!(host.forward_to(&connection).await, None);
 
         let translated = translator_for(&host)
-            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0, None)
             .await
             .expect("the block's text did not change");
         assert_eq!(host_start(&translated), (3, 6));
@@ -711,7 +734,7 @@ mod tests {
 
         let translator = translator_for(&host);
         let reason = translator
-            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0, None)
             .await
             .expect_err("the edit was computed for text only the replaced process was sent");
         assert!(
@@ -719,7 +742,7 @@ mod tests {
             "reason should name the failure: {reason}"
         );
         let translated = translator
-            .translate(replace_char(&host, shape, 1, 5), &connection, 1)
+            .translate(replace_char(&host, shape, 1, 5), &connection, 1, None)
             .await
             .expect("the new process was sent the current text");
         assert_eq!(host_start(&translated), (1, 5));
@@ -735,7 +758,12 @@ mod tests {
         host.open_on(&ConnectionKey::for_server("emmylua")).await;
 
         let reason = translator_for(&host)
-            .translate(replace_char(&host, shape, 1, 6), &test_connection(), 0)
+            .translate(
+                replace_char(&host, shape, 1, 6),
+                &test_connection(),
+                0,
+                None,
+            )
             .await
             .expect_err("this connection was never sent the document");
         assert!(
@@ -768,7 +796,7 @@ mod tests {
         }))
         .unwrap();
         let out = translator()
-            .translate(original.clone(), &test_connection(), 0)
+            .translate(original.clone(), &test_connection(), 0, None)
             .await
             .expect("real-file edit must pass through");
         assert_eq!(out, original);
@@ -789,7 +817,7 @@ mod tests {
         }))
         .unwrap();
         let out = translator()
-            .translate(original, &test_connection(), 0)
+            .translate(original, &test_connection(), 0, None)
             .await
             .expect("real-file edit must pass through");
         match out.edit.document_changes.as_ref().unwrap() {
@@ -810,7 +838,7 @@ mod tests {
         let uri = virtual_uri("01ARZ3NDEKTSV4RRFFQ69G5FAV");
         let original = params_with_edit(json!({ "changes": { uri.clone(): [text_edit(0)] } }));
         let reason = translator()
-            .translate(original, &test_connection(), 0)
+            .translate(original, &test_connection(), 0, None)
             .await
             .expect_err("unknown virtual document must be rejected");
         assert!(
@@ -830,7 +858,7 @@ mod tests {
             }
         }));
         let reason = translator()
-            .translate(original, &test_connection(), 0)
+            .translate(original, &test_connection(), 0, None)
             .await
             .expect_err("multi-region edit must be rejected");
         assert!(
@@ -853,7 +881,7 @@ mod tests {
             }]
         }));
         let reason = translator()
-            .translate(original, &test_connection(), 0)
+            .translate(original, &test_connection(), 0, None)
             .await
             .unwrap_err();
         assert!(
@@ -904,7 +932,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection, 0)
+            .translate(params, &connection, 0, None)
             .await
             .expect_err("a stale versioned edit must be rejected");
         assert!(
@@ -929,7 +957,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection, 0)
+            .translate(params, &connection, 0, None)
             .await
             .expect_err("a version ahead of the last-sent one must be rejected");
         assert!(
@@ -956,7 +984,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &test_connection(), 0)
+            .translate(params, &test_connection(), 0, None)
             .await
             .expect_err(
                 "a versioned edit for a doc this connection no longer has must be rejected",
@@ -991,7 +1019,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection, 0)
+            .translate(params, &connection, 0, None)
             .await
             .expect_err("empty document store cannot resolve the region");
         assert!(
@@ -1026,7 +1054,7 @@ mod tests {
         }));
 
         let reason = translator()
-            .translate(params, &connection, 0)
+            .translate(params, &connection, 0, None)
             .await
             .expect_err("a versioned no-op entry is a precondition and must be validated");
         assert!(
@@ -1060,7 +1088,7 @@ mod tests {
         }));
 
         let out = translator()
-            .translate(params, &test_connection(), 0)
+            .translate(params, &test_connection(), 0, None)
             .await
             .expect("an unversioned no-op virtual entry must not trip anything");
         assert_eq!(
@@ -1099,7 +1127,7 @@ mod tests {
         }));
 
         let out = translator()
-            .translate(params, &test_connection(), 0)
+            .translate(params, &test_connection(), 0, None)
             .await
             .expect("a removable no-op virtual entry must not fail the apply");
         assert_eq!(
@@ -1136,7 +1164,7 @@ mod tests {
         }));
 
         let reason = translator_with_bridge(bridge)
-            .translate(params, &connection, 0)
+            .translate(params, &connection, 0, None)
             .await
             .expect_err("conflicting versions for one document must be rejected");
         assert!(

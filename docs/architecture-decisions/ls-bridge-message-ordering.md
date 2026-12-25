@@ -386,6 +386,15 @@ closed since the request read it.
   been skipped in favor of a newer edit, or was dropped, and possibly another when
   that text has to be replaced.
 
+A block whose text a peer prepares (virtual-document-prepare-protocol) differs in
+two ways. "The text last forwarded" is compared by the virtual text it was made
+from, because the same block can be forwarded prepared and as it is. And a request
+never sends its prepared text to a server that has the document open: the peer can
+give two answers for one revision of the host, and "current" does not say which is
+newer. Such a request waits, for a limited time, until the forwarding has sent its
+text, and fails otherwise. Nor does a request for a text as it is replace a
+prepared text.
+
 Requests for the host document itself follow host-document-bridge.
 
 The rule compares texts inside the bridge. It does not cover:

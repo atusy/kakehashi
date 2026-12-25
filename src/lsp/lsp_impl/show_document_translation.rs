@@ -51,7 +51,7 @@ use crate::lsp::bridge::{
     BridgeCoordinator, ConnectionKey, RegionOffset, translate_virtual_range_to_host,
 };
 
-use super::region_offset::{resolve_region, resolved_region_geometry};
+use super::region_offset::{held_region_geometry, resolve_region};
 
 /// Translates `window/showDocument` params whose URI is a virtual document back
 /// to the host document + host coordinates. Holds shared (cheaply cloneable)
@@ -82,12 +82,14 @@ impl ShowDocumentTranslator {
     /// `(server, root)` key of the downstream connection the request arrived
     /// on, and `connection_generation` identifies the process that sent it,
     /// because a replacement reuses the key; the selection refers to the text
-    /// of that process. See the module docs for the exact behavior.
+    /// of that process. `held` is what the connection held as the request was
+    /// read. See the module docs for the exact behavior.
     pub(super) async fn translate(
         &self,
         mut params: ShowDocumentParams,
         connection: &ConnectionKey,
         connection_generation: u64,
+        held: Option<&crate::lsp::diagnostic_cache::HeldStamp>,
     ) -> ShowDocumentParams {
         // `external: true` is a browser/OS resource, never a virtual document.
         if params.external == Some(true) {
@@ -114,6 +116,7 @@ impl ShowDocumentTranslator {
                 connection_generation,
                 &host_url,
                 &region_id,
+                held,
             );
             match offset {
                 Some(offset) => return Self::apply_host_translation(params, host_uri, &offset),
@@ -152,7 +155,9 @@ impl ShowDocumentTranslator {
 
     /// The region's current host offset, rebuilt from the live parse via the
     /// shared [`resolve_region`], if it belongs to the text the requesting
-    /// process was last sent for `virtual_uri`. showDocument only needs the offset (it
+    /// process was last sent for `virtual_uri`, and through the text the
+    /// connection held as the request was read (`held`; see
+    /// [`held_region_geometry`]). showDocument only needs the offset (it
     /// translates a single selection, not an edit), so the region-end bound and
     /// contiguity marker are discarded.
     fn selection_offset(
@@ -162,6 +167,7 @@ impl ShowDocumentTranslator {
         connection_generation: u64,
         host_url: &Url,
         region_id: &str,
+        held: Option<&crate::lsp::diagnostic_cache::HeldStamp>,
     ) -> Option<RegionOffset> {
         // Read before the geometry, for the reason given in
         // `ApplyEditTranslator::translate`.
@@ -176,8 +182,15 @@ impl ShowDocumentTranslator {
             region_id,
         )
         .filter(|resolved| sent.is_text(&resolved.virtual_content))?;
-        let (offset, _region_end, _contiguous, _language) = resolved_region_geometry(resolved);
-        Some(offset)
+        held_region_geometry(
+            &self.bridge,
+            host_url,
+            region_id,
+            virtual_uri,
+            resolved,
+            held,
+        )
+        .map(|(offset, _region_end, _contiguous, _language)| offset)
     }
 }
 
@@ -214,7 +227,7 @@ mod tests {
     async fn passes_through_non_virtual_uri_unchanged() {
         let original = params("file:///project/main.rs");
         let out = translator()
-            .translate(original.clone(), &test_connection(), 0)
+            .translate(original.clone(), &test_connection(), 0, None)
             .await;
         assert_eq!(out, original);
     }
@@ -224,7 +237,7 @@ mod tests {
         let mut original = params("https://example.com/");
         original.external = Some(true);
         let out = translator()
-            .translate(original.clone(), &test_connection(), 0)
+            .translate(original.clone(), &test_connection(), 0, None)
             .await;
         assert_eq!(out, original);
     }
@@ -240,7 +253,7 @@ mod tests {
 
         let original = params(&virtual_uri);
         let out = translator()
-            .translate(original.clone(), &test_connection(), 0)
+            .translate(original.clone(), &test_connection(), 0, None)
             .await;
         assert_eq!(out, original);
     }
@@ -272,7 +285,7 @@ mod tests {
             Arc::clone(&host.language),
             Arc::clone(&host.bridge),
         )
-        .translate(request, connection, connection_generation)
+        .translate(request, connection, connection_generation, None)
         .await;
         assert_eq!(shown.uri.as_str(), "file:///project/doc.md");
         shown.selection.map(|selection| selection.start)
