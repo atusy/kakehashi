@@ -1171,9 +1171,7 @@ fn main() {
                         // (the auto-import shape), so a test can see where a
                         // line-prefixed region puts that line.
                         // `completion-resolve-additional-line` brings the
-                        // same line and also resolves: its resolve echoes the
-                        // item it is sent, so a test can see what the bridge
-                        // sends back and what it makes of the echo.
+                        // same line and also resolves.
                         if mode == "completion-additional-line"
                             || mode == "completion-resolve-additional-line"
                         {
@@ -1238,6 +1236,34 @@ fn main() {
                 } else {
                     json!(format!("mock-resolved:{path}"))
                 };
+                // `completion-resolve-additional-line`: `detail` quotes the
+                // edits received, so a test can see what the bridge sent back.
+                // The first resolve brings another line, the second leaves the
+                // edits out as unchanged, the later ones repeat them.
+                if mode == "completion-resolve-additional-line" {
+                    let received: String = item["additionalTextEdits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect();
+                    let resolves = item["data"]["resolves"].as_u64().unwrap_or(0);
+                    if resolves == 0 {
+                        if let Some(edits) = item["additionalTextEdits"].as_array_mut() {
+                            let mut edit = edits[0].clone();
+                            edit["newText"] = json!("-- resolved\n");
+                            edits.push(edit);
+                        }
+                    } else if resolves == 1
+                        && let Some(fields) = item.as_object_mut()
+                    {
+                        fields.remove("additionalTextEdits");
+                    }
+                    item["detail"] = json!(received);
+                    item["data"]["resolves"] = json!(resolves + 1);
+                    respond(&mut writer, id, item);
+                    continue;
+                }
                 // `completion-resolve-plain`: fill only `detail`, so the reply
                 // survives the bridge's edit guard inside a one-line region and
                 // a test can tell a resolved item from an unresolved one.
@@ -1262,7 +1288,6 @@ fn main() {
                     && mode != "completion-resolve-reopen-delayed"
                     && mode != "completion-resolve-delayed"
                     && mode != "completion-resolve-additional-edit"
-                    && mode != "completion-resolve-additional-line"
                 {
                     item["textEdit"] = json!({
                         "range": {
