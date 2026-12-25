@@ -593,12 +593,14 @@ fn bare_prefix_to_open_with<'o>(
 
 /// Whether a host-translated edit of the request's own can be applied with
 /// the text the server wrote: it breaks no prefix
-/// ([`text_edit_preserves_line_prefixes`]) and puts nothing on a
+/// ([`text_edit_preserves_line_prefixes`]) and puts nothing at the start of a
 /// blank line behind a short prefix ([`LinePrefixes::of_short_line`]). That check
 /// knows widths only and lets such an edit pass, but behind a blank line's
 /// prefix the text stands outside the region's container (a list item leaves
 /// its blank lines without indentation) or loses a column of its own (a
-/// blockquote's bare `>` takes the first space for its marker's).
+/// blockquote's bare `>` takes the first space for its marker's). Further
+/// into the line, whitespace of the region's own stands ahead of the text:
+/// the container has all of its prefix there.
 ///
 /// Whitespace counts as text here: written there, it would be read as the
 /// rest of the prefix. Line breaks alone do not. Without the prefixes' text
@@ -610,6 +612,7 @@ fn stands_as_written(e: &TextEdit, offset: &RegionOffset, region_end: Position) 
                 .start
                 .line
                 .checked_sub(offset.line())
+                .filter(|&line| e.range.start.character == offset.column_for_line(line))
                 .zip(offset.line_prefixes())
                 .is_some_and(|(line, prefixes)| prefixes.of_short_line(line).is_some()))
 }
@@ -2209,6 +2212,16 @@ mod tests {
     }
 
     #[test]
+    fn placing_leaves_text_behind_a_blank_lines_own_whitespace_as_written() {
+        // The first tab is the item's indentation, the second the region's.
+        let region = prefixed_region("  ", &[("  ", "a"), ("\t", "\t")], true);
+        assert_eq!(
+            host_after(&region, &[text_edit((1, 1), (1, 1), "x")]).as_deref(),
+            Some("  ```lua\n  a\n\t\tx\n  ```\n")
+        );
+    }
+
+    #[test]
     fn placing_adds_no_line_behind_a_bare_marker() {
         // The code stands right behind the marker, which would take the first
         // space of an added line, or of text on a blank one, for its own.
@@ -2896,32 +2909,32 @@ mod tests {
             Container {
                 above: "",
                 prefix: "> ",
-                blank: &[">", "> ", ">\t", " >"],
+                blank: &[">", "> ", ">\t", " >", ">  ", " >  ", ">\t\t"],
             },
             Container {
                 above: "- item\n\n",
                 prefix: "  ",
-                blank: &["", "  ", " ", "\t"],
+                blank: &["", "  ", " ", "\t", "   ", "\t\t", " \t"],
             },
             Container {
                 above: "1.  item\n\n",
                 prefix: "    ",
-                blank: &["", "    ", "  ", "\t"],
+                blank: &["", "    ", "  ", "\t", "      ", "\t ", "  \t"],
             },
             Container {
                 above: "10.   item\n\n",
                 prefix: "      ",
-                blank: &["", "      ", "\t"],
+                blank: &["", "      ", "\t", "\t ", "\t\t", "       "],
             },
             Container {
                 above: "- outer\n  - inner\n\n",
                 prefix: "    ",
-                blank: &["", "    ", "  "],
+                blank: &["", "    ", "  ", "     ", "\t\t"],
             },
             Container {
                 above: "> - item\n>\n",
                 prefix: ">   ",
-                blank: &[">", ">   ", "> ", ">\t", " >"],
+                blank: &[">", ">   ", "> ", ">\t", " >", ">     ", ">\t\t", " >    "],
             },
         ];
 
@@ -2989,6 +3002,17 @@ mod tests {
                 ),
                 1..4,
             )
+        }
+
+        /// `text` with nothing on its blank lines: whitespace a blank line
+        /// ends with may go when the line is joined to another.
+        fn without_blanks(text: &str) -> String {
+            crate::text::lsp_lines(text)
+                .flat_map(|(line, line_break)| {
+                    let blank = line.trim_matches([' ', '\t']).is_empty();
+                    [if blank { "" } else { line }, line_break]
+                })
+                .collect()
         }
 
         /// Every position of `text`, in order.
@@ -3074,8 +3098,8 @@ mod tests {
                     .map(|resolved| resolved.virtual_content)
                     .unwrap_or_default();
                 prop_assert_eq!(
-                    read_back,
-                    expected,
+                    without_blanks(&read_back),
+                    without_blanks(&expected),
                     "host {:?} became {:?} by {:?}",
                     host,
                     edited_host,
