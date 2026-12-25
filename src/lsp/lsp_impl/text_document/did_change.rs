@@ -234,7 +234,8 @@ mod tests {
     /// The edit must find it, whether it still counts as opening or already as
     /// open. No request is sent, because that would bring the server up to date.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
+    // One worker is blocked while the opening is held; the rest needs another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_edit_reaches_a_server_whose_open_is_just_being_confirmed() {
         use crate::config::WorkspaceSettings;
         use crate::lsp::bridge::{ConnectionKey, VirtualDocumentUri};
