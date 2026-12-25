@@ -4,8 +4,8 @@
 //! The off-ingress `populate_injections` runs the injection query once over a
 //! freshly parsed tree and records the result here (regions whose injected
 //! language cannot be resolved to a parser are DROPPED from the stored set —
-//! sound because a failed load is negative-cached until a reload, which bumps
-//! the generation and invalidates this discovery).
+//! sound because a failed load is negative-cached until a settings reload or an
+//! install, and both bump the generation and invalidate this discovery).
 //! A later `semanticTokens` request bound to that same tree rebuilds its
 //! injection contexts from this owned data instead of re-running the query — the
 //! query-match loop (`Q`) is the dominant cost of injection discovery, so
@@ -72,7 +72,8 @@ pub(crate) struct DiscoveredRegion {
 /// Stored by the off-ingress write-back with unresolvable regions DROPPED
 /// (their injected language has no parser; the inline path would produce no
 /// tokens for them either, and the failed load is negative-cached until a
-/// reload — which bumps `generation`, invalidating this discovery). A document
+/// settings reload or an install — both bump `generation`, invalidating this
+/// discovery). A document
 /// with an `injection.combined` group stores a PARTIAL discovery (singles
 /// only, `complete: false`): the token-cache eviction sweep still needs the
 /// singles' cache identities, but context reuse must fall back inline (those

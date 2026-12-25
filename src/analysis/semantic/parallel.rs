@@ -603,8 +603,8 @@ enum SingleDiscovery {
     /// The injection language/parser isn't loaded yet — a *transient* gap.
     /// The inline path taints `discovery_complete`; the producer path DROPS
     /// the region from the stored discovery (sound: the failed load is
-    /// negative-cached until a reload, which bumps the generation and
-    /// invalidates the store).
+    /// negative-cached until a settings reload or an install, and both bump
+    /// the generation and invalidate the store).
     Incomplete,
     /// The region is permanently invalid (out-of-bounds byte range) — nothing is
     /// dropped, so discovery stays complete.
@@ -945,9 +945,9 @@ fn rebuild_context<'a>(
 ///
 /// Regions whose language/parser isn't loaded are DROPPED from the stored
 /// discovery rather than tainting it: the inline path would produce no tokens
-/// for them either, and the failed load is negative-cached until a reload —
-/// which bumps the generation, invalidating this discovery — so the store can
-/// never mask a later-loadable region.
+/// for them either, and the failed load is negative-cached until a settings
+/// reload or an install — both bump the generation, invalidating this
+/// discovery — so the store can never mask a later-loadable region.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn build_document_discovery(

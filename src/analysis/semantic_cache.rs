@@ -449,8 +449,8 @@ impl Default for InjectionMap {
 /// hashes no longer present in the parse's live region set — without it,
 /// typing inside a region would leak one entry per keystroke content.
 ///
-/// `generation` (the settings/query epoch — bumped on config reload only,
-/// never per edit, the #530 discipline) stays in the *value* and is checked
+/// `generation` (the settings/query epoch — bumped by a configuration
+/// reload or an install, never per edit, the #530 discipline) stays in the *value* and is checked
 /// at read, so stale-generation entries read as misses even before the
 /// reload's `clear()` reclaims them.
 ///
