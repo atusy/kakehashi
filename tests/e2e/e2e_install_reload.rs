@@ -171,8 +171,14 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
     let mut answers = 0;
     let mut answers_after_load = 0;
     let mut loaded = false;
-    while answers_after_load < 100 {
-        assert!(Instant::now() < deadline, "the install never finished");
+    // To the last one: a request that hangs would be missed among the others.
+    while !asked.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "after {answers} answers (install reported: {loaded}) \
+             {} requests are open",
+            asked.len()
+        );
         let Some(message) = client.receive_any_message(Duration::from_secs(1)) else {
             continue;
         };
@@ -187,7 +193,9 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
             );
             answers += 1;
             answers_after_load += u32::from(loaded);
-            asked.insert(ask_code_action(&mut client));
+            if answers_after_load < 100 {
+                asked.insert(ask_code_action(&mut client));
+            }
         }
     }
 
