@@ -1769,6 +1769,57 @@ mod tests {
         );
     }
 
+    /// A retired grammar can still sit in the parser cache of a thread that
+    /// tokenized during the reload. The queries of the grammar installed in
+    /// its place do not belong to it.
+    #[test]
+    fn an_installed_grammar_replaces_the_parsers_threads_have_cached() {
+        let library = format!("parser/lua.{}", std::env::consts::DLL_EXTENSION);
+        let search_path = || {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("parser")).unwrap();
+            std::fs::copy(
+                crate::install::test_data_dir().join(&library),
+                dir.path().join(&library),
+            )
+            .unwrap();
+            dir
+        };
+        let settings = |dir: &tempfile::TempDir| WorkspaceSettings {
+            search_paths: vec![dir.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let (removed, installed) = (search_path(), search_path());
+        let language = LanguageCoordinator::new();
+        language.load_settings(&settings(&removed));
+        assert!(language.ensure_language_loaded("lua").success);
+        language.load_settings(&settings(&installed));
+        let parsers = crate::analysis::semantic::ThreadLocalParserFactory::new(
+            language.language_registry_for_parallel(),
+        );
+        assert!(parsers.parse("lua", "x = 1", None).is_some());
+
+        let applied = apply_install(
+            &language,
+            &std::sync::Mutex::new(language.create_document_parser_pool()),
+            &CacheCoordinator::new(),
+            &SettingsManager::new(),
+            &settings(&installed),
+            None,
+            "lua",
+        );
+
+        assert!(applied.loaded);
+        let tree = parsers.parse("lua", "x = 1", None).unwrap();
+        assert!(
+            Some(&*tree.language())
+                == language
+                    .language_registry_for_parallel()
+                    .get("lua")
+                    .as_ref()
+        );
+    }
+
     /// Publishing settings fences work in flight, such as the re-open of a
     /// host document, and an install reparses no document to repair it.
     #[tokio::test]
