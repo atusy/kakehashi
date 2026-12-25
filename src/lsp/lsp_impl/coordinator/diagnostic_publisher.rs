@@ -2582,7 +2582,10 @@ mod tests {
     #[tokio::test]
     async fn a_pull_from_before_an_install_gives_way_to_one_from_after_it() {
         use crate::lsp::synthetic_diagnostics::SyntheticDiagnosticTrigger;
-        let (service, _socket) = LspService::new(Kakehashi::new);
+        use futures::StreamExt;
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        // Unread messages could block the install.
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
         let server = service.inner();
         register_rust(server);
         let mut settings = rust_settings(true);
@@ -2651,6 +2654,35 @@ mod tests {
             .await;
         assert!(summary.coverage_incomplete);
         assert!(server.diagnostics.snapshot(&uri).is_empty());
+    }
+
+    /// A save outranks an open at the same surface, so a save that did not
+    /// know of the install would lose to the pull the install started.
+    #[tokio::test]
+    async fn a_save_after_an_install_replaces_the_pull_the_install_started() {
+        use crate::lsp::synthetic_diagnostics::SyntheticDiagnosticTrigger;
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///test/save_after_install.rs").unwrap();
+        server.cache.bump_semantic_token_generation();
+        let surface = DiagnosticSnapshotPreparer::new(server).surface_generation();
+        let spawn_open = || {
+            server.synthetic_diagnostics.spawn_task_for_lineage(
+                uri.clone(),
+                1,
+                1,
+                surface,
+                SyntheticDiagnosticTrigger::Open,
+                std::future::ready(()),
+            )
+        };
+        assert!(spawn_open());
+
+        server
+            .diagnostic_scheduler()
+            .spawn_synthetic_diagnostic_task_when_current(uri.clone(), 1, 1);
+
+        assert!(!spawn_open(), "the save must own the slot");
     }
 
     /// A tree-less editor pull cannot see the virt layer at all — its answer
