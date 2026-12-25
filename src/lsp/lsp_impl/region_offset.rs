@@ -681,6 +681,28 @@ mod tests {
         );
     }
 
+    /// The added line stands as the host writes its own blank lines.
+    #[test]
+    fn an_empty_line_added_to_a_nested_fence_gets_no_trailing_space() {
+        let insert = |host: &str, line| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                line,
+                "\n",
+            )
+        };
+        assert_eq!(
+            insert("- item\n\n  ```lua\n  a\n  b\n  ```\n", 1).as_deref(),
+            Some("- item\n\n  ```lua\n  a\n\n  b\n  ```\n")
+        );
+        assert_eq!(
+            insert("> - ```lua\n>   a\n>   ```\n", 0).as_deref(),
+            Some("> - ```lua\n>\n>   a\n>   ```\n")
+        );
+    }
+
     /// An LF put right behind a lone CR ends no further line.
     #[test]
     fn a_line_break_that_joins_a_lone_cr_is_refused_in_a_nested_fence() {
@@ -690,7 +712,7 @@ mod tests {
         assert_eq!(insert("> ```lua\r> a\r> b\r> ```\r"), None);
         assert_eq!(
             insert("> ```lua\n> a\n> b\n> ```\n").as_deref(),
-            Some("> ```lua\n> a\n> \n> b\n> ```\n")
+            Some("> ```lua\n> a\n>\n> b\n> ```\n")
         );
     }
 

@@ -489,6 +489,11 @@ pub(crate) enum RegionEditRefusal {
 /// must be the only one of the set on its line — unless every edit there
 /// inserts whole lines ahead of it, as several imports added at one place do:
 /// each of them leaves the line, with its prefix, as it found it.
+///
+/// An edit that opens with a line break at a line's start turns the prefix
+/// standing there into that of an added empty line. It is given without its
+/// trailing whitespace too, by drawing the range out over it, but only where
+/// no other edit is on that line, whose place the drawn range could take.
 pub(crate) fn place_text_edits_in_region<'a>(
     edits: impl IntoIterator<Item = &'a mut TextEdit>,
     offset: &RegionOffset,
@@ -498,6 +503,9 @@ pub(crate) fn place_text_edits_in_region<'a>(
     // it starts and ends on and whether it only inserts whole lines there.
     let mut needs_its_line = Vec::new();
     let mut touched_lines = Vec::new();
+    // The edits that make an empty line of a prefix with trailing whitespace,
+    // and that prefix without it.
+    let mut empty_first_lines = Vec::new();
     for e in edits {
         if !text_edit_within_region(e, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
@@ -510,16 +518,20 @@ pub(crate) fn place_text_edits_in_region<'a>(
                 .line_prefixes()
                 .and_then(|prefixes| keep_line_prefixes(e, offset, prefixes, region_end))
                 .ok_or(RegionEditRefusal::BreaksLinePrefixes)?;
+            // Read off the rewritten range: one drawn out over the line's
+            // prefix does not leave the line as it was.
+            let inserts_whole_lines = ends_a_line && e.range.start == e.range.end;
+            touched_lines.push((start.line, end.line, inserts_whole_lines));
             if kept == Kept::CountingOnItsLine {
                 needs_its_line.push(start.line);
+            } else if let Some(bare) = bare_prefix_to_open_with(e, offset, region_end) {
+                empty_first_lines.push((e, bare));
             }
+            continue;
         }
-        // Read off the rewritten range: one drawn out over the line's prefix
-        // does not leave the line as it was.
-        let inserts_whole_lines = ends_a_line && e.range.start == e.range.end;
-        touched_lines.push((start.line, end.line, inserts_whole_lines));
+        touched_lines.push((start.line, end.line, ends_a_line && start == end));
     }
-    if needs_its_line.is_empty() {
+    if needs_its_line.is_empty() && empty_first_lines.is_empty() {
         return Ok(());
     }
     // How many edits are on a line, and whether all of them insert whole
@@ -543,7 +555,44 @@ pub(crate) fn place_text_edits_in_region<'a>(
     }) {
         return Err(RegionEditRefusal::BreaksLinePrefixes);
     }
+    for (e, bare) in empty_first_lines {
+        if edits_on_line
+            .get(&e.range.start.line)
+            .is_some_and(|&(count, _)| count == 1)
+        {
+            e.range.start.character = 0;
+            e.new_text.insert_str(0, bare);
+        }
+    }
     Ok(())
+}
+
+/// The prefix of the line `e` starts on, without its trailing whitespace, if
+/// `e` turns that line into an empty one by opening with a line break at its
+/// start, and there is such whitespace to leave out.
+fn bare_prefix_to_open_with<'o>(
+    e: &TextEdit,
+    offset: &'o RegionOffset,
+    region_end: Position,
+) -> Option<&'o str> {
+    let start = e.range.start;
+    let line = start.line.checked_sub(offset.line())?;
+    let ahead_of_text = start.character == offset.column_for_line(line);
+    // The line behind the region has no prefix of the region's.
+    let after_region = region_end.character == 0 && start == region_end;
+    if !e.new_text.starts_with(['\n', '\r']) || !ahead_of_text || after_region {
+        return None;
+    }
+    let prefixes = offset.line_prefixes()?;
+    let own = match prefixes.of_blank_line(line) {
+        None => prefixes.uniform()?,
+        // Else the host's own text ahead of a region that opens after a
+        // delimiter on its line.
+        Some(own) if prefixes.is_short_at(line) => own,
+        Some(_) => return None,
+    };
+    let bare = own.trim_end();
+    (bare.len() < own.len()).then_some(bare)
 }
 
 /// Whether a host-translated edit of the request's own can be applied with
@@ -2147,6 +2196,30 @@ mod tests {
             let edits = std::slice::from_ref(&edit);
             assert_eq!(host_after(region, edits), None, "{edit:?}");
         }
+    }
+
+    #[test]
+    fn placing_leaves_no_trailing_space_on_an_empty_line_added_ahead_of_a_line() {
+        let after = |edits: &[TextEdit]| host_after(&quoted_ab(), edits);
+        assert_eq!(
+            after(&[text_edit((1, 0), (1, 0), "\n")]).as_deref(),
+            Some("> ```lua\n> a\n>\n> b\n> ```\n")
+        );
+        assert_eq!(
+            after(&[text_edit((1, 0), (1, 1), "\r\nx")]).as_deref(),
+            Some("> ```lua\n> a\n>\r\n> x\n> ```\n")
+        );
+        // Drawn out over the prefix, the range would take the place of
+        // another edit on the line: the space stays rather than the order of
+        // the two changing.
+        assert_eq!(
+            after(&[
+                text_edit((1, 0), (1, 0), "x\n"),
+                text_edit((1, 0), (1, 0), "\n"),
+            ])
+            .as_deref(),
+            Some("> ```lua\n> a\n> x\n> \n> b\n> ```\n")
+        );
     }
 
     #[test]
