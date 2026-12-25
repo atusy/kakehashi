@@ -1326,7 +1326,16 @@ impl InjectionResolver {
             return Vec::new();
         };
 
-        Self::resolve_from_regions(coordinator, tracker, uri, &injections, text, incarnation)
+        let lone_crs = LoneCarriageReturns::new(text);
+        Self::resolve_grouped(
+            coordinator,
+            Some((tracker, uri, incarnation, &lone_crs)),
+            &injections,
+            None,
+            text,
+            None,
+        )
+        .expect("resolution without cancellation cannot be cancelled")
     }
 
     /// Resolve the exact bridge layers identified by opaque region IDs of one
@@ -1463,31 +1472,8 @@ impl InjectionResolver {
         }
     }
 
-    /// [`resolve_all`](Self::resolve_all) minus the injection-query run, for a
-    /// caller that already collected the regions (the populate pass — never
-    /// discover twice, parse-snapshot ADR §3).
-    pub(crate) fn resolve_from_regions(
-        coordinator: &LanguageCoordinator,
-        tracker: &NodeTracker,
-        uri: &Url,
-        regions: &[InjectionRegionInfo<'_>],
-        text: &str,
-        incarnation: u64,
-    ) -> Vec<ResolvedInjection> {
-        let lone_crs = LoneCarriageReturns::new(text);
-        Self::resolve_grouped(
-            coordinator,
-            Some((tracker, uri, incarnation, &lone_crs)),
-            regions,
-            None,
-            text,
-            None,
-        )
-        .expect("resolution without cancellation cannot be cancelled")
-    }
-
-    /// [`resolve_from_regions`](Self::resolve_from_regions) for a caller that
-    /// an edit can overtake. `None`, with nothing minted, when the tracker is
+    /// [`resolve_all`](Self::resolve_all) for a caller that already collected the
+    /// regions and that an edit can overtake. `None`, with nothing minted, when the tracker is
     /// no longer at `mint_epoch`. `regions` must be all regions of the
     /// document: the batch retires the languages it does not name.
     pub(crate) fn resolve_from_regions_at_epoch(
