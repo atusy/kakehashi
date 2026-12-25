@@ -557,78 +557,86 @@ async fn a_request_cancelled_while_it_waits_is_never_run() {
     assert!(!hovered.load(Ordering::Relaxed));
 }
 
-const MARKDOWN_URI: &str = "file:///request-order/blocks.md";
+/// Saves of code blocks, seen by a language server that records what it gets.
+#[cfg(unix)]
+mod block_saves {
+    use super::*;
 
-/// A Markdown document whose Lua blocks are open on a language server that
-/// records every message it gets.
-struct BlockEditor {
-    editor: Editor,
-    received: std::path::PathBuf,
-    _dir: tempfile::TempDir,
-}
+    const MARKDOWN_URI: &str = "file:///request-order/blocks.md";
 
-/// Bounds a failure only.
-const LIMIT: Duration = Duration::from_secs(10);
+    /// A Markdown document whose Lua blocks are open on a language server that
+    /// records every message it gets.
+    struct BlockEditor {
+        editor: Editor,
+        received: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
 
-/// An edit of the first byte of a block closes its document and opens a new one.
-fn lua_blocks(blocks: &[&str]) -> String {
-    let block = |code: &&str| format!("```lua\n{code}\n```\n\n");
-    blocks.iter().map(block).collect()
-}
+    /// Bounds a failure only.
+    const LIMIT: Duration = Duration::from_secs(10);
 
-async fn until(what: &str, mut condition: impl FnMut() -> bool) {
-    let waiting = async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
-    let waited = tokio::time::timeout(LIMIT, waiting).await;
-    waited.unwrap_or_else(|_| panic!("never happened: {what}"));
-}
+    /// An edit of the first byte of a block closes its document and opens a new one.
+    fn lua_blocks(blocks: &[&str]) -> String {
+        let block = |code: &&str| format!("```lua\n{code}\n```\n\n");
+        blocks.iter().map(block).collect()
+    }
 
-async fn done(message: Reply) {
-    let handled = tokio::time::timeout(LIMIT, message).await;
-    handled.expect("the message is not handled").unwrap();
-}
+    async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+        let waiting = async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let waited = tokio::time::timeout(LIMIT, waiting).await;
+        waited.unwrap_or_else(|_| panic!("never happened: {what}"));
+    }
 
-impl BlockEditor {
-    async fn open(blocks: &[&str]) -> Self {
-        use crate::lsp::bridge::{ConnectionKey, ConnectionState, test_helpers};
+    async fn done(message: Reply) {
+        let handled = tokio::time::timeout(LIMIT, message).await;
+        handled.expect("the message is not handled").unwrap();
+    }
 
-        let (service, mut socket) = LspService::new(|client| {
-            let mut server = Kakehashi::new(client);
-            // See `hold_parses`.
-            server.compute_pool = Arc::new(crate::compute_pool::ComputePool::with_test_threads(1));
-            server
-        });
-        tokio::spawn(async move { while socket.next().await.is_some() {} });
-        let server = service.inner();
-        let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
-        let query = tree_sitter::Query::new(
-            &grammar,
-            "(fenced_code_block (info_string (language) @injection.language) \
+    impl BlockEditor {
+        async fn open(blocks: &[&str]) -> Self {
+            use crate::lsp::bridge::{ConnectionKey, ConnectionState, test_helpers};
+
+            let (service, mut socket) = LspService::new(|client| {
+                let mut server = Kakehashi::new(client);
+                // See `hold_parses`.
+                server.compute_pool =
+                    Arc::new(crate::compute_pool::ComputePool::with_test_threads(1));
+                server
+            });
+            tokio::spawn(async move { while socket.next().await.is_some() {} });
+            let server = service.inner();
+            let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+            let query = tree_sitter::Query::new(
+                &grammar,
+                "(fenced_code_block (info_string (language) @injection.language) \
              (code_fence_content) @injection.content)",
-        )
-        .expect("valid injection query");
-        let languages = &server.language;
-        languages
-            .language_registry_for_parallel()
-            .register("markdown".to_string(), grammar);
-        languages
-            .query_store()
-            .insert_injection_query("markdown".to_string(), Arc::new(query));
-        server.settings_manager.apply_settings(WorkspaceSettings {
-            auto_install: false,
-            language_servers: std::collections::HashMap::from([(
-                "recorder".to_string(),
-                serde_json::from_value(json!({ "cmd": ["never-started"], "languages": ["lua"] }))
+            )
+            .expect("valid injection query");
+            let languages = &server.language;
+            languages
+                .language_registry_for_parallel()
+                .register("markdown".to_string(), grammar);
+            languages
+                .query_store()
+                .insert_injection_query("markdown".to_string(), Arc::new(query));
+            server.settings_manager.apply_settings(WorkspaceSettings {
+                auto_install: false,
+                language_servers: std::collections::HashMap::from([(
+                    "recorder".to_string(),
+                    serde_json::from_value(
+                        json!({ "cmd": ["never-started"], "languages": ["lua"] }),
+                    )
                     .expect("valid server config"),
-            )]),
-            ..Default::default()
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let received = dir.path().join("received");
-        let (recorder, _pid) = test_helpers::create_handle_with_command(
+                )]),
+                ..Default::default()
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let received = dir.path().join("received");
+            let (recorder, _pid) = test_helpers::create_handle_with_command(
             ConnectionState::Ready,
             ConnectionKey::for_server("recorder"),
             vec![
@@ -647,17 +655,17 @@ impl BlockEditor {
             ),
         )
         .await;
-        server.bridge.pool().insert_connection(recorder).await;
+            server.bridge.pool().insert_connection(recorder).await;
 
-        let service = Arc::new(service);
-        let text = service.inner().text_ingress();
-        let gate = IngressOrderGate::new(Handlers(Arc::clone(&service)), text, 64);
-        let mut opened = Self {
-            editor: Editor { gate, service },
-            received,
-            _dir: dir,
-        };
-        opened
+            let service = Arc::new(service);
+            let text = service.inner().text_ingress();
+            let gate = IngressOrderGate::new(Handlers(Arc::clone(&service)), text, 64);
+            let mut opened = Self {
+                editor: Editor { gate, service },
+                received,
+                _dir: dir,
+            };
+            opened
             .editor
             .notify(
                 "textDocument/didOpen",
@@ -667,178 +675,180 @@ impl BlockEditor {
             )
             .await
             .unwrap();
-        for block in blocks {
-            opened.until_received("didOpen", block).await;
+            for block in blocks {
+                opened.until_received("didOpen", block).await;
+            }
+            opened
         }
-        opened
-    }
 
-    fn server(&self) -> &Kakehashi {
-        self.editor.service.inner()
-    }
-
-    fn edit(&mut self, blocks: &[&str]) -> Reply {
-        self.editor.edit(MARKDOWN_URI, &lua_blocks(blocks))
-    }
-
-    /// What the language server got so far, as `(message, text)`.
-    fn received(&self) -> Vec<(String, String)> {
-        let bytes = std::fs::read(&self.received).unwrap_or_default();
-        let mut rest = std::str::from_utf8(&bytes).unwrap_or_default();
-        let mut messages = Vec::new();
-        while let Some((header, body)) = rest.split_once("\r\n\r\n") {
-            let length = header.trim_start_matches("Content-Length: ");
-            let Some((body, next)) = body.split_at_checked(length.parse().unwrap()) else {
-                break;
-            };
-            rest = next;
-            let message: Value = serde_json::from_str(body).unwrap();
-            let text = ["/textDocument/text", "/contentChanges/0/text", "/text"]
-                .iter()
-                .find_map(|path| message["params"].pointer(path)?.as_str())
-                .unwrap_or_default();
-            let method = message["method"].as_str().unwrap_or_default();
-            messages.push((
-                method.trim_start_matches("textDocument/").to_string(),
-                text.trim_end().to_string(),
-            ));
+        fn server(&self) -> &Kakehashi {
+            self.editor.service.inner()
         }
-        messages
+
+        fn edit(&mut self, blocks: &[&str]) -> Reply {
+            self.editor.edit(MARKDOWN_URI, &lua_blocks(blocks))
+        }
+
+        /// What the language server got so far, as `(message, text)`.
+        fn received(&self) -> Vec<(String, String)> {
+            let bytes = std::fs::read(&self.received).unwrap_or_default();
+            let mut rest = std::str::from_utf8(&bytes).unwrap_or_default();
+            let mut messages = Vec::new();
+            while let Some((header, body)) = rest.split_once("\r\n\r\n") {
+                let length = header.trim_start_matches("Content-Length: ");
+                let Some((body, next)) = body.split_at_checked(length.parse().unwrap()) else {
+                    break;
+                };
+                rest = next;
+                let message: Value = serde_json::from_str(body).unwrap();
+                let text = ["/textDocument/text", "/contentChanges/0/text", "/text"]
+                    .iter()
+                    .find_map(|path| message["params"].pointer(path)?.as_str())
+                    .unwrap_or_default();
+                let method = message["method"].as_str().unwrap_or_default();
+                messages.push((
+                    method.trim_start_matches("textDocument/").to_string(),
+                    text.trim_end().to_string(),
+                ));
+            }
+            messages
+        }
+
+        async fn until_received(&self, method: &str, text: &str) {
+            let expected = (method.to_string(), text.to_string());
+            until(&format!("{method} {text}"), || {
+                self.received().contains(&expected)
+            })
+            .await;
+        }
+
+        /// Parses wait until the returned value is dropped: it occupies the only
+        /// thread they have.
+        async fn hold_parses(&self) -> impl Drop + use<> {
+            let (started, start) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let pool = Arc::clone(&self.server().compute_pool);
+            tokio::spawn(async move {
+                let occupy = move || {
+                    let _ = started.send(());
+                    let _ = released.blocking_recv();
+                };
+                pool.run(None, occupy).await
+            });
+            start.await.expect("the compute pool runs");
+            release
+        }
+
+        /// Wait until the pass that forwards `blocks` holds the document while it
+        /// waits for a connection. The caller has locked the connections.
+        async fn until_forwarding(&self, blocks: &[&str]) {
+            let uri = Url::parse(MARKDOWN_URI).unwrap();
+            let server = self.server();
+            let text = lua_blocks(blocks);
+            let lock = server.documents.side_effect_lock(&uri);
+            until("the regions are published", || {
+                let generation = server.cache.semantic_token_generation();
+                server
+                    .documents
+                    .latest_snapshot(&uri)
+                    .and_then(|view| view.slot.snapshot)
+                    .is_some_and(|snapshot| {
+                        *snapshot.text == *text
+                            && snapshot.regions_for_generation(generation).is_some()
+                    })
+            })
+            .await;
+            // Other work holds the document only for a moment.
+            let mut held = 0;
+            until("the pass holds the document", || {
+                held = if lock.try_lock().is_err() {
+                    held + 1
+                } else {
+                    0
+                };
+                held == 5
+            })
+            .await;
+        }
     }
 
-    async fn until_received(&self, method: &str, text: &str) {
-        let expected = (method.to_string(), text.to_string());
-        until(&format!("{method} {text}"), || {
-            self.received().contains(&expected)
-        })
-        .await;
+    /// The save waits behind the forwarding of the text it saves. An edit that
+    /// arrives meanwhile is stored at once, but no server got it yet.
+    #[rstest::rstest]
+    #[case::changes_the_block("x = unsaved", ("didChange", "x = unsaved"))]
+    #[case::replaces_the_block("unsaved", ("didClose", ""))]
+    // On one thread, nothing else can use the connections while the save tries them.
+    #[tokio::test]
+    async fn a_save_behind_a_waiting_forwarding_is_not_lost_to_the_next_edit(
+        #[case] unsaved: &str,
+        #[case] forwarded: (&str, &str),
+    ) {
+        let mut blocks = BlockEditor::open(&["x = old", "x = other"]).await;
+        let service = Arc::clone(&blocks.editor.service);
+        // The pass would keep the handler of its edit waiting.
+        let parses = blocks.hold_parses().await;
+        done(blocks.edit(&["x = saved", "x = other"])).await;
+        let connections = service
+            .inner()
+            .bridge
+            .pool()
+            .lock_connections_for_test()
+            .await;
+        drop(parses);
+        blocks.until_forwarding(&["x = saved", "x = other"]).await;
+        // A save is dropped once the next edit is parsed.
+        let parses = blocks.hold_parses().await;
+
+        let mut save = blocks.editor.save(MARKDOWN_URI);
+        assert!(!poll(&mut save));
+        let edit = blocks.edit(&[unsaved, "x = other"]);
+        drop(connections);
+        done(save).await;
+        drop(parses);
+        done(edit).await;
+        blocks.until_received(forwarded.0, forwarded.1).await;
+
+        let received = blocks.received();
+        let messages: Vec<_> = received
+            .iter()
+            .map(|(method, text)| (method.as_str(), text.as_str()))
+            .filter(|(method, _)| *method != "didOpen")
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                ("didChange", "x = saved"),
+                ("didSave", "x = saved"),
+                ("didSave", "x = other"),
+                forwarded,
+            ]
+        );
     }
 
-    /// Parses wait until the returned value is dropped: it occupies the only
-    /// thread they have.
-    async fn hold_parses(&self) -> impl Drop + use<> {
-        let (started, start) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel::<()>();
-        let pool = Arc::clone(&self.server().compute_pool);
-        tokio::spawn(async move {
-            let occupy = move || {
-                let _ = started.send(());
-                let _ = released.blocking_recv();
-            };
-            pool.run(None, occupy).await
-        });
-        start.await.expect("the compute pool runs");
-        release
+    /// The server has the unsaved text by the time the save gets its turn, so the
+    /// save may not follow it, not even for the block that did not change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_does_not_follow_the_text_of_the_next_edit() {
+        let mut blocks = BlockEditor::open(&["x = old", "x = other"]).await;
+        // Keeps the save behind the first edit. It then stays there until it is
+        // polled, while the parses and their forwarding go on.
+        let held = blocks.editor.hold_writes(MARKDOWN_URI).await;
+        let first = blocks.edit(&["x = saved", "x = other"]);
+        let mut save = blocks.editor.save(MARKDOWN_URI);
+        assert!(!poll(&mut save));
+        let second = blocks.edit(&["x = unsaved", "x = other"]);
+        drop(held);
+        done(first).await;
+        blocks.until_received("didChange", "x = unsaved").await;
+
+        done(save).await;
+        done(second).await;
+        done(blocks.edit(&["x = later", "x = other"])).await;
+        blocks.until_received("didChange", "x = later").await;
+        let received = blocks.received();
+        assert!(
+            received.iter().all(|(method, _)| method != "didSave"),
+            "{received:?}"
+        );
     }
-
-    /// Wait until the pass that forwards `blocks` holds the document while it
-    /// waits for a connection. The caller has locked the connections.
-    async fn until_forwarding(&self, blocks: &[&str]) {
-        let uri = Url::parse(MARKDOWN_URI).unwrap();
-        let server = self.server();
-        let text = lua_blocks(blocks);
-        let lock = server.documents.side_effect_lock(&uri);
-        until("the regions are published", || {
-            let generation = server.cache.semantic_token_generation();
-            server
-                .documents
-                .latest_snapshot(&uri)
-                .and_then(|view| view.slot.snapshot)
-                .is_some_and(|snapshot| {
-                    *snapshot.text == *text && snapshot.regions_for_generation(generation).is_some()
-                })
-        })
-        .await;
-        // Other work holds the document only for a moment.
-        let mut held = 0;
-        until("the pass holds the document", || {
-            held = if lock.try_lock().is_err() {
-                held + 1
-            } else {
-                0
-            };
-            held == 5
-        })
-        .await;
-    }
-}
-
-/// The save waits behind the forwarding of the text it saves. An edit that
-/// arrives meanwhile is stored at once, but no server got it yet.
-#[rstest::rstest]
-#[case::changes_the_block("x = unsaved", ("didChange", "x = unsaved"))]
-#[case::replaces_the_block("unsaved", ("didClose", ""))]
-// On one thread, nothing else can use the connections while the save tries them.
-#[tokio::test]
-async fn a_save_behind_a_waiting_forwarding_is_not_lost_to_the_next_edit(
-    #[case] unsaved: &str,
-    #[case] forwarded: (&str, &str),
-) {
-    let mut blocks = BlockEditor::open(&["x = old", "x = other"]).await;
-    let service = Arc::clone(&blocks.editor.service);
-    // The pass would keep the handler of its edit waiting.
-    let parses = blocks.hold_parses().await;
-    done(blocks.edit(&["x = saved", "x = other"])).await;
-    let connections = service
-        .inner()
-        .bridge
-        .pool()
-        .lock_connections_for_test()
-        .await;
-    drop(parses);
-    blocks.until_forwarding(&["x = saved", "x = other"]).await;
-    // A save is dropped once the next edit is parsed.
-    let parses = blocks.hold_parses().await;
-
-    let mut save = blocks.editor.save(MARKDOWN_URI);
-    assert!(!poll(&mut save));
-    let edit = blocks.edit(&[unsaved, "x = other"]);
-    drop(connections);
-    done(save).await;
-    drop(parses);
-    done(edit).await;
-    blocks.until_received(forwarded.0, forwarded.1).await;
-
-    let received = blocks.received();
-    let messages: Vec<_> = received
-        .iter()
-        .map(|(method, text)| (method.as_str(), text.as_str()))
-        .filter(|(method, _)| *method != "didOpen")
-        .collect();
-    assert_eq!(
-        messages,
-        [
-            ("didChange", "x = saved"),
-            ("didSave", "x = saved"),
-            ("didSave", "x = other"),
-            forwarded,
-        ]
-    );
-}
-
-/// The server has the unsaved text by the time the save gets its turn, so the
-/// save may not follow it, not even for the block that did not change.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_save_does_not_follow_the_text_of_the_next_edit() {
-    let mut blocks = BlockEditor::open(&["x = old", "x = other"]).await;
-    // Keeps the save behind the first edit. It then stays there until it is
-    // polled, while the parses and their forwarding go on.
-    let held = blocks.editor.hold_writes(MARKDOWN_URI).await;
-    let first = blocks.edit(&["x = saved", "x = other"]);
-    let mut save = blocks.editor.save(MARKDOWN_URI);
-    assert!(!poll(&mut save));
-    let second = blocks.edit(&["x = unsaved", "x = other"]);
-    drop(held);
-    done(first).await;
-    blocks.until_received("didChange", "x = unsaved").await;
-
-    done(save).await;
-    done(second).await;
-    done(blocks.edit(&["x = later", "x = other"])).await;
-    blocks.until_received("didChange", "x = later").await;
-    let received = blocks.received();
-    assert!(
-        received.iter().all(|(method, _)| method != "didSave"),
-        "{received:?}"
-    );
 }
