@@ -764,15 +764,14 @@ impl InstallCoordinator {
         })
         .await
         .unwrap_or_else(|error| {
-            log::error!(
-                target: "kakehashi::install",
-                "Loading {language:?} after its install did not finish: {error}"
-            );
             // How far it came is unknown, so nothing built until now may count
             // as current.
             self.cache.bump_semantic_token_generation();
             InstallApplied {
-                load_events: Vec::new(),
+                load_events: vec![crate::language::LanguageEvent::log(
+                    crate::language::LanguageLogLevel::Error,
+                    format!("Loading {language:?} after its install did not finish: {error}"),
+                )],
                 loaded: self.language.has_parser_available(language),
             }
         });
