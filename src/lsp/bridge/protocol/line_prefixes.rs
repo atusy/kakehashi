@@ -10,23 +10,24 @@ use crate::text::lsp_lines;
 /// record only how wide each prefix is; this records what it says, so that an
 /// edit adding lines to the region can be given the prefix those lines need.
 ///
-/// It exists only for a region whose lines all stand behind container markers
-/// (`>`) and indentation, or nothing.
+/// It exists only for a region whose lines of text all stand behind container
+/// markers (`>`) and indentation; a blank line may have nothing ahead of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LinePrefixes {
     /// The prefix an added line takes; `None` when it is not known.
     uniform: Option<Box<str>>,
-    /// The blank lines behind less than, or other than, what the lines of
-    /// text stand behind, by virtual line, ascending.
+    /// The blank lines behind a bare `>`, or behind a prefix that begins with
+    /// none of those of the lines of text, by virtual line, ascending.
     short_lines: Vec<(u32, Box<str>)>,
 }
 
 impl LinePrefixes {
     /// The prefix a line added to the region takes: that of every line of
-    /// text. `None` when those lines do not agree on one, when it is a bare
-    /// marker — a container would take the first space of an added line for
-    /// its marker's — and when a lone CR ends a line of the region, which an
-    /// added LF could join into one line break.
+    /// text. `None` when there is no such line or they do not agree on one,
+    /// when it is a bare marker — a container would take the first space of an
+    /// added line for its marker's — and when a lone CR ends a line of the
+    /// region or the one ahead of it, which an added LF could join into one
+    /// line break.
     pub(super) fn uniform(&self) -> Option<&str> {
         self.uniform.as_deref()
     }
@@ -169,9 +170,9 @@ pub(super) struct LinePrefixSource {
 }
 
 impl LinePrefixSource {
-    /// `None` for a region with a single one of `columns`: no line of it has
-    /// a prefix, but for a region of one line, where the column may as well
-    /// be that of a delimiter it opens after.
+    /// `None` for a region with a single one of `columns`: no line behind the
+    /// first has a prefix, and the first line's column may as well be that of
+    /// a delimiter the region opens after.
     pub(super) fn new(
         host_text: &Arc<str>,
         byte_range: Range<usize>,

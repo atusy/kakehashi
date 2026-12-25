@@ -84,9 +84,9 @@ impl RegionOffset {
         self
     }
 
-    /// What is known of the region's line prefixes: `None` when nothing is,
-    /// because this offset was built without the host text or the columns
-    /// skip something other than line prefixes.
+    /// What is known of the region's line prefixes: `None` when this offset
+    /// was built without the host text, or the region's lines show nothing to
+    /// go by ([`LinePrefixes`]).
     pub(super) fn line_prefixes(&self) -> Option<&LinePrefixes> {
         self.line_prefixes.as_ref()?.prefixes(&self.columns)
     }

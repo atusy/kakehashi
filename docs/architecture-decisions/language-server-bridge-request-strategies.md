@@ -198,8 +198,7 @@ its first with it.
 
 Such an edit is rewritten, not refused, when the region has **one prefix**:
 every line holding text carries the same host text ahead of it, made of `>`
-markers and whitespace only — the reading the formatting pipeline uses
-(concatenated-formatting-pipeline). The prefixes are read by comparison: each
+markers and whitespace only. The prefixes are read by comparison: each
 line of the region must be the host's line behind its prefix, character for
 character, and nothing but a prefix may follow the last one. Text of any other
 kind that a query left out of the region — a comment leader ahead of a line, an
@@ -274,15 +273,15 @@ refused whole, never clamped:
 - **A region without one prefix** (lines of text behind different prefixes,
   such as a lazy continuation line). Where all of them are markers and
   indentation but not the same (a list item indented by tabs here and by spaces
-  there), text on a blank line with yet another prefix is refused as well: what
-  it lacks is not known. So is text in a region of blank lines only, once the
+  there), text on a blank line whose prefix begins with none of theirs is refused
+  as well: what it lacks is not known. So is text in a region of blank lines only, once the
   closing fence or a marker shows that it is in a container.
 - **A block written right behind its marker** (`>a` rather than `> a`). The
   container would take the first space of an added line, or of text on a blank
   one, for its own.
 - **A region with a lone CR ending a line, or the line ahead of it.** An added
   LF could join the CR into one line break. A new text ending in a lone CR is
-  refused in any region: right ahead of an LF it adds no line — the two read as
+  refused wherever its lines would need a prefix: right ahead of an LF it adds no line — the two read as
   one CRLF, as when a formatter turns LF into CRLF — and the offsets do not tell
   what stands behind the range.
 
