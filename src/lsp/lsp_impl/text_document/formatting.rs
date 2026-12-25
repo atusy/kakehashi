@@ -1753,7 +1753,7 @@ fn pipeline_region_text(
 ///   (`>` not `> `; a space-only prefix is left off entirely) so the pipeline
 ///   introduces no trailing-whitespace violations.
 fn reapply_host_line_prefixes(final_text: &str, host_line_prefixes: &[String]) -> String {
-    let lines = split_lsp_lines(final_text);
+    let lines: Vec<_> = crate::text::lsp_lines(final_text).collect();
     if lines.len() <= 1 {
         // Single-line output sits entirely after the first line's host prefix.
         return final_text.to_string();
@@ -1816,29 +1816,8 @@ fn reapply_host_line_prefixes(final_text: &str, host_line_prefixes: &[String]) -
     out
 }
 
-/// Split `text` into LSP lines, each paired with the line end that follows
-/// it: LF, CRLF, or a lone CR (empty for the last line). The host prefixes
-/// are indexed by LSP line, so the pipeline output is split the same way.
-fn split_lsp_lines(text: &str) -> Vec<(&str, &str)> {
-    let bytes = text.as_bytes();
-    let mut lines = Vec::new();
-    let mut line_start = 0;
-    while let Some(index) = text[line_start..].find(['\n', '\r']) {
-        let line_break = line_start + index;
-        let line_end = if bytes[line_break] == b'\r' && bytes.get(line_break + 1) == Some(&b'\n') {
-            line_break + 2
-        } else {
-            line_break + 1
-        };
-        lines.push((&text[line_start..line_break], &text[line_break..line_end]));
-        line_start = line_end;
-    }
-    lines.push((&text[line_start..], ""));
-    lines
-}
-
 /// The number of LSP lines in `text` (1 for empty text): one more than its
-/// line ends, as [`split_lsp_lines`] splits them, counted without collecting.
+/// line ends, as [`crate::text::lsp_lines`] splits them, counted without collecting.
 fn lsp_line_count(text: &str) -> usize {
     let bytes = text.as_bytes();
     1 + bytes

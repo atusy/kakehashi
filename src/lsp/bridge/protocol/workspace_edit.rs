@@ -709,7 +709,7 @@ fn keep_line_prefixes(
     let at_line_start =
         |position: Position, line: u32| position.character == offset.column_for_line(line);
 
-    let lines = split_lines(&e.new_text);
+    let lines: Vec<_> = crate::text::lsp_lines(&e.new_text).collect();
     let (last_text, _) = lines[lines.len() - 1];
     // A lone CR ending the new text joins an LF standing right behind the
     // range into one line break, adding no line. Whether one stands there
@@ -829,7 +829,7 @@ fn keep_line_prefixes(
     Some(kept)
 }
 
-/// Whether an edit with these [`split_lines`] leaves a line of the region
+/// Whether an edit with these [`crate::text::lsp_lines`] leaves a line of the region
 /// that opens with whitespace, or may leave one. Behind a prefix that is a
 /// bare marker (`>` with the code right after it) the container takes the
 /// first of that whitespace for its own.
@@ -851,32 +851,6 @@ fn opens_a_line_with_whitespace(
             None => index == last && !ends_at_line_start,
         }
     })
-}
-
-/// `text` as its lines, each with the line break that ends it: LF, CRLF, or
-/// a lone CR (an LSP line ends at any of them). Never empty: the last entry
-/// is what follows the final line break, with no break of its own.
-fn split_lines(text: &str) -> Vec<(&str, &str)> {
-    let bytes = text.as_bytes();
-    let mut lines = Vec::new();
-    let mut line_start = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        let break_len = match bytes[at] {
-            b'\n' => 1,
-            b'\r' if bytes.get(at + 1) == Some(&b'\n') => 2,
-            b'\r' => 1,
-            _ => {
-                at += 1;
-                continue;
-            }
-        };
-        lines.push((&text[line_start..at], &text[at..at + break_len]));
-        at += break_len;
-        line_start = at;
-    }
-    lines.push((&text[line_start..], ""));
-    lines
 }
 
 /// Whether every text edit targeting `host_uri` keeps the region's per-line
