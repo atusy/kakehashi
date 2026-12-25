@@ -418,7 +418,8 @@ impl InstallCoordinator {
             // A lock held exclusively by an install (staging or publishing)
             // or an uninstall is not evidence of a missing language. Leave the answer
             // to a later pass instead of spawning an install that would find
-            // nothing to do and still reload every document's queries.
+            // nothing to do and still read every language again and refresh every
+            // document.
             QueryChainState::Busy => {
                 self.auto_install
                     .forget_query_dependency_check(language, check.generation);
@@ -614,7 +615,7 @@ impl InstallCoordinator {
                     // The queries were reloaded (by the owner or above); the
                     // retry only needs a tree. Letting it re-decide keeps a
                     // repair request from owning another install and a second
-                    // workspace-wide reload. The reload it would skip already
+                    // refresh of every document. The reload it would skip already
                     // happened, so its completion still authorizes downstream
                     // work for the repaired queries.
                     let mut retried = Box::pin(self.maybe_auto_install_language(
