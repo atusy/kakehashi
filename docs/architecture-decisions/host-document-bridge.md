@@ -232,11 +232,12 @@ Partially implemented:
     revalidates and publishes under the same edit lock, so neither the
     wait-to-snapshot window nor an in-flight downstream request can commit
     diagnostics for an obsolete saved version. Background diagnostic ownership
-    is ordered by `(incarnation, content version, settings generation, trigger)`, with
-    `didSave > didChange > didOpen` at an equal version and settings generation;
-    a late parse/debounce registration therefore cannot cancel the
-    already-registered save trigger, while a newer configuration generation
-    can legitimately supersede it.
+    is ordered by `(incarnation, content version, surface generation, trigger)`, with
+    `didSave > didChange > didOpen` at an equal version and surface generation. The
+    surface generation is the settings generation, then the generation of the
+    languages, which a finished install raises too. A late parse/debounce
+    registration therefore cannot cancel the already-registered save trigger,
+    while newer settings or languages can legitimately supersede it.
     Tasks remain behind a start gate until that ownership registration wins;
     shutdown permanently closes registration before aborting current tasks.
 
