@@ -257,3 +257,31 @@ fn the_previous_projects_answer_does_not_prevent_the_switch() {
         timing(settings, "debounceMs") == 400
     });
 }
+
+/// The previous project's answer can also hide what is wrong with the new
+/// project's file, until the answer that replaces it. The editor's settings
+/// are fine then, so the message must not send the user looking there only.
+#[test]
+fn an_invalid_file_that_an_answer_hid_is_reported_as_such() {
+    let patient = TempDir::new().unwrap();
+    let broken = TempDir::new().unwrap();
+    std::fs::write(
+        broken.path().join("kakehashi.toml"),
+        "[features.\"textDocument/publishDiagnostics\"]\ndebounceMs = 2000\n",
+    )
+    .unwrap();
+    let mut client = start(
+        &patient,
+        Value::Null,
+        publish_diagnostics(json!({ "maxWaitMs": 5000 })),
+    );
+    switch_project(&mut client, &patient, &broken);
+    answer_pull(&mut client, json!({}));
+
+    let shown = client
+        .wait_for_notification("window/showMessage", Duration::from_secs(10))
+        .expect("the invalid file should be reported");
+    let message = shown["message"].as_str().unwrap_or_default();
+    assert!(message.contains("debounceMs"), "shown: {shown}");
+    assert!(message.contains("configuration file"), "shown: {shown}");
+}
