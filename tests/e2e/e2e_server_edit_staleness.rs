@@ -403,3 +403,78 @@ fn e2e_command_right_behind_an_edit_runs_on_the_edited_text() {
 
     shutdown_client(&mut client);
 }
+
+/// A command can go on working with the text it started from after the server
+/// has received a newer one, and an edit without a version does not say so.
+#[test]
+fn e2e_unversioned_edit_is_refused_when_the_text_changed_during_its_command() {
+    let (mut client, config_dir) = init_client("```lua\nlocal target = victim\n```\n");
+    poll_until(300, 100, || {
+        let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+        (held["result"] == json!(true)).then_some(())
+    })
+    .expect("the block is open downstream");
+    let command =
+        |command: &str, argument: &str| json!({ "command": command, "arguments": [argument] });
+    client.send_request(
+        "workspace/executeCommand",
+        command("mock.compute", "unversioned"),
+    );
+    let commands_received = || {
+        std::fs::read_to_string(wire_log(&config_dir))
+            .unwrap_or_default()
+            .matches("workspace/executeCommand")
+            .count()
+    };
+    let before = commands_received();
+    let sending = client.send_request_async(
+        "workspace/executeCommand",
+        command("mock.send-computed", "after-next-change"),
+    );
+    poll_until(300, 100, || (commands_received() > before).then_some(()))
+        .expect("the server starts the command");
+    let position = json!({ "line": 1, "character": 5 });
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{ "range": { "start": position, "end": position }, "text": " " }]
+        }),
+    );
+    let deadline = Instant::now() + EDIT_TIMEOUT;
+    let answer = loop {
+        let message = client
+            .receive_any_message(deadline.saturating_duration_since(Instant::now()))
+            .expect("the command is answered");
+        assert_ne!(
+            message["method"], "workspace/applyEdit",
+            "an edit computed for the old text was placed in the new one: {message}"
+        );
+        if message["id"] == json!(sending) && message.get("method").is_none() {
+            break message;
+        }
+    };
+    assert_eq!(answer["result"]["applied"], json!(false), "{answer}");
+    assert!(
+        answer["result"]["failureReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("while the server was working on the edit")),
+        "{answer}"
+    );
+
+    // The next command knows the text, and its edit goes through at once.
+    client.send_request(
+        "workspace/executeCommand",
+        command("mock.compute", "unversioned"),
+    );
+    let sending =
+        client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+    assert_eq!(
+        next_forwarded_edit(&mut client, Instant::now() + EDIT_TIMEOUT),
+        ("computed earlier".to_string(), 1, 16)
+    );
+    let answer = client.receive_response_for_id_public(sending);
+    assert_eq!(answer["result"]["applied"], json!(true), "{answer}");
+
+    shutdown_client(&mut client);
+}

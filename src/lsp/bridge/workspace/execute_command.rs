@@ -629,7 +629,9 @@ impl LanguageServerPool {
                 }
                 return None;
             }
+            handle.router().record_command(request_id);
             if let Err(e) = handle.send_request(request, request_id) {
+                handle.router().forget_command(request_id);
                 drop(connections);
                 warn!(
                     target: "kakehashi::bridge",

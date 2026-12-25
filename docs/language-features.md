@@ -398,7 +398,9 @@ answered `applied: false` locally; it never reaches the editor and no action
 is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or
 whose document version is not the last one sent to it: its positions refer to
-other text. A translated edit names the version your editor gave the text it was
+other text. An edit without a version is refused if you changed the block after
+running the command it comes from and the server has not finished that command.
+A translated edit names the version your editor gave the text it was
 placed in, if the editor declares `workspace.workspaceEdit.documentChanges`, so
 that the editor can refuse it when you typed while it was on its way. When a `window/showDocument` request from a server without the
 current text is translated to the host document, its selection is dropped.

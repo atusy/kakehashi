@@ -39,10 +39,12 @@ const METHOD: &str = "workspace/applyEdit";
 /// Handle a `workspace/applyEdit` request, relaying the editor's
 /// `ApplyWorkspaceEditResponse` back to the downstream asynchronously (the
 /// forwarding loop answers `applied: false` locally — no editor round-trip —
-/// when the editor never declared `workspace.applyEdit`).
+/// when the editor never declared `workspace.applyEdit`). `text_sequence` is
+/// explained at [`UpstreamRequest::ApplyEdit`].
 pub(in crate::lsp::bridge) fn handle(
     message: &serde_json::Value,
     id: jsonrpc::Id,
+    text_sequence: u64,
     server_prefix: &str,
     deps: &ServerRequestDeps,
 ) {
@@ -118,6 +120,7 @@ pub(in crate::lsp::bridge) fn handle(
             params,
             connection: deps.connection_key.clone(),
             connection_generation: deps.connection_generation,
+            text_sequence,
             reply: reply_tx,
             cancel,
         })

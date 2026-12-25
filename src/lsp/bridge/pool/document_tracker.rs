@@ -145,6 +145,12 @@ impl SentContent {
         self.version
     }
 
+    /// Whether the send was recorded when [`DocumentTracker::sync_sequence`]
+    /// stood at `sequence`.
+    pub(crate) fn recorded_by(&self, sequence: u64) -> bool {
+        self.sequence <= sequence
+    }
+
     /// Whether the content sent was exactly `content`, up to a collision of
     /// [`content_fingerprint`].
     pub(crate) fn is_text(&self, content: &str) -> bool {
@@ -219,7 +225,7 @@ pub(crate) struct DocumentTracker {
     /// virtual document was re-sent after a given point (see
     /// [`Self::downstream_holds`]). Advanced under the `document_fingerprints`
     /// lock, so the stamps in that map follow the order of recording.
-    sync_sequence: AtomicU64,
+    sync_sequence: Arc<AtomicU64>,
     /// Tracks which virtual documents were opened for each host document.
     ///
     /// Each OpenedVirtualDoc stores its connection key for reverse lookup during didClose.
@@ -258,7 +264,7 @@ impl DocumentTracker {
         Self {
             document_versions: Mutex::new(HashMap::new()),
             document_fingerprints: std::sync::Mutex::new(HashMap::new()),
-            sync_sequence: AtomicU64::new(0),
+            sync_sequence: Arc::default(),
             host_to_virtual: Mutex::new(HashMap::new()),
             opened_documents: DashMap::new(),
             virtual_to_servers: DashMap::new(),
@@ -854,6 +860,11 @@ impl DocumentTracker {
     /// afterwards.
     pub(super) fn sync_sequence(&self) -> u64 {
         self.sync_sequence.load(Ordering::SeqCst)
+    }
+
+    /// The counter behind [`Self::sync_sequence`], for a connection's router.
+    pub(super) fn text_sequence(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.sync_sequence)
     }
 
     /// Whether `connection` was last sent exactly `content` for `virtual_uri`,
