@@ -129,7 +129,7 @@ impl Drop for SingleFlightPull<'_> {
 ///
 /// The await lives in a service future the server joins on, so an answer that
 /// never comes must not be waited for indefinitely. Generous, because the cost
-/// of giving up early is a session running on file settings alone.
+/// of giving up early is a session running on outdated settings.
 const CONFIGURATION_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a client-supplied configuration reached kakehashi.
@@ -155,22 +155,13 @@ impl Kakehashi {
     /// Editors that send `didChangeConfiguration` with no usable `settings`
     /// (VS Code most prominently) expect the server to pull instead. The
     /// answer is not a delta and not a snapshot of kakehashi's own state — it
-    /// is the client's configuration for the scope asked, one layer among the
-    /// rest, and ingested exactly as a push of the same section would be. It
-    /// differs from a push in one respect: being the client's whole
-    /// configuration, it replaces the previous answer rather than accumulating
-    /// over it (pushes still accumulate, #734), and lands at its own arrival.
+    /// is the client's whole configuration for the scope asked. So it replaces
+    /// the previous answer, where a push accumulates (#734), and lands at its
+    /// own arrival.
     ///
-    /// The item's `scopeUri` is the selected configuration root — the one
-    /// directory every client layer is anchored to and the project config is
-    /// read from. kakehashi resolves one effective settings snapshot for the
-    /// whole process, and that root is what it is resolved for, so asking for
-    /// the root's scope asks for exactly what the single snapshot means. Any
-    /// other folder's configuration would be promoted to global; per-folder
-    /// resolution is not implemented. A root that is not a `file:` location
-    /// the client named — the launch directory kakehashi fell back to, or no
-    /// root at all — is not the client's to answer for, so that session asks
-    /// unscoped, for the client's global settings.
+    /// The scope is the root the one settings snapshot is resolved for, and
+    /// none when that root is not the client's to answer for (see
+    /// downstream-settings-propagation).
     ///
     /// The answer is trusted as authored: a field written as an empty container
     /// clears the layer below, exactly as the same spelling would in a config
@@ -447,8 +438,7 @@ impl Kakehashi {
         // read below is part of that: `didChangeWorkspaceFolders` stores a new
         // root inside this same transaction, and anchoring against a root read
         // outside it pins this push to a workspace the session may already have
-        // left — permanently, since anchoring yields absolute paths that no
-        // later reload re-bases.
+        // left, until something rebuilds the settings from the layers.
         let reload = lock_settings_reload().await;
 
         // A pushed path is workspace-local, matching `initializationOptions`:
