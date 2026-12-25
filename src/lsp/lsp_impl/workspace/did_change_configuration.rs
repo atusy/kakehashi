@@ -12,6 +12,7 @@ use crate::error::LockResultExt;
 use crate::lsp::settings::SettingsLoadOutcome;
 use crate::lsp::settings_manager::ConfigRoot;
 
+use super::super::client_layers::ClientLayers;
 use super::super::{Kakehashi, ReloadTrigger, lock_settings_reload};
 
 fn settings_payload(settings: Value) -> (Value, Vec<String>) {
@@ -144,25 +145,6 @@ pub(crate) enum ConfigurationIngress {
     Pull {
         asked_at: std::sync::Arc<ConfigRoot>,
     },
-}
-
-impl ConfigurationIngress {
-    fn describe(&self) -> &'static str {
-        match self {
-            Self::Push => "workspace/didChangeConfiguration",
-            Self::Pull { .. } => "the configuration read from the client",
-        }
-    }
-
-    /// What to say once the layer is in effect. A pull runs at startup for
-    /// every capable client, where "Configuration updated!" would describe an
-    /// event the user did not cause.
-    fn applied_message(&self) -> &'static str {
-        match self {
-            Self::Push => "Configuration updated!",
-            Self::Pull { .. } => "Applied the configuration read from the client",
-        }
-    }
 }
 
 impl Kakehashi {
@@ -390,9 +372,8 @@ impl Kakehashi {
                 ConfigurationIngress::Push => {
                     self.notifier()
                         .log_warning(format!(
-                            "{} rejected configuration update containing unknown or mixed-format \
-                             key(s): {}",
-                            ingress.describe(),
+                            "workspace/didChangeConfiguration rejected configuration update \
+                             containing unknown or mixed-format key(s): {}",
                             format_rejected_keys(&unknown_keys)
                         ))
                         .await;
@@ -458,7 +439,6 @@ impl Kakehashi {
 
     /// Accumulate a pushed layer over the settings in effect.
     async fn apply_pushed_layer(&self, mut parsed: RawWorkspaceSettings) {
-        let ingress = ConfigurationIngress::Push;
         // Retain the authored relative paths for a future workspace-root
         // reload; the copy applied below is anchored to the root current now.
         let replay_layer = parsed.clone();
@@ -513,41 +493,26 @@ impl Kakehashi {
             return;
         };
 
-        match WorkspaceSettings::try_from_settings(
+        let settings = WorkspaceSettings::try_from_settings(
             &merged_ts,
             self.home_dir.as_deref(),
             crate::config::expand::with_kakehashi_defaults(|var| std::env::var(var).ok()),
-        ) {
-            Ok(settings) => {
-                // Remembered under the same reload transaction that publishes
-                // the merged settings, so a concurrent workspace-root change
-                // cannot rebuild the layers from a half-updated override.
-                self.client_layers
-                    .write()
-                    .recover_poison("client_layers push")
-                    .append_pushed(replay_layer);
-                let warnings = Self::misconfigured_settings_warnings(&settings);
-                self.apply_raw_settings_locked(
-                    &reload,
-                    ReloadTrigger::Configuration,
-                    merged_ts,
-                    settings,
-                )
-                .await;
-                drop(reload);
-                self.warn_on_misconfigured_settings(&warnings).await;
-                self.notifier().log_info(ingress.applied_message()).await;
-            }
-            Err(errs) => {
-                drop(reload);
-                let event = crate::lsp::SettingsEvent::error(format!(
-                    "Invalid configuration: {errs}. \
-                     This configuration has been discarded; previous settings remain in effect. \
-                     Please correct the invalid settings or remove them from your config.",
-                ));
-                self.notifier().log_settings_events(&[event]).await;
-            }
-        }
+        )
+        .map_err(|errs| errs.to_string());
+        let mut layers = self
+            .client_layers
+            .read()
+            .recover_poison("client_layers push")
+            .clone();
+        layers.append_pushed(replay_layer);
+        self.commit_client_layers(
+            reload,
+            layers,
+            merged_ts,
+            settings,
+            ConfigurationIngress::Push,
+        )
+        .await;
     }
 
     /// Put a pull answer in place of the previous one and rebuild the
@@ -603,39 +568,30 @@ impl Kakehashi {
         } = self
             .recompose_client_layers(base, asked_at.path.as_deref(), layers.to_fold_order())
             .await;
-        match settings {
-            Ok(settings) => {
-                // Committed under the same transaction that publishes the
-                // rebuilt settings, so the retained layers never describe a
-                // snapshot other than the one in effect.
-                *self
-                    .client_layers
-                    .write()
-                    .recover_poison("client_layers pull") = layers;
-                let warnings = Self::misconfigured_settings_warnings(&settings);
-                let outcome = self
-                    .apply_raw_settings_locked(
-                        &reload,
-                        ReloadTrigger::Configuration,
-                        raw_settings,
-                        settings,
-                    )
-                    .await;
-                drop(reload);
-                // A pull-model editor asks on every settings change, most of
-                // them not kakehashi's, so most answers repeat the one in
-                // effect. Whether such an answer still needs a reload is
-                // decided above, where changed parser and query files count
-                // too; one that needed none is not worth repeating the
-                // warnings and the message for.
-                if !outcome.languages_reloaded {
-                    return;
-                }
-                self.warn_on_misconfigured_settings(&warnings).await;
-                self.notifier()
-                    .log_info(ConfigurationIngress::Pull { asked_at }.applied_message())
-                    .await;
-            }
+        self.commit_client_layers(
+            reload,
+            layers,
+            raw_settings,
+            settings,
+            ConfigurationIngress::Pull { asked_at },
+        )
+        .await;
+    }
+
+    /// Put `layers` and the settings made from them in effect, both under the
+    /// one `reload` transaction, so the retained layers never describe a
+    /// snapshot other than the one in effect. Settings that are not valid
+    /// leave both as they were.
+    async fn commit_client_layers(
+        &self,
+        reload: tokio::sync::MutexGuard<'static, ()>,
+        layers: ClientLayers,
+        raw_settings: RawWorkspaceSettings,
+        settings: Result<WorkspaceSettings, String>,
+        ingress: ConfigurationIngress,
+    ) {
+        let settings = match settings {
+            Ok(settings) => settings,
             Err(errs) => {
                 drop(reload);
                 let event = crate::lsp::SettingsEvent::error(format!(
@@ -644,8 +600,38 @@ impl Kakehashi {
                      Please correct the invalid settings or remove them from your config.",
                 ));
                 self.notifier().log_settings_events(&[event]).await;
+                return;
             }
-        }
+        };
+        *self
+            .client_layers
+            .write()
+            .recover_poison("client_layers commit") = layers;
+        let warnings = Self::misconfigured_settings_warnings(&settings);
+        let outcome = self
+            .apply_raw_settings_locked(
+                &reload,
+                ReloadTrigger::Configuration,
+                raw_settings,
+                settings,
+            )
+            .await;
+        drop(reload);
+        let applied = match ingress {
+            ConfigurationIngress::Push => "Configuration updated!",
+            // Pull-model editors notify on every settings change, most of
+            // them not kakehashi's, so most answers repeat the one in effect.
+            // Whether such an answer still needs a reload was decided above,
+            // where changed parser and query files count too; one that needed
+            // none is not worth repeating the warnings and the message for.
+            ConfigurationIngress::Pull { .. } if !outcome.languages_reloaded => return,
+            // Also runs at startup for every capable client, where
+            // "Configuration updated!" would describe an event the user did
+            // not cause.
+            ConfigurationIngress::Pull { .. } => "Applied the configuration read from the client",
+        };
+        self.warn_on_misconfigured_settings(&warnings).await;
+        self.notifier().log_info(applied).await;
     }
 }
 
