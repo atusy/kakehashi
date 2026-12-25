@@ -274,8 +274,10 @@ refused whole, never clamped:
   such as a lazy continuation line). Where all of them are markers and
   indentation but not the same (a list item indented by tabs here and by spaces
   there), text on a blank line whose prefix begins with none of theirs is refused
-  as well: what it lacks is not known. So is text in a region of blank lines only, once the
-  closing fence or a marker shows that it is in a container.
+  as well: what it lacks is not known. So is text at the start of a line in a region of
+  blank lines only, once the closing fence or a marker shows that it is in a
+  container. Behind whitespace of the region's own, the container has all of its
+  prefix, there as in any region, and the text goes out as written.
 - **A block written right behind its marker** (`>a` rather than `> a`). The
   container would take the first space of an added line, or of text on a blank
   one, for its own.
