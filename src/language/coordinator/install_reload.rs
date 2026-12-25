@@ -556,19 +556,21 @@ mod tests {
         then: impl FnOnce(&LanguageCoordinator),
     ) -> LanguageLoadResult {
         let coordinator = Arc::new(coordinator);
-        let load = tokio::spawn({
-            let coordinator = Arc::clone(&coordinator);
-            async move { coordinator.ensure_language_loaded_async(LUA).await }
-        });
-        tokio::task::yield_now().await;
-        // Without yielding, so that the load cannot return.
+        let mut load = std::pin::pin!(coordinator.ensure_language_loaded_async(LUA));
+        {
+            // The load starts with this poll and cannot publish during it.
+            let _publishing = coordinator.registration_lock.lock().unwrap();
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(load.as_mut().poll(&mut context).is_pending());
+        }
+        // It returns only when it is polled again.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !coordinator.has_parser_available(LUA) {
             assert!(std::time::Instant::now() < deadline, "the load never ended");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         then(&coordinator);
-        load.await.unwrap()
+        load.await
     }
 
     /// A load's messages are reported once. A skipped pattern in a query file
