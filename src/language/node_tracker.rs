@@ -2400,6 +2400,69 @@ mod tests {
         assert_eq!(after, region, "so the region still re-keys");
     }
 
+    /// Mint `keys` like a resolution outside the parse pass, which may not name
+    /// every region.
+    fn resolve_regions(
+        tracker: &NodeTracker,
+        uri: &Url,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                tracker.mint_epoch(uri),
+                1,
+                OtherNamedLayers::Keep,
+                keys.iter()
+                    .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+            )
+            .expect("an unshifted latch mints")
+    }
+
+    /// A resolution can come between an edit and the batch of its parse pass.
+    /// It must not drop a region it does not name, and must leave the parse
+    /// pass what it needs to follow that region.
+    #[test]
+    fn resolution_leaves_a_region_it_does_not_name_to_the_parse_pass() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("resolution_before_parse_pass");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        resolve_regions(&tracker, &uri, &[(40, 50, "code")]);
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 20, "code", 1))
+        );
+
+        let after = mint_regions(&tracker, &uri, &[(10, 25, "code"), (40, 50, "code")]);
+        assert_eq!(after[0], region);
+    }
+
+    /// A resolution cannot tell whether the tracked region at a start is gone,
+    /// so it does not hand its id on. The parse pass then confirms the new id
+    /// and drops the old one: the region is reopened, never confused.
+    #[test]
+    fn resolution_mints_a_moved_region_anew_and_the_parse_pass_confirms_it() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("resolution_moved_region");
+        tracker.open_incarnation(&uri, 1);
+        let [region] = mint_regions(&tracker, &uri, &[(10, 20, "code")])[..] else {
+            unreachable!()
+        };
+
+        tracker.apply_input_edits(&uri, &[EditInfo::new(20, 20, 25)]);
+        let resolved = resolve_regions(&tracker, &uri, &[(10, 25, "code")]);
+        assert_ne!(resolved, [region]);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
+
+        assert_eq!(mint_regions(&tracker, &uri, &[(10, 25, "code")]), resolved);
+        assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
     /// The region batch is the authority on regions only: the node ids
     /// clients hold for the host tree and injected trees are not its to retire.
     #[test]
