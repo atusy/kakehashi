@@ -201,16 +201,25 @@ every line holding text carries the same host text ahead of it, made of `>`
 markers and whitespace only — the reading the formatting pipeline uses
 (concatenated-formatting-pipeline). Text of any other kind ahead of a line,
 such as a comment leader a query left out of the region, is the host's own and
-is never repeated. With one prefix:
+is never repeated. That every line has the same text ahead of it is no evidence
+to the contrary: a string whose lines all open with an escape its query excludes
+looks just like that. With one prefix:
 
 - A line the edit adds takes the prefix. Left empty, it takes the prefix
   without its trailing whitespace (`>`, or nothing in a list item), as the host
-  writes its own blank lines.
+  writes its own blank lines. The one exception is an empty line inserted at the
+  end of a line, or beside another edit at the start of one: the edit does not
+  tell that nothing follows, and the prefix stays whole.
 - The line the edit's range ends on takes the prefix as well. When the new
   text ends with a line break right at that line's start, the line is left as
   it was instead, behind the prefix it had.
 - Text landing on a blank line whose prefix is that shorter form brings the
-  rest of the prefix with it.
+  rest of the prefix with it, and replaces a prefix that does not begin the
+  region's (a tab where the lines of text have spaces, a marker indented
+  differently). This is the one rewrite
+  of edits that break no prefix by their widths: behind the shorter form the
+  text would leave the list item, or lose a space to the blockquote's marker.
+  Every other edit that breaks no prefix is relayed as the server wrote it.
 - The line after the region's final line break is the host's (a closing fence
   behind a prefix the region does not record). An edit reaching it must end
   with a line break, lines added right there take the prefix from their first
@@ -224,14 +233,22 @@ inlay-hint `textEdits`, and the request's own edits in a `WorkspaceEdit`
 The edits of one array are rewritten one by one, each against the document as
 it stands. Two rewrites lean on a line's prefix being in the host as it is —
 completing a blank line's prefix, and taking a prefix out with trailing whole
-lines — and are refused when another edit of the array is on that line.
+lines — and are refused when another edit of the array is on that line, unless
+all of them insert whole lines ahead of it.
+
+`completionItem/resolve` and `inlayHint/resolve` send an item back to its
+server. The envelope of an item with rewritten edits keeps them as the server
+wrote them, and those are sent: a server that fills fields into what it was sent
+would otherwise answer with the prefixes in its text, to be given them again.
 
 Everywhere else the earlier rule stands — an edit that would break a prefix is
 refused whole, never clamped:
 
 - **A completion item's own insertion** (and a color presentation's edits).
   The editor indents the lines after the first by `insertTextMode`, whose
-  default is the client's, so no rewritten text is right for every client.
+  default is the client's, so no rewritten text is right for every client. An
+  insertion of one line is relayed as it is, also on a blank line with a shorter
+  prefix, where it lands like text typed at the cursor.
 - **An edit a server addressed to the host document itself.** It is in host
   coordinates, and nothing tells whether its text already carries the
   prefixes.
@@ -239,15 +256,26 @@ refused whole, never clamped:
   apply one after another, so the later ones are not positioned in the
   document the prefixes were read from.
 - **The request's own edits beside ones the server addressed to the host
-  document.** They would share an array or a sequence with edits the rewrite
-  never read.
+  document**, or beside a file operation on it. They would share an array or a
+  sequence with edits the rewrite never read, or follow an operation that leaves
+  open which document they reach.
 - **A region without one prefix** (lines of text behind different prefixes,
-  such as a lazy continuation line), and **an offset that knows only the
-  widths** — one echoed back in a resolve envelope and not rebuilt from the
-  live parse, as on `inlayHint/resolve`.
+  such as a lazy continuation line). Where all of them are markers and
+  indentation but not the same (a list item indented by tabs here and by spaces
+  there), text on a blank line with yet another prefix is refused as well: what
+  it lacks is not known.
+- **A line opening with whitespace behind a bare marker** (`>a` rather than
+  `> a`). The container would take the first of it for its own.
 - **A new text ending in a lone CR.** Right ahead of an LF it adds no line —
   the two read as one CRLF, as when a formatter turns LF into CRLF — and the
-  offsets do not tell what stands behind the range.
+  offsets do not tell what stands behind the range. For the same reason a new
+  text that opens with an LF at a line's start is refused where a lone CR ends a
+  line of the region.
+
+One gap is open: a fence that nothing closes, holding a single line of text
+(`> ```lua` and `> a` at the end of the document). The grammar excludes nothing
+from such a region, so it looks like one that opens after a delimiter on its
+line, whose further lines have no prefix, and a line added there gets none.
 
 Refusal was the only rule at first, because a region's offsets recorded how
 wide each prefix is and not what it says. The text now travels with an offset
@@ -305,9 +333,8 @@ whether it is what the user wants depends on the injection.
   possibly semantically incomplete without its auto-import (availability over
   fidelity, with a warn log).
 - The same holds for inlay-hint `textEdits` (the hint is kept, its
-  accept-edit set drops whole; lazily materialized edits from
-  `inlayHint/resolve` pass the guard without the rewrite, and a rejected set
-  leaves the eager one in place). Color presentations are only guarded (an
+  accept-edit set drops whole; where `inlayHint/resolve` answers with a
+  rejected set, the eager one stays in place). Color presentations are only guarded (an
   unsafe explicit or implicit label-replacement edit drops the presentation;
   unsafe additionalTextEdits drop as an array).
 
