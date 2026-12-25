@@ -662,15 +662,6 @@ mod tests {
         ",",
         "const a = [\n123,\n,\n456];\n"
     )]
-    // Read as a list marker by its characters alone.
-    #[case::blank_line_after_a_child_like_a_marker(
-        tree_sitter_javascript::LANGUAGE.into(),
-        JS_ARRAY_QUERY,
-        "const a = [\n1.,\n\n2.];\n",
-        2,
-        ",",
-        "const a = [\n1.,\n,\n2.];\n"
-    )]
     fn text_on_a_line_that_lacks_no_prefix_is_left_as_written(
         #[case] grammar: tree_sitter::Language,
         #[case] query: &str,

@@ -256,6 +256,11 @@ mod tests {
             read("\u{3000}a\n\u{3000}b\n", 3..10, "a\nb\n", &[1, 1, 0]),
             Some(LinePrefixes::for_test("\u{3000}", &[]))
         );
+        // The last line is one of the region's if it has a prefix.
+        assert_eq!(
+            read("> a\n>", 2..5, "a\n", &[2, 1]),
+            Some(LinePrefixes::for_test("> ", &[(1, ">")]))
+        );
         // The region may end inside a line of the host, or right behind the
         // prefix of one.
         assert_eq!(
@@ -289,6 +294,10 @@ mod tests {
         assert_eq!(read("> a\r> b\n", 2..8, "a\rb\n", &[2, 2, 0]), None);
         // The line break ahead of the region counts too.
         assert_eq!(read("x\r> a\n> b\n", 4..10, "a\nb\n", &[2, 2, 0]), None);
+        assert_eq!(
+            read("x\r> a\n>\n> b\n", 4..12, "a\n\nb\n", &[2, 1, 2, 0]),
+            Some(LinePrefixes::for_test(None, &[(1, ">")]))
+        );
         // What a blank line lacks is known all the same.
         assert_eq!(
             read("> a\r>\r", 2..6, "a\r\r", &[2, 1, 0]),
@@ -320,6 +329,11 @@ mod tests {
             Some(LinePrefixes::for_test(None, &[(0, ""), (1, ""), (2, "")]))
         );
         assert_eq!(read("\n\n```\n", 0..2, "\n\n", &[0, 0, 0]), None);
+        // So does a marker of their own, where nothing closes the fence.
+        assert_eq!(
+            read(">\n>\n", 1..4, "\n\n", &[1, 1, 0]),
+            Some(LinePrefixes::for_test(None, &[(0, ">"), (1, ">"), (2, "")]))
+        );
     }
 
     #[test]
@@ -328,6 +342,10 @@ mod tests {
         assert_eq!(read("> a\n> c\n", 2..8, "a\nb\n", &columns), None);
         assert_eq!(read("> a\n", 2..8, "a\nb\n", &columns), None);
         assert_eq!(read("", 2..8, "a\nb\n", &columns), None);
+        assert_eq!(read("> a\r> b\r", 2..8, "a\nb\n", &columns), None);
+        // More lines in the host than in the region.
+        assert_eq!(read("  a\n  b >\n", 2..9, "a\nb", &[2, 2]), None);
+        assert_eq!(read("> a\n>\n> ```\n", 2..8, "a\n", &[2, 0]), None);
         // A line break of the region that is half of one in the host.
         assert_eq!(
             read("> a\r> \n> b\n", 2..11, "a\r\nb\n", &[2, 2, 2, 0]),

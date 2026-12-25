@@ -2562,6 +2562,11 @@ mod tests {
                     "range": adds_a_line()["range"], "newText": "x\n", "annotationId": "a"
                 }] }
             ] }),
+            // Another document's edits are no concern of the region's.
+            json!({ "changes": {
+                virtual_uri.clone(): [adds_a_line()],
+                "file:///project/other.lua": [adds_a_line()],
+            } }),
         ];
 
         for shape in shapes {
