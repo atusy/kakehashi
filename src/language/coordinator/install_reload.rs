@@ -135,6 +135,8 @@ impl LanguageCoordinator {
             .load(std::sync::atomic::Ordering::Acquire)
             != reload.generation
         {
+            // The server does not get here, because one lock serializes its
+            // settings loads and installs, but this type does not know that.
             return;
         }
         for ChangedLanguage {
