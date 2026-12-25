@@ -1,6 +1,8 @@
 //! A request sees every change of the text that was sent before it, whatever
-//! else the server is doing with the document. Unless it has to wait for the
-//! parse, it sees none that was sent after it (#342).
+//! else the server is doing with the document. (The one exception, a reopening that
+//! takes longer than the server lets a request wait, does not come up here.) A
+//! request about a parsed text that waits for nothing sees no change that was sent
+//! after it (#342).
 //!
 //! Each test sends a burst of messages without waiting in between, as an
 //! editor does. The asked language server is attached to the host document, so
