@@ -637,6 +637,12 @@ fn keep_line_prefixes(
     if last_text.is_empty() && lines.len() > 1 && lines[lines.len() - 2].1 == "\r" {
         return None;
     }
+    // Likewise a leading LF joins a lone CR standing right ahead of the
+    // range: the first line break of the new text is then none, and the
+    // region holds one line less than it seems to add.
+    if lines[0] == ("", "\n") && prefixes.has_lone_cr() && at_line_start(start, start_line) {
+        return None;
+    }
     let mut new_text = String::with_capacity(e.new_text.len() + lines.len() * uniform.len());
 
     if after_region(start) {
@@ -2140,6 +2146,49 @@ mod tests {
         ] {
             let edits = std::slice::from_ref(&edit);
             assert_eq!(host_after(region, edits), None, "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn placing_never_reads_an_lf_that_joins_the_line_break_ahead_as_an_added_line() {
+        // `a` ends with a lone CR: an LF at the start of `b` makes that one
+        // CRLF in the virtual document, while in the host the prefix would
+        // stand between the two.
+        let with_lone_cr = |region: PrefixedRegion| PrefixedRegion {
+            offset: region
+                .offset
+                .clone()
+                .with_line_prefixes(Some(std::sync::Arc::new(
+                    LinePrefixes::for_test("> ", &[]).with_lone_cr_for_test(),
+                ))),
+            ..region
+        };
+        let edits = [
+            text_edit((1, 0), (1, 0), "\n"),
+            text_edit((1, 0), (1, 1), "\nx"),
+            text_edit((2, 0), (2, 0), "\n"),
+        ];
+        for edit in &edits {
+            let edit = std::slice::from_ref(edit);
+            assert_eq!(
+                host_after(&with_lone_cr(quoted_ab()), edit),
+                None,
+                "{edit:?}"
+            );
+            // Behind any other line break it is a line of its own.
+            assert!(host_after(&quoted_ab(), edit).is_some(), "{edit:?}");
+        }
+        // Text ahead of the LF keeps the two apart, and so does a position
+        // inside a line.
+        for edit in [
+            text_edit((1, 0), (1, 0), "x\n"),
+            text_edit((1, 1), (1, 1), "\nx"),
+        ] {
+            let edit = std::slice::from_ref(&edit);
+            assert!(
+                host_after(&with_lone_cr(quoted_ab()), edit).is_some(),
+                "{edit:?}"
+            );
         }
     }
 

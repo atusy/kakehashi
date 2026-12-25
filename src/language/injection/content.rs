@@ -138,6 +138,9 @@ pub(crate) struct LinePrefixes {
     /// The blank lines whose prefix no line of text has, by virtual line,
     /// ascending.
     blank_lines: Vec<(u32, Box<str>)>,
+    /// Whether a lone CR ends a line of the region, or the host line ahead
+    /// of it.
+    has_lone_cr: bool,
 }
 
 impl LinePrefixes {
@@ -171,6 +174,13 @@ impl LinePrefixes {
         })
     }
 
+    /// Whether a line of the region may start right behind a lone CR, which
+    /// an LF put there would join into one line break. Where in the region is
+    /// not said: such documents are rare enough to treat every line alike.
+    pub(crate) fn has_lone_cr(&self) -> bool {
+        self.has_lone_cr
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test<'a>(
         uniform: impl Into<Option<&'a str>>,
@@ -182,7 +192,14 @@ impl LinePrefixes {
                 .iter()
                 .map(|(line, prefix)| (*line, (*prefix).into()))
                 .collect(),
+            has_lone_cr: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lone_cr_for_test(mut self) -> Self {
+        self.has_lone_cr = true;
+        self
     }
 }
 
@@ -235,6 +252,7 @@ pub(super) fn compute_line_prefixes(
     let mut text_prefixes: HashSet<&str> = HashSet::new();
     let mut marker: Option<&str> = None;
     let mut blank_lines: Vec<(u32, &str)> = Vec::new();
+    let mut has_lone_cr = false;
     let mut line: u32 = 0;
     let mut previous_end: Option<usize> = None;
     for (index, range) in ranges.iter().enumerate() {
@@ -256,6 +274,7 @@ pub(super) fn compute_line_prefixes(
                 while at > 0 && !ends_line(at - 1) {
                     at -= 1;
                 }
+                has_lone_cr |= at > 0 && bytes[at - 1] == b'\r';
                 at
             }
             Some(previous) => {
@@ -293,6 +312,7 @@ pub(super) fn compute_line_prefixes(
         let mut line_prefix = prefix_start..start;
         for at in start..end {
             if ends_line(at) {
+                has_lone_cr |= bytes.get(at) == Some(&b'\r');
                 if !record(
                     line,
                     line_prefix.start,
@@ -350,6 +370,7 @@ pub(super) fn compute_line_prefixes(
             .into_iter()
             .map(|(line, prefix)| (line, prefix.into()))
             .collect(),
+        has_lone_cr,
     })
 }
 
@@ -814,7 +835,13 @@ mod tests {
         let text = "\u{3000}let x = 1;\r\u{3000}let y = 2;\n";
         assert_eq!(
             compute_line_prefixes(text, 0..28, 1, Some(&ranges(&[3..14, 17..28]))),
-            Some(LinePrefixes::for_test("\u{3000}", &[]))
+            Some(LinePrefixes::for_test("\u{3000}", &[]).with_lone_cr_for_test())
+        );
+        // So does one ending the host line the region opens after.
+        let text = "x\r> ab\n> c\n";
+        assert_eq!(
+            compute_line_prefixes(text, 4..11, 2, Some(&ranges(&[0..3, 5..7]))),
+            Some(LinePrefixes::for_test("> ", &[]).with_lone_cr_for_test())
         );
     }
 
