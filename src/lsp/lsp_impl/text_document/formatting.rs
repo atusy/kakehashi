@@ -239,18 +239,16 @@ impl Kakehashi {
         Ok(result)
     }
 
-    /// The injection regions of `snapshot`: those the current parse resolved,
-    /// or else resolved here. `ContentModified` once the document has moved
-    /// past the snapshot: its text and the regions may then be of two
-    /// revisions, and an edit's line prefixes are read from both.
+    /// The document's injection regions: those the current parse resolved, or
+    /// else those of `snapshot`. The former can be newer than the snapshot,
+    /// which [`finalize_formatting_edits`] notices.
     pub(super) fn regions_to_format(
         &self,
         uri: &url::Url,
         snapshot: &crate::document::model::DocumentSnapshot,
         injection_query: &tree_sitter::Query,
-    ) -> Result<Arc<Vec<ResolvedInjection>>> {
-        let regions = self
-            .documents
+    ) -> Arc<Vec<ResolvedInjection>> {
+        self.documents
             .current_resolved_regions(uri, self.cache.semantic_token_generation())
             .unwrap_or_else(|| {
                 Arc::new(InjectionResolver::resolve_all(
@@ -262,13 +260,7 @@ impl Kakehashi {
                     injection_query,
                     snapshot.incarnation(),
                 ))
-            });
-        // Checked after the read: regions of a newer parse are only there once
-        // the document has moved past the snapshot.
-        if snapshot.superseded().is_cancelled() {
-            return Err(crate::error::content_modified_error());
-        }
-        Ok(regions)
+            })
     }
 
     /// Format every safe bridge virtual document (the **virt** layer): resolve
@@ -289,7 +281,7 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref())?;
+        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref());
 
         if all_regions.is_empty() {
             return Ok(None);
@@ -497,7 +489,7 @@ impl Kakehashi {
         // wiping the registry on this arm's completion would drop the
         // sibling's live cancel registrations. `formatting_impl_with_error_sink`
         // sweeps once after the whole strategy dispatch.
-        finalize_formatting_edits(outer_join_set, cancel_state.token.clone()).await
+        finalize_formatting_edits(snapshot, outer_join_set, cancel_state.token.clone()).await
     }
 
     /// Format the host document itself (the **host** layer,
@@ -1990,7 +1982,11 @@ impl Kakehashi {
 ///    across `JoinSet::join_next` arrival order.
 /// 3. Map `vec![]` to `Ok(None)` per the LSP convention that empty edit
 ///    lists are equivalent to no response.
+///
+/// `ContentModified` once the document has moved past `snapshot`, the text the
+/// edits were made for.
 pub(super) async fn finalize_formatting_edits(
+    snapshot: &crate::document::model::DocumentSnapshot,
     outer_join_set: JoinSet<Option<Vec<TextEdit>>>,
     cancel_token: Option<CancellationToken>,
 ) -> Result<Option<Vec<TextEdit>>> {
@@ -2006,6 +2002,11 @@ pub(super) async fn finalize_formatting_edits(
     .await;
 
     let mut all_edits = all_edits?;
+    // Checked last, so that it covers the regions too: those of a newer parse
+    // are only there once the document has moved past the snapshot.
+    if snapshot.superseded().is_cancelled() {
+        return Err(crate::error::content_modified_error());
+    }
     sort_edits_by_start_position(&mut all_edits);
     Ok(if all_edits.is_empty() {
         None
@@ -3120,37 +3121,44 @@ mod tests {
         baseline_token.cancel();
     }
 
-    /// The regions can already be those of a newer text, whose lines may stand
-    /// behind other prefixes than the ones the snapshot's text shows.
+    /// The answer to a request is made of its snapshot's text: once the
+    /// document has moved on, its positions and line prefixes are of a text
+    /// nobody has any more.
     #[tokio::test]
-    async fn an_overtaken_snapshot_has_no_regions_to_format() {
+    async fn edits_for_an_overtaken_snapshot_are_not_answered() {
         let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
-        let kakehashi = service.inner();
+        let documents = &service.inner().documents;
         let uri = url::Url::parse("file:///overtaken.md").unwrap();
-        let markdown = tree_sitter::Language::from(tree_sitter_md::LANGUAGE);
-        let query = tree_sitter::Query::new(&markdown, "").unwrap();
         let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&markdown).unwrap();
+        parser
+            .set_language(&tree_sitter_md::LANGUAGE.into())
+            .unwrap();
         let mut parse = |text: &str| parser.parse(text, None);
         let quoted = "> ```lua\n> a\n> b\n> ```\n";
-        kakehashi.documents.insert(
+        documents.insert(
             uri.clone(),
             quoted.to_string(),
             Some("markdown".to_string()),
             parse(quoted),
         );
-        let snapshot = kakehashi.documents.get(&uri).unwrap().snapshot().unwrap();
-        assert!(kakehashi.regions_to_format(&uri, &snapshot, &query).is_ok());
+        let snapshot = documents.get(&uri).unwrap().snapshot().unwrap();
+        let formatted = || {
+            let mut regions = JoinSet::new();
+            regions.spawn(async {
+                Some(vec![TextEdit {
+                    range: Range::default(),
+                    new_text: "> c\n".to_string(),
+                }])
+            });
+            regions
+        };
+        let edits = finalize_formatting_edits(&snapshot, formatted(), None).await;
+        assert_eq!(edits.unwrap().map(|edits| edits.len()), Some(1));
 
         let listed = "- ```lua\n  a\n  b\n  ```\n";
-        kakehashi
-            .documents
-            .update_document(uri.clone(), listed.to_string(), parse(listed));
+        documents.update_document(uri.clone(), listed.to_string(), parse(listed));
 
-        let error = kakehashi
-            .regions_to_format(&uri, &snapshot, &query)
-            .err()
-            .expect("the snapshot's text is not the regions' any more");
-        assert_eq!(error, crate::error::content_modified_error());
+        let edits = finalize_formatting_edits(&snapshot, formatted(), None).await;
+        assert_eq!(edits, Err(crate::error::content_modified_error()));
     }
 }
