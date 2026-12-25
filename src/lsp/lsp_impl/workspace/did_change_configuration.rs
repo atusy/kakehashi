@@ -594,8 +594,10 @@ impl Kakehashi {
                 drop(reload);
                 let event = crate::lsp::SettingsEvent::error(format!(
                     "Invalid configuration: {errs}. \
-                     This configuration has been discarded; previous settings remain in effect. \
-                     Please correct the invalid settings or remove them from your config.",
+                     This change of the client's settings has been discarded; previous settings \
+                     remain in effect. Please correct the invalid settings there or in a \
+                     configuration file, which is read again after a restart or a change of \
+                     workspace folders.",
                 ));
                 self.notifier().log_settings_events(&[event]).await;
                 return;
