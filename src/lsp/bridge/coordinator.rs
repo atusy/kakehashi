@@ -658,6 +658,19 @@ impl BridgeCoordinator {
                 hover_provider: Some(tower_lsp_server::ls_types::HoverProviderCapability::Simple(
                     true,
                 )),
+                text_document_sync: Some(
+                    tower_lsp_server::ls_types::TextDocumentSyncCapability::Options(
+                        tower_lsp_server::ls_types::TextDocumentSyncOptions {
+                            save: Some(
+                                tower_lsp_server::ls_types::SaveOptions {
+                                    include_text: Some(true),
+                                }
+                                .into(),
+                            ),
+                            ..Default::default()
+                        },
+                    ),
+                ),
                 ..Default::default()
             }),
         )
