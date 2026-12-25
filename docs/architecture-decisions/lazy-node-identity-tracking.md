@@ -91,7 +91,7 @@ START plays no part here. It can move although the block is the same one: a new 
 
 A block that lost text at an edge may have been split, or its opener or closer may have moved. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once. So does adding or deleting the first line of a block in a quote, where a `> ` stays in front.
 
-Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload replaced the query it read.
+Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload began or finished after the pass did. A pass that begins and ends while the queries are being swapped is not refused. It can end IDs that the new query would have kept, but it cannot pass one on to other text, and the reload has the documents it affects parsed again.
 
 A batch from outside the parse pass (`OtherNamedLayers::Keep`) need not name every region. It uses exact keys only, and neither passes an ID on nor drops one.
 
