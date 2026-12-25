@@ -535,14 +535,19 @@ fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Op
 }
 
 /// The place of a bridge region after an edit, with text inserted at its edges, or
-/// `None` if the edit covered all of it: what is there now is another text, not that
-/// region.
+/// `None` if the edit covered all of it, or all but the last byte: what is there now
+/// is another text, not that region.
 ///
 /// An edit does not say whether text put at an edge belongs to the region, or
 /// where a region whose start was replaced begins. The tree does, and
 /// [`UriEntries::reconcile_regions`] looks there for it.
 fn widest_region_after_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Option<PositionKey> {
-    if edit.start_byte <= key.start_byte && key.end_byte <= edit.old_end_byte {
+    // The last line break stays when the lines of a block are selected without it.
+    let all_but_the_last_byte =
+        key.start_byte < edit.old_end_byte && key.end_byte == edit.old_end_byte + 1;
+    if edit.start_byte <= key.start_byte
+        && (key.end_byte <= edit.old_end_byte || all_but_the_last_byte)
+    {
         return None;
     }
     let is_before = edit.old_end_byte < key.start_byte
@@ -2024,6 +2029,7 @@ mod tests {
     #[case::moved_by_text_added_at_the_start(&[(10, 10, 13)], (13, 23))]
     #[case::text_added_at_both_edges(&[(20, 20, 25), (10, 10, 13)], (10, 28))]
     #[case::text_added_at_the_start_and_removed(&[(10, 10, 13), (10, 13, 10)], (10, 20))]
+    #[case::all_but_the_last_two_bytes_replaced(&[(10, 18, 15)], (10, 17))]
     #[case::text_added_at_the_start_and_the_old_text_deleted(&[(10, 10, 15), (15, 25, 15)], (10, 15))]
     #[case::text_added_at_the_end_and_the_old_text_deleted(&[(20, 20, 25), (10, 20, 10)], (10, 15))]
     fn a_region_keeps_its_id(
@@ -2081,6 +2087,7 @@ mod tests {
     #[case::exactly(EditInfo::new(10, 20, 15))]
     #[case::with_text_around_it(EditInfo::new(8, 25, 30))]
     #[case::deleted(EditInfo::new(10, 20, 10))]
+    #[case::all_but_the_last_line_break(EditInfo::new(10, 19, 15))]
     fn a_region_an_edit_replaced_as_a_whole_ends(#[case] edit: EditInfo) {
         let tracker = NodeTracker::new();
         let uri = test_uri("region_replaced");
@@ -2108,6 +2115,24 @@ mod tests {
         let before = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")]);
 
         assert_ne!(mint_regions(&tracker, &uri, 2, &[(10, 20, "code")]), before);
+    }
+
+    /// An empty fenced block has a line break only.
+    #[rstest::rstest]
+    #[case::typed_in_front(EditInfo::new(10, 10, 11), (10, 12))]
+    #[case::replaced_up_to_its_start(EditInfo::new(9, 10, 11), (10, 12))]
+    fn a_region_of_one_byte_keeps_its_id(#[case] edit: EditInfo, #[case] in_tree: (usize, usize)) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("one_byte_region");
+        let before = mint_regions(&tracker, &uri, 1, &[(10, 11, "code")]);
+
+        tracker.apply_input_edits(&uri, &[edit]);
+
+        let (start, end) = in_tree;
+        assert_eq!(
+            mint_regions(&tracker, &uri, 1, &[(start, end, "code")]),
+            before
+        );
     }
 
     /// As many as before, yet one of them is gone.

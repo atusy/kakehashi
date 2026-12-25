@@ -295,10 +295,12 @@ fn e2e_blocks_split_from_one_get_new_virtual_documents(#[case] language: &str) {
 
 /// The new text has nothing of the old one, so the server gets it as another
 /// document.
-#[test]
-fn e2e_a_block_replaced_as_a_whole_gets_a_new_virtual_document() {
-    let ((uri_before, _), (uri_after, _)) =
-        documents_around(FENCE, &[((3, 0), (5, 0), "return 5\n")], (3, "return 5\n"));
+#[rstest::rstest]
+#[case::with_the_last_line_break(&[((3, 0), (5, 0), "return 5\n")])]
+// Selected up to the end of the last line.
+#[case::without_the_last_line_break(&[((3, 0), (4, 8), "return 5")])]
+fn e2e_a_block_replaced_as_a_whole_gets_a_new_virtual_document(#[case] edits: &[Edit]) {
+    let ((uri_before, _), (uri_after, _)) = documents_around(FENCE, edits, (3, "return 5\n"));
     assert_ne!(uri_after, uri_before);
 }
 
