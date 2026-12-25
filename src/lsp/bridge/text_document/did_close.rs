@@ -303,9 +303,9 @@ impl LanguageServerPool {
     /// Derived, not remembered: [`Self::close_invalidated_docs`] closes what an
     /// edit is known to end, but a region's identity across an edit is a
     /// prediction of where its node lands, and the reparsed tree decides. A
-    /// region that is gone from the tree, or that cannot be told from others
-    /// there, loses its id without an edit that names it, so only asking every open document "does your region still
-    /// exist?" finds it.
+    /// region that is gone from the tree, or that the parse pass cannot pair,
+    /// loses its id without an edit that names it, so only asking every open
+    /// document "does your region still exist?" finds it.
     ///
     /// The forwarded text of every region outside `live_regions` goes too,
     /// whether or not a document was open for it.

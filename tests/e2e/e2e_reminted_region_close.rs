@@ -218,7 +218,7 @@ fn e2e_a_block_that_loses_text_at_its_end_gets_a_new_virtual_document(
     assert_ne!(uri_after, uri_before);
 }
 
-/// Two blocks pasted into one: neither may take over its document, whose
+/// One block split in two: neither part may take over its document, whose
 /// diagnostics would then be shown on text the server reported nothing about.
 #[rstest::rstest]
 #[case::of_one_language("lua")]

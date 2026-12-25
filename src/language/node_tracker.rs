@@ -42,7 +42,7 @@ pub(crate) enum OtherNamedLayers<'a> {
 ///
 /// Uses position-based composite keys (start_byte, end_byte, kind, layer) per lazy-node-identity-tracking
 /// and maintains stable ULIDs across edits: START-priority invalidation for nodes, and for
-/// bridge regions the widest place, which the next parse pass checks against the tree.
+/// bridge regions a predicted place, which the next parse pass checks against the tree.
 /// Originally introduced for injection regions; generalized for the Node Reference
 /// Protocol ([node-reference-protocol](../../docs/architecture-decisions/node-reference-protocol.md)).
 ///
@@ -534,8 +534,9 @@ fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Op
     }
 }
 
-/// The widest place a bridge region can have after an edit, or `None` if the
-/// edit covered all of it: what is there now is another text, not that region.
+/// The place of a bridge region after an edit, with text inserted at its edges, or
+/// `None` if the edit covered all of it: what is there now is another text, not that
+/// region.
 ///
 /// An edit does not say whether text put at an edge belongs to the region, or
 /// where a region whose start was replaced begins. The tree does, and
@@ -725,8 +726,8 @@ impl NodeTracker {
     ///
     /// Returns `None` if the ULID was never issued for this URI, if it was
     /// invalidated by an edit (START fell inside the edit range per lazy-node-identity-tracking),
-    /// or if the URI has been closed. These three cases are deliberately
-    /// indistinguishable — see node-reference-protocol "Invalidate vs Not-Found".
+    /// if a parse pass dropped the region, or if the URI has been closed. These cases are
+    /// deliberately indistinguishable — see node-reference-protocol "Invalidate vs Not-Found".
     pub(crate) fn lookup_position(
         &self,
         uri: &Url,

@@ -1533,7 +1533,6 @@ print("hello")
         //   1. the edit adjusts positions in NodeTracker
         //   2. parse with new text
         //   3. populate_injections() finds existing region_id via adjusted positions
-        // Without this step, positions shift and we get a new region_id (no cache hit).
         tracker.apply_text_diff(&uri, initial_text, edited_text);
 
         // Re-parse with the edited text

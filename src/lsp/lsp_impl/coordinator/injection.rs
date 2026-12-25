@@ -2505,7 +2505,7 @@ mod tests {
 
     /// The tree says which regions exist. An edit can leave the identity
     /// tracker predicting a region where the reparsed tree has none (it is
-    /// gone, or cannot be told from others). A region minted under a new id
+    /// gone, or the pass cannot pair it). A region minted under a new id
     /// then leaves the document of the old id with nothing to close it but
     /// this pass.
     #[tokio::test]
