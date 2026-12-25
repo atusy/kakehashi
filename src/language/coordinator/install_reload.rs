@@ -93,8 +93,14 @@ impl LanguageCoordinator {
             .read()
             .recover_poison("LanguageCoordinator::prepare_install_reload(derived)")
             .clone();
-        let changed: Vec<_> = scratch
-            .current_languages()
+        let on_disk = scratch.current_languages();
+        // The grammar in use stays (see `improves`), so what loading the other
+        // one had to say would only mislead.
+        let kept_grammar = live
+            .get(installed)
+            .zip(on_disk.get(installed))
+            .is_some_and(|(live, loaded)| live.language != loaded.language);
+        let changed: Vec<_> = on_disk
             .into_iter()
             .filter(|(language_id, loaded)| {
                 live.get(language_id)
@@ -106,16 +112,26 @@ impl LanguageCoordinator {
                 loaded,
             })
             .collect();
-        let events = results
+        let mut events: Vec<_> = results
             .into_iter()
             .filter(|(language_id, _)| {
-                language_id == installed
+                language_id == installed && !kept_grammar
                     || changed
                         .iter()
                         .any(|changed| changed.language_id == *language_id)
             })
             .flat_map(|(_, result)| result.events)
             .collect();
+        if kept_grammar {
+            events.push(LanguageEvent::log(
+                LanguageLogLevel::Warning,
+                format!(
+                    "Another parser for {} is in use, and it stays until the configuration \
+                     is reloaded",
+                    escape_terminal_controls(installed)
+                ),
+            ));
+        }
         InstallReload {
             generation,
             changed,
@@ -403,7 +419,11 @@ mod tests {
 
         add_parser(earlier.path(), LUA);
         write_query(earlier.path(), LUA, highlights, "(identifier) @new\n");
-        reload(&coordinator, &settings, "other");
+        let reload = coordinator.prepare_install_reload(&settings, LUA);
+        let events = format!("{:?}", reload.events);
+        assert!(events.contains("stays until"), "{events}");
+        assert!(!events.contains("Dynamically loaded"), "{events}");
+        coordinator.publish_install_reload(reload);
 
         assert_eq!(coordinator.language_registry.get(LUA), grammar);
         assert!(same(&coordinator.highlight_query(LUA), &query));
