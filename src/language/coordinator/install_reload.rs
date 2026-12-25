@@ -168,14 +168,20 @@ impl LanguageCoordinator {
                 .flatten();
             match &live {
                 Some(live) if !loaded.improves(live) => continue,
-                Some(_) => self
-                    .queries_replaced_by_install
-                    .store(true, std::sync::atomic::Ordering::Release),
+                Some(_) => {}
                 // Not in use, but a retired registration may have left some.
                 None => self.query_store.remove_queries(&language_id),
             }
             for (kind, query) in QueryKind::ALL.into_iter().zip(loaded.queries) {
                 if let Some(query) = query {
+                    let old = self.query_store.get_query(kind, &language_id);
+                    if live.is_some()
+                        && kind == QueryKind::Injections
+                        && old.is_none_or(|old| !Arc::ptr_eq(&old, &query))
+                    {
+                        self.injections_replaced_by_install
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     self.query_store
                         .insert_query(kind, language_id.clone(), query);
                 }
@@ -336,7 +342,7 @@ mod tests {
     /// An install does not parse the open documents again, so the reload that
     /// does must not be skipped because the disk has nothing new.
     #[test]
-    fn replaced_queries_are_left_for_the_next_configuration_reload() {
+    fn replaced_injections_are_left_for_the_next_configuration_reload() {
         let Some(base) = search_path(&[LUA]) else {
             return;
         };
@@ -344,6 +350,12 @@ mod tests {
         write_query(base.path(), LUA, injections, "(comment) @injection.content");
         let settings = settings(&[&base]);
         let coordinator = started(&settings, &[LUA]);
+        reload(&coordinator, &settings, MARKDOWN);
+        assert!(!coordinator.reload_would_change_languages(&settings));
+
+        // A refresh of the tokens is all that highlights need.
+        let highlights = QueryKind::Highlights;
+        write_query(base.path(), LUA, highlights, "(identifier) @new");
         reload(&coordinator, &settings, MARKDOWN);
         assert!(!coordinator.reload_would_change_languages(&settings));
 
