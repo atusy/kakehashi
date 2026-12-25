@@ -257,6 +257,7 @@ mod tests {
         add_parser(base.path(), LUA);
         let reload = coordinator.prepare_install_reload(&settings, LUA);
         assert!(!reload.changes_languages(), "nothing about it changed");
+        assert!(reload.events.is_empty(), "nor is it reported again");
         assert!(coordinator.has_parser_available(MARKDOWN), "while reading");
         assert!(same(&coordinator.injection_query(MARKDOWN), &query));
 
@@ -403,6 +404,7 @@ mod tests {
         assert!(!coordinator.ensure_language_loaded(LUA).success);
 
         let reload = coordinator.prepare_install_reload(&settings, MARKDOWN);
+        assert!(reload.events.is_empty(), "the settings load reported it");
         assert!(!coordinator.ensure_language_loaded(LUA).success);
         coordinator.publish_install_reload(reload);
         assert!(!coordinator.ensure_language_loaded(LUA).success);
