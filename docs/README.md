@@ -246,7 +246,8 @@ Clients that declare `workspace.configuration` support are also asked for the
   below).
 
 The request's `scopeUri` is the workspace root (see below), as the client named
-it (`rootPath` is converted to a `file:` URI), because kakehashi keeps one effective configuration for the
+it (`rootPath` is converted to a `file:` URI) and with a slash at the end of its
+path, because kakehashi keeps one effective configuration for the
 whole session and resolves it for that root. When that root is not a `file:`
 location the client named — kakehashi fell back to its launch directory, or a
 folder change left the session without a root — the request carries no

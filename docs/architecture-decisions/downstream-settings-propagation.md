@@ -304,7 +304,14 @@ The following are **deferred** and intentionally out of scope:
 - **`scopeUri`**: upstream, **implemented for the selected root** (#952).
   The pull's `scopeUri` names the process-wide configuration root the client
   selected — the first workspace folder, else `rootUri`, else the deprecated
-  `rootPath` converted to a file URI — sent as the client spelled it. It is
+  `rootPath` converted to a file URI — sent as the client spelled it, except that its
+  path always ends in a slash. Without one the scope does not say that it is a
+  directory, and eglot 1.12 (Emacs 29) takes it for a file and answers with the
+  parent directory's settings. The price is that a client comparing the scope
+  with its folder's URI as plain text would not find the folder. Sending the
+  scope only for several folders is no way around it: in VS Code, a workspace
+  file listing one folder has settings of its own beside the folder's, and a
+  request without a scope misses the latter. The scope is
   omitted whenever the root is not a `file:` location the client named: when
   kakehashi fell back to its launch directory (including when the first rung
   the client sent is not a `file:` URI — the ladder does not skip past it), and
