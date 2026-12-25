@@ -417,20 +417,21 @@ mod tests {
             }))
             .id(1)
             .finish();
-        service
+        let initialized = service
             .ready()
             .await
             .unwrap()
             .call(initialize)
             .await
-            .expect("initialize must succeed");
+            .expect("initialize must be handled");
+        assert!(initialized.is_some_and(|response| response.is_ok()));
         (service, pulls)
     }
 
     /// A pull-capable client is asked again once the selected configuration
     /// root moves: the settings in effect were read for the old workspace. Each
     /// pull names the root selected when it was asked, and the answer is
-    /// anchored to that root.
+    /// anchored to that root and lands above that project's own file.
     #[tokio::test]
     #[serial(xdg_env)]
     async fn a_root_change_pulls_the_client_configuration_again() {
@@ -442,6 +443,13 @@ mod tests {
             folder(first.path(), "first"),
             folder(second.path(), "second"),
         );
+
+        for (dir, server) in [(&first, "from-first"), (&second, "from-second")] {
+            let config =
+                format!("[languageServers.{server}]\ncmd = [\"x\"]\nlanguages = [\"zz\"]\n");
+            std::fs::write(dir.path().join("kakehashi.toml"), config)
+                .expect("failed to write a project config");
+        }
 
         let (service, pulls) = initialized_server_answering(
             serde_json::json!([first_folder]),
@@ -458,17 +466,14 @@ mod tests {
         )
         .await;
 
+        let request = |folder: &WorkspaceFolder| {
+            serde_json::json!({
+                "items": [{ "scopeUri": folder.uri, "section": "kakehashi" }]
+            })
+        };
         assert_eq!(
-            pulls
-                .lock()
-                .unwrap()
-                .iter()
-                .map(scope_of)
-                .collect::<Vec<_>>(),
-            [
-                Some(first_folder.uri.as_str()),
-                Some(second_folder.uri.as_str())
-            ],
+            *pulls.lock().unwrap(),
+            [request(&first_folder), request(&second_folder)],
         );
         let pulled = second.path().join("pulled");
         assert!(
@@ -479,6 +484,11 @@ mod tests {
                 .iter()
                 .any(|path| std::path::Path::new(path) == pulled),
             "the answer must be applied, anchored to the new root"
+        );
+        assert!(
+            has_language_server(server, "from-second")
+                && !has_language_server(server, "from-first"),
+            "the answer must be applied over the new project's file"
         );
     }
 
@@ -675,6 +685,88 @@ mod tests {
 
         assert_eq!(pulls.lock().unwrap().len(), 2, "precondition: asked twice");
         assert!(has_language_server(server, "old-server"));
+
+        // Nor does moving to another project take it out: that would restart
+        // every server the editor configures on each switch.
+        let second = tempfile::tempdir().expect("failed to create second workspace dir");
+        change_folders(
+            server,
+            vec![folder(second.path(), "second")],
+            vec![folder(first.path(), "first")],
+        )
+        .await;
+        assert_eq!(pulls.lock().unwrap().len(), 3, "precondition: asked again");
+        assert!(has_language_server(server, "old-server"));
+    }
+
+    /// Settings no answer, project file or push may put in effect.
+    fn invalid_settings() -> serde_json::Value {
+        serde_json::json!({ "features": { "textDocument/publishDiagnostics": { "maxWaitMs": 0 } } })
+    }
+
+    /// An answer that is not valid leaves the previous one in effect, and is
+    /// not kept to spoil whatever is rebuilt later.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn an_invalid_answer_leaves_no_trace() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let first = tempfile::tempdir().expect("failed to create workspace dir");
+        let second = tempfile::tempdir().expect("failed to create second workspace dir");
+
+        let (service, _pulls) = initialized_server_answering(
+            serde_json::json!([folder(first.path(), "first")]),
+            vec![language_server("old-server"), invalid_settings()],
+        )
+        .await;
+        let server = service.inner();
+
+        pull_now(server).await;
+        let before = generations(server);
+        pull_now(server).await;
+        assert_eq!(generations(server), before);
+
+        change_folders(server, vec![folder(second.path(), "second")], Vec::new()).await;
+        assert_ne!(generations(server), before, "the rebuild must be valid");
+        assert!(has_language_server(server, "old-server"));
+    }
+
+    /// A project whose file is not valid cannot be switched to, so the session
+    /// stays where it was: asking for the project it did not enter would
+    /// anchor the answer to a root the settings know nothing about.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn a_rejected_root_change_does_not_pull() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let first = tempfile::tempdir().expect("failed to create workspace dir");
+        let broken = tempfile::tempdir().expect("failed to create second workspace dir");
+        let config = toml::to_string(&invalid_settings()).expect("settings serialize to TOML");
+        std::fs::write(broken.path().join("kakehashi.toml"), config)
+            .expect("failed to write the project config");
+
+        let (service, pulls) = initialized_server_answering(
+            serde_json::json!([folder(first.path(), "first")]),
+            vec![language_server("old-server")],
+        )
+        .await;
+        let server = service.inner();
+
+        pull_now(server).await;
+        let before = generations(server);
+        change_folders(
+            server,
+            vec![folder(broken.path(), "broken")],
+            vec![folder(first.path(), "first")],
+        )
+        .await;
+
+        assert_eq!(generations(server), before);
+        assert_eq!(
+            server.settings_manager.config_root().path.as_deref(),
+            Some(first.path())
+        );
+        assert_eq!(pulls.lock().unwrap().len(), 1);
     }
 
     /// A pull rebuilds the settings to take the previous answer out, but the

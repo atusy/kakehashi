@@ -68,9 +68,10 @@ fn switch_project(client: &mut LspClient, from: &TempDir, to: &TempDir) {
 }
 
 fn effective_settings(client: &mut LspClient) -> Value {
-    client.send_request("kakehashi/internal/effectiveConfiguration", json!({}))["result"]
-        ["settings"]
-        .clone()
+    let response = client.send_request("kakehashi/internal/effectiveConfiguration", json!({}));
+    let settings = &response["result"]["settings"];
+    assert!(settings.is_object(), "response: {response}");
+    settings.clone()
 }
 
 /// Poll until the settings in effect satisfy `predicate`.
@@ -85,42 +86,21 @@ fn poll_settings(client: &mut LspClient, what: &str, predicate: impl Fn(&Value) 
     );
 }
 
-/// A repeated answer changed nothing, so it is not worth a word in the
-/// editor's log each time some unrelated setting changes.
+/// A repeated answer changed nothing, so it is not worth announcing again, nor
+/// is what is wrong with it, each time some unrelated setting changes.
 #[test]
 fn an_identical_answer_is_not_announced() {
     let project = TempDir::new().unwrap();
-    let settings = json!({ "searchPaths": ["/pulled"] });
-    let mut client = start(&project, Value::Null, settings.clone());
-    poll_settings(&mut client, "the answer should apply", |in_effect| {
-        in_effect["searchPaths"] == settings["searchPaths"]
-    });
+    let mut client = start(&project, Value::Null, json!({}));
+    let missing_command = json!({ "languageServers": { "no-command": { "languages": ["zz"] } } });
 
-    change_settings(&mut client, settings.clone());
-    // Asked only after the answer before was dealt with, so whatever that
-    // answer had to say precedes this request.
-    client.send_notification(
-        "workspace/didChangeConfiguration",
-        json!({ "settings": null }),
-    );
-    let (id, _, messages) = client
-        .wait_for_server_request_watching(
-            "workspace/configuration",
-            Duration::from_secs(10),
-            &["window/logMessage"],
-        )
-        .expect("kakehashi should ask again");
-    client.send_response(id, json!([settings]));
+    let changed = messages_while_applying(&mut client, "window/logMessage", &missing_command);
+    let repeated = messages_while_applying(&mut client, "window/logMessage", &missing_command);
 
-    let announced = messages
-        .iter()
-        .filter(|(_, params)| {
-            params["message"]
-                .as_str()
-                .is_some_and(|message| message.contains("Applied the configuration"))
-        })
-        .count();
-    assert_eq!(announced, 0, "messages: {messages:?}");
+    let said = |what: &str| changed.iter().filter(|said| said.contains(what)).count();
+    assert_eq!(said("Applied the configuration"), 1, "{changed:#?}");
+    assert_eq!(said("no-command"), 1, "{changed:#?}");
+    assert!(repeated.is_empty(), "{repeated:#?}");
 }
 
 /// Neovim and vscode-languageclient answer `null` for a section the user has
@@ -169,7 +149,8 @@ fn switching_to_a_project_without_settings_drops_the_previous_projects() {
 }
 
 /// The messages `kakehashi` showed the user while it dealt with `section`.
-fn shown_while_applying(client: &mut LspClient, section: Value) -> Vec<String> {
+/// `method` says how: in a pop-up or in the log.
+fn messages_while_applying(client: &mut LspClient, method: &str, section: &Value) -> Vec<String> {
     change_settings(client, section.clone());
     // Asked only after the answer before was dealt with, so whatever that
     // answer had to say precedes this request.
@@ -181,7 +162,7 @@ fn shown_while_applying(client: &mut LspClient, section: Value) -> Vec<String> {
         .wait_for_server_request_watching(
             "workspace/configuration",
             Duration::from_secs(10),
-            &["window/showMessage"],
+            &[method],
         )
         .expect("kakehashi should ask again");
     client.send_response(id, json!([section]));
@@ -196,7 +177,11 @@ fn an_invalid_answer_is_reported_once() {
     let project = TempDir::new().unwrap();
     let mut client = start(&project, Value::Null, Value::Null);
 
-    let shown = shown_while_applying(&mut client, publish_diagnostics(json!({ "maxWaitMs": 0 })));
+    let shown = messages_while_applying(
+        &mut client,
+        "window/showMessage",
+        &publish_diagnostics(json!({ "maxWaitMs": 0 })),
+    );
 
     assert_eq!(shown.len(), 1, "messages: {shown:#?}");
     assert!(shown[0].contains("maxWaitMs"), "messages: {shown:#?}");
