@@ -466,6 +466,7 @@ pub(super) mod test_support {
 mod tests {
     use super::*;
     use crate::language::injection::{CacheableInjectionRegion, ResolvedInjection};
+    use crate::lsp::bridge::VirtualDocumentUri;
 
     #[test]
     fn geometry_uses_virtual_content_end_not_raw_node_end() {
@@ -518,5 +519,186 @@ mod tests {
         let (offset, _, _, _) = resolved_region_geometry(resolved);
 
         assert_eq!(offset.line_prefixes(), Some(&*prefixes));
+    }
+
+    const FENCE_QUERY: &str = "((fenced_code_block (info_string (language) @injection.language) \
+        (code_fence_content) @injection.content))";
+    const INLINE_QUERY: &str =
+        "((inline) @injection.content (#set! injection.language \"markdown_inline\"))";
+    const PYTHON_STRING_QUERY: &str =
+        "((string (string_content) @injection.content) (#set! injection.language \"sql\"))";
+    const JS_ARRAY_QUERY: &str = "((array) @injection.content (#set! injection.language \"json\"))";
+
+    /// The first region injection discovery finds in `host`.
+    fn discover(grammar: &tree_sitter::Language, host: &str, query: &str) -> ResolvedInjection {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(grammar).unwrap();
+        let tree = parser.parse(host, None).unwrap();
+        let query = tree_sitter::Query::new(grammar, query).unwrap();
+        InjectionResolver::resolve_all(
+            &LanguageCoordinator::new(),
+            &crate::language::NodeTracker::new(),
+            &Url::parse("file:///test.md").unwrap(),
+            &tree,
+            host,
+            &query,
+            0,
+        )
+        .swap_remove(0)
+    }
+
+    /// `host` after a downstream inserted `new_text` at `(line, 0)` of its
+    /// first region, brought back as every edit of a region is; `None` when
+    /// it is refused. What discovery then reads must be the region's text
+    /// with the insertion in it.
+    fn insert_at_line(
+        grammar: tree_sitter::Language,
+        query: &str,
+        host: &str,
+        line: u32,
+        new_text: &str,
+    ) -> Option<String> {
+        use tower_lsp_server::ls_types::{TextEdit, Uri, WorkspaceEdit};
+
+        let resolved = discover(&grammar, host, query);
+        let host_uri: Uri = "file:///test.md".parse().unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&host_uri, "lua", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let insertion = TextEdit {
+            range: tower_lsp_server::ls_types::Range::new(
+                Position::new(line, 0),
+                Position::new(line, 0),
+            ),
+            new_text: new_text.to_string(),
+        };
+        let expected = crate::text::edit::apply_text_edits(
+            &resolved.virtual_content,
+            std::slice::from_ref(&insertion),
+        );
+        let mut edit: WorkspaceEdit = serde_json::from_value(serde_json::json!({
+            "changes": { virtual_uri.to_uri_string(): [insertion] }
+        }))
+        .unwrap();
+        let (offset, region_end, _, _) = resolved_region_geometry(resolved);
+        crate::lsp::bridge::transform_workspace_edit_into_region(
+            &mut edit,
+            &virtual_uri.to_uri_string(),
+            &host_uri,
+            &offset,
+            region_end,
+        )
+        .ok()?;
+        let edited = crate::text::edit::apply_text_edits(host, &edit.changes.unwrap()[&host_uri]);
+        assert_eq!(
+            discover(&grammar, &edited, query).virtual_content,
+            expected,
+            "read back from {edited:?}"
+        );
+        Some(edited)
+    }
+
+    #[rstest::rstest]
+    #[case::list("- item\n\n  ```lua\n  a\n\n  b\n  ```\n", "  x")]
+    #[case::ordered_list("1. item\n\n   ```lua\n   a\n\n   b\n   ```\n", "   x")]
+    #[case::blockquote("> ```lua\n> a\n>\n> b\n> ```\n", "> x")]
+    #[case::short_whitespace("- item\n\n  ```lua\n  a\n \n  b\n  ```\n", "  x")]
+    #[case::short_whitespace_crlf(
+        "- item\r\n\r\n  ```lua\r\n  a\r\n \r\n  b\r\n  ```\r\n",
+        "  x\r"
+    )]
+    // A tab reaches past a two-space item's content but not a six-space
+    // one's; the line gets the item's own indentation in both.
+    #[case::tab("- item\n\n  ```lua\n  a\n\t\n  b\n  ```\n", "  x")]
+    #[case::tab_short_of_the_item(
+        "10.   item\n\n      ```lua\n      a\n\t\n      b\n      ```\n",
+        "      x"
+    )]
+    // The line already has all of it.
+    #[case::full_whitespace("- item\n\n  ```lua\n  a\n  \n  b\n  ```\n", "  x")]
+    fn text_on_a_blank_line_of_a_nested_fence_is_given_the_lines_prefix(
+        #[case] host: &str,
+        #[case] expected_line: &str,
+    ) {
+        let blank_line = discover(&tree_sitter_md::LANGUAGE.into(), host, FENCE_QUERY)
+            .region
+            .line_range
+            .start
+            + 1;
+        let edited = insert_at_line(tree_sitter_md::LANGUAGE.into(), FENCE_QUERY, host, 1, "x")
+            .expect("the text is placed");
+        assert_eq!(
+            edited.split('\n').nth(blank_line as usize),
+            Some(expected_line)
+        );
+    }
+
+    /// Lines without a prefix that are no blank lines of a container: a lazy
+    /// continuation line, and lines of a string or an array whose excluded
+    /// children stand where a prefix would. Text put there is the server's,
+    /// character for character.
+    #[rstest::rstest]
+    #[case::lazy_line_in_a_blockquote(
+        tree_sitter_md::LANGUAGE.into(), INLINE_QUERY, "> a\nb\n> c\n", 1, "x", "> a\nxb\n> c\n"
+    )]
+    #[case::lazy_line_in_a_list_item(
+        tree_sitter_md::LANGUAGE.into(), INLINE_QUERY, "- a\nb\n  c\n", 1, "x", "- a\nxb\n  c\n"
+    )]
+    #[case::blank_line_in_a_string(
+        tree_sitter_python::LANGUAGE.into(),
+        PYTHON_STRING_QUERY,
+        "x = \"\"\"a\n\nb\\tc\n\nd\"\"\"\n",
+        1,
+        "z",
+        "x = \"\"\"a\nz\nb\\tc\n\nd\"\"\"\n"
+    )]
+    #[case::blank_line_between_lines_opening_with_a_child(
+        tree_sitter_javascript::LANGUAGE.into(),
+        JS_ARRAY_QUERY,
+        "const a = [\n123,\n\n456];\n",
+        2,
+        ",",
+        "const a = [\n123,\n,\n456];\n"
+    )]
+    // Read as a list marker by its characters alone.
+    #[case::blank_line_after_a_child_like_a_marker(
+        tree_sitter_javascript::LANGUAGE.into(),
+        JS_ARRAY_QUERY,
+        "const a = [\n1.,\n\n2.];\n",
+        2,
+        ",",
+        "const a = [\n1.,\n,\n2.];\n"
+    )]
+    fn text_on_a_line_that_lacks_no_prefix_is_left_as_written(
+        #[case] grammar: tree_sitter::Language,
+        #[case] query: &str,
+        #[case] host: &str,
+        #[case] line: u32,
+        #[case] new_text: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            insert_at_line(grammar, query, host, line, new_text).as_deref(),
+            Some(expected)
+        );
+    }
+
+    /// The item's lines of text are indented by tabs here and by spaces
+    /// there: which of them a text on the blank line would need is not known.
+    #[test]
+    fn text_on_a_blank_line_is_refused_where_the_lines_of_text_disagree() {
+        let host = "- item\n\n  ```lua\n\ta\n\n\n  b\n  ```\n";
+        let insert = |new_text: &str| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                1,
+                new_text,
+            )
+        };
+        assert_eq!(insert("x"), None);
+        assert_eq!(
+            insert("\n").as_deref(),
+            Some("- item\n\n  ```lua\n\ta\n\n\n\n  b\n  ```\n")
+        );
     }
 }

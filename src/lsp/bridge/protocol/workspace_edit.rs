@@ -100,7 +100,7 @@ pub(crate) fn transform_workspace_edit_into_region(
             Some(RegionEditRefusal::OutsideRegion)
         } else if !edits
             .iter()
-            .all(|e| text_edit_preserves_line_prefixes(e, offset, region_end))
+            .all(|e| stands_as_written(e, offset, region_end))
         {
             Some(RegionEditRefusal::BreaksLinePrefixes)
         } else {
@@ -452,9 +452,10 @@ pub(crate) enum RegionEditRefusal {
 /// [`text_edit_safe_in_region`] for a set of edits whose text the editor
 /// applies verbatim — a formatting answer, an `additionalTextEdits` array,
 /// the edits a `WorkspaceEdit` holds for the document: an edit that is inside
-/// the region but would break its lines' host prefixes is given those
-/// prefixes instead of being refused, when the offset knows what they say
-/// ([`RegionOffset::line_prefixes`]).
+/// the region but does not stand as written ([`stands_as_written`]) — it
+/// would break its lines' host prefixes, or puts text behind a blank line's
+/// shorter one — is given those prefixes instead of being refused, when the
+/// offset knows what they say ([`RegionOffset::line_prefixes`]).
 ///
 /// `edits` are already translated to host coordinates, and are all read
 /// against the document as it stands, as LSP reads the edits of one array.
@@ -467,50 +468,87 @@ pub(crate) enum RegionEditRefusal {
 /// another edit does to those lines, with two exceptions: an edit that
 /// completes a blank line's prefix, and one that takes a line's prefix out,
 /// both count on that prefix being in the host as it is now. Such an edit
-/// must be the only one of the set on its line.
+/// must be the only one of the set on its line — unless every edit there
+/// inserts whole lines ahead of it, as several imports added at one place do:
+/// each of them leaves the line, with its prefix, as it found it.
 pub(crate) fn place_text_edits_in_region<'a>(
     edits: impl IntoIterator<Item = &'a mut TextEdit>,
     offset: &RegionOffset,
     region_end: Position,
 ) -> Result<(), RegionEditRefusal> {
-    // The lines whose prefix an edit counts on, and how many edits are on
-    // each line any edit starts or ends on — both stay empty until an edit
-    // needs its prefixes kept.
+    // The lines whose prefix an edit counts on, and for every edit the lines
+    // it starts and ends on and whether it only inserts whole lines there.
     let mut needs_its_line = Vec::new();
-    let mut ranges = Vec::new();
+    let mut touched_lines = Vec::new();
     for e in edits {
         if !text_edit_within_region(e, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
         }
-        let touched = (e.range.start.line, e.range.end.line);
-        if !text_edit_preserves_line_prefixes(e, offset, region_end) {
+        let (start, end) = (e.range.start, e.range.end);
+        let ends_a_line = e.new_text.ends_with(['\n', '\r'])
+            && start.character == offset.column_for_line(start.line - offset.line());
+        if !stands_as_written(e, offset, region_end) {
             let kept = offset
                 .line_prefixes()
                 .and_then(|prefixes| keep_line_prefixes(e, offset, prefixes, region_end))
                 .ok_or(RegionEditRefusal::BreaksLinePrefixes)?;
             if kept == Kept::CountingOnItsLine {
-                needs_its_line.push(touched.0);
+                needs_its_line.push(start.line);
             }
         }
-        ranges.push(touched);
+        // Read off the rewritten range: one drawn out over the line's prefix
+        // does not leave the line as it was.
+        let inserts_whole_lines = ends_a_line && e.range.start == e.range.end;
+        touched_lines.push((start.line, end.line, inserts_whole_lines));
     }
     if needs_its_line.is_empty() {
         return Ok(());
     }
-    let mut edits_on_line: HashMap<u32, usize> = HashMap::new();
-    for (start_line, end_line) in ranges {
-        *edits_on_line.entry(start_line).or_default() += 1;
+    // How many edits are on a line, and whether all of them insert whole
+    // lines there.
+    let mut edits_on_line: HashMap<u32, (usize, bool)> = HashMap::new();
+    for (start_line, end_line, inserts_whole_lines) in touched_lines {
+        let mut touch = |line| {
+            let (count, all_insert) = edits_on_line.entry(line).or_insert((0, true));
+            *count += 1;
+            *all_insert &= inserts_whole_lines;
+        };
+        touch(start_line);
         if end_line != start_line {
-            *edits_on_line.entry(end_line).or_default() += 1;
+            touch(end_line);
         }
     }
-    if needs_its_line
-        .iter()
-        .any(|line| edits_on_line.get(line).copied().unwrap_or(0) > 1)
-    {
+    if needs_its_line.iter().any(|line| {
+        edits_on_line
+            .get(line)
+            .is_some_and(|&(count, all_insert)| count > 1 && !all_insert)
+    }) {
         return Err(RegionEditRefusal::BreaksLinePrefixes);
     }
     Ok(())
+}
+
+/// Whether a host-translated edit of the request's own can be applied with
+/// the text the server wrote: it breaks no prefix
+/// ([`text_edit_preserves_line_prefixes`]) and puts nothing on a blank line
+/// whose prefix is not the one the region's lines of text have. That check
+/// knows widths only and lets such an edit pass, but behind a blank line's
+/// prefix the text stands outside the region's container (a list item leaves
+/// its blank lines without indentation) or loses a column of its own (a
+/// blockquote's bare `>` takes the first space for its marker's).
+///
+/// Whitespace counts as text here: written there, it would be read as the
+/// rest of the prefix. Line breaks alone do not. Without the prefixes' text
+/// ([`RegionOffset::line_prefixes`]) the widths decide alone.
+fn stands_as_written(e: &TextEdit, offset: &RegionOffset, region_end: Position) -> bool {
+    text_edit_preserves_line_prefixes(e, offset, region_end)
+        && !(e.new_text.contains(|c| !matches!(c, '\r' | '\n'))
+            && e.range
+                .start
+                .line
+                .checked_sub(offset.line())
+                .zip(offset.line_prefixes())
+                .is_some_and(|(line, prefixes)| prefixes.is_short_at(line)))
 }
 
 /// What [`keep_line_prefixes`] made of an edit.
@@ -540,9 +578,11 @@ enum Kept {
 ///   start. The line is then left exactly as it was: the range is drawn back
 ///   to the line's first column, ahead of the prefix it has.
 /// - **the line the range starts on** keeps its prefix in the host. If that
-///   is a blank line's shorter prefix and the edit puts text there, the edit
-///   must start at the line's start, and brings the rest of the region's
-///   prefix with it.
+///   is a blank line's own prefix and the edit puts text there, the edit must
+///   start at the line's start, and brings what is missing of the region's
+///   prefix with it. A prefix that is no beginning of the region's (a tab
+///   where the lines of text have spaces) is replaced: the range is drawn out
+///   to the line's first column.
 ///
 /// The line after the region's final line break — the closing fence's — is
 /// not the region's to write on: the host has its own text there, behind a
@@ -557,7 +597,7 @@ fn keep_line_prefixes(
     prefixes: &LinePrefixes,
     region_end: Position,
 ) -> Option<Kept> {
-    let uniform = prefixes.uniform();
+    let uniform = prefixes.uniform()?;
     let blank = uniform.trim_end();
     let lead = |text: &str| if text.is_empty() { blank } else { uniform };
 
@@ -597,20 +637,29 @@ fn keep_line_prefixes(
 
     let mut kept = Kept::Alone;
     let (first_text, first_break) = lines[0];
-    let own = prefixes.of_line(start_line);
+    let own_if_blank = prefixes.of_blank_line(start_line);
+    let own = own_if_blank.unwrap_or(uniform);
+    // Whether `own` is a line prefix at all, rather than the host's own text
+    // ahead of a region that opens after a delimiter on its line.
+    let own_is_a_prefix = own_if_blank.is_none() || prefixes.is_short_at(start_line);
+    let mut start_character = start.character;
     // A blank line's own prefix, with text about to stand behind it? When the
     // edit joins lines, the text may be what the range's last line keeps: a
     // blank line's is none, any other line's is not known here and counts.
     let joins_text = lines.len() == 1
         && end_line != start_line
         && !after_region(end)
-        && prefixes.is_uniform_at(end_line);
-    if !prefixes.is_uniform_at(start_line) && (!first_text.is_empty() || joins_text) {
-        let missing = uniform.strip_prefix(own)?;
-        if !at_line_start(start, start_line) {
+        && prefixes.of_blank_line(end_line).is_none();
+    if own_if_blank.is_some() && (!first_text.is_empty() || joins_text) {
+        if !at_line_start(start, start_line) || !own_is_a_prefix {
             return None;
         }
-        new_text.push_str(missing);
+        if let Some(missing) = uniform.strip_prefix(own) {
+            new_text.push_str(missing);
+        } else {
+            start_character = 0;
+            new_text.push_str(uniform);
+        }
         kept = Kept::CountingOnItsLine;
     }
 
@@ -620,10 +669,7 @@ fn keep_line_prefixes(
             // and their first prefix goes with them — if it is a prefix: a
             // region opening after a delimiter on its line has the host's
             // own text there.
-            if !first_text.is_empty()
-                || !at_line_start(start, start_line)
-                || !uniform.starts_with(own)
-            {
+            if !first_text.is_empty() || !at_line_start(start, start_line) || !own_is_a_prefix {
                 return None;
             }
             e.range.start.character = 0;
@@ -631,6 +677,7 @@ fn keep_line_prefixes(
         }
         new_text.push_str(first_text);
         e.new_text = new_text;
+        e.range.start.character = start_character;
         return Some(kept);
     }
 
@@ -652,7 +699,7 @@ fn keep_line_prefixes(
             // was behind it needs the same prefix again — if it is a prefix:
             // a region opening after a delimiter on its line has the host's
             // own text there, which is not this edit's to repeat.
-            if !uniform.starts_with(own) {
+            if !own_is_a_prefix {
                 return None;
             }
             new_text.push_str(own);
@@ -664,6 +711,7 @@ fn keep_line_prefixes(
         new_text.push_str(last_text);
     }
     e.new_text = new_text;
+    e.range.start.character = start_character;
     Some(kept)
 }
 
@@ -2169,7 +2217,8 @@ mod tests {
     #[test]
     fn placing_refuses_a_second_edit_on_a_line_whose_prefix_one_counts_on() {
         // Each of two texts landing on one blank line would complete its
-        // prefix: the second completion would end up in the content.
+        // prefix: the second completion would end up in the content. So it
+        // is when they break no line and each could stand alone.
         let blank = prefixed_region("> ", &[("> ", "a"), (">", ""), ("> ", "b")], true);
         assert_eq!(
             host_after(
@@ -2177,6 +2226,28 @@ mod tests {
                 &[
                     text_edit((1, 0), (1, 0), "x\ny"),
                     text_edit((1, 0), (1, 0), "z\nw")
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            host_after(
+                &blank,
+                &[
+                    text_edit((1, 0), (1, 0), "x"),
+                    text_edit((1, 0), (1, 0), "z")
+                ]
+            ),
+            None
+        );
+        // An edit joining the blank line to the one above takes its prefix
+        // out from under a line inserted there.
+        assert_eq!(
+            host_after(
+                &blank,
+                &[
+                    text_edit((0, 1), (1, 0), "c"),
+                    text_edit((1, 0), (1, 0), "x\n")
                 ]
             ),
             None
@@ -2194,6 +2265,156 @@ mod tests {
                 ]
             ),
             None
+        );
+    }
+
+    #[test]
+    fn placing_takes_several_whole_lines_inserted_at_one_blank_line() {
+        // Each leaves the blank line as it found it, prefix and all: two
+        // imports a server adds at one place.
+        for (region, expected) in [
+            (
+                prefixed_region("> ", &[(">", ""), ("> ", "a")], true),
+                "> ```lua\n> x\n> y\n>\n> a\n> ```\n",
+            ),
+            (
+                prefixed_region("  ", &[("", ""), ("", ""), ("  ", "a")], true),
+                "  ```lua\n  x\n  y\n\n\n  a\n  ```\n",
+            ),
+        ] {
+            assert_eq!(
+                host_after(
+                    &region,
+                    &[
+                        text_edit((0, 0), (0, 0), "x\n"),
+                        text_edit((0, 0), (0, 0), "y\n")
+                    ]
+                )
+                .as_deref(),
+                Some(expected)
+            );
+        }
+        // Where the prefix has to be replaced, each would replace it.
+        let tab = prefixed_region("  ", &[("\t", ""), ("  ", "a")], true);
+        assert_eq!(
+            host_after(
+                &tab,
+                &[
+                    text_edit((0, 0), (0, 0), "x\n"),
+                    text_edit((0, 0), (0, 0), "y\n")
+                ]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn placing_brings_what_a_list_items_blank_line_lacks() {
+        // Neither the blank line nor the next one has a prefix, so an edit
+        // there breaks none, and the widths alone say nothing of the
+        // indentation its text needs.
+        let region = prefixed_region("  ", &[("  ", "a"), ("", ""), ("", ""), ("  ", "b")], true);
+        for (edit, expected) in [
+            (text_edit((1, 0), (1, 0), "x"), "  a\n  x\n\n  b"),
+            (text_edit((1, 0), (1, 0), "  x\n"), "  a\n    x\n\n\n  b"),
+            (text_edit((1, 0), (1, 0), "\nx"), "  a\n\n  x\n\n  b"),
+            (
+                text_edit((1, 0), (1, 0), "x\n\ny"),
+                "  a\n  x\n\n  y\n\n  b",
+            ),
+            (text_edit((1, 0), (2, 0), "x"), "  a\n  x\n  b"),
+            (text_edit((1, 0), (2, 0), "x\n"), "  a\n  x\n\n  b"),
+            // A no-break space is text to markdown; so is every whitespace
+            // here, or it would be read as part of the indentation.
+            (text_edit((1, 0), (1, 0), "\u{a0}"), "  a\n  \u{a0}\n\n  b"),
+            (text_edit((1, 0), (1, 0), "  "), "  a\n    \n\n  b"),
+            // Line breaks alone and deletions leave blank lines as they are.
+            (text_edit((1, 0), (1, 0), "\n"), "  a\n\n\n\n  b"),
+            (text_edit((1, 0), (2, 0), ""), "  a\n\n  b"),
+        ] {
+            assert_eq!(
+                host_after(&region, std::slice::from_ref(&edit)),
+                Some(format!("  ```lua\n{expected}\n  ```\n")),
+                "{edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn placing_brings_the_space_a_bare_quote_marker_lacks() {
+        // Without it the marker would take the text's own first space.
+        let region = prefixed_region("> ", &[("> ", "a"), (">", ""), ("> ", "b")], true);
+        assert_eq!(
+            host_after(&region, &[text_edit((1, 0), (1, 0), "    pass")]).as_deref(),
+            Some("> ```lua\n> a\n>     pass\n> b\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn placing_replaces_a_blank_lines_prefix_that_does_not_begin_the_regions() {
+        // Editors leave a tab on a blank line. Whether text behind it is
+        // still in the item depends on the item's width, so the line gets
+        // the prefix every line of text has.
+        for (own, uniform) in [("\t", "  "), ("\t", "      "), (">\t", ">   ")] {
+            let region = prefixed_region(uniform, &[(uniform, "a"), (own, "")], true);
+            for (new_text, rest) in [
+                ("x", String::new()),
+                ("x\n", format!("{own}\n")),
+                ("x\ny\n", format!("{own}\n")),
+            ] {
+                let mut added = String::new();
+                for line in new_text.lines() {
+                    added.push_str(&format!("{uniform}{line}\n"));
+                }
+                assert_eq!(
+                    host_after(&region, &[text_edit((1, 0), (1, 0), new_text)]),
+                    Some(format!(
+                        "{uniform}```lua\n{uniform}a\n{added}{rest}{uniform}```\n"
+                    )),
+                    "{new_text:?} behind {own:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn placing_refuses_text_on_a_blank_line_where_the_prefix_is_not_known() {
+        // The lines of text disagree on tabs and spaces: which of the two a
+        // text on the blank line needs is not known, and it needs one.
+        let offset =
+            RegionOffset::with_per_line_offsets(1, vec![2, 0, 0, 1, 0]).with_line_prefixes(Some(
+                std::sync::Arc::new(LinePrefixes::for_test(None, &[(1, ""), (2, "")])),
+            ));
+        let region_end = Position {
+            line: 5,
+            character: 0,
+        };
+        let place = |mut edit: TextEdit| {
+            place_text_edits_in_region([&mut edit], &offset, region_end).map(|()| edit)
+        };
+        assert_eq!(
+            place(text_edit((2, 0), (2, 0), "x")),
+            Err(RegionEditRefusal::BreaksLinePrefixes)
+        );
+        // Everything else is judged by the widths, as without any prefixes.
+        for edit in [
+            text_edit((2, 0), (2, 0), "\n"),
+            text_edit((2, 0), (3, 0), ""),
+            text_edit((1, 2), (1, 3), "x"),
+            text_edit((4, 1), (4, 1), "x"),
+        ] {
+            assert_eq!(place(edit.clone()), Ok(edit));
+        }
+    }
+
+    #[test]
+    fn placing_leaves_text_behind_an_opening_delimiter_as_written() {
+        // The delimiter's line is blank up to the text, but what stands
+        // ahead of it is the host's own, and nothing of a prefix is missing.
+        let region = prefixed_region("  ", &[("x = ''", ""), ("  ", "a")], true);
+        assert_eq!(
+            host_after(&region, &[text_edit((0, 0), (0, 0), "b")]).as_deref(),
+            Some("  ```lua\nx = ''b\n  a\n  ```\n")
         );
     }
 
@@ -2327,6 +2548,36 @@ mod tests {
             })),
             Ok(vec!["A".to_string(), "B".to_string()])
         );
+    }
+
+    #[test]
+    fn transform_into_region_refuses_text_on_a_blank_line_it_cannot_place() {
+        // Spread over several arrays nothing is placed, and as written the
+        // text would stand outside the list item.
+        let region = prefixed_region("  ", &[("  ", "a"), ("", ""), ("", ""), ("  ", "b")], true);
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        let at_the_blank_line = |new_text: &str| {
+            let edits = json!([{
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}},
+                "newText": new_text
+            }]);
+            transform_workspace_edit_into_region(
+                &mut parse_workspace_edit(json!({ "documentChanges": [
+                    { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": edits },
+                    { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [] }
+                ] })),
+                &virtual_uri,
+                &host_uri,
+                &region.offset,
+                region.region_end,
+            )
+        };
+        assert_eq!(
+            at_the_blank_line("x"),
+            Err(RegionEditRefusal::BreaksLinePrefixes)
+        );
+        assert_eq!(at_the_blank_line("\n"), Ok(()));
     }
 
     #[test]
@@ -2493,27 +2744,32 @@ mod tests {
             Container {
                 above: "",
                 prefix: "> ",
-                blank: &[">", "> "],
+                blank: &[">", "> ", ">\t"],
             },
             Container {
                 above: "- item\n\n",
                 prefix: "  ",
-                blank: &["", "  "],
+                blank: &["", "  ", " ", "\t"],
             },
             Container {
                 above: "1.  item\n\n",
                 prefix: "    ",
-                blank: &["", "    "],
+                blank: &["", "    ", "  ", "\t"],
+            },
+            Container {
+                above: "10.   item\n\n",
+                prefix: "      ",
+                blank: &["", "      ", "\t"],
             },
             Container {
                 above: "- outer\n  - inner\n\n",
                 prefix: "    ",
-                blank: &["", "    "],
+                blank: &["", "    ", "  "],
             },
             Container {
                 above: "> - item\n>\n",
                 prefix: ">   ",
-                blank: &[">", ">   "],
+                blank: &[">", ">   ", "> ", ">\t"],
             },
         ];
 
@@ -2532,7 +2788,7 @@ mod tests {
                     Just("if y then")
                 ]
                 .prop_map(Ok),
-                1 => (0usize..2).prop_map(Err),
+                2 => (0usize..4).prop_map(Err),
             ];
             (
                 proptest::sample::select(CONTAINERS),
@@ -2568,6 +2824,7 @@ mod tests {
                 Just("  y"),
                 Just("\n"),
                 Just("\n"),
+                Just("\r\n"),
                 Just(" "),
                 Just("z = 2")
             ];
@@ -2646,26 +2903,10 @@ mod tests {
                 for edit in &mut host_edits {
                     translate_virtual_range_to_host(&mut edit.range, &offset);
                 }
-                let translated = host_edits.clone();
                 // A refusal is always allowed: the set is then dropped.
                 prop_assume!(
                     place_text_edits_in_region(&mut host_edits, &offset, region_end).is_ok()
                 );
-                // Out of this property's reach: an edit the prefix guard
-                // lets through as it came although it writes on a blank
-                // line, whose prefix is shorter than the region's (#1172,
-                // #1175). Nothing was placed there.
-                let prefixes = offset.line_prefixes().expect("checked above");
-                let on_a_blank_line = |edit: &TextEdit| {
-                    [edit.range.start.line, edit.range.end.line]
-                        .iter()
-                        .any(|line| !prefixes.is_uniform_at(line - offset.line()))
-                };
-                prop_assume!(!translated.iter().zip(&host_edits).any(|(before, after)| {
-                    before == after
-                        && on_a_blank_line(before)
-                        && !(before.new_text.is_empty() && before.range.start == before.range.end)
-                }));
 
                 let expected = apply(&virtual_content, &virtual_edits);
                 let edited_host = apply(&host, &host_edits);
@@ -2687,6 +2928,137 @@ mod tests {
                     edited_host.starts_with(&above) && edited_host.ends_with(&below),
                     "the document around the fence changed: {edited_host:?}"
                 );
+            }
+        }
+    }
+
+    mod untouched {
+        //! What the prefix check accepted before any text was placed is
+        //! relayed as it was, unless it puts text on a blank line.
+
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The rows of a region as (host prefix, content), with the prefix
+        /// its lines of text have, if they agree on one.
+        #[derive(Debug, Clone)]
+        struct Rows {
+            uniform: Option<&'static str>,
+            rows: Vec<(&'static str, &'static str)>,
+            closed: bool,
+        }
+
+        fn rows() -> impl Strategy<Value = Rows> {
+            // The prefix of a line of text, those of blank lines, and what
+            // may stand ahead of the first line instead.
+            let container = prop_oneof![
+                Just((Some("> "), "> ", vec![">", "> ", ">\t"], None)),
+                Just((Some("  "), "  ", vec!["", "", "  ", " ", "\t"], None)),
+                Just((Some("  "), "  ", vec!["", ""], Some("x = ''"))),
+                Just((Some("      "), "      ", vec!["", "", "\t"], None)),
+                Just((None, "", vec!["", ""], None)),
+            ];
+            let row = prop_oneof![Just(Some("a")), Just(Some("  bc")), Just(None), Just(None)];
+            (
+                container,
+                proptest::collection::vec((row, any::<prop::sample::Index>()), 1..7),
+                any::<bool>(),
+            )
+                .prop_map(|((uniform, text, blank, opening), rows, closed)| Rows {
+                    uniform,
+                    rows: rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(line, (content, form))| match (line, opening, content) {
+                            (0, Some(opening), content) => (opening, content.unwrap_or("")),
+                            (_, _, Some(content)) => (text, content),
+                            (_, _, None) => (*form.get(&blank), ""),
+                        })
+                        .collect(),
+                    closed,
+                })
+        }
+
+        fn new_text() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                Just("x"),
+                Just(" "),
+                Just("\n"),
+                Just("\n"),
+                Just("\r"),
+                Just("\r\n"),
+            ];
+            proptest::collection::vec(piece, 0..4).prop_map(|pieces| pieces.concat())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 20_000,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn accepted_edits_off_blank_lines_come_out_as_they_were(
+                Rows { uniform, rows, closed } in rows(),
+                drawn in proptest::collection::vec(
+                    (any::<prop::sample::Index>(), any::<prop::sample::Index>(), new_text()),
+                    1..4,
+                ),
+            ) {
+                let region = prefixed_region(uniform.unwrap_or(""), &rows, closed);
+                let offset = match uniform {
+                    Some(_) => region.offset.clone(),
+                    None => RegionOffset::from(
+                        &crate::lsp::bridge::EnvelopeOffset::from(&region.offset),
+                    ),
+                };
+                // The region's positions in the host, in order.
+                let mut positions: Vec<Position> = Vec::new();
+                for (line, (prefix, content)) in rows.iter().enumerate() {
+                    for character in prefix.len()..=prefix.len() + content.len() {
+                        positions.push(Position {
+                            line: line as u32 + 1,
+                            character: character as u32,
+                        });
+                    }
+                }
+                if closed {
+                    positions.push(region.region_end);
+                }
+                let mut bounds: Vec<usize> = drawn
+                    .iter()
+                    .flat_map(|(a, b, _)| [a.index(positions.len()), b.index(positions.len())])
+                    .collect();
+                bounds.sort_unstable();
+                let edits: Vec<TextEdit> = drawn
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (_, _, new_text))| TextEdit {
+                        range: tower_lsp_server::ls_types::Range {
+                            start: positions[bounds[2 * index]],
+                            end: positions[bounds[2 * index + 1]],
+                        },
+                        new_text,
+                    })
+                    .filter(|edit| text_edit_safe_in_region(edit, &offset, region.region_end))
+                    .filter(|edit| {
+                        let on_a_blank_line = rows
+                            .get(edit.range.start.line as usize - 1)
+                            .is_some_and(|(prefix, content)| {
+                                content.is_empty() && uniform.is_some_and(|u| u != *prefix)
+                            });
+                        !on_a_blank_line || edit.new_text.trim_matches(['\r', '\n']).is_empty()
+                            || edit.range.start.line == 1 && rows[0].0.starts_with('x')
+                    })
+                    .collect();
+
+                let mut placed = edits.clone();
+                prop_assert_eq!(
+                    place_text_edits_in_region(&mut placed, &offset, region.region_end),
+                    Ok(())
+                );
+                prop_assert_eq!(placed, edits);
             }
         }
     }
