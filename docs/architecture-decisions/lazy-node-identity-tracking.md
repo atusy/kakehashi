@@ -83,8 +83,9 @@ An edit alone does not say whether text put at an edge belongs to the region. Fo
 The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
 
 1. by exact key;
-2. among the rest, a region and a key that alone share a START;
-3. among the rest, a region and a key that overlap each other and no other one. The START of a block can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment.
+2. a region and a key without a partner that overlap each other and no other one, also none that has a partner.
+
+START plays no part here. It can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment. And it can stay although the block is another one: when blocks are pasted at the first byte of a block, the first of them has its START, while its text is that of the last. The bridge moves cached diagnostics along with the ID, so an ID passed on there would show them on text they are not about.
 
 Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload replaced the query it read.
 
@@ -279,7 +280,8 @@ More text
 - **START edits invalidate**: Editing a code block's opening delimiter invalidates its ID
 - **START shifts outside range**: Nodes whose START shifts due to earlier edits are preserved
 - **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone, and a lookup after the reparse matches only a node at exactly that key. A node id whose node the tree has elsewhere stays tracked until `didClose` but resolves to nothing. A bridge region that the batch cannot pair gets a new ID, and no edit names the old one. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
-- **A region ID can pass to another block**: positions, not contents, pair regions. A block pasted at the first byte of another one's content can take over its ID, and the older block gets a new one. The server then receives the pasted text as a change of the document, so nothing is stale, but the older block's document is opened anew
+- **Splitting or joining blocks ends their IDs**: typing the closing fence of a new block above others does this once, because the unclosed block had run into the next one
+- **Regions pair by position, not content**: a block whose text is replaced by several edits, or nearly all of it by one, keeps its ID. Its server receives the new text as a change of the document
 - **Injection region reordering**: When code blocks are inserted or deleted above tracked injection regions, those regions' container nodes are preserved (START unchanged), but their ordinal position changes. Systems relying on positional region IDs (e.g., `region-0`, `region-1`) must handle URI changes via close/reopen cycles
 
 ### Neutral

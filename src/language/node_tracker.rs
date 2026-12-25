@@ -233,9 +233,9 @@ impl UriEntries {
     /// the tree can have the region somewhere else, and a request can add a key
     /// at coordinates an edit has already shifted.
     ///
-    /// Regions pair within one kind and layer: first those that alone share a
-    /// start, then those that overlap each other and no other. Anything less
-    /// certain gets a new id.
+    /// Regions pair within one kind and layer if they overlap each other and no
+    /// other. Of two regions one was split into, neither takes the id: with it
+    /// would go diagnostics that can be about the text of the other.
     fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
         let batch: HashSet<PositionKey> = batch.iter().copied().collect();
         let mut old: HashMap<PositionKey, TrackedUlid> = HashMap::new();
@@ -253,15 +253,10 @@ impl UriEntries {
         if old.is_empty() {
             return;
         }
-        let mut new: Vec<_> = batch.into_iter().collect();
-        for only_partners in [only_shared_starts, only_overlaps] {
-            new.retain(|key| !self.forward.contains_key(key));
-            let left: Vec<_> = old.keys().copied().collect();
-            for (old_key, new_key) in only_partners(&left, &new) {
-                if let Some(tracked) = old.remove(&old_key) {
-                    // `new` holds only keys that nothing is tracked at.
-                    let _ = self.insert(new_key, tracked);
-                }
+        for (old_key, new_key) in only_overlaps(old.keys().copied(), batch) {
+            if let Some(tracked) = old.remove(&old_key) {
+                // A region that has an id keeps that one.
+                let _ = self.insert(new_key, tracked);
             }
         }
     }
@@ -375,33 +370,14 @@ impl PositionKey {
     }
 }
 
-/// The pairs of an `old` and a `new` region that are the only ones of their kind
-/// and layer at a start.
-fn only_shared_starts(old: &[PositionKey], new: &[PositionKey]) -> Vec<(PositionKey, PositionKey)> {
-    fn by_start(
-        keys: &[PositionKey],
-    ) -> HashMap<(usize, &'static str, usize), Option<PositionKey>> {
-        let mut only = HashMap::new();
-        for key in keys {
-            only.entry((key.start_byte, key.kind, key.layer))
-                // A second region starts there.
-                .and_modify(|only| *only = None)
-                .or_insert(Some(*key));
-        }
-        only
-    }
-    let new = by_start(new);
-    by_start(old)
-        .into_iter()
-        .filter_map(|(start, old)| Some((old?, (*new.get(&start)?)?)))
-        .collect()
-}
-
 /// The pairs of an `old` and a `new` region of one kind and layer that overlap
 /// each other and no other region of either side.
-fn only_overlaps(old: &[PositionKey], new: &[PositionKey]) -> Vec<(PositionKey, PositionKey)> {
-    let mut regions: Vec<(PositionKey, bool)> = old.iter().map(|key| (*key, true)).collect();
-    regions.extend(new.iter().map(|key| (*key, false)));
+fn only_overlaps(
+    old: impl IntoIterator<Item = PositionKey>,
+    new: impl IntoIterator<Item = PositionKey>,
+) -> Vec<(PositionKey, PositionKey)> {
+    let mut regions: Vec<(PositionKey, bool)> = old.into_iter().map(|key| (key, true)).collect();
+    regions.extend(new.into_iter().map(|key| (key, false)));
     regions.sort_unstable_by_key(|(key, _)| (key.kind, key.layer, key.start_byte, key.end_byte));
 
     // Regions that overlap directly or through others, with where the last ends.
@@ -1951,6 +1927,7 @@ mod tests {
     #[case::first_byte_deleted(&[(10, 11, 10)], (10, 19))]
     #[case::first_word_replaced(&[(10, 15, 11)], (10, 16))]
     #[case::text_replaced_across_the_start(&[(8, 12, 9)], (8, 17))]
+    #[case::most_of_it_deleted_across_the_start(&[(0, 18, 0)], (0, 2))]
     #[case::text_replaced_across_the_end(&[(18, 25, 19)], (10, 19))]
     #[case::ended_by_text_inside_it(&[(15, 15, 18)], (10, 16))]
     #[case::text_replaced_up_to_the_start(&[(9, 10, 11)], (10, 21))]
@@ -2020,6 +1997,7 @@ mod tests {
     #[rstest::rstest]
     #[case::several_regions_it_can_be(&[(10, 20)], &[(10, 25), (10, 30)])]
     #[case::several_regions_that_can_be_it(&[(10, 20), (10, 22)], &[(10, 30)])]
+    #[case::it_was_split_in_two(&[(10, 30)], &[(10, 18), (20, 30)])]
     #[case::it_overlaps_several(&[(10, 30)], &[(12, 18), (20, 28)])]
     #[case::several_overlap_it(&[(10, 14), (16, 20)], &[(8, 30)])]
     #[case::it_only_touches_it(&[(10, 14)], &[(14, 20)])]
@@ -2079,7 +2057,7 @@ mod tests {
                 1,
                 OtherNamedLayers::Retire { is_live: &|| true },
                 // The other block keeps the layer of the region in use.
-                [(10, 25, kind, 0, language), (40, 50, "code", 0, "lua")],
+                [(0, 5, "code", 0, "lua"), (10, 25, kind, 0, language)],
             )
             .unwrap();
 
@@ -2121,6 +2099,19 @@ mod tests {
             resolved
         );
         assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
+    /// A region that already has an id counts as a part as well.
+    #[test]
+    fn a_part_a_request_resolved_leaves_the_split_ambiguous() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("split_resolved");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 30, "code")])[0];
+        resolve_regions(&tracker, &uri, 1, &[(10, 18, "code")]);
+
+        let after = mint_regions(&tracker, &uri, 1, &[(10, 18, "code"), (20, 30, "code")]);
+
+        assert!(!after.contains(&region));
     }
 
     /// The pass knows all regions, but not which nodes a client has ids of.
