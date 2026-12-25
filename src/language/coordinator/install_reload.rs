@@ -319,7 +319,7 @@ mod tests {
         assert!(coordinator.highlight_query(LUA).is_none());
 
         write_query(base.path(), "parent", highlights, "(identifier) @new\n");
-        reload(&coordinator, &settings, LUA);
+        reload(&coordinator, &settings, "parent");
 
         assert!(coordinator.highlight_query(LUA).is_some());
     }
