@@ -374,6 +374,7 @@ mod tests {
     struct Session {
         gate: IngressOrderGate<LspService<Kakehashi>>,
         ingress: Arc<TextIngress>,
+        languages: Arc<crate::language::LanguageCoordinator>,
         uri: Url,
     }
 
@@ -385,6 +386,7 @@ mod tests {
             // The handlers log to the client, which has to take the messages.
             tokio::spawn(async move { while socket.next().await.is_some() {} });
             let settings = std::sync::Arc::clone(&service.inner().settings_manager);
+            let languages = Arc::clone(&service.inner().language);
             let ingress = service.inner().text_ingress();
             let mut gate = IngressOrderGate::new(service, ingress, 64);
             let ingress = gate.text_for_test();
@@ -403,6 +405,7 @@ mod tests {
             Self {
                 gate,
                 ingress,
+                languages,
                 uri: Url::parse("file:///test/text-ingress.txt").unwrap(),
             }
         }
@@ -557,5 +560,49 @@ mod tests {
         edit.await.unwrap();
         assert_eq!(session.text(), None);
         assert!(session.ingress.pending.0.lock().unwrap().is_empty());
+    }
+
+    /// An edit behind an open is stored with the open's text, before the open has
+    /// loaded the language. Its reparse must not settle for the grammar that the
+    /// path suggests: the tree of the right one could not replace that one.
+    #[test]
+    fn an_edit_behind_an_open_waits_for_the_language_of_the_open() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut session = Session::start().await;
+            session.uri = Url::parse("file:///test/template.rs").unwrap();
+            session
+                .languages
+                .language_registry_for_parallel()
+                .register("rust".into(), tree_sitter_rust::LANGUAGE.into());
+            // Languages are loaded on the blocking pool, which waits from here on.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+
+            let mut open = std::pin::pin!(session.send(
+                "textDocument/didOpen",
+                json!({ "textDocument": {
+                    "languageId": "template", "version": 1, "text": "fn main() {}"
+                } }),
+            ));
+            let _edit = session.edit(2, "pub fn");
+            assert!(futures::poll!(open.as_mut()).is_pending());
+            assert_eq!(session.text().as_deref(), Some("pub fn main() {}"));
+
+            let documents = Arc::clone(&session.ingress.documents);
+            let mut snapshots = documents.subscribe_snapshots(&session.uri).unwrap();
+            let published = std::time::Duration::from_millis(500);
+            assert!(
+                tokio::time::timeout(published, snapshots.changed())
+                    .await
+                    .is_err(),
+                "parsed although the language is not known yet"
+            );
+            drop(release);
+        });
     }
 }

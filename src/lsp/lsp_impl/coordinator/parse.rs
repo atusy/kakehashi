@@ -1144,7 +1144,10 @@ impl ParseCoordinator {
         };
         // As `didOpen` does before its parse. Without this, the reparse that
         // follows a settings reload finds no language and leaves the document
-        // without a tree until it is parsed again with the language loaded.
+        // without a tree until it is parsed again with the language loaded. An
+        // edit right behind an open gets here while that load still runs.
+        // Detection would then fall back to the grammar of the path, and that tree
+        // would keep the open's parse of the same version out.
         let mut events = load_document_language(&self.language, &self.documents, uri)
             .await
             .events;
