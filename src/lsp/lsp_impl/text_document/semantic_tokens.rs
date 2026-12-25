@@ -991,7 +991,7 @@ impl Kakehashi {
         let (final_result, tokens_to_store) = if let Some(prev) = previous_tokens {
             // Calculate delta or return full tokens outside the document edit
             // lock. Only the final currency check and cache commit need to be
-            // serialized with didChange/didClose.
+            // serialized with didClose.
             let delta_result =
                 calculate_delta_or_full(&prev, current_tokens.as_ref(), &previous_result_id);
 
@@ -1266,7 +1266,7 @@ impl Kakehashi {
         .await;
 
         // Shape immutable payloads before taking the edit lock. Only the final
-        // live-snapshot validation and cache commits need to exclude edits.
+        // live-snapshot validation and cache commits need to exclude a close.
         let (domain_range_result, tokens_to_store) = match result {
             Some(tower_lsp_server::ls_types::SemanticTokensResult::Tokens(mut full_tokens)) => {
                 full_tokens.result_id = Some(next_result_id());

@@ -45,7 +45,8 @@ use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::nests_reserved_key;
 use crate::lsp::bridge::{HostRevision, VirtualDocumentUri};
 
-/// Current resolve text and coordinates, protected until sync + enqueue.
+/// Resolve text and coordinates as read under the edit lock. Until sync +
+/// enqueue, the lock keeps other senders and a close out, but not an edit.
 /// The preparer is awaited only after connection acquisition.
 pub(crate) struct CompletionResolveDocument {
     pub(crate) host_uri: Url,

@@ -122,8 +122,8 @@ async fn commit_synthetic_diagnostics_when_current(
     // Keep the saved-lineage check and cache/wire commit in the same edit-lock
     // critical section, so that a close clears what is committed here. An edit
     // does not wait for the lock: it can abort this task even while it sends.
-    // The wire gate then still counts the send as owed, and the pull of the
-    // edited text replaces the result.
+    // The wire gate then still counts the send as owed, and the next publish
+    // makes up for it.
     let edit_lock = documents.edit_lock(uri);
     let edit_guard = edit_lock.lock().await;
     let is_current = documents.get(uri).is_some_and(|document| {

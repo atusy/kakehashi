@@ -17,7 +17,7 @@ pub struct DocumentStore {
     ///
     /// It does **not** protect the text. The ingress gate changes that as the
     /// messages arrive, without this lock, so its holders can see the version
-    /// move on at any `.await`. Only a new incarnation needs the lock.
+    /// move on at any time. Only starting and ending a lifetime needs the lock.
     edit_locks: DashMap<Url, Arc<Mutex<()>>>,
     /// Source of the process-wide-unique **open incarnation** stamped onto every
     /// [`Document`] this store constructs (see [`Document::incarnation`] and

@@ -333,8 +333,9 @@ impl TextIngress {
         // the previous edit before advancing the document version.
         self.debounced_diagnostics.cancel(uri);
         // A save-triggered pull owns the exact saved incarnation/version. Abort
-        // it before changing the document so it cannot publish that old result
-        // after this edit. The later post-parse debounce installs the replacement.
+        // it before changing the document. The task can still finish the step it
+        // is running right now; the later post-parse debounce installs the
+        // replacement.
         self.synthetic_diagnostics.remove_document(uri);
 
         // `text_arc()` is a refcount bump, not a full copy of the pre-edit

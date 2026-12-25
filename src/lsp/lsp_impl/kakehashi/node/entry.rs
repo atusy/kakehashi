@@ -405,8 +405,9 @@ impl Kakehashi {
             return Ok(Value::Null);
         };
         if let Some((scopes, unresolved)) = scopes {
-            // Match captures' retirement discipline: neither an edit nor query
-            // publication may supersede the complete geometry before pruning.
+            // Match captures' retirement discipline: the parser pool's lock keeps
+            // query publication out before pruning. An edit changes the mint
+            // epoch, and the pruning is then refused.
             let edit_lock = self.documents.edit_lock(&uri);
             let _edit_guard = edit_lock.lock().await;
             let current = self.documents.latest_snapshot(&uri).is_some_and(|view| {

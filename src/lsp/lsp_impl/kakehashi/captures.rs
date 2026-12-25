@@ -830,9 +830,9 @@ impl Kakehashi {
     /// (or closed-and-reopened) or its text moved past the computed snapshot
     /// while the request was in flight. Returns whether the lineage landed.
     ///
-    /// Four guards, with document lifetime/version checks under the same
-    /// per-URI edit lock `didClose` and
-    /// `didChange` hold around their mutations:
+    /// Four guards, with document lifetime/version checks under the per-URI
+    /// edit lock that `didClose` holds while it removes the document and clears
+    /// the lineages. An edit does not take it; the version check covers edits:
     /// - liveness: a close that won the lock first leaves the document gone,
     ///   so the check skips the insert; an insert that won first is cleared by
     ///   the close's cache cleanup, which runs after the removal;
@@ -1216,11 +1216,12 @@ impl Kakehashi {
                 parsed_version: snapshot.parsed_version,
             };
             loop {
-                // Memo lookup and flight election share didChange/didClose's
+                // Memo lookup and flight election share didClose's
                 // per-document edit lock. Without this gate, a delayed loser
                 // could wake after its fresher successor removed the marker,
                 // reclaim the vacant flight with an old tag, and resurrect an
-                // obsolete memo after close or edit.
+                // obsolete memo after a close. The currency check refuses a tag
+                // that an edit made old.
                 let edit_lock = self.documents.edit_lock(&uri);
                 let edit_guard = edit_lock.lock().await;
                 let current = self.captures_snapshot_is_current(
@@ -1494,7 +1495,7 @@ impl Kakehashi {
             .map(|(matches, skipped)| (std::sync::Arc::new(matches), std::sync::Arc::new(skipped)));
         if let Some(key) = walk_key {
             // Serialize the final currency check and memo installation with
-            // didChange/didClose. This prevents a close from clearing the memo
+            // didClose. This prevents a close from clearing the memo
             // between our check and insert, then having this old winner recreate
             // state for the dead document lifetime.
             let edit_lock = self.documents.edit_lock(&uri);
@@ -1511,7 +1512,8 @@ impl Kakehashi {
             }
             if let Some((scopes, unresolved)) = scopes {
                 // Keep reload publication out of the final generation check
-                // and retirement, just as the edit guard excludes didChange.
+                // and retirement. An edit is not kept out: it changes the mint
+                // epoch, and the retirement is then refused.
                 let pool = self
                     .parser_pool
                     .lock()

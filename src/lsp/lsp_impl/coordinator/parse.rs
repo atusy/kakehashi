@@ -582,8 +582,9 @@ impl ParseCoordinator {
             epoch
         };
         // Refused at the latch (the inputs moved on): one install, without
-        // regions — after the edit lock is released, so a queued edit never
-        // waits behind a stale publish and the evicted tree's teardown.
+        // regions — after the edit lock is released, so the handlers of edits,
+        // saves and closes do not wait behind a stale publish and the evicted
+        // tree's teardown.
         let Some(entry_mint_epoch) = entry_mint_epoch else {
             return self
                 .install_and_reconcile(

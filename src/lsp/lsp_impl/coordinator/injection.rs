@@ -1283,7 +1283,8 @@ impl InjectionCoordinator {
         // this connection without reaching the open's edit guard. An edit
         // during that decision may introduce an applicable region, so confirm
         // the original revision before accepting a no-target result. Also
-        // recheck successful opens: query reloads are not held by edit locks.
+        // recheck successful opens: the edit lock holds back neither edits nor
+        // query reloads.
         if matches!(
             outcome,
             crate::lsp::bridge::OpenOutcome::NotApplicable

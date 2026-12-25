@@ -390,11 +390,11 @@ impl LanguageServerPool {
             // A host request or another server's handshake can hold it for as
             // long as `INIT_TIMEOUT_SECS`. A repair must not wait for it while it
             // holds the edit lock: the document's parses, saves and diagnostics
-            // would wait as long. The two are therefore taken together or not at
-            // all. It gives up neither its place in the line for the lifecycle
-            // lock, or overlapping host requests could keep it out for good, nor
-            // the order in which open and close take the two: behind the
-            // lifecycle lock, the edit lock is only tried.
+            // would wait as long. It therefore waits for each lock without
+            // holding the other. Once it has waited for the lifecycle lock it
+            // keeps it, or overlapping host requests could keep it out for good,
+            // and only tries the edit lock, because open and close take the two in
+            // the other order. If the edit lock is busy just then, it starts over.
             let (_edit_guard, lifecycle_guard) = match revision.as_ref() {
                 Some(revision) => loop {
                     let edit_guard = revision.edit_lock.lock().await;
@@ -484,7 +484,7 @@ impl LanguageServerPool {
                 return OpenOutcome::NotOpened;
             }
 
-            // Reloads do not take the edit lock. Recheck after the awaited
+            // Neither edits nor reloads wait for the edit lock. Recheck after the awaited
             // locks, before this connection can receive old snapshot content.
             if is_superseded() {
                 return OpenOutcome::NotOpened;
