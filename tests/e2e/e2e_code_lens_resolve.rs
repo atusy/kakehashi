@@ -838,8 +838,7 @@ fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_bloc
     open_markdown(&mut client);
     let lens = code_lens_with_retry(&mut client).remove(0);
 
-    // Not the block's first byte: an edit there gives the block a new id,
-    // which refuses the lens by itself.
+    // The block keeps its id, so only the text stamp can refuse the lens.
     replace_one_character(&mut client, 3, 10, "2");
     // Listing again waits for the reparse, so the old lens is not refused
     // merely because the parse is late, and shows that the block kept its id.
