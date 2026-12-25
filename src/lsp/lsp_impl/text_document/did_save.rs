@@ -51,7 +51,7 @@ async fn saved_parse_is_current(
     };
     log::debug!(
         target: "kakehashi::synthetic_diag",
-        "virtual didSave skipped: uri={uri} saved_incarnation={incarnation} \
+        "no current parse for the virtual didSave: uri={uri} saved_incarnation={incarnation} \
          saved_content_version={content_version} settle_budget_ms={} outcome={outcome}",
         VIRTUAL_SAVE_SETTLE_BUDGET.as_millis(),
     );
@@ -118,17 +118,22 @@ impl Kakehashi {
         // Settle that pipeline explicitly before the virtual didSave;
         // otherwise an immediate save can overtake its projected didChange and
         // run the downstream save hook against stale fragment text. If the
-        // bounded settle fails, omit didSave rather than violate that contract.
-        if let Some(saved) = &saved_document
-            && saved_parse_is_current(self, &uri, saved.incarnation, saved.content_version).await
-        {
-            self.forward_virtual_did_save_for_saved_version(
-                &pool,
-                &uri,
-                saved.incarnation,
-                saved.content_version,
-            )
-            .await;
+        // bounded settle fails, only servers that have the saved text already
+        // get the didSave, rather than violate that contract.
+        if let Some(saved) = &saved_document {
+            let is_current =
+                saved_parse_is_current(self, &uri, saved.incarnation, saved.content_version).await
+                    && self
+                        .forward_virtual_did_save_for_saved_version(
+                            &pool,
+                            &uri,
+                            saved.incarnation,
+                            saved.content_version,
+                        )
+                        .await;
+            if !is_current {
+                self.forward_virtual_did_save_of_overtaken_text(&pool, &uri, &saved.text);
+            }
         }
 
         // Register diagnostic collection immediately, but keep its parse wait
@@ -151,20 +156,22 @@ impl Kakehashi {
     /// document still carries the saved lineage. The regions are read for a
     /// current parse only, and the side effect lock keeps a pass for a later edit from
     /// sending before the save is queued, so the save never follows later text.
+    /// Returns whether the document did carry it.
     async fn forward_virtual_did_save_for_saved_version(
         &self,
         pool: &std::sync::Arc<crate::lsp::LanguageServerPool>,
         uri: &url::Url,
         saved_incarnation: u64,
         saved_content_version: u64,
-    ) {
+    ) -> bool {
         let side_effect_lock = self.documents.side_effect_lock(uri);
         let side_effect_guard = side_effect_lock.lock().await;
         let current_lineage = self
             .documents
             .get(uri)
             .map(|document| (document.incarnation(), document.content_version()));
-        if current_lineage == Some((saved_incarnation, saved_content_version))
+        let is_current = current_lineage == Some((saved_incarnation, saved_content_version));
+        if is_current
             && let Some((_, Some(injections))) = self.injection_coordinator().bridge_injections(uri)
         {
             pool.sync_and_forward_did_save_to_virtual_docs(uri, saved_incarnation, &injections)
@@ -176,6 +183,35 @@ impl Kakehashi {
         if current_lineage.is_none() {
             self.documents
                 .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
+        }
+        is_current
+    }
+
+    /// Forward the save although a later edit is stored, to the virtual documents
+    /// whose servers still have the saved text. This is the case when the save had
+    /// to wait behind the pass that sent it to them, mostly the one for the edit
+    /// right before the save.
+    ///
+    /// The later edit is not parsed yet, or its regions would be published here
+    /// instead of those of the saved text, and the save is dropped.
+    fn forward_virtual_did_save_of_overtaken_text(
+        &self,
+        pool: &crate::lsp::LanguageServerPool,
+        uri: &url::Url,
+        saved_text: &std::sync::Arc<str>,
+    ) {
+        let Some(snapshot) = self
+            .documents
+            .latest_snapshot(uri)
+            .and_then(|view| view.slot.snapshot)
+            // An edit always stores a new text, even if it reads the same.
+            .filter(|snapshot| std::sync::Arc::ptr_eq(&snapshot.text, saved_text))
+        else {
+            return;
+        };
+        let generation = self.cache.semantic_token_generation();
+        if let Some(regions) = snapshot.regions_for_generation(generation) {
+            pool.forward_did_save_to_docs_holding_saved_content(uri, &regions.bridge);
         }
     }
 }
