@@ -4581,7 +4581,9 @@ impl LanguageServerPool {
 
         // Split connection immediately
         let (writer, reader) = conn.split();
-        let router = Arc::new(ResponseRouter::new());
+        let router = Arc::new(ResponseRouter::with_text_sequence(
+            self.document_tracker.text_sequence(),
+        ));
 
         // Pre-register initialize request ID (=1) BEFORE spawning reader task.
         // This prevents a race condition where fast language servers (e.g., pyright)

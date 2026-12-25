@@ -2010,6 +2010,7 @@ fn spawn_upstream_request(
                 params,
                 connection,
                 connection_generation,
+                text_sequence,
                 reply,
                 cancel,
             } => {
@@ -2058,7 +2059,12 @@ fn spawn_upstream_request(
                     Some(translators) => {
                         translators
                             .apply_edit
-                            .translate(params, &connection, connection_generation)
+                            .translate_arrived_at(
+                                params,
+                                &connection,
+                                connection_generation,
+                                text_sequence,
+                            )
                             .await
                     }
                     None => Ok(params),
@@ -4808,6 +4814,7 @@ mod tests {
                 .unwrap(),
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 reply: reply_tx,
                 cancel: forwarded_cancel,
             })
@@ -4886,6 +4893,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "changes": { "file:///x.rs": [] } }
                 }))
@@ -4979,6 +4987,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "documentChanges": [
                         {
@@ -5015,6 +5024,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "documentChanges": [real_edit] }
                 }))
@@ -5093,6 +5103,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 // A NON-empty edit against a virtual URI that resolves to no open
                 // document: the translator can't map it, so the loop must reject
                 // it locally. (An empty edit array would be a no-op removed

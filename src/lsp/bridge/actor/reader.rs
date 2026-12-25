@@ -206,6 +206,10 @@ pub(crate) enum UpstreamRequest {
         /// `connection` under a newer generation. The old process keeps its
         /// reader until it has shut down, and may have been sent other text.
         connection_generation: u64,
+        /// The [`ResponseRouter::edit_text_sequence`] at the arrival of the
+        /// request. An edit without a version is taken to be for the text last
+        /// sent only if that text was sent by then.
+        text_sequence: u64,
         reply: oneshot::Sender<tower_lsp_server::ls_types::ApplyWorkspaceEditResponse>,
         cancel: ForwardedRequestCancel,
     },
@@ -955,7 +959,7 @@ async fn handle_message(
             }
         }
         MessageKind::ServerRequest => {
-            handle_server_request(message, server_prefix, deps).await;
+            handle_server_request(message, router, server_prefix, deps).await;
         }
         MessageKind::Notification => {
             // `publishDiagnostics` targeting a pipeline *scratch* document is
@@ -1048,6 +1052,7 @@ fn forward_notification(
 /// request, so a server that can't handle one to its own request is buggy.
 async fn handle_server_request(
     message: serde_json::Value,
+    router: &ResponseRouter,
     server_prefix: &str,
     deps: &ServerRequestDeps,
 ) {
@@ -1074,7 +1079,10 @@ async fn handle_server_request(
             return;
         }
         "workspace/applyEdit" => {
-            workspace::apply_edit::handle(&message, id, server_prefix, deps);
+            // Read here, on the task that also routes the answers: a server may
+            // answer the command right behind the edit.
+            let text_sequence = router.edit_text_sequence();
+            workspace::apply_edit::handle(&message, id, text_sequence, server_prefix, deps);
             return;
         }
         "kakehashi/bridge/peer/request" if deps.experimental_enabled => {
@@ -3930,7 +3938,7 @@ mod tests {
                 "method": "window/workDoneProgress/create",
                 "params": { "token": "test" }
             });
-            handle_server_request(message, "", &deps).await;
+            handle_server_request(message, &ResponseRouter::new(), "", &deps).await;
         });
 
         // Give handle_server_request a moment to start waiting
@@ -3998,7 +4006,7 @@ mod tests {
         });
 
         // Should not panic
-        handle_server_request(message, "", &deps).await;
+        handle_server_request(message, &ResponseRouter::new(), "", &deps).await;
     }
 
     // ============================================================
@@ -4791,6 +4799,33 @@ mod tests {
         assert_eq!(response["result"]["failedChange"], 1);
     }
 
+    /// A server that does not wait for the answer to its edit can answer the
+    /// command right behind it, long before the edit is looked at.
+    #[tokio::test]
+    async fn handle_message_apply_edit_remembers_the_command_it_arrived_during() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let texts = Arc::new(AtomicU64::new(3));
+        let router = ResponseRouter::with_text_sequence(Arc::clone(&texts));
+        let (deps, _response_rx, mut request_rx) = server_request_deps_with_request_rx();
+        let command = crate::lsp::bridge::protocol::RequestId::new(1);
+        let _command_rx = router.register(command);
+        router.record_command(command);
+        texts.store(4, Ordering::SeqCst);
+
+        let edit = json!({
+            "jsonrpc": "2.0", "id": 20, "method": "workspace/applyEdit",
+            "params": { "edit": {} }
+        });
+        handle_message(edit, &router, "", &deps).await;
+        let answer = json!({ "jsonrpc": "2.0", "id": 1, "result": null });
+        handle_message(answer, &router, "", &deps).await;
+
+        let Some(UpstreamRequest::ApplyEdit { text_sequence, .. }) = request_rx.recv().await else {
+            panic!("expected ApplyEdit");
+        };
+        assert_eq!(text_sequence, 3);
+    }
+
     #[tokio::test]
     async fn handle_message_apply_edit_editor_drop_responds_applied_false() {
         let router = ResponseRouter::new();
@@ -4856,6 +4891,7 @@ mod tests {
         crate::lsp::bridge::workspace::apply_edit::handle(
             &message,
             jsonrpc::Id::Number(9),
+            0,
             "[test] ",
             &deps,
         );
@@ -4890,6 +4926,7 @@ mod tests {
         crate::lsp::bridge::workspace::apply_edit::handle(
             &message,
             jsonrpc::Id::Number(10),
+            0,
             "[test] ",
             &deps,
         );
@@ -4937,6 +4974,7 @@ mod tests {
         crate::lsp::bridge::workspace::apply_edit::handle(
             &message,
             jsonrpc::Id::Number(11),
+            0,
             "[test] ",
             &deps,
         );

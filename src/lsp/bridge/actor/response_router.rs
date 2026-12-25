@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::oneshot;
 
@@ -33,6 +34,8 @@ pub(crate) enum RouteResult {
 /// Also keeps bidirectional `upstream ↔ downstream` ID maps so cancel
 /// forwarding (translate, send, cleanup) is O(1) at register, route, and remove.
 pub(crate) struct ResponseRouter {
+    /// The pool's counter of recorded text sends (`DocumentTracker::sync_sequence`).
+    text_sequence: Arc<AtomicU64>,
     /// All router state protected by a single mutex to avoid lock contention
     /// and simplify reasoning about thread safety.
     state: std::sync::Mutex<ResponseRouterState>,
@@ -71,6 +74,11 @@ struct ResponseRouterState {
     ///
     /// Enables O(1) cleanup when a response is routed or a request is removed.
     downstream_to_upstream: HashMap<RequestId, UpstreamId>,
+    /// The `workspace/executeCommand` requests the server has not answered,
+    /// each with the text sequence it was sent at. Not part of `pending`: an
+    /// entry there goes when the waiter gives up (timeout, cancel), and the
+    /// server can still be running the command.
+    commands: HashMap<RequestId, u64>,
 }
 
 struct PendingRequest {
@@ -157,9 +165,16 @@ pub(crate) enum PeerCancelExpiry {
 }
 
 impl ResponseRouter {
-    /// Create a new empty ResponseRouter.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
+        Self::with_text_sequence(Arc::default())
+    }
+
+    /// Create an empty router that stamps commands and server edits with
+    /// `text_sequence`.
+    pub(crate) fn with_text_sequence(text_sequence: Arc<AtomicU64>) -> Self {
         Self {
+            text_sequence,
             state: std::sync::Mutex::new(ResponseRouterState {
                 accepting: true,
                 liveness_epoch: 0,
@@ -167,6 +182,7 @@ impl ResponseRouter {
                 failures: HashMap::new(),
                 upstream_to_downstream: HashMap::new(),
                 downstream_to_upstream: HashMap::new(),
+                commands: HashMap::new(),
             }),
             terminal: tokio::sync::Notify::new(),
         }
@@ -271,6 +287,38 @@ impl ResponseRouter {
         Ok((rx, liveness_epoch))
     }
 
+    /// Note that the command `id` is about to be sent. Call it with the
+    /// `connections` lock held until the command is queued, so that no text gets
+    /// between the two, and [`Self::forget_command`] if it is not sent after all.
+    pub(in crate::lsp::bridge) fn record_command(&self, id: RequestId) {
+        let mut state = self
+            .state
+            .lock()
+            .recover_poison("ResponseRouter::record_command");
+        let sequence = self.text_sequence.load(Ordering::SeqCst);
+        state.commands.insert(id, sequence);
+    }
+
+    pub(in crate::lsp::bridge) fn forget_command(&self, id: RequestId) {
+        self.state
+            .lock()
+            .recover_poison("ResponseRouter::forget_command")
+            .commands
+            .remove(&id);
+    }
+
+    /// The latest text sequence that an edit arriving from the server now is
+    /// surely not older than, as far as the bridge can tell: a text sent behind
+    /// a command that the server still runs may be unknown to that command.
+    pub(in crate::lsp::bridge) fn edit_text_sequence(&self) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .recover_poison("ResponseRouter::edit_text_sequence");
+        let now = self.text_sequence.load(Ordering::SeqCst);
+        state.commands.values().copied().fold(now, u64::min)
+    }
+
     pub(crate) fn liveness_epoch(&self) -> u64 {
         self.state
             .lock()
@@ -358,6 +406,7 @@ impl ResponseRouter {
             .lock()
             .recover_poison("ResponseRouter::claim_for_write");
         let Some(pending) = state.pending.get_mut(&id) else {
+            state.commands.remove(&id);
             return false;
         };
         match pending.delivery {
@@ -376,6 +425,7 @@ impl ResponseRouter {
         }
 
         let pending = state.pending.remove(&id);
+        state.commands.remove(&id);
         Self::remove_cancel_mapping_inner(&mut state, id);
         drop(state);
         if let Some(pending) = pending {
@@ -440,6 +490,7 @@ impl ResponseRouter {
 
         let mut state = self.state.lock().recover_poison("ResponseRouter::route");
         let pending = state.pending.remove(&id);
+        state.commands.remove(&id);
 
         // Clean up bidirectional cancel map entries in O(1)
         Self::remove_cancel_mapping_inner(&mut state, id);
@@ -891,6 +942,54 @@ impl Drop for RouterCleanupGuard {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A command can work on with the text it started from until its answer is
+    /// here, however long that takes. Its waiter gives up earlier.
+    #[test]
+    fn an_edit_is_no_newer_than_the_commands_that_still_run() {
+        let texts = Arc::new(AtomicU64::new(3));
+        let router = ResponseRouter::with_text_sequence(Arc::clone(&texts));
+        let (first, second) = (RequestId::new(1), RequestId::new(2));
+        let _first_rx = router.register(first);
+        router.record_command(first);
+        assert!(router.claim_for_write(first));
+        router.mark_sent(first);
+        texts.store(5, Ordering::SeqCst);
+        let _second_rx = router.register(second);
+        router.record_command(second);
+        assert!(router.claim_for_write(second));
+        texts.store(6, Ordering::SeqCst);
+        assert_eq!(router.edit_text_sequence(), 3);
+
+        assert!(router.retire_on_timeout(first));
+        assert_eq!(router.edit_text_sequence(), 3, "it is still running");
+
+        let answer = |id: i64| json!({ "jsonrpc": "2.0", "id": id, "result": null });
+        assert_eq!(router.route(answer(1)), RouteResult::NotFound);
+        assert_eq!(router.edit_text_sequence(), 5);
+        assert_eq!(router.route(answer(2)), RouteResult::Delivered);
+        assert_eq!(router.edit_text_sequence(), 6);
+    }
+
+    /// No answer will come for a command that the writer drops.
+    #[test]
+    fn a_command_that_never_reached_the_server_does_not_count() {
+        let texts = Arc::new(AtomicU64::new(3));
+        let router = ResponseRouter::with_text_sequence(Arc::clone(&texts));
+        let (removed, cancelled) = (RequestId::new(1), RequestId::new(2));
+        let _removed_rx = router.register(removed);
+        router.record_command(removed);
+        router.remove(removed);
+        let _cancelled_rx = router.register_with_upstream(cancelled, Some(UpstreamId::Number(7)));
+        router.record_command(cancelled);
+        router.prepare_cancel_by_upstream(&UpstreamId::Number(7));
+        texts.store(4, Ordering::SeqCst);
+
+        assert!(!router.claim_for_write(removed));
+        assert_eq!(router.edit_text_sequence(), 3);
+        assert!(!router.claim_for_write(cancelled));
+        assert_eq!(router.edit_text_sequence(), 4);
+    }
 
     #[test]
     fn new_router_has_no_pending_requests() {

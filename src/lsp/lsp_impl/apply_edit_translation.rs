@@ -37,10 +37,19 @@
 //! version and the text belong to the same send even if a `didChange` lands
 //! between them.
 //!
-//! What the message does not say cannot be checked. An unversioned edit
-//! computed for older text that arrives after the `didChange` was sent passes,
-//! as does a current-version edit whose positions the server took from stale
-//! `workspace/executeCommand` arguments.
+//! **Unversioned edits** do not say which text they are for. One is refused if
+//! the present text was sent only after the edit had arrived, or behind a
+//! command (`workspace/executeCommand`) that the server had not answered by
+//! then: a command can go on working with the text it started from. If the user
+//! runs a command and does not type, no text is sent behind it, and nothing is
+//! refused.
+//!
+//! What remains unseen: an unversioned edit that the server starts on its own,
+//! or sends after answering the command, and that crosses a `didChange`; and an
+//! edit of either kind whose positions the server took from stale command
+//! arguments. Demanding proof that the server has read the text (an answer to a
+//! later request) would refuse commands run right after typing, for which there
+//! is no such answer yet.
 //!
 //! Versions on REAL-file edits are nulled without validation: they are equally
 //! bridge-local (a host-layer didOpen starts its own counter), but a real-file
@@ -128,6 +137,18 @@ struct HostText {
 }
 
 impl ApplyEditTranslator {
+    /// [`Self::translate_arrived_at`] for an edit that no text has overtaken.
+    #[cfg(test)]
+    async fn translate(
+        &self,
+        params: ApplyWorkspaceEditParams,
+        connection: &ConnectionKey,
+        connection_generation: u64,
+    ) -> Result<ApplyWorkspaceEditParams, String> {
+        self.translate_arrived_at(params, connection, connection_generation, u64::MAX)
+            .await
+    }
+
     pub(super) fn new(
         documents: Arc<DocumentStore>,
         language: Arc<LanguageCoordinator>,
@@ -151,12 +172,15 @@ impl ApplyEditTranslator {
     /// replacement reuses the key. An edit of a virtual document is checked
     /// against what that process was last sent for it. `Err` carries the
     /// `failureReason` for a local `applied: false` answer — the edit must not
-    /// reach the editor. See the module docs for the exact behavior.
-    pub(super) async fn translate(
+    /// reach the editor. `text_sequence` tells which texts an unversioned edit
+    /// can be for; see `UpstreamRequest::ApplyEdit`. See the module docs for the
+    /// exact behavior.
+    pub(super) async fn translate_arrived_at(
         &self,
         mut params: ApplyWorkspaceEditParams,
         connection: &ConnectionKey,
         connection_generation: u64,
+        text_sequence: u64,
     ) -> Result<ApplyWorkspaceEditParams, String> {
         // A versioned virtual-document edit pins the content revision the
         // downstream computed against; validate it BEFORE the versions are
@@ -215,7 +239,17 @@ impl ApplyEditTranslator {
         // another one was sent and undone in between.
         let sent = match validated.get(virtual_uri.as_str()) {
             Some(sent) => *sent,
-            None => self.last_sent(virtual_uri, connection, connection_generation)?,
+            None => {
+                let sent = self.last_sent(virtual_uri, connection, connection_generation)?;
+                if !sent.recorded_by(text_sequence) {
+                    return Err(format!(
+                        "kakehashi: the text of {virtual_uri} changed while the server was \
+                         working on the edit, and the edit does not say which text it is for; \
+                         applying it could misplace it"
+                    ));
+                }
+                sent
+            }
         };
         let Some(resolved) = resolve_region(
             &self.documents,
@@ -915,6 +949,38 @@ mod tests {
         .unwrap();
         pin_to_host_version(&mut map, &host_uri(), 7);
         assert_eq!(versions(&map), [json!(7), json!(null), json!(null)]);
+    }
+
+    /// Only a version can tell that an edit is for a text that was sent after
+    /// its arrival or during its command.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn an_unversioned_edit_is_not_for_a_text_sent_later(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let connection = test_connection();
+        let host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        let translated = |text_sequence| {
+            let translator = translator_for(&host);
+            let params = replace_char(&host, shape, 1, 6);
+            let connection = connection.clone();
+            async move {
+                translator
+                    .translate_arrived_at(params, &connection, 0, text_sequence)
+                    .await
+            }
+        };
+
+        // The open is the first text sent.
+        assert!(translated(1).await.is_ok());
+        match shape {
+            Shape::Versioned => assert!(translated(0).await.is_ok()),
+            _ => {
+                let reason = translated(0).await.unwrap_err();
+                assert!(reason.contains("while the server was working"), "{reason}");
+            }
+        }
     }
 
     fn params_with_edit(edit: serde_json::Value) -> ApplyWorkspaceEditParams {
