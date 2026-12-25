@@ -640,7 +640,7 @@ mod tests {
 
     /// The parse of a host edit is published before the `didChange` goes
     /// downstream. An edit arriving in between was computed for the old text;
-    /// the new geometry would put it beside `x` (#1200). The block keeps its
+    /// the new geometry would put it on another character (#1200). The block keeps its
     /// document wherever the host edit was, so its id refuses nothing.
     #[rstest::rstest]
     #[case::inside(8..9, "", 5)]
