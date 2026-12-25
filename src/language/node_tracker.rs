@@ -168,37 +168,20 @@ impl UriEntries {
         Some(slot)
     }
 
-    fn reconcile_named_layers(&mut self, active: &HashSet<(usize, &str)>) {
-        let mut retired = Vec::new();
+    /// Free the layers of the languages outside `active`. Their region keys must
+    /// be gone, or another language would inherit them with the layer.
+    fn free_unnamed_layers(&mut self, active: &HashSet<(usize, &str)>) {
+        let free = &mut self.free_named_layers;
         self.named_layers.retain(|pattern, languages| {
             languages.retain(|language, slot| {
                 let keep = active.contains(&(*pattern, language.as_str()));
                 if !keep {
-                    retired.push(*slot);
+                    free.push(*slot);
                 }
                 keep
             });
             !languages.is_empty()
         });
-        if retired.is_empty() {
-            return;
-        }
-        let retired_layers: HashSet<_> = retired
-            .iter()
-            .filter_map(|slot| REGION_IDENTITY_LAYER_BASE.checked_add(*slot))
-            .collect();
-        let mut retired_ids = Vec::new();
-        self.forward.retain(|key, tracked| {
-            let keep = !retired_layers.contains(&key.layer);
-            if !keep {
-                retired_ids.push(tracked.ulid);
-            }
-            keep
-        });
-        for id in retired_ids {
-            self.reverse.remove(&id);
-        }
-        self.free_named_layers.extend(retired);
     }
 
     /// Get or insert a ULID for a position key, keeping both maps in sync.
@@ -1420,8 +1403,7 @@ impl NodeTracker {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        // All refusals come before the first change. (The one left after it is
-        // running out of layer slots, half of `usize`.)
+        // All refusals come before the first id is dropped.
         if (entry.shift_gen, epoch) != expected || incarnation < entry.latest_incarnation {
             return None;
         }
@@ -1430,25 +1412,19 @@ impl NodeTracker {
         {
             return None;
         }
-        let names_all = matches!(other_layers, OtherNamedLayers::Retire { .. });
-        let keys: Vec<_> = keys.into_iter().collect();
-        if names_all {
-            let active = keys
-                .iter()
-                .map(|(_, _, _, pattern, language)| (*pattern, *language))
-                .collect();
-            entry.reconcile_named_layers(&active);
-        }
+        let mut active = HashSet::new();
         let keys: Vec<_> = keys
             .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
+                active.insert((pattern_index, language));
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = REGION_IDENTITY_LAYER_BASE.checked_add(slot)?;
                 Some(PositionKey::new(start, end, kind, layer))
             })
             .collect::<Option<_>>()?;
-        if names_all {
+        if matches!(other_layers, OtherNamedLayers::Retire { .. }) {
             entry.reconcile_regions(&keys, incarnation);
+            entry.free_unnamed_layers(&active);
         }
         keys.into_iter()
             .map(|key| entry.get_or_insert(key, incarnation))
@@ -2130,6 +2106,27 @@ mod tests {
 
         assert_eq!(after[0] == region, keeps);
         assert_ne!(after[1], region);
+    }
+
+    /// The swallowed block counts even if it was the last one of its language.
+    #[test]
+    fn blocks_joined_across_languages_get_a_new_id() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("joined_languages");
+        tracker.open_incarnation(&uri, 1);
+        let regions = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire { is_live: &|| true },
+                [(10, 20, "code", 0, "lua"), (30, 40, "code", 0, "python")],
+            )
+            .unwrap();
+
+        let after = mint_regions(&tracker, &uri, 1, &[(10, 40, "code")]);
+
+        assert!(!regions.contains(&after[0]));
     }
 
     /// A region that already has an id counts as a part as well.
