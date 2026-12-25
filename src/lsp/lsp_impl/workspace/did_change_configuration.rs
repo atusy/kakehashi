@@ -398,22 +398,21 @@ impl Kakehashi {
             }
         }
 
-        // The keys just reported as ignored are dropped before the emptiness
-        // check, so an answer holding only the editor's own keys counts as
-        // holding nothing — not as an empty layer that rebuilds the settings
-        // to no effect.
-        let mut settings_value = settings_value;
-        if let ConfigurationIngress::Pull { .. } = ingress
-            && let Some(object) = settings_value.as_object_mut()
-        {
-            object.retain(|key, _| KNOWN_WORKSPACE_SETTING_KEYS.contains(&key.as_str()));
-        }
-
         // Nothing for kakehashi: a push that says nothing changes nothing, but
         // an answer that says nothing withdraws the previous answer.
         let parsed = if carries_no_payload(&settings_value) {
             None
         } else {
+            // The keys just reported as ignored. An answer holding only those
+            // is an empty layer, not nothing: it replaces the previous answer
+            // all the same, and it is what an editor keeps repeating, so it is
+            // when changed parser and query files are looked for.
+            let mut settings_value = settings_value;
+            if let ConfigurationIngress::Pull { .. } = ingress
+                && let Some(object) = settings_value.as_object_mut()
+            {
+                object.retain(|key, _| KNOWN_WORKSPACE_SETTING_KEYS.contains(&key.as_str()));
+            }
             match serde_json::from_value::<RawWorkspaceSettings>(settings_value) {
                 Ok(settings) => Some(settings),
                 Err(err) => {
