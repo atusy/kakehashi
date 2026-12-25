@@ -65,7 +65,8 @@ impl LanguageCoordinator {
     /// Like every load, it reads without the lock of an install that may be
     /// replacing the files at this moment. If that install fails and puts the
     /// old files back, the next install or configuration reload corrects what
-    /// was read. Waiting for the lock would hold this install up for as long as
+    /// was read; a query that had no file before goes with a configuration
+    /// reload only. Waiting for the lock would hold this install up for as long as
     /// the other one downloads.
     pub(crate) fn prepare_install_reload(
         &self,
