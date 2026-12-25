@@ -39,8 +39,7 @@ use super::virtual_uri::VirtualDocumentUri;
 /// several `TextDocumentEdit`s, which apply one after another, they are only
 /// checked; so they are beside edits the server addressed to the host
 /// document itself, which they would share an array or a sequence with, and
-/// beside a file operation on it (a rename, a deletion), which leaves open
-/// what document the edit then finds under that URI.
+/// beside a file operation, which may leave another document under that URI.
 /// Such a host-addressed edit is only ever checked
 /// ([`workspace_edit_within_region`],
 /// [`workspace_edit_preserves_line_prefixes`]): it is in host coordinates
@@ -80,11 +79,9 @@ pub(crate) fn transform_workspace_edit_into_region(
         return Err(RegionEditRefusal::BreaksLinePrefixes);
     }
 
-    // Counted before the transform re-keys anything: afterwards the two
-    // kinds share the host URI.
-    let one_array = arrays_of(edit, request_virtual_uri) == 1
-        && arrays_of(edit, host_uri.as_str()) == 0
-        && !has_file_operation_on(edit, host_uri.as_str());
+    // Asked before the transform re-keys anything: afterwards the two kinds
+    // share the host URI.
+    let one_array = is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]);
     let mut refusal = None;
     let mut place = |edits: &mut dyn Iterator<Item = &mut TextEdit>| {
         let mut edits: Vec<&mut TextEdit> = edits.collect();
@@ -124,38 +121,26 @@ pub(crate) fn transform_workspace_edit_into_region(
     refusal.map_or(Ok(()), Err)
 }
 
-/// How many arrays of text edits `edit` holds for `uri`: its entry in the
-/// `changes` map, and each `TextDocumentEdit` naming it.
-fn arrays_of(edit: &WorkspaceEdit, uri: &str) -> usize {
+/// Whether `edit` holds a single array of text edits for the document the
+/// `uris` name, and no file operation. An empty array holds none.
+fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
+    let holds_edits =
+        |uri: &Uri, is_empty: bool| !is_empty && uris.iter().any(|named| uri.as_str() == *named);
     let in_changes = edit
         .changes
-        .as_ref()
-        .is_some_and(|changes| changes.keys().any(|key| key.as_str() == uri));
-    let names_it = |e: &TextDocumentEdit| e.text_document.uri.as_str() == uri;
+        .iter()
+        .flatten()
+        .filter(|(uri, edits)| holds_edits(uri, edits.is_empty()))
+        .count();
     let in_document_changes = match &edit.document_changes {
         None => 0,
-        Some(DocumentChanges::Edits(edits)) => edits.iter().filter(|e| names_it(e)).count(),
-        Some(DocumentChanges::Operations(ops)) => ops
+        Some(DocumentChanges::Edits(edits)) => edits
             .iter()
-            .filter(|op| matches!(op, DocumentChangeOperation::Edit(e) if names_it(e)))
+            .filter(|e| holds_edits(&e.text_document.uri, e.edits.is_empty()))
             .count(),
+        Some(DocumentChanges::Operations(_)) => return false,
     };
-    usize::from(in_changes) + in_document_changes
-}
-
-/// Whether `edit` creates, renames (from or to) or deletes `uri`.
-fn has_file_operation_on(edit: &WorkspaceEdit, uri: &str) -> bool {
-    let Some(DocumentChanges::Operations(ops)) = &edit.document_changes else {
-        return false;
-    };
-    ops.iter().any(|op| match op {
-        DocumentChangeOperation::Edit(_) => false,
-        DocumentChangeOperation::Op(ResourceOp::Create(create)) => create.uri.as_str() == uri,
-        DocumentChangeOperation::Op(ResourceOp::Rename(rename)) => {
-            rename.old_uri.as_str() == uri || rename.new_uri.as_str() == uri
-        }
-        DocumentChangeOperation::Op(ResourceOp::Delete(delete)) => delete.uri.as_str() == uri,
-    })
+    in_changes + in_document_changes == 1
 }
 
 /// Whether a `WorkspaceEdit` contains at least one actual change.
@@ -2670,6 +2655,43 @@ mod tests {
             })),
             Ok(vec!["A".to_string(), "B".to_string()])
         );
+        // Checked is not relayed: this one reaches past the region.
+        assert_eq!(
+            two_arrays(json!({
+                "range": {"start": {"line": 1, "character": 0}, "end": {"line": 4, "character": 0}},
+                "newText": "B\n"
+            })),
+            Err(RegionEditRefusal::OutsideRegion)
+        );
+    }
+
+    #[test]
+    fn transform_into_region_places_edits_beside_an_empty_array() {
+        let region = quoted_ab();
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        for shape in [
+            json!({ "changes": {
+                host_uri.as_str(): [],
+                virtual_uri.clone(): [adds_a_line()],
+            } }),
+            json!({ "documentChanges": [
+                { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [adds_a_line()] },
+                { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [] },
+            ] }),
+        ] {
+            assert_eq!(
+                transform_workspace_edit_into_region(
+                    &mut parse_workspace_edit(shape.clone()),
+                    &virtual_uri,
+                    &host_uri,
+                    &region.offset,
+                    region.region_end,
+                ),
+                Ok(()),
+                "{shape}"
+            );
+        }
     }
 
     #[test]
@@ -2687,7 +2709,10 @@ mod tests {
             transform_workspace_edit_into_region(
                 &mut parse_workspace_edit(json!({ "documentChanges": [
                     { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": edits },
-                    { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [] }
+                    { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [{
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                        "newText": "A"
+                    }] }
                 ] })),
                 &virtual_uri,
                 &host_uri,
@@ -2812,11 +2837,14 @@ mod tests {
                 "{operation}"
             );
         }
-        // An operation on another file says nothing about the host document.
+        // What needs no prefix is taken as ever.
         assert_eq!(
             beside(
                 json!({ "kind": "create", "uri": "file:///new.lua" }),
-                adds_a_line()
+                json!({
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "A"
+                })
             ),
             Ok(())
         );
