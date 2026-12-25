@@ -234,7 +234,8 @@
 //!   applied. It covers the time between a host edit and its `didChange`
 //!   without the test having to hit it (#1200). `mock.compute` prepares one
 //!   such edit without sending it, and `mock.send-computed` sends it later and
-//!   answers what became of it: a server that is slow to send its edit.
+//!   answers what became of it: a server that is slow to send its edit. With
+//!   the argument `unversioned`, `mock.compute` prepares a `changes` map.
 //!
 //! `--stamp-resolve-process` tags completion/action data and resolved output with
 //! the process ID; `--reject-old-resolve` rejects data from another process.
@@ -1643,6 +1644,10 @@ fn main() {
                     let uri = victim_document(&documents);
                     computed_edit =
                         victim_edit(&uri, &documents[&uri], versions[&uri], "computed earlier");
+                    if message.pointer("/params/arguments/0") == Some(&json!("unversioned")) {
+                        let edits = computed_edit["edit"]["documentChanges"][0]["edits"].take();
+                        computed_edit = json!({ "edit": { "changes": { uri: edits } } });
+                    }
                     respond(&mut writer, id, json!(null));
                     continue;
                 }
