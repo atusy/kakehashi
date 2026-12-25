@@ -184,9 +184,11 @@ fn poll(reply: &mut Reply) -> bool {
     true
 }
 
-/// The text that a request was answered for.
-async fn text(reply: Reply) -> String {
-    let response = reply.await.unwrap().expect("a request is answered");
+/// The text that a request was answered for. It must not wait any more: the
+/// stopped clock would jump to the limit, and the answer could look right then.
+fn text(reply: Reply) -> String {
+    let answer = reply.now_or_never().expect("the request still waits");
+    let response = answer.unwrap().expect("a request is answered");
     let text = response.result().and_then(Value::as_str);
     text.expect("the document is open").to_string()
 }
@@ -202,7 +204,7 @@ async fn a_request_behind_an_edit_sees_the_edited_text() {
     drop(held);
     edit.await.unwrap();
 
-    assert_eq!(text(request).await, "new");
+    assert_eq!(text(request), "new");
 }
 
 #[tokio::test]
@@ -247,7 +249,7 @@ async fn a_request_runs_on_the_old_text_when_the_edit_stays_blocked() {
         "a request must not wait longer than 200 ms for an edit"
     );
 
-    assert_eq!(text(request).await, "old");
+    assert_eq!(text(request), "old");
 }
 
 /// The server polls a limited number of messages at a time. A request that had to
@@ -307,9 +309,7 @@ async fn applying_the_edit_wakes_the_request_while_the_handler_still_runs() {
             polls += 1;
             if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
                 assert!(request.is_woken(), "waits for more than the edit");
-                let mut request = request.into_inner();
-                assert!(poll(&mut request), "woken, but still waits");
-                assert_eq!(text(request).await, new);
+                assert_eq!(text(request.into_inner()), new);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -327,7 +327,7 @@ async fn a_request_does_not_wait_for_an_edit_that_arrives_after_it() {
     poll(&mut edit);
 
     assert!(poll(&mut request));
-    assert_eq!(text(request).await, "old");
+    assert_eq!(text(request), "old");
 }
 
 #[tokio::test]
@@ -351,7 +351,7 @@ async fn a_request_does_not_wait_for_a_save_after_the_last_edit() {
     assert!(!poll(&mut save));
 
     assert!(poll(&mut request));
-    assert_eq!(text(request).await, "new");
+    assert_eq!(text(request), "new");
 }
 
 #[tokio::test]
@@ -369,7 +369,7 @@ async fn a_request_waits_for_its_edit_when_a_save_follows_the_edit() {
 
     // The save has not run: nothing has polled it since the edit ended.
     assert!(poll(&mut request), "waits for the save");
-    assert_eq!(text(request).await, "new");
+    assert_eq!(text(request), "new");
 }
 
 #[tokio::test]
@@ -427,7 +427,7 @@ async fn a_request_waits_for_its_edit_behind_a_save() {
     save.await.unwrap();
     edit.await.unwrap();
 
-    assert_eq!(text(request).await, "new");
+    assert_eq!(text(request), "new");
 }
 
 /// Closing resets the document's order. An edit from before the close must not
@@ -457,14 +457,14 @@ async fn a_request_waits_for_the_edit_that_follows_a_reopening() {
     for message in queued {
         message.await.unwrap();
     }
-    assert_eq!(text(request).await, "newer");
+    assert_eq!(text(request), "newer");
 
     // Reopened after the close is done.
     editor.close(URI).await.unwrap();
     editor.open(URI, "reopened").await.unwrap();
     let mut request = editor.hover(URI);
     assert!(poll(&mut request), "there is no edit to wait for");
-    assert_eq!(text(request).await, "reopened");
+    assert_eq!(text(request), "reopened");
 
     let held = editor.hold_writes(URI).await;
     let mut edit = editor.edit(URI, "new");
@@ -473,7 +473,7 @@ async fn a_request_waits_for_the_edit_that_follows_a_reopening() {
     assert!(!poll(&mut request), "the closed document's edits count");
     drop(held);
     edit.await.unwrap();
-    assert_eq!(text(request).await, "new");
+    assert_eq!(text(request), "new");
 }
 
 /// The editor gets the answer for a cancelled request once the wait is over.
