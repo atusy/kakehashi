@@ -84,11 +84,12 @@ pub(crate) struct LanguageCoordinator {
     failed_loads: dashmap::DashMap<String, u64>,
     /// Serializes [`Self::record_failed_load`]'s bound check with its insert.
     failed_load_bound: Mutex<()>,
-    /// Explicit configured parser failures override same-generation dynamic
-    /// discovery. This closes the reload window where fallback publication can
-    /// race ahead of validating `languages.<id>.parser`.
+    /// Explicit configured parser failures override dynamic discovery for as
+    /// long as they stand (see [`Self::registrations_valid_from`]). This closes
+    /// the reload window where fallback publication can race ahead of
+    /// validating `languages.<id>.parser`.
     configured_load_failures: dashmap::DashMap<String, u64>,
-    /// Reload-scoped registry entries, tagged with the settings generation that
+    /// Reload-scoped registry entries, tagged with the load generation that
     /// resolved their library path. Manually pre-registered/built-in entries are
     /// untagged; configured and dynamically discovered parsers are cache hits
     /// only from [`Self::registrations_valid_from`] on.
@@ -97,9 +98,9 @@ pub(crate) struct LanguageCoordinator {
     /// built-in registrations. Keeping each kind separately lets a partial
     /// override preserve and later restore all other built-in query kinds.
     builtin_queries: dashmap::DashMap<(String, QueryKind), Arc<tree_sitter::Query>>,
-    /// Serializes settings-generation changes with registry publication so a
-    /// load resolved under an old configuration cannot overwrite or retag a
-    /// parser registered by a newer reload.
+    /// Serializes load-generation changes with registry publication so a load
+    /// resolved under an old configuration, or before an install, cannot
+    /// overwrite or retag a parser registered since.
     registration_lock: Mutex<()>,
     /// Makes each config/query/registry reload one state transition. Without
     /// this, a concurrent didChangeConfiguration and a finished install could
@@ -120,8 +121,8 @@ pub(crate) struct LanguageCoordinator {
     /// `Notify` instead of independently dlopen-ing the parser and
     /// recompiling its queries (#575). Scoped to the async entry point only
     /// — the synchronous `ensure_language_loaded` (called from non-tokio
-    /// contexts: the ComputePool-run selection-range walk, tests) does not
-    /// participate, so a sync caller racing an async one on the same
+    /// contexts: the ComputePool-run selection-range walk, a finished install,
+    /// tests) does not participate, so a sync caller racing an async one on the same
     /// language can still duplicate the load once; narrower than the
     /// pre-#575 free-for-all, and the common case (an LSP request burst)
     /// goes exclusively through the async path.
@@ -131,8 +132,8 @@ pub(crate) struct LanguageCoordinator {
     /// published back, so the query store's `Arc` identity tracks content: a
     /// reload can tell "re-read, unchanged" from "re-read, edited" without
     /// comparing sources. Holds `Weak`s, so it never keeps a replaced query
-    /// alive; dead entries are pruned on each settings load. Shared with
-    /// [`Self::scratch_sharing_caches`] copies.
+    /// alive; dead entries are pruned on each settings load and install. Shared
+    /// with [`Self::scratch_sharing_caches`] copies.
     compiled_queries: Arc<Mutex<CompiledQueries>>,
     /// Set on a [`Self::scratch_sharing_caches`] copy, whose load is not the
     /// live one: a reload trial discards its events, and an install reports
@@ -168,8 +169,8 @@ pub(crate) struct LanguageCoordinator {
 ///
 /// Such a load may have read its files before they changed and publish
 /// what it read after a reload trial compared the registrations: without a
-/// settings reload bumping the generation, nothing would reject that stale
-/// publication, so the trial must not call the files unchanged meanwhile.
+/// settings reload or an install bumping the generation, nothing would reject
+/// that stale publication, so the trial must not call the files unchanged meanwhile.
 struct DynamicLoadInFlight<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl<'a> DynamicLoadInFlight<'a> {
@@ -806,7 +807,7 @@ impl LanguageCoordinator {
         scratch
     }
 
-    /// The settings-load generation, for tests that pin a reload skipped
+    /// The load generation, for tests that pin a reload skipped
     /// the load entirely.
     #[cfg(test)]
     pub(crate) fn load_generation(&self) -> u64 {
@@ -1345,7 +1346,7 @@ impl LanguageCoordinator {
     /// Resolve and load a parser for the given language.
     ///
     /// Publication is deliberately separate so the caller can serialize it
-    /// with settings-generation changes. Returns `Ok(Language)` on success,
+    /// with load-generation changes. Returns `Ok(Language)` on success,
     /// or `Err(LanguageLoadResult)` with an appropriate failure event.
     ///
     /// `missing_parser_level` controls how a missing parser is reported:
