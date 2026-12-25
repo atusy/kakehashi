@@ -244,7 +244,9 @@ The edits of one array are rewritten one by one, each against the document as
 it stands. Two rewrites lean on a line's prefix being in the host as it is —
 completing a blank line's prefix, and taking a prefix out with trailing whole
 lines — and are refused when another edit of the array is on that line, unless
-all of them insert whole lines ahead of it.
+all of them insert whole lines ahead of it. An edit joining one blank line to
+another is refused beside one on the joined line: text put behind that line's
+own whitespace would lose it to the shorter prefix now ahead of it.
 
 `completionItem/resolve` and `inlayHint/resolve` send an item back to its
 server. The envelope of an item with rewritten edits keeps them as the server
