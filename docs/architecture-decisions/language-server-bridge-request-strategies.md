@@ -281,11 +281,14 @@ refused whole, never clamped:
   one, for its own.
 - **A region with a lone CR ending a line, or the line ahead of it.** An added
   LF could join the CR into one line break. A new text ending in a lone CR is
-  refused wherever its lines would need a prefix: right ahead of an LF it adds no line — the two read as
-  one CRLF, as when a formatter turns LF into CRLF — and the offsets do not tell
-  what stands behind the range.
+  refused wherever its lines would need a prefix: right ahead of an LF it adds
+  no line — the two read as one CRLF, as when a formatter turns LF into CRLF —
+  and the offsets do not tell what stands behind the range.
 
-One gap is open: a fence that nothing closes, holding a single line of text
+Two gaps are open. An edit can leave a line that closes the fence early, by its
+own text or by joining two lines (`~~` and `~` in a `~~~` fence). A block at the
+top level takes the same edit with the same result, and what closes a region is
+the grammar's to know, so nothing is checked. The other is a fence that nothing closes, holding a single line of text
 (`> ```lua` and `> a` at the end of the document). The grammar excludes nothing
 from such a region, so it looks like one that opens after a delimiter on its
 line, whose further lines have no prefix, and a line added there gets none.
