@@ -83,7 +83,7 @@ An edit alone does not say whether text put at an edge belongs to the region. Fo
 The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
 
 1. by exact key;
-2. a region and a key without a partner that overlap each other and no other one, also none that has a partner.
+2. a region and a key without a partner that overlap each other and no other one of that kind, whatever its language and also if it has a partner. Other kinds do not count: the prose behind a fence is a region too, and closing the fence uncovers it.
 
 START plays no part here. It can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment. And it can stay although the block is another one: when blocks are pasted at the first byte of a block, the first of them has its START, while its text is that of the last. The bridge moves cached diagnostics along with the ID, so an ID passed on there would show them on text they are not about.
 
