@@ -1488,7 +1488,6 @@ impl InjectionResolver {
             uri,
             mint_epoch,
             incarnation,
-            REGION_IDENTITY_LAYER_BASE,
             OtherNamedLayers::Keep,
             regions.iter().map(|region| {
                 (

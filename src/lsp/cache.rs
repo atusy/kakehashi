@@ -22,6 +22,7 @@ use crate::analysis::{
 use crate::language::LanguageCoordinator;
 use crate::language::NodeTracker;
 use crate::language::injection::CacheableInjectionRegion;
+use crate::language::node_tracker::OtherNamedLayers;
 
 use super::semantic_request_tracker::SemanticRequestTracker;
 
@@ -406,8 +407,7 @@ impl CacheCoordinator {
                 uri,
                 entry_mint_epoch,
                 incarnation,
-                crate::language::injection::REGION_IDENTITY_LAYER_BASE,
-                crate::language::node_tracker::OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire,
                 region_keys,
             )?;
 

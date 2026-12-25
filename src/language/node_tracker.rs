@@ -9,6 +9,7 @@ mod tree_scope;
 pub(crate) use tree_scope::{NodeTreeScope, UnresolvedTreeScope};
 use tree_scope::{TREE_SCOPE_BASE, TreeScopes};
 
+use crate::language::injection::REGION_IDENTITY_LAYER_BASE;
 use dashmap::DashMap;
 use log::{error, warn};
 use std::collections::HashMap;
@@ -160,11 +161,7 @@ impl UriEntries {
         Some(slot)
     }
 
-    fn reconcile_named_layers(
-        &mut self,
-        active: &std::collections::HashSet<(usize, &str)>,
-        layer_base: usize,
-    ) {
+    fn reconcile_named_layers(&mut self, active: &std::collections::HashSet<(usize, &str)>) {
         let mut retired = Vec::new();
         self.named_layers.retain(|pattern, languages| {
             languages.retain(|language, slot| {
@@ -181,7 +178,7 @@ impl UriEntries {
         }
         let retired_layers: std::collections::HashSet<_> = retired
             .iter()
-            .filter_map(|slot| layer_base.checked_add(*slot))
+            .filter_map(|slot| REGION_IDENTITY_LAYER_BASE.checked_add(*slot))
             .collect();
         let mut retired_ids = Vec::new();
         self.forward.retain(|key, tracked| {
@@ -202,8 +199,7 @@ impl UriEntries {
         if incarnation < self.latest_incarnation {
             return None;
         }
-        if (TREE_SCOPE_BASE..crate::language::injection::REGION_IDENTITY_LAYER_BASE)
-            .contains(&key.layer)
+        if (TREE_SCOPE_BASE..REGION_IDENTITY_LAYER_BASE).contains(&key.layer)
             && !self.tree_scopes.contains(key.layer)
         {
             return None;
@@ -989,8 +985,7 @@ impl NodeTracker {
 
         for (key, tracked) in entries.drain() {
             if Self::should_invalidate_node(&key, edit)
-                || ((TREE_SCOPE_BASE..crate::language::injection::REGION_IDENTITY_LAYER_BASE)
-                    .contains(&key.layer)
+                || ((TREE_SCOPE_BASE..REGION_IDENTITY_LAYER_BASE).contains(&key.layer)
                     && !new_entries.tree_scopes.contains(key.layer))
             {
                 invalidated.push(tracked.ulid);
@@ -1251,7 +1246,6 @@ impl NodeTracker {
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
@@ -1268,7 +1262,6 @@ impl NodeTracker {
                 &mut entry,
                 expected,
                 incarnation,
-                layer_base,
                 other_layers,
                 keys,
             );
@@ -1279,14 +1272,7 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(
-            &mut entry,
-            expected,
-            incarnation,
-            layer_base,
-            other_layers,
-            keys,
-        )
+        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, other_layers, keys)
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1294,7 +1280,6 @@ impl NodeTracker {
         entry: &mut UriEntries,
         expected: (u64, u64),
         incarnation: u64,
-        layer_base: usize,
         other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
@@ -1310,12 +1295,12 @@ impl NodeTracker {
                 .iter()
                 .map(|(_, _, _, pattern, language)| (*pattern, *language))
                 .collect();
-            entry.reconcile_named_layers(&active, layer_base);
+            entry.reconcile_named_layers(&active);
         }
         keys.into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
-                let layer = layer_base.checked_add(slot)?;
+                let layer = REGION_IDENTITY_LAYER_BASE.checked_add(slot)?;
                 entry.get_or_insert(PositionKey::new(start, end, kind, layer), incarnation)
             })
             .collect()
@@ -1697,7 +1682,6 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    usize::MAX / 2 + 1,
                     OtherNamedLayers::Retire,
                     [(0, 4, "word", 0, "javascript")],
                 )
@@ -1722,7 +1706,6 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "old-language")],
             )
@@ -1733,7 +1716,6 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                usize::MAX / 2 + 1,
                 OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "new-language")],
             )
