@@ -223,14 +223,14 @@ impl UriEntries {
     /// the prose behind a fence is one, and closing the fence uncovers it.
     fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
         let batch: HashSet<PositionKey> = batch.iter().copied().collect();
-        let mut old: HashMap<PositionKey, TrackedUlid> = HashMap::new();
+        let mut old = Vec::new();
         self.forward.retain(|key, tracked| {
             let is_current = tracked.incarnation == incarnation;
-            let keep = !key.is_region() || (batch.contains(key) && is_current);
+            let keep = !key.is_region() || (is_current && batch.contains(key));
             if !keep {
                 self.reverse.remove(&tracked.ulid);
                 if is_current {
-                    old.insert(*key, *tracked);
+                    old.push((*key, *tracked));
                 }
             }
             keep
@@ -238,11 +238,9 @@ impl UriEntries {
         if old.is_empty() {
             return;
         }
-        for (old_key, new_key) in only_overlaps(old.keys().copied(), batch) {
-            if let Some(tracked) = old.remove(&old_key) {
-                // A region that has an id keeps that one.
-                let _ = self.insert(new_key, tracked);
-            }
+        for (key, tracked) in only_overlaps(old, batch) {
+            // A region that has an id keeps that one.
+            let _ = self.insert(key, tracked);
         }
     }
 
@@ -371,35 +369,34 @@ impl PositionKey {
     }
 }
 
-/// The pairs of an `old` and a `new` region of one kind and layer that overlap
-/// each other and no other region of their kind, in any layer.
+/// The `new` regions with the ids of the `old` ones they pair with: of one kind
+/// and layer, overlapping each other and no other region of their kind, in any
+/// layer.
 fn only_overlaps(
-    old: impl IntoIterator<Item = PositionKey>,
+    old: impl IntoIterator<Item = (PositionKey, TrackedUlid)>,
     new: impl IntoIterator<Item = PositionKey>,
-) -> Vec<(PositionKey, PositionKey)> {
-    let mut regions: Vec<(PositionKey, bool)> = old.into_iter().map(|key| (key, true)).collect();
-    regions.extend(new.into_iter().map(|key| (key, false)));
+) -> Vec<(PositionKey, TrackedUlid)> {
+    let mut regions: Vec<(PositionKey, Option<TrackedUlid>)> =
+        old.into_iter().map(|(key, id)| (key, Some(id))).collect();
+    regions.extend(new.into_iter().map(|key| (key, None)));
     regions.sort_unstable_by_key(|(key, _)| (key.kind, key.start_byte, key.end_byte));
 
-    // Regions that overlap directly or through others, with where the last ends.
-    let mut groups: Vec<(usize, Vec<(PositionKey, bool)>)> = Vec::new();
-    for region in regions {
-        let key = region.0;
-        match groups.last_mut() {
-            Some((end_byte, group))
-                if group[0].0.kind == key.kind && key.start_byte < *end_byte =>
-            {
-                *end_byte = key.end_byte.max(*end_byte);
-                group.push(region);
+    // Regions that overlap directly or through others, up to where the last ends.
+    let mut group_end = 0;
+    regions
+        .chunk_by(|(previous, _), (key, _)| {
+            group_end = previous.end_byte.max(group_end);
+            let overlaps = previous.kind == key.kind && key.start_byte < group_end;
+            if !overlaps {
+                group_end = 0;
             }
-            _ => groups.push((key.end_byte, vec![region])),
-        }
-    }
-    groups
-        .into_iter()
-        .filter_map(|(_, group)| match group[..] {
-            [(old, true), (new, false)] | [(new, false), (old, true)] if old.layer == new.layer => {
-                Some((old, new))
+            overlaps
+        })
+        .filter_map(|group| match *group {
+            [(old, Some(id)), (new, None)] | [(new, None), (old, Some(id))]
+                if old.layer == new.layer =>
+            {
+                Some((new, id))
             }
             _ => None,
         })
