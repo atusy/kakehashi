@@ -287,13 +287,13 @@ The following are **deferred** and intentionally out of scope:
   `rootPath` converted to a file URI — sent as the client spelled it. It is
   `null` whenever the root is not a `file:` location the client named: when
   kakehashi fell back to its launch directory (including when the first rung
-  the client sent is not a `file:` URI — the ladder does not skip past it),
-  and when a folder change leaves the session with no root at all. This keeps the invariant that one server process resolves one
-  effective settings snapshot: the scope is the root that snapshot is resolved
-  for, so no folder's configuration is promoted beyond the scope it already
-  had. An answer to a request made for a root the session has since left —
-  by path or by scope — is discarded; the root change pulls again for the new
-  scope.
+  the client sent is not a `file:` URI — the ladder does not skip past it), and
+  when a folder change leaves the session with no root at all. This keeps the
+  invariant that one server process resolves one effective settings snapshot:
+  the scope is the root that snapshot is resolved for, so no folder's
+  configuration is promoted beyond the scope it already had. An answer to a
+  request made for a root the session has since left — by path or by scope — is
+  discarded; the root change pulls again for the new scope.
 
   On the downstream side `ConfigurationItem.scopeUri` is still ignored — a
   single per-server `settings` value answers all scopes.
