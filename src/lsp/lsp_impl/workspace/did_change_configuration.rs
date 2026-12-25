@@ -319,7 +319,8 @@ impl Kakehashi {
         // Nudge users off any deprecated key this push carries. Detected from
         // the raw value before parsing collapses the deprecated and canonical
         // spellings; each claim guard shares its once-per-session slot with the
-        // initialize path.
+        // initialize path. Not held back for an answer that turns out to be for
+        // a root the session has left: the editor's settings do hold the key.
         let pushed_deprecated_keys =
             crate::config::deprecation::json_deprecated_keys(&settings_value);
         if pushed_deprecated_keys.root_markers
@@ -514,7 +515,9 @@ impl Kakehashi {
         // that moved it pulls again for the new scope, so this one is dropped
         // rather than applied over settings it was never asked for. The
         // comparison covers the path as well as the scope, since an unscoped
-        // session has no scope to tell its roots apart by.
+        // session has no scope to tell its roots apart by. An answer asked for
+        // before the session left this root and came back is not dropped: pulls
+        // run one at a time, so it is newer than any applied for this root.
         if self.settings_manager.config_root() != asked_at {
             drop(reload);
             log::debug!(
