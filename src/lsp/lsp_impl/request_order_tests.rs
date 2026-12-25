@@ -425,6 +425,7 @@ async fn a_request_waits_for_its_edit_behind_a_save() {
     assert!(!poll(&mut request));
     drop(held);
     save.await.unwrap();
+    assert!(!poll(&mut request), "released by the save");
     edit.await.unwrap();
 
     assert_eq!(text(request), "new");
@@ -454,9 +455,12 @@ async fn a_request_waits_for_the_edit_that_follows_a_reopening() {
         !poll(&mut request),
         "released by the closed document's edit"
     );
+    let edit = queued.pop().unwrap();
     for message in queued {
         message.await.unwrap();
     }
+    assert!(!poll(&mut request), "released by the reopening");
+    edit.await.unwrap();
     assert_eq!(text(request), "newer");
 
     // Reopened after the close is done.
