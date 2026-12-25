@@ -1,5 +1,6 @@
-//! A request sees the text the editor had when it sent the request, also when
-//! the `didChange` in front of it cannot be applied at once.
+//! A request sees the edit in front of it, also when that `didChange` cannot be
+//! applied at once, unless it takes longer than the limit of the wait. The
+//! request may see later edits as well.
 //!
 //! The messages go through [`IngressOrderGate`]. Notifications reach the real
 //! handlers. A request is answered at once with the text it finds, so that the
