@@ -21,6 +21,9 @@ pub(super) struct LinePrefixes {
     /// that begins with none of those of the lines of text, by virtual line,
     /// ascending.
     short_lines: Vec<(u32, Box<str>)>,
+    /// The blank lines that lack nothing, having whitespace of the region's
+    /// own, but are indented otherwise than `uniform`; ascending as well.
+    other_lines: Vec<(u32, Box<str>)>,
 }
 
 impl LinePrefixes {
@@ -39,10 +42,13 @@ impl LinePrefixes {
     /// text have (a list item's empty line, other indentation), or lose a
     /// first space of its own (a blockquote's bare `>`).
     pub(super) fn of_short_line(&self, virtual_line: u32) -> Option<&str> {
-        self.short_lines
-            .binary_search_by_key(&virtual_line, |(line, _)| *line)
-            .ok()
-            .map(|index| &*self.short_lines[index].1)
+        prefix_of(&self.short_lines, virtual_line)
+    }
+
+    /// The prefix the host has on `virtual_line`, when that is a blank line
+    /// with all of its prefix, but not the one an added line takes.
+    pub(super) fn of_other_line(&self, virtual_line: u32) -> Option<&str> {
+        prefix_of(&self.other_lines, virtual_line)
     }
 
     /// Read the prefixes of the region `virtual_content` was taken from:
@@ -143,17 +149,22 @@ impl LinePrefixes {
                 .filter_map(|end| own.get(..end))
                 .any(|beginning| text_prefixes.contains(beginning))
         };
-        let short_lines: Vec<_> = blank_lines
-            .into_iter()
+        let mut short_lines = Vec::new();
+        let mut other_lines = Vec::new();
+        for (line, own, is_empty) in blank_lines {
             // Whitespace of the region's own is only left where the containers
             // have all of their prefix: such a line lacks nothing, however it
             // is indented.
-            .filter(|(_, own, is_empty)| own.ends_with('>') || *is_empty && !begins_with_one(own))
-            .map(|(line, own, _)| (line, own.into()))
-            .collect();
+            if own.ends_with('>') || is_empty && !begins_with_one(own) {
+                short_lines.push((line, own.into()));
+            } else if !is_empty && uniform.is_some_and(|uniform| uniform != own) {
+                other_lines.push((line, own.into()));
+            }
+        }
         (uniform.is_some() || !short_lines.is_empty()).then(|| Self {
             uniform: uniform.map(Into::into),
             short_lines,
+            other_lines,
         })
     }
 
@@ -168,6 +179,7 @@ impl LinePrefixes {
                 .iter()
                 .map(|(line, prefix)| (*line, (*prefix).into()))
                 .collect(),
+            other_lines: Vec::new(),
         }
     }
 }
@@ -223,6 +235,14 @@ impl LinePrefixSource {
             prefixes: OnceLock::from(Some(prefixes)),
         }
     }
+}
+
+/// The prefix of `virtual_line` in `lines`, which are in ascending order.
+fn prefix_of(lines: &[(u32, Box<str>)], virtual_line: u32) -> Option<&str> {
+    lines
+        .binary_search_by_key(&virtual_line, |(line, _)| *line)
+        .ok()
+        .map(|index| &*lines[index].1)
 }
 
 /// `line` split behind its first `column` UTF-16 code units, or `None` when
