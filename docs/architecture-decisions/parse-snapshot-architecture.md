@@ -70,9 +70,10 @@ gates:
   lock. A request can therefore never be answered for a text
   without an edit that was sent before it. Before an edit, the gate runs the
   messages that arrived ahead of it up to their first wait, so a request takes its
-  snapshot before an edit behind it is applied. A request that has to wait for a
-  snapshot, or that has a full transport ahead of it when the edit arrives, can
-  still be answered for a later text. The per-URI `edit_lock` no longer
+  snapshot before an edit behind it is applied. A request can still be answered
+  for a later text if it has to wait for a snapshot or for the handler of an
+  earlier message, such as a save, or if it has a full transport ahead of it when
+  the edit arrives. The per-URI `edit_lock` no longer
   protects the text. It still serializes the work around it that awaits: opening
   and closing a lifetime, sending to language servers, and storing results that
   `didClose` clears.
