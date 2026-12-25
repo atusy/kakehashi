@@ -29,8 +29,8 @@ pub(crate) enum OtherNamedLayers<'a> {
     /// reload after an installation changes the queries, but not the text, so the
     /// latch does not refuse them.
     ///
-    /// `is_live` says whether the query the pass read is still the current one; if
-    /// not, the batch is refused. It is asked under the entry lock, so it must not
+    /// `is_live` says whether no reload began or finished since the pass did; if one
+    /// has, the batch is refused. It is asked under the entry lock, so it must not
     /// touch the tracker. `text` is the one the pass found the regions in.
     Retire {
         is_live: &'a dyn Fn() -> bool,
