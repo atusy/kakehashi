@@ -557,7 +557,9 @@ fn widest_region_after_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Op
     } else {
         key.start_byte.min(edit.start_byte)
     };
-    let end = if key.end_byte < edit.start_byte {
+    let is_behind = key.end_byte < edit.start_byte
+        || (key.end_byte == edit.start_byte && !edit.is_insertion_only());
+    let end = if is_behind {
         key.end_byte
     } else if key.end_byte <= edit.old_end_byte {
         edit.new_end_byte
@@ -2115,6 +2117,35 @@ mod tests {
         let before = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")]);
 
         assert_ne!(mint_regions(&tracker, &uri, 2, &[(10, 20, "code")]), before);
+    }
+
+    /// Such as another closing fence. What was next to the region is no part of it.
+    #[rstest::rstest]
+    #[case::behind_it(EditInfo::new(20, 23, 24), (10, 20))]
+    #[case::in_front_of_it(EditInfo::new(7, 10, 11), (11, 21))]
+    fn a_region_next_to_replaced_text_keeps_its_id(
+        #[case] edit: EditInfo,
+        #[case] in_tree: (usize, usize),
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("next_to_replaced");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        tracker.apply_input_edits(&uri, &[edit]);
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire {
+                    is_live: &|| true,
+                    text: &"x".repeat(30),
+                },
+                [(in_tree.0, in_tree.1, "code", 0, "lua")],
+            )
+            .unwrap();
+
+        assert_eq!(after, [region]);
     }
 
     /// An empty fenced block has a line break only.
