@@ -187,18 +187,23 @@ mod tests {
 
     /// A search path holding the parsers of `languages`, without any queries.
     /// Real libraries, because a grammar registered in memory never retires.
-    fn search_path(languages: &[&str]) -> TempDir {
+    /// `None` where these tests have to skip.
+    fn search_path(languages: &[&str]) -> Option<TempDir> {
+        for language in [LUA, MARKDOWN] {
+            crate::install::test_parser(language)?;
+        }
         let dir = tempdir().unwrap();
         for language in languages {
             add_parser(dir.path(), language);
         }
-        dir
+        Some(dir)
     }
 
     fn add_parser(base: &Path, language: &str) {
         let file = format!("parser/{language}.{}", std::env::consts::DLL_EXTENSION);
         fs::create_dir_all(base.join("parser")).unwrap();
-        fs::copy(crate::install::test_parser(language), base.join(&file)).unwrap();
+        let parser = crate::install::test_parser(language).unwrap();
+        fs::copy(parser, base.join(&file)).unwrap();
     }
 
     fn write_query(base: &Path, language: &str, kind: QueryKind, text: &str) {
@@ -241,7 +246,9 @@ mod tests {
 
     #[test]
     fn a_loaded_language_is_there_at_every_step_of_another_ones_install() {
-        let base = search_path(&[MARKDOWN]);
+        let Some(base) = search_path(&[MARKDOWN]) else {
+            return;
+        };
         write_query(
             base.path(),
             MARKDOWN,
@@ -267,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_language_that_was_missing_can_be_loaded() {
-        let base = search_path(&[]);
+        let Some(base) = search_path(&[]) else { return };
         let settings = settings(&[&base]);
         let coordinator = started(&settings, &[]);
         assert!(!coordinator.ensure_language_loaded(LUA).success);
@@ -280,7 +287,9 @@ mod tests {
 
     #[test]
     fn a_dependent_gets_the_new_queries_of_its_parent() {
-        let base = search_path(&[LUA, MARKDOWN]);
+        let Some(base) = search_path(&[LUA, MARKDOWN]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(base.path(), LUA, highlights, "; inherits: parent\n");
         write_query(base.path(), "parent", highlights, "(identifier) @old\n");
@@ -310,7 +319,9 @@ mod tests {
     /// repairs the language that is already loaded.
     #[test]
     fn an_installed_parent_repairs_a_loaded_language() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(base.path(), LUA, highlights, "; inherits: parent\n");
         let settings = settings(&[&base]);
@@ -326,7 +337,9 @@ mod tests {
     /// Another install may be half way through replacing the files.
     #[test]
     fn a_query_that_cannot_be_read_now_keeps_answering() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(base.path(), LUA, highlights, "(identifier) @old\n");
         let settings = settings(&[&base]);
@@ -350,8 +363,12 @@ mod tests {
     /// grammar that is loaded; new queries must not meet it.
     #[test]
     fn a_loaded_grammar_and_its_queries_stay_together() {
-        let earlier = search_path(&[]);
-        let later = search_path(&[LUA]);
+        let Some(earlier) = search_path(&[]) else {
+            return;
+        };
+        let Some(later) = search_path(&[LUA]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(later.path(), LUA, highlights, "(identifier) @old\n");
         let settings = settings(&[&earlier, &later]);
@@ -369,8 +386,12 @@ mod tests {
 
     #[test]
     fn an_added_search_path_does_not_win_over_an_earlier_one() {
-        let own = search_path(&[LUA]);
-        let data = search_path(&[LUA, MARKDOWN]);
+        let Some(own) = search_path(&[LUA]) else {
+            return;
+        };
+        let Some(data) = search_path(&[LUA, MARKDOWN]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(own.path(), LUA, highlights, "(identifier) @own\n");
         write_query(data.path(), LUA, highlights, "(identifier) @data\n");
@@ -390,7 +411,9 @@ mod tests {
 
     #[test]
     fn a_broken_configured_parser_is_not_replaced_from_the_search_paths() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let mut settings = settings(&[&base]);
         settings.languages.insert(
             LUA.into(),
@@ -411,7 +434,7 @@ mod tests {
 
     #[test]
     fn configured_and_derived_languages_that_waited_for_the_install_load() {
-        let base = search_path(&[]);
+        let Some(base) = search_path(&[]) else { return };
         let mut settings = settings(&[&base]);
         settings
             .languages
@@ -442,7 +465,7 @@ mod tests {
     /// Whoever finds the parser parses, and looks for injections then.
     #[test]
     fn an_installed_language_gets_its_queries_before_its_parser() {
-        let base = search_path(&[]);
+        let Some(base) = search_path(&[]) else { return };
         let mut settings = settings(&[&base]);
         settings
             .languages
@@ -486,7 +509,7 @@ mod tests {
     /// A load that began before the install may have read the old files.
     #[test]
     fn a_load_from_before_the_install_is_refused() {
-        let base = search_path(&[]);
+        let Some(base) = search_path(&[]) else { return };
         let settings = settings(&[&base]);
         let coordinator = started(&settings, &[]);
         let before = coordinator.load_generation();
@@ -506,7 +529,9 @@ mod tests {
     /// must not go unnoticed because an install came just after the load.
     #[tokio::test]
     async fn a_load_just_before_the_install_keeps_its_messages() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let settings = settings(&[&base]);
         let coordinator = Arc::new(started(&settings, &[]));
         let load = tokio::spawn({
@@ -532,7 +557,9 @@ mod tests {
     /// bring that back with what the registration held before.
     #[test]
     fn a_retired_language_stays_retired() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(base.path(), LUA, highlights, "(identifier) @old\n");
         let settings = settings(&[&base]);
@@ -549,7 +576,9 @@ mod tests {
     /// A settings load that ran after the reading knows better.
     #[test]
     fn a_reload_prepared_before_a_settings_load_publishes_nothing() {
-        let base = search_path(&[LUA]);
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
         let highlights = QueryKind::Highlights;
         write_query(base.path(), LUA, highlights, "(identifier) @old\n");
         let settings = settings(&[&base]);

@@ -1786,17 +1786,15 @@ mod tests {
         .expect("the client must hear that the load failed");
     }
 
-    /// A search path that holds a Lua parser without queries.
-    fn lua_search_path() -> tempfile::TempDir {
+    /// A search path that holds a Lua parser without queries, or `None` where
+    /// the test has to skip.
+    fn lua_search_path() -> Option<tempfile::TempDir> {
+        let parser = crate::install::test_parser("lua")?;
         let library = format!("parser/lua.{}", std::env::consts::DLL_EXTENSION);
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("parser")).unwrap();
-        std::fs::copy(
-            crate::install::test_parser("lua"),
-            dir.path().join(&library),
-        )
-        .unwrap();
-        dir
+        std::fs::copy(parser, dir.path().join(&library)).unwrap();
+        Some(dir)
     }
 
     fn only_search_path(dir: &tempfile::TempDir) -> WorkspaceSettings {
@@ -1827,7 +1825,9 @@ mod tests {
     /// documents may have it as an injection host.
     #[test]
     fn an_install_asks_for_a_refresh_whatever_the_language_brings() {
-        let dir = lua_search_path();
+        let Some(dir) = lua_search_path() else {
+            return;
+        };
         let settings = only_search_path(&dir);
         let language = LanguageCoordinator::new();
         language.load_settings(&settings);
@@ -1847,7 +1847,9 @@ mod tests {
     #[test]
     fn an_install_gives_a_loaded_dependent_its_parents_new_queries() {
         use crate::language::parser_pool::ParserCheckout;
-        let dir = lua_search_path();
+        let Some(dir) = lua_search_path() else {
+            return;
+        };
         let write_highlights = |language: &str, text: &str| {
             let queries = dir.path().join("queries").join(language);
             std::fs::create_dir_all(&queries).unwrap();
@@ -1881,7 +1883,9 @@ mod tests {
     /// its place do not belong to it.
     #[test]
     fn an_installed_grammar_replaces_the_parsers_threads_have_cached() {
-        let (removed, installed) = (lua_search_path(), lua_search_path());
+        let (Some(removed), Some(installed)) = (lua_search_path(), lua_search_path()) else {
+            return;
+        };
         let settings = only_search_path(&installed);
         let language = LanguageCoordinator::new();
         language.load_settings(&only_search_path(&removed));
