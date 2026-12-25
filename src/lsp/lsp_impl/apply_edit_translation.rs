@@ -575,8 +575,12 @@ fn pin_to_host_version(edit: &mut WorkspaceEdit, host_uri: &Uri, version: i32) {
                 edits: edits.into_iter().map(OneOf::Left).collect(),
             })
             .collect();
-        // Neovim checks the version of the first entry only.
-        entries.sort_by_key(|entry| entry.text_document.uri != *host_uri);
+        // Neovim checks the version of the first entry only. The others get an
+        // order of their own because the map has none.
+        entries.sort_by(|a, b| {
+            let key = |entry: &TextDocumentEdit| entry.text_document.uri != *host_uri;
+            (key(a), a.text_document.uri.as_str()).cmp(&(key(b), b.text_document.uri.as_str()))
+        });
         edit.document_changes = Some(DocumentChanges::Edits(entries));
     }
     let of_host = |entry: &&mut TextDocumentEdit| entry.text_document.uri == *host_uri;
@@ -945,16 +949,22 @@ mod tests {
         assert_eq!(versions(&with_operation), [json!(null), json!(7)]);
 
         // Neovim checks the first entry only, so the host's comes first.
-        let mut map: WorkspaceEdit = serde_json::from_value(json!({
-            "changes": {
-                "file:///project/a.rs": [text_edit(0)],
-                host: [text_edit(0)],
-                other: [text_edit(0)]
-            }
-        }))
-        .unwrap();
+        let files = ('a'..='k').map(|name| format!("file:///project/{name}.rs"));
+        let changes: serde_json::Map<_, _> = files
+            .chain([host.to_string()])
+            .map(|uri| (uri, json!([text_edit(0)])))
+            .collect();
+        let mut map: WorkspaceEdit = serde_json::from_value(json!({ "changes": changes })).unwrap();
         pin_to_host_version(&mut map, &host_uri(), 7);
-        assert_eq!(versions(&map), [json!(7), json!(null), json!(null)]);
+        let mut expected = vec![json!(null); 12];
+        expected[0] = json!(7);
+        assert_eq!(versions(&map), expected);
+        let map = serde_json::to_value(&map).unwrap();
+        let uris: Vec<_> = (0..12)
+            .map(|index| map["documentChanges"][index]["textDocument"]["uri"].as_str())
+            .collect();
+        assert_eq!(uris[0], Some(host));
+        assert!(uris[1..].is_sorted(), "the same order each time: {uris:?}");
     }
 
     /// An edit above the block leaves its text as it is, but moves it. Until the
