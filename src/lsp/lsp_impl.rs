@@ -509,7 +509,7 @@ pub(super) async fn apply_shared_settings_locked(
     // mid-tokenization across the reload and stores afterwards: it captured
     // an old generation, so its entry can't be served post-reload.
     // `didChange` deliberately does NOT invalidate (delta needs the previous
-    // tokens); only a query/config reload does.
+    // tokens); only a query/config reload or an install does.
     if reload_languages {
         cache.bump_semantic_token_generation();
     }
@@ -638,7 +638,7 @@ pub struct Kakehashi {
     >,
     /// Memoized captures walk results per `(uri, kind, injection-mode)`,
     /// tagged with the exact inputs they were computed from — snapshot
-    /// `(parsed_version, incarnation)` and the settings generation. A typing
+    /// `(parsed_version, incarnation)` and the token generation. A typing
     /// client sends `captures/full` AND `captures/full/delta` per keystroke;
     /// both walk the same snapshot, so the second (and any repeat on an
     /// unchanged document) serves the memo instead of re-executing the kind

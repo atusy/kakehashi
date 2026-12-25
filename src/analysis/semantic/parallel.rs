@@ -1421,7 +1421,7 @@ pub(crate) fn collect_injection_tokens_parallel(
     const PARALLEL_THRESHOLD: usize = 4;
 
     // Resolve cache hits before the fan-out (#529, read half): an eligible region
-    // whose content hash and settings generation still match a stored entry is
+    // whose content hash and token generation still match a stored entry is
     // re-anchored to its current host line and never re-tokenized; only misses go
     // to the Rayon workers. Eligibility comes from each context's `region_cache`:
     // computed fresh when contexts were discovered inline, or carried in the owned

@@ -333,7 +333,7 @@ impl Kakehashi {
                 return Ok(None);
             }
         };
-        // Snapshot the settings generation NOW: before reading any
+        // Snapshot the token generation NOW: before reading any
         // settings-dependent tokenization input (queries, capture mappings)
         // below, and not before the wait above, because a request that waited
         // out a settings reload reads all of them after it. Folded into the
@@ -724,7 +724,7 @@ impl Kakehashi {
                 return Ok(None);
             }
         };
-        // Snapshot the settings generation NOW, after the wait and before any
+        // Snapshot the token generation NOW, after the wait and before any
         // settings-dependent tokenization input is read below (same reload-race
         // safety as semanticTokens/full; folded into the cache key once the text
         // is known).
@@ -1093,7 +1093,7 @@ impl Kakehashi {
             })));
         }
 
-        // Snapshot the settings generation at the top, before any await (#535): a
+        // Snapshot the token generation at the top, before any await (#535): a
         // reload that bumps the generation after this leaves this request's stored
         // key on the old generation — invisible to post-reload requests (which
         // compute the new-generation key) — so a stale entry can never be served.
@@ -1187,7 +1187,7 @@ impl Kakehashi {
         drop(_edit_guard);
 
         // Short-circuit an identical-viewport re-request of an unchanged document
-        // (#535). `cache_key` folds the document text with the settings generation,
+        // (#535). `cache_key` folds the document text with the token generation,
         // and the entry also pins the viewport `range`, so a hit means re-tokenizing
         // would reproduce these exact tokens. Misses (scroll, edit, or reload) fall
         // through to the recompute below, which restores the entry.

@@ -513,7 +513,7 @@ impl InstallCoordinator {
         if let Some(data_dir) = result.outcome.data_dir().cloned() {
             // The install is the retry; one whose parser then cannot be
             // loaded records itself as a failure again (see
-            // `reload_language_after_install`).
+            // `apply_finished_install`).
             self.auto_install
                 .resolve_query_repair_retry(language, failure_revision);
             parsed = self

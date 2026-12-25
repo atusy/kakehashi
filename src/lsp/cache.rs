@@ -6,10 +6,10 @@
 //! — `semanticTokens/full/delta` needs the previous version for delta
 //! calculation, and dropping it on every edit would disable that. Two keys gate
 //! lookups instead: `result_id` (for the delta baseline) and a `cache_key` (the
-//! text content hash folded with a settings generation) that lets an unchanged
-//! document skip re-tokenizing. A query/config reload bumps the generation (see
-//! `bump_semantic_token_generation`) so post-reload requests recompute; `didChange`
-//! never invalidates.
+//! text content hash folded with a token generation) that lets an unchanged
+//! document skip re-tokenizing. A query/config reload or an install bumps the
+//! generation (see `bump_semantic_token_generation`) so later requests recompute;
+//! `didChange` never invalidates.
 
 use tower_lsp_server::ls_types::SemanticTokens;
 use tree_sitter::Tree;
@@ -81,7 +81,7 @@ pub(crate) struct CacheCoordinator {
 /// resolution that only the bridge and the whole-document readers use.
 pub(crate) struct InjectionDiscovery {
     pub(crate) discovery: Option<std::sync::Arc<crate::document::DiscoveredInjections>>,
-    /// The settings generation the pass ran under (the same value the full
+    /// The token generation the pass ran under (the same value the full
     /// [`PopulatedInjections`] carries).
     pub(crate) generation: u64,
 }
@@ -759,7 +759,7 @@ impl CacheCoordinator {
     }
 
     /// Return the cached tokens iff they were computed for this `language` under
-    /// this `cache_key` (same text and settings generation), letting the caller
+    /// this `cache_key` (same text and token generation), letting the caller
     /// skip the full re-tokenization. None on a language switch, a text edit, a
     /// settings reload, or no entry.
     pub(crate) fn get_current_tokens(

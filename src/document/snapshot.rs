@@ -66,7 +66,7 @@ pub(crate) struct ParseSnapshot {
     /// binding: text, tree, and regions are one value, so the regions can
     /// never be consumed against a different tree.
     pub(crate) injection_regions: Option<Arc<DiscoveredInjections>>,
-    /// Both views of one resolution, under one settings generation.
+    /// Both views of one resolution, under one token generation.
     /// `None` means unavailable (including skipped/cancelled resolution), not
     /// necessarily pending. Readers fall back inline. Present empty vectors
     /// mean the pass established that there are no injection regions.
@@ -81,7 +81,7 @@ pub(crate) struct ParseSnapshot {
     /// populate-built: non-captures users never pay, and the parse loop's
     /// publish latency is untouched.
     ///
-    /// The `u64` is the settings generation the trees were built under: an
+    /// The `u64` is the token generation the trees were built under: an
     /// injected-grammar auto-install bumps the generation WITHOUT publishing
     /// a new snapshot, and trees built pre-install would keep serving an
     /// empty embedded layer for the rest of this snapshot's life. A walker
@@ -102,7 +102,7 @@ impl ParseSnapshot {
 }
 
 /// The bridge and whole-document views of one resolution. They are published
-/// together, so neither presence nor the settings generation can disagree.
+/// together, so neither presence nor the token generation can disagree.
 #[derive(Clone)]
 pub(crate) struct ResolvedRegions {
     pub(crate) generation: u64,

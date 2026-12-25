@@ -585,7 +585,7 @@ impl DocumentStore {
 
     /// The CURRENT snapshot's fully resolved injection regions, or `None` when
     /// there is no current snapshot, its populate pass didn't derive them, or
-    /// they were derived under a different settings generation (a reload can
+    /// they were derived under a different token generation (a reload can
     /// change injection resolution without publishing a new snapshot) — the
     /// caller then resolves inline against the live tree, exactly as before
     /// (parse-snapshot ADR §3, never discover twice).
