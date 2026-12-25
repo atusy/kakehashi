@@ -380,6 +380,7 @@ mod tests {
     }
 
     /// What the server was sent before a save that a later edit overtook.
+    #[cfg(unix)]
     #[rstest::rstest]
     #[case::the_saved_text(&["saved"], true)]
     #[case::the_saved_text_after_an_older_one(&["older", "saved"], true)]
@@ -394,6 +395,7 @@ mod tests {
         assert_eq!(server.save_overtaken("saved").await, expected);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_overtaken_save_skips_a_text_whose_send_failed() {
         let server = RecordingServer::holding(&["saved"]).await;
@@ -408,6 +410,7 @@ mod tests {
         assert!(!server.save_overtaken("saved").await);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_overtaken_save_skips_a_replaced_process_until_it_has_the_saved_text() {
         let server = RecordingServer::holding(&["saved"]).await;
@@ -418,6 +421,7 @@ mod tests {
         assert!(server.save_overtaken("saved").await);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_overtaken_save_waits_for_no_lock() {
         let server = RecordingServer::holding(&["saved"]).await;
@@ -437,6 +441,7 @@ mod tests {
     }
 
     /// A server with one open virtual document that records what it is sent.
+    #[cfg(unix)]
     struct RecordingServer {
         pool: LanguageServerPool,
         host_uri: Url,
@@ -447,6 +452,7 @@ mod tests {
         _dir: tempfile::TempDir,
     }
 
+    #[cfg(unix)]
     impl RecordingServer {
         async fn holding(contents: &[&str]) -> Self {
             let dir = tempfile::tempdir().unwrap();
