@@ -753,6 +753,8 @@ impl InstallCoordinator {
         let settings_manager = std::sync::Arc::clone(&self.settings_manager);
         let installed = language.to_string();
         let applied = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert_ne!(installed, tests::PANICS_ON_LOAD);
             apply_install(
                 &coordinator,
                 &parser_pool,
@@ -776,7 +778,7 @@ impl InstallCoordinator {
                     ),
                     crate::language::LanguageEvent::semantic_tokens_refresh(language),
                 ],
-                loaded: self.language.has_parser_available(language),
+                loaded: false,
             }
         });
         if !applied.loaded
@@ -852,6 +854,9 @@ mod tests {
     use std::path::Path;
     use std::task::Poll;
     use tower_lsp_server::LspService;
+
+    /// An installed language whose load panics.
+    pub(super) const PANICS_ON_LOAD: &str = "panics_on_load";
 
     #[tokio::test]
     async fn parser_loaded_by_discovery_still_gets_a_first_dependency_check() {
@@ -1892,6 +1897,59 @@ mod tests {
                     .language_registry_for_parallel()
                     .get("lua")
                     .as_ref()
+        );
+    }
+
+    /// Its queries are not reloaded then, whether or not an earlier version of
+    /// the language is in use.
+    #[tokio::test]
+    async fn an_install_whose_load_panics_has_failed() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register(PANICS_ON_LOAD.into(), tree_sitter_rust::LANGUAGE.into());
+        let mut result = server.auto_install.begin_test_result(
+            PANICS_ON_LOAD,
+            crate::lsp::auto_install::InstallOutcome::Success {
+                data_dir: std::path::PathBuf::from("/installed"),
+            },
+        );
+        let before = server.cache.semantic_token_generation();
+        let install = server.install_coordinator();
+        let reload = install.reload_language_after_install(
+            PANICS_ON_LOAD,
+            Path::new("/installed"),
+            Url::parse("file:///workspace/panics.txt").unwrap(),
+            true,
+            None,
+            Some(&mut result),
+        );
+        let told = async {
+            loop {
+                let message = socket.next().await.unwrap();
+                if format!("{message:?}").contains("did not finish") {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(reload, told)
+        })
+        .await
+        .expect("the client must be told");
+
+        let generation = server.cache.semantic_token_generation();
+        assert!(generation > before, "what was built before is out of date");
+        assert_eq!(
+            result.outcome,
+            crate::lsp::auto_install::InstallOutcome::Failed
+        );
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(PANICS_ON_LOAD, generation)
         );
     }
 
