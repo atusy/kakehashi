@@ -133,7 +133,9 @@ remain until their callers migrate. The contracts are distinct:
   finds another language gone (`src/language/coordinator/install_reload.rs`). A
   query that can no longer be read keeps answering, and a loaded grammar stays,
   because the open trees belong to it and an install reparses only the documents
-  that waited for it. The next reload that invalidates the documents settles both.
+  that waited for it. The next reload that invalidates the documents settles both,
+  except for a parser file replaced at the same path: a process maps it only once,
+  so that takes a restart.
 - `parsed_version` is the document content version consumed by the parse;
   `current_incarnation` is the per-lifetime guard. The separately retained
   watermark tracks ingress writer tickets, which are not content versions.
