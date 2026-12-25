@@ -363,6 +363,7 @@ impl Kakehashi {
             let region_ctx = DocumentRequestContext {
                 uri: uri.clone(),
                 resolved: resolved.clone(),
+                host_text: snapshot.text_arc(),
                 superseded: snapshot.superseded(),
                 region_end: None,
                 configs,
@@ -1698,7 +1699,7 @@ fn pipeline_region_text(
     let opens_after_a_delimiter = offset.opens_mid_line()
         && host_line_prefixes
             .first()
-            .is_some_and(|text| text.chars().any(|c| !(c == '>' || c.is_whitespace())));
+            .is_some_and(|text| !crate::lsp::bridge::is_container_prefix(text));
     // Each step keeps the edge layout of its own text, but formats with a zero
     // offset, which reads as a region opening at a line start: only the
     // region tells whether its leading line break is layout.
@@ -2017,7 +2018,6 @@ mod tests {
             injection_language: language.to_string(),
             virtual_content: String::new(),
             line_column_offsets: vec![0],
-            line_prefixes: None,
             contiguous: true,
         }
     }

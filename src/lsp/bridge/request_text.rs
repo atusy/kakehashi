@@ -46,6 +46,11 @@ impl RequestText {
         Self::new(text, CancelToken::default())
     }
 
+    /// The text itself, to be shared.
+    pub(crate) fn text_arc(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+
     /// The [`content_fingerprint`] of this text.
     pub(super) fn fingerprint(&self) -> u64 {
         self.fingerprint

@@ -2465,12 +2465,8 @@ mod tests {
             json!([action]),
             caps(true),
             false,
-            RegionOffset::with_per_line_offsets(10, vec![0, 0, 2, 0]).with_line_prefixes(Some(
-                std::sync::Arc::new(crate::language::injection::LinePrefixes::for_test(
-                    "  ",
-                    &[(0, ""), (1, "")],
-                )),
-            )),
+            RegionOffset::with_per_line_offsets(10, vec![0, 0, 2, 0])
+                .with_line_prefixes_for_test("  ", &[(0, ""), (1, "")]),
         )
         .unwrap();
         let CodeActionOrCommand::CodeAction(action) = &actions[0] else {

@@ -188,7 +188,8 @@ impl Kakehashi {
         // server the region now routes to. An envelope with no language
         // (cleared by the client) names no region.
         .is_some_and(|live| {
-            let same_text = text_stamp == Some(block_text_stamp(&live.virtual_content).as_str());
+            let same_text =
+                text_stamp == Some(block_text_stamp(&live.resolved.virtual_content).as_str());
             let (live_offset, _, _, live_language) = resolved_region_geometry(live);
             same_text
                 && live_offset == RegionOffset::from(offset)
@@ -215,6 +216,12 @@ pub(super) fn resolve_region_offset(
     resolve_region(documents, language, bridge, host_url, region_id).map(resolved_region_geometry)
 }
 
+/// A region as the live parse has it, and the host text it was read from.
+pub(super) struct LiveRegion {
+    pub(super) resolved: ResolvedInjection,
+    pub(super) host_text: Arc<str>,
+}
+
 /// Resolve geometry and content from the same current snapshot.
 pub(super) fn resolve_region(
     documents: &DocumentStore,
@@ -222,7 +229,7 @@ pub(super) fn resolve_region(
     bridge: &BridgeCoordinator,
     host_url: &Url,
     region_id: &str,
-) -> Option<ResolvedInjection> {
+) -> Option<LiveRegion> {
     resolve_regions_at(documents, language, bridge, host_url, &[region_id], None)
         .pop()
         .flatten()
@@ -242,7 +249,7 @@ pub(super) fn resolve_regions_at(
     host_url: &Url,
     region_ids: &[&str],
     revision: Option<(u64, u64)>,
-) -> Vec<Option<ResolvedInjection>> {
+) -> Vec<Option<LiveRegion>> {
     let resolve = || {
         // Snapshot is owned, so the document handle (a store lock) is released
         // before `detect_document_language` reaches back into the store.
@@ -257,7 +264,7 @@ pub(super) fn resolve_regions_at(
         // Exact-ID resolution also validates the tracker incarnation and
         // rejects an edit race: if this snapshot no longer contains the
         // tracked layer, no candidate has the ID and callers fall back safely.
-        Some(InjectionResolver::resolve_by_region_ids(
+        let regions = InjectionResolver::resolve_by_region_ids(
             language,
             bridge.node_tracker(),
             host_url,
@@ -266,7 +273,12 @@ pub(super) fn resolve_regions_at(
             injection_query.as_ref(),
             region_ids,
             snapshot.incarnation(),
-        ))
+        );
+        let live = |resolved| LiveRegion {
+            resolved,
+            host_text: snapshot.text_arc(),
+        };
+        Some(regions.into_iter().map(|region| region.map(live)).collect())
     };
     resolve().unwrap_or_else(|| region_ids.iter().map(|_| None).collect())
 }
@@ -287,14 +299,22 @@ pub(super) fn resolve_region_offset_and_language(
 /// validation. The end is derived from the exact virtual content rather than
 /// the raw content-node range, whose trailing named children may be excluded.
 pub(super) fn resolved_region_geometry(
-    resolved: ResolvedInjection,
+    LiveRegion {
+        resolved,
+        host_text,
+    }: LiveRegion,
 ) -> (RegionOffset, Position, bool, String) {
-    let start_line = resolved.region.line_range.start;
-    let offset = RegionOffset::with_per_line_offsets(start_line, resolved.line_column_offsets)
-        .with_line_prefixes(resolved.line_prefixes);
+    let offset = RegionOffset::with_per_line_offsets(
+        resolved.region.line_range.start,
+        resolved.line_column_offsets,
+    );
     let region_end = region_host_end(&resolved.virtual_content, &offset);
     (
-        offset,
+        offset.with_host_text(
+            &host_text,
+            resolved.region.byte_range,
+            resolved.virtual_content,
+        ),
         region_end,
         resolved.contiguous,
         resolved.injection_language,
@@ -416,6 +436,7 @@ pub(super) mod test_support {
                 self.virtual_uri.region_id(),
             )
             .expect("the block resolves")
+            .resolved
             .virtual_content
         }
 
@@ -482,43 +503,15 @@ mod tests {
             injection_language: "rust".to_string(),
             virtual_content: "x".to_string(),
             line_column_offsets: vec![3],
-            line_prefixes: None,
             contiguous: true,
         };
 
-        let (_, region_end, _, _) = resolved_region_geometry(resolved);
+        let (_, region_end, _, _) = resolved_region_geometry(LiveRegion {
+            resolved,
+            host_text: "".into(),
+        });
 
         assert_eq!(region_end, Position::new(2, 4));
-    }
-
-    #[test]
-    fn geometry_offset_knows_what_the_line_prefixes_say() {
-        // The resolve paths and applyEdit place edits with this offset, so
-        // it must carry the text of the region's prefixes, not only their
-        // widths.
-        let prefixes = std::sync::Arc::new(crate::language::injection::LinePrefixes::for_test(
-            "> ",
-            &[(1, ">")],
-        ));
-        let resolved = ResolvedInjection {
-            region: CacheableInjectionRegion {
-                language: "lua".to_string(),
-                byte_range: 10..99,
-                line_range: 2..5,
-                start_column: 2,
-                region_id: "region".to_string(),
-                content_hash: 0,
-            },
-            injection_language: "lua".to_string(),
-            virtual_content: "a\n\nb\n".to_string(),
-            line_column_offsets: vec![2, 1, 2, 0],
-            line_prefixes: Some(std::sync::Arc::clone(&prefixes)),
-            contiguous: true,
-        };
-
-        let (offset, _, _, _) = resolved_region_geometry(resolved);
-
-        assert_eq!(offset.line_prefixes(), Some(&*prefixes));
     }
 
     const FENCE_QUERY: &str = "((fenced_code_block (info_string (language) @injection.language) \
@@ -578,7 +571,10 @@ mod tests {
             "changes": { virtual_uri.to_uri_string(): [insertion] }
         }))
         .unwrap();
-        let (offset, region_end, _, _) = resolved_region_geometry(resolved);
+        let (offset, region_end, _, _) = resolved_region_geometry(LiveRegion {
+            resolved,
+            host_text: host.into(),
+        });
         crate::lsp::bridge::transform_workspace_edit_into_region(
             &mut edit,
             &virtual_uri.to_uri_string(),
@@ -721,27 +717,6 @@ mod tests {
         assert_eq!(
             insert("> - ```lua\n>   a\n>   ```\n", 0).as_deref(),
             Some("> - ```lua\n>\n>   a\n>   ```\n")
-        );
-    }
-
-    /// The code stands right behind the marker, which would take the added
-    /// line's first space for its own.
-    #[test]
-    fn an_indented_line_is_not_added_behind_a_bare_marker() {
-        let insert = |new_text| {
-            let host = "> ```lua\n>a\n>b\n> ```\n";
-            insert_at_line(
-                tree_sitter_md::LANGUAGE.into(),
-                FENCE_QUERY,
-                host,
-                1,
-                new_text,
-            )
-        };
-        assert_eq!(insert("  x\n"), None);
-        assert_eq!(
-            insert("x\n").as_deref(),
-            Some("> ```lua\n>a\n>x\n>b\n> ```\n")
         );
     }
 

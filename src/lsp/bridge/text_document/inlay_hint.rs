@@ -2450,11 +2450,8 @@ mod tests {
     fn inlay_hint_text_edits_keep_the_prefix_when_the_offset_knows_it() {
         // The same accept set, in a region whose offset was built from the
         // host text: the line the first edit ends on gets its `> ` back.
-        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0]).with_line_prefixes(
-            Some(std::sync::Arc::new(
-                crate::language::injection::LinePrefixes::for_test("> ", &[]),
-            )),
-        );
+        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0])
+            .with_line_prefixes_for_test("> ", &[]);
         let region_end = Position {
             line: 5,
             character: 0,

@@ -756,11 +756,8 @@ mod tests {
         // the whole-document replacement a formatter answers with keeps the
         // `> ` on each line after the first, and leaves the closing fence's
         // line — where the region ends — to the host.
-        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0]).with_line_prefixes(
-            Some(std::sync::Arc::new(
-                crate::language::injection::LinePrefixes::for_test("> ", &[]),
-            )),
-        );
+        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0])
+            .with_line_prefixes_for_test("> ", &[]);
         let region_end = Position {
             line: 5,
             character: 0,
@@ -797,11 +794,8 @@ mod tests {
         // The item's blank lines have no indentation: as written, the text
         // would stand at the host line's start and end the item.
         let host = "- item\n\n  ```py\n  a = 1\n\n\n  ```\n";
-        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 0, 0, 0]).with_line_prefixes(
-            Some(std::sync::Arc::new(
-                crate::language::injection::LinePrefixes::for_test("  ", &[(1, ""), (2, "")]),
-            )),
-        );
+        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 0, 0, 0])
+            .with_line_prefixes_for_test("  ", &[(1, ""), (2, "")]);
         let region_end = Position::new(6, 0);
 
         for (new_text, expected) in [

@@ -20,6 +20,7 @@ mod client_capabilities;
 mod command_routing;
 mod jsonrpc;
 mod lifecycle;
+mod line_prefixes;
 mod request;
 mod request_id;
 mod response;
@@ -34,6 +35,7 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use line_prefixes::is_container_prefix;
 pub(crate) use request::*;
 pub(crate) use request_id::RequestId;
 pub(crate) use response::*;

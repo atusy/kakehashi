@@ -398,7 +398,7 @@ impl Kakehashi {
         .pop()
         .flatten()?;
         let text = RequestText::new(
-            region.virtual_content.as_str(),
+            region.resolved.virtual_content.as_str(),
             self.documents
                 .superseded_token(host_url, incarnation, content_version),
         );

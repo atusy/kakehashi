@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Position, Range};
 
-use crate::language::injection::LinePrefixes;
+use super::line_prefixes::{LinePrefixSource, LinePrefixes};
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -25,8 +25,8 @@ use crate::language::injection::LinePrefixes;
 /// real prefix is unrecorded; `workspace_edit_preserves_line_prefixes`
 /// derives its boundary semantics from the region end instead.
 ///
-/// An offset built from a live parse of the host can also carry the TEXT of
-/// those prefixes ([`RegionOffset::with_line_prefixes`]), which is what lets
+/// An offset built from a live parse of the host can also tell the TEXT of
+/// those prefixes ([`RegionOffset::with_host_text`]), which is what lets
 /// an edit that adds lines be given them. Two offsets are equal when they
 /// place the region the same way — same line, same columns — whether or not
 /// either knows what the prefixes say: an offset that crossed the wire in a
@@ -38,9 +38,8 @@ pub(crate) struct RegionOffset {
     /// Per-virtual-line column offsets (UTF-16 code units).
     /// Index = virtual line number, value = column offset for that line.
     columns: Vec<u32>,
-    /// The text those columns skip, when the region has one prefix on every
-    /// line of text.
-    line_prefixes: Option<Arc<LinePrefixes>>,
+    /// Where the text those columns skip is read from.
+    line_prefixes: Option<Arc<LinePrefixSource>>,
 }
 
 impl PartialEq for RegionOffset {
@@ -70,16 +69,41 @@ impl RegionOffset {
         }
     }
 
-    /// The same offset, knowing what its lines' prefixes say.
-    pub(crate) fn with_line_prefixes(mut self, line_prefixes: Option<Arc<LinePrefixes>>) -> Self {
-        self.line_prefixes = line_prefixes;
+    /// The same offset, able to tell what its lines' prefixes say.
+    /// `virtual_content` is the region's text and `byte_range` its content in
+    /// `host_text`.
+    pub(crate) fn with_host_text(
+        mut self,
+        host_text: &Arc<str>,
+        byte_range: std::ops::Range<usize>,
+        virtual_content: impl Into<Arc<str>>,
+    ) -> Self {
+        self.line_prefixes =
+            LinePrefixSource::new(host_text, byte_range, virtual_content, &self.columns)
+                .map(Arc::new);
         self
     }
 
-    /// The text of the region's line prefixes, when it has one prefix on
-    /// every line of text and this offset was built from the host text.
-    pub(crate) fn line_prefixes(&self) -> Option<&LinePrefixes> {
-        self.line_prefixes.as_deref()
+    /// What is known of the region's line prefixes: `None` when nothing is,
+    /// because this offset was built without the host text or the columns
+    /// skip something other than line prefixes.
+    pub(super) fn line_prefixes(&self) -> Option<&LinePrefixes> {
+        self.line_prefixes.as_ref()?.prefixes(&self.columns)
+    }
+
+    /// The same offset with the prefix every line of text has, and the
+    /// shorter ones of its blank lines.
+    #[cfg(test)]
+    pub(crate) fn with_line_prefixes_for_test<'a>(
+        mut self,
+        uniform: impl Into<Option<&'a str>>,
+        short_lines: &[(u32, &str)],
+    ) -> Self {
+        self.line_prefixes = Some(Arc::new(LinePrefixSource::known(LinePrefixes::for_test(
+            uniform,
+            short_lines,
+        ))));
+        self
     }
 
     /// Get the starting line of the injection region.

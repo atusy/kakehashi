@@ -2244,7 +2244,8 @@ mod tests {
             &uri,
             &forwarded[0].region_id,
         )
-        .expect("the region resolves");
+        .expect("the region resolves")
+        .resolved;
         assert_eq!(resolved.virtual_content, forwarded[0].content);
 
         // The above had no published regions and extracted the text on demand.

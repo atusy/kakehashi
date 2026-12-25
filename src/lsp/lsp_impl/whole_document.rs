@@ -178,6 +178,7 @@ impl Kakehashi {
                 let region_ctx = DocumentRequestContext {
                     uri: uri.clone(),
                     resolved: resolved.clone(),
+                    host_text: Arc::clone(&snapshot.text),
                     superseded: superseded.clone(),
                     region_end: None,
                     configs,

@@ -234,6 +234,8 @@ impl Kakehashi {
                 self.documents
                     .superseded_token(&uri, snapshot.incarnation, snapshot.parsed_version)
             });
+        let host_text =
+            snapshot.map_or_else(|| Arc::from(""), |snapshot| Arc::clone(&snapshot.text));
         // Lightweight per-region metadata `(region_id, injection_language,
         // current offset)` for the pushFallback fold; the live pull below moves
         // the regions themselves.
@@ -296,6 +298,7 @@ impl Kakehashi {
                 let region_ctx = DocumentRequestContext {
                     uri: uri.clone(),
                     resolved: resolved.clone(),
+                    host_text: Arc::clone(&host_text),
                     superseded: superseded.clone(),
                     region_end: None,
                     configs,
