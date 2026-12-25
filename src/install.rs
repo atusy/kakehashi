@@ -72,7 +72,13 @@ pub(crate) fn test_data_dir() -> PathBuf {
         // Auto-install required parsers + queries on first call per
         // process. Cached on disk via the `.installed` marker so
         // subsequent test processes are fast.
-        let _ = test_support::ensure_test_languages_installed(&dir);
+        if let Err(error) = test_support::ensure_test_languages_installed(&dir) {
+            // Not fatal: a build without network, such as the Nix package, runs
+            // the tests that need no grammar. Written to stderr itself, because
+            // the harness hides what `eprintln!` prints in a passing test.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "test setup failed: {error}");
+        }
         dir
     })
     .clone()
@@ -112,9 +118,10 @@ pub(crate) fn test_parser(language: &str) -> Option<PathBuf> {
 /// in-tree test harness.
 #[cfg(any(test, feature = "e2e"))]
 pub mod test_support {
-    use super::parser;
+    use super::{InstallResult, LanguageInstallOptions, install_language, parser};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
+    use std::time::Duration;
 
     /// Languages whose parsers and queries every kakehashi test relies on.
     ///
@@ -172,22 +179,21 @@ pub mod test_support {
     ///
     /// Serves the same purpose as `make deps/tree-sitter/.installed` for the
     /// in-process test suite, over an overlapping but not identical language
-    /// set. The install short-circuits when a language is up-to-date; any
-    /// genuine failure is logged so tests depending on that language fail
-    /// with a clearer error rather than the whole suite panicking in setup.
+    /// set. The install short-circuits when a language is up-to-date. The error
+    /// names every language that is missing and the reason: without it, a test
+    /// fails later for something that has nothing to do with the grammar.
     ///
-    /// A transient failure (network, file lock, compile error) must not
-    /// leave the marker behind: a marker over a half-populated data dir
-    /// would make every later test process skip setup, turning a one-off
-    /// failure into a persistent one until the marker is deleted by hand.
-    /// So the marker is written only after all installs succeed.
+    /// A failure must not leave the marker behind: a marker over a
+    /// half-populated data dir would make every later test process skip setup,
+    /// turning a one-off failure into a persistent one until the marker is
+    /// deleted by hand.
     pub(super) fn ensure_test_languages_installed(data_dir: &Path) -> std::io::Result<()> {
         let marker = data_dir.join(".installed");
         let languages = TEST_LANGUAGES.join("\n");
         if std::fs::read_to_string(&marker).is_ok_and(|installed| installed == languages) {
             return Ok(());
         }
-        let options = super::LanguageInstallOptions {
+        let options = LanguageInstallOptions {
             search_paths: Vec::new(),
             data_dir: data_dir.to_path_buf(),
             force: false,
@@ -197,25 +203,55 @@ pub mod test_support {
             // no `__compile-parser` subcommand — compile in-process.
             compile: parser::ParserCompile::InProcess,
         };
-        let mut all_ok = true;
-        for lang in TEST_LANGUAGES {
-            // Artifacts already present from an earlier run are a success for
-            // setup purposes, and `install_language` reports them as such.
-            let result = super::install_language(lang, &options);
-            if !result.is_success() {
-                for error in [result.parser_error, result.queries_error]
+        install_test_languages(
+            |language| install_language(language, &options),
+            &[Duration::from_secs(1), Duration::from_secs(3)],
+        )?;
+        std::fs::write(&marker, languages)
+    }
+
+    /// Run `install` for every test language, again after each of `pauses` for
+    /// as long as a server answers that it cannot serve the download right now.
+    pub(super) fn install_test_languages(
+        mut install: impl FnMut(&str) -> InstallResult,
+        pauses: &[Duration],
+    ) -> std::io::Result<()> {
+        let mut failures = Vec::new();
+        for language in TEST_LANGUAGES {
+            let mut pauses = pauses.iter();
+            let errors = loop {
+                let result = install(language);
+                let errors: Vec<String> = [result.queries_error, result.parser_error]
                     .into_iter()
                     .flatten()
-                {
-                    eprintln!("[test setup] install_language({}) failed: {}", lang, error);
+                    .collect();
+                if !errors.iter().any(|error| is_server_error(error)) {
+                    break errors;
                 }
-                all_ok = false;
+                let Some(pause) = pauses.next() else {
+                    break errors;
+                };
+                std::thread::sleep(*pause);
+            };
+            if !errors.is_empty() {
+                failures.push(format!("{language}: {}", errors.join("; ")));
             }
         }
-        if all_ok {
-            std::fs::write(&marker, languages)?;
+        if failures.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        Err(std::io::Error::other(format!(
+            "cannot install the test grammars\n  {}",
+            failures.join("\n  ")
+        )))
+    }
+
+    /// Whether an install error reports an HTTP status 5xx.
+    fn is_server_error(error: &str) -> bool {
+        error.split("HTTP ").skip(1).any(|rest| {
+            let status = rest.split(|c: char| !c.is_ascii_digit()).next();
+            status.is_some_and(|status| status.len() == 3 && status.starts_with('5'))
+        })
     }
 }
 
@@ -638,6 +674,61 @@ fn install_language_with_search_paths_allowing_http_queries_for_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the test setup with an installer that answers `lua` with each of
+    /// `lua_errors` in turn, then installs it. Returns the outcome and how often
+    /// `lua` was tried.
+    fn set_up_with_lua_errors(lua_errors: &[&str]) -> (std::io::Result<()>, usize) {
+        let mut errors = lua_errors.iter();
+        let mut tried = 0;
+        let outcome = test_support::install_test_languages(
+            |language| {
+                let mut error = None;
+                if language == "lua" {
+                    tried += 1;
+                    error = errors.next().map(|error| error.to_string());
+                }
+                InstallResult {
+                    parser_path: None,
+                    queries_path: None,
+                    parser_error: None,
+                    queries_error: error,
+                    rollback_residue: None,
+                    files_downloaded: Vec::new(),
+                }
+            },
+            &[std::time::Duration::ZERO; 2],
+        );
+        (outcome, tried)
+    }
+
+    #[test]
+    fn a_failed_test_setup_names_the_grammar_and_the_reason() {
+        let (outcome, tried) =
+            set_up_with_lua_errors(&["HTTP 404 for https://example.invalid/lua"]);
+        let error = outcome.expect_err("a missing grammar must fail the setup");
+        assert_eq!(
+            error.to_string(),
+            "cannot install the test grammars\n  lua: HTTP 404 for https://example.invalid/lua"
+        );
+        assert_eq!(tried, 1, "only a server error may pass by itself");
+    }
+
+    #[test]
+    fn the_test_setup_tries_again_after_a_server_error() {
+        let unavailable = "HTTP error: HTTP 503 fetching parsers.lua";
+        let (outcome, tried) = set_up_with_lua_errors(&[unavailable; 2]);
+        outcome.expect("the third answer has the grammar");
+        assert_eq!(tried, 3);
+    }
+
+    #[test]
+    fn the_test_setup_gives_up_on_a_lasting_server_error() {
+        let (outcome, tried) = set_up_with_lua_errors(&["HTTP 503 for lua"; 9]);
+        let error = outcome.expect_err("the grammar never came");
+        assert!(error.to_string().contains("lua: HTTP 503"), "{error}");
+        assert_eq!(tried, 3);
+    }
 
     #[test]
     fn test_default_data_dir_returns_some() {

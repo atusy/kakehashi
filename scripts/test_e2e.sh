@@ -129,13 +129,17 @@ $CARGO test --features e2e --no-run || exit 1
 #
 # The filter names a specific module, so it is a real coupling: rename or delete
 # e2e_lsp_protocol and seeding silently becomes a no-op (the marker check below
-# is what catches that). Seeding is best-effort — `|| true` keeps a seed failure
-# from aborting a run that may well succeed anyway.
+# is what catches that). Without the grammars most tests fail, so the run stops
+# here with the output of the seeding, which names the grammar and the reason.
 INSTALL_MARKER="deps/test/kakehashi/.installed"
 if [ ! -f "$INSTALL_MARKER" ]; then
   echo "==> First run: seeding shared parser/query install (one module, serial)…"
-  $CARGO test --features e2e --test e2e -- --test-threads=1 e2e_lsp_protocol:: >/dev/null 2>&1 || true
-  [ -f "$INSTALL_MARKER" ] || echo "    warning: install marker still absent; the parallel run may briefly race to populate it"
+  SEED_OUTPUT="$($CARGO test --features e2e --test e2e -- --test-threads=1 e2e_lsp_protocol:: 2>&1)"
+  if [ ! -f "$INSTALL_MARKER" ]; then
+    printf '%s\n' "$SEED_OUTPUT"
+    echo "error: the shared parser/query install failed (see above)"
+    exit 1
+  fi
 fi
 
 RUN_CAP=""
