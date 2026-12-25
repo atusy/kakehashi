@@ -419,9 +419,9 @@ The rule compares texts inside the bridge. It does not cover:
 - **`workspace/executeCommand`.** It does not say which text it was made for.
   It waits, for at most a second, until the edits that arrived before it are
   sent to the servers of the blocks, but not for the servers of the host
-  document, which get them only after a pause in typing. A text sent behind it may be unknown to it until it is
-  answered, so an unversioned `workspace/applyEdit` for that text is refused in
-  the meantime.
+  document, which get them with the next request for it or after a pause in
+  typing. A text sent behind it may be unknown to it until it is answered, so an
+  unversioned `workspace/applyEdit` for that text is refused in the meantime.
 - **Resolve requests for code lenses and document links.** An item of an embedded
   block carries a stamp of the block's text, and a resolve is refused when the
   document's block has another text. What the server holds is not compared: after

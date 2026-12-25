@@ -424,7 +424,7 @@ impl DocumentStore {
     /// order) cannot regress it — so a reader's `>= target` wait is stable.
     ///
     /// **Non-inserting**: it advances an existing entry but never creates one. The
-    /// entry is seeded by [`insert`](Self::insert) when the document is registered
+    /// entry is seeded by [`open`](Self::open) when the document is registered
     /// and dropped on close, so a straggler parse that resolves *after* a
     /// `didClose` (its epoch now stale) finds no entry and no-ops, rather than
     /// resurrecting a ghost watermark for a closed URI. Every live mutation that

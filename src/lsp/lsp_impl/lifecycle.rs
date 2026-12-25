@@ -2045,14 +2045,14 @@ fn spawn_upstream_request(
                 // what `connection` was last sent) is answered `applied:
                 // false` locally with a failureReason, never sent to the
                 // editor. See
-                // `ApplyEditTranslator::translate`.
+                // `ApplyEditTranslator::translate_arrived_at`.
                 // The editor answers `failedChange` as an index into the
                 // FORWARDED documentChanges array; the downstream interprets
                 // it against the array it SENT. Translation can REMOVE no-op
-                // entries (never reorder or insert), so a changed entry count
-                // means the two index spaces diverged and the index must be
-                // dropped rather than relayed misaligned — `applied` and
-                // `failureReason` still relay.
+                // entries or make an array of a `changes` map, so a changed
+                // entry count means the two index spaces diverged and the index
+                // must be dropped rather than relayed misaligned — `applied`
+                // and `failureReason` still relay.
                 let sent_change_count =
                     super::apply_edit_translation::document_change_count(&params);
                 let params = match &translators {

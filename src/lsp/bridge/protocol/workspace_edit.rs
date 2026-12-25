@@ -225,8 +225,8 @@ fn transform_text_document_edit(
 /// paths, where the guards are COORDINATE validity (region freshness + region
 /// bounds), not content freshness: an action whose edit aged in the editor's
 /// menu while the user kept typing applies unconditionally, versioned shape
-/// or not. Mapping downstream versions to editor versions (instead of
-/// erasing) is follow-up hardening.
+/// or not. A translated applyEdit names the editor's version instead; doing the
+/// same for edits in answers is follow-up hardening.
 pub(crate) fn strip_bridge_local_versions(edit: &mut WorkspaceEdit) {
     let Some(doc_changes) = &mut edit.document_changes else {
         return;

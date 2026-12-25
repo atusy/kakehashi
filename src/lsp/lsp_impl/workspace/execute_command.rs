@@ -57,7 +57,7 @@ impl Kakehashi {
             // itself still waiting for a `didOpen` is not seen here; if the command
             // overtakes it, an unversioned edit from the command is refused. Nor
             // does this cover the servers of the host document, which are brought
-            // up to date only after a pause in typing.
+            // up to date with the next request for it or after a pause in typing.
             if !self
                 .parse_scheduler
                 .wait_until_forwarded(FORWARD_WAIT_LIMIT)
