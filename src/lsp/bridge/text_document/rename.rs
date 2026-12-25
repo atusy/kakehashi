@@ -973,4 +973,37 @@ mod tests {
             "rename must not insert unprefixed lines into blockquoted regions"
         );
     }
+
+    #[test]
+    fn workspace_edit_newline_insert_gets_the_prefix_the_offset_knows() {
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        let response = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "changes": {
+                    virtual_uri.clone(): [{
+                        "range": {
+                            "start": { "line": 0, "character": 1 },
+                            "end": { "line": 0, "character": 1 }
+                        },
+                        "newText": "new\nname"
+                    }]
+                }
+            }
+        });
+
+        let edit = transform_workspace_edit_response_to_host_bounded(
+            response,
+            &virtual_uri,
+            &host_uri,
+            &RegionOffset::with_per_line_offsets(3, vec![2, 2, 0])
+                .with_line_prefixes_for_test("> ", &[]),
+            Position::new(5, 0),
+        )
+        .expect("the added line gets its prefix");
+
+        assert_eq!(edit.changes.unwrap()[&host_uri][0].new_text, "new\n> name");
+    }
 }

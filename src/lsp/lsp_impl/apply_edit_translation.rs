@@ -679,6 +679,38 @@ mod tests {
         assert_eq!(host_start(&translated), (1, 5));
     }
 
+    #[tokio::test]
+    async fn gives_a_line_added_to_a_nested_block_its_prefix() {
+        let connection = test_connection();
+        let host = HostWithBlock::with_text("> ```lua\n> local x = 1\n> ```\n");
+        host.open_on(&connection).await;
+        let adds_a_line = params_with_edit(json!({ "changes": {
+            host.virtual_uri.to_uri_string(): [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 0 }
+                },
+                "newText": "-- added\n"
+            }]
+        } }));
+
+        let translated = translator_for(&host)
+            .translate(adds_a_line, &connection, 0)
+            .await
+            .expect("the block shows its prefix");
+
+        assert_eq!(
+            serde_json::to_value(&translated.edit).unwrap()["changes"],
+            json!({ "file:///project/doc.md": [{
+                "range": {
+                    "start": { "line": 1, "character": 2 },
+                    "end": { "line": 1, "character": 2 }
+                },
+                "newText": "-- added\n> "
+            }] })
+        );
+    }
+
     /// A host edit outside the block sends no `didChange`: the server's text
     /// stays right and only its place moves.
     #[rstest::rstest]

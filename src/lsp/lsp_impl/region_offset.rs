@@ -346,6 +346,10 @@ pub(super) mod test_support {
     impl HostWithBlock {
         /// The document is parsed; no connection has the block open yet.
         pub(in crate::lsp::lsp_impl) fn new() -> Self {
+            Self::with_text(TEXT)
+        }
+
+        pub(in crate::lsp::lsp_impl) fn with_text(text: &str) -> Self {
             let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
             let query = tree_sitter::Query::new(
                 &grammar,
@@ -364,10 +368,10 @@ pub(super) mod test_support {
             let documents = Arc::new(DocumentStore::new());
             let bridge = Arc::new(BridgeCoordinator::new());
             let url = Url::parse("file:///project/doc.md").unwrap();
-            let tree = parse(&grammar, TEXT);
+            let tree = parse(&grammar, text);
             let incarnation = documents.insert(
                 url.clone(),
-                TEXT.to_string(),
+                text.to_string(),
                 Some("markdown".to_string()),
                 Some(tree.clone()),
             );
@@ -377,7 +381,7 @@ pub(super) mod test_support {
                 bridge.node_tracker(),
                 &url,
                 &tree,
-                TEXT,
+                text,
                 &query,
                 incarnation,
             )
@@ -394,7 +398,7 @@ pub(super) mod test_support {
                 bridge,
                 virtual_uri,
                 url,
-                text: TEXT.to_string(),
+                text: text.to_string(),
                 grammar,
             }
         }
