@@ -1,5 +1,6 @@
 //! What the host keeps ahead of an injection region's content on each line.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -71,7 +72,7 @@ impl LinePrefixes {
         let mut has_lone_cr = host_text[..host_line_start].ends_with('\r');
         let mut host_lines = lsp_lines(&host_text[host_line_start..]);
         let mut at = host_line_start;
-        let mut text_prefixes: Vec<&str> = Vec::new();
+        let mut text_prefixes: HashSet<&str> = HashSet::new();
         // By line: its prefix, and whether it has nothing behind it.
         let mut blank_lines: Vec<(u32, &str, bool)> = Vec::new();
         for (line, (text, line_break)) in (0u32..).zip(lsp_lines(virtual_content)) {
@@ -100,8 +101,8 @@ impl LinePrefixes {
             has_lone_cr |= line_break == "\r";
             if text.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
                 blank_lines.push((line, prefix, text.is_empty()));
-            } else if !text_prefixes.contains(&prefix) {
-                text_prefixes.push(prefix);
+            } else {
+                text_prefixes.insert(prefix);
             }
             at += prefix.len() + text.len() + line_break.len();
         }
@@ -117,7 +118,7 @@ impl LinePrefixes {
         }
         // A line of text with nothing ahead of it is in no container: nothing
         // says that a blank line lacks something either.
-        if text_prefixes.contains(&"") {
+        if text_prefixes.contains("") {
             return None;
         }
         // Without a line of text, any prefix there is shows the container.
@@ -128,19 +129,26 @@ impl LinePrefixes {
             return None;
         }
 
-        let uniform = match text_prefixes[..] {
-            [prefix] if prefix.ends_with(char::is_whitespace) && !has_lone_cr => Some(prefix),
+        let mut distinct = text_prefixes.iter().copied();
+        let uniform = match (distinct.next(), distinct.next()) {
+            (Some(prefix), None) if prefix.ends_with(char::is_whitespace) && !has_lone_cr => {
+                Some(prefix)
+            }
             _ => None,
+        };
+        // Looked up by the beginnings of `own`: a region can have as many
+        // prefixes as lines.
+        let begins_with_one = |own: &str| {
+            (0..=own.len())
+                .filter_map(|end| own.get(..end))
+                .any(|beginning| text_prefixes.contains(beginning))
         };
         let short_lines: Vec<_> = blank_lines
             .into_iter()
             // Whitespace of the region's own is only left where the containers
             // have all of their prefix: such a line lacks nothing, however it
             // is indented.
-            .filter(|(_, own, is_empty)| {
-                own.ends_with('>')
-                    || *is_empty && !text_prefixes.iter().any(|prefix| own.starts_with(prefix))
-            })
+            .filter(|(_, own, is_empty)| own.ends_with('>') || *is_empty && !begins_with_one(own))
             .map(|(line, own, _)| (line, own.into()))
             .collect();
         (uniform.is_some() || !short_lines.is_empty()).then(|| Self {
