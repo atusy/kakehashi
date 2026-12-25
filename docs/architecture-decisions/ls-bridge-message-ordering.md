@@ -427,10 +427,12 @@ The rule compares texts inside the bridge. It does not cover:
   an edit and its undo, the resolve can arrive while the server still has the
   edited text. An item of the host document carries no stamp; the server is
   brought to the current text before its resolve.
-- **Other follow-up requests.** Resolving a code action or an inlay hint, and
-  asking for the calls or types around an item, compare the host's revision
-  instead. Resolving a completion item brings the server to the current text,
-  because the list outlives edits by design.
+- **Other follow-up requests.** Resolving an inlay hint, and asking for the calls
+  or types around an item, compare the host's revision instead. So does
+  resolving a code action, which also brings the server to that text, with a
+  `didOpen` if a new process does not have the document yet. Resolving a
+  completion item brings the server to the current text, because the list
+  outlives edits by design.
 
 ### 5. Cancellation Forwarding
 

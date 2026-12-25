@@ -28,23 +28,23 @@ use url::Url;
 
 use super::super::Kakehashi;
 use super::super::bridge_context::RangeRequestContext;
-use super::super::region_offset::resolve_region_offset;
+use super::super::region_offset::{resolve_regions_at, resolved_region_geometry};
 use crate::config::settings::AggregationStrategy;
 use crate::lsp::aggregation::server::{
     FanOutTask, HostFanOutTask, dispatch_concatenated, dispatch_host_concatenated,
     dispatch_host_preferred, dispatch_preferred,
 };
 use crate::lsp::bridge::{
-    CodeActionEnvelope, HostDocument, RegionOffset, UpstreamCodeActionCaps, bridge_code_actions,
-    extract_code_action_envelope, parse_code_actions_leniently,
+    CodeActionEnvelope, HostDocument, RegionOffset, RequestText, UpstreamCodeActionCaps,
+    bridge_code_actions, extract_code_action_envelope, parse_code_actions_leniently,
 };
 
 const METHOD: &str = "textDocument/codeAction";
 
-/// Why [`Kakehashi::code_action_region_end_if_fresh`] produced no region end,
+/// Why [`Kakehashi::code_action_region_if_fresh`] produced no region,
 /// so the caller logs staleness once and skips it for already-warned
 /// malformed envelopes.
-enum RegionEndUnavailable {
+enum RegionUnavailable {
     MalformedEnvelope,
     Stale,
 }
@@ -198,32 +198,51 @@ impl Kakehashi {
             return Err(code_action_resolve_failed());
         }
 
+        // The resolve may have to start the origin and open the document on it.
+        // Asked again once the connection is ready, below.
+        let is_selected = || {
+            self.settings_select_server(
+                &host_url,
+                (!envelope.is_host_layer()).then_some(envelope.injection_language.as_str()),
+                &envelope.origin,
+            )
+        };
+        if !is_selected() {
+            log::debug!(
+                target: "kakehashi::bridge",
+                "codeAction/resolve: settings no longer select {:?} for {}; refusing resolve",
+                envelope.origin,
+                envelope.host_uri
+            );
+            return Err(code_action_resolve_failed());
+        }
+
         // Staleness gate: resolving against a moved or invalidated
         // region would translate a resolved edit with a stale offset and bind
         // it to content the user has since edited. The same live lookup yields
         // the region's current host-document end, which bounds the resolved
         // edit so a stale/malformed one can't escape the region into unrelated
-        // host text (see `translate_edit_host_ward_strict`).
+        // host text (see `translate_edit_host_ward_strict`), and the text the
+        // server must hold when it answers.
         //
         // A genuine host-layer action carries no region (verbatim, no
         // translation), so the gate — which ULID-parses `region_id` and would
-        // fail on the empty host one — is skipped; `region_end` is unused on the
-        // host resolve path. `is_host_layer` additionally requires the empty
-        // `region_id`, so a CONFORMING client can't skip the gate merely by
-        // toggling `host_layer` on a virt envelope. It is not a security boundary
-        // (the envelope round-trips through unprotected client `data`, so a client
-        // could clear `region_id` too) — it guards against accidental bypass, and
-        // the host path fails soft anyway.
-        let region_end = if envelope.is_host_layer() {
-            Position::default()
+        // fail on the empty host one — is skipped. `is_host_layer` additionally
+        // requires the empty `region_id`, so a CONFORMING client can't skip the
+        // gate merely by toggling `host_layer` on a virt envelope. It is not a
+        // security boundary (the envelope round-trips through unprotected client
+        // `data`, so a client could clear `region_id` too) — it guards against
+        // accidental bypass, and the host path fails soft anyway.
+        let region = if envelope.is_host_layer() {
+            None
         } else {
-            match self.code_action_region_end_if_fresh(&envelope).await {
-                Ok(region_end) => region_end,
-                Err(RegionEndUnavailable::MalformedEnvelope) => {
+            match self.code_action_region_if_fresh(&envelope).await {
+                Ok(region) => Some(region),
+                Err(RegionUnavailable::MalformedEnvelope) => {
                     // Already warned with the malformed field; no stale-debug.
                     return Err(code_action_resolve_failed());
                 }
-                Err(RegionEndUnavailable::Stale) => {
+                Err(RegionUnavailable::Stale) => {
                     log::debug!(
                         target: "kakehashi::bridge",
                         "codeAction/resolve: region {} of {} (origin {:?}) is stale; \
@@ -247,13 +266,14 @@ impl Kakehashi {
         let (cancel_rx, _cancel_guard) = self.subscribe_cancel(upstream_id.as_ref());
         let sweep_id = upstream_id.clone();
         let pool = self.bridge.pool_arc();
-        let read_host = |uri: &url::Url| self.host_resolve_snapshot(uri);
+        let read_region = || region.clone().filter(|_| is_selected());
+        let read_host = |uri: &url::Url| self.host_resolve_snapshot(uri).filter(|_| is_selected());
         let dispatch = pool.dispatch_code_action_resolve(
             action,
             &settings,
             upstream_caps,
             upstream_id,
-            region_end,
+            &read_region,
             &read_host,
         );
         // The cancel arm DROPS the in-flight dispatch, which then never
@@ -300,9 +320,9 @@ impl Kakehashi {
         Ok(resolved)
     }
 
-    /// The region's current content-precise host-document END position if the
-    /// region is still FRESH — i.e. re-resolving it from the live parse yields
-    /// the SAME offset the action was minted with — else `RegionEndUnavailable`.
+    /// The region's text and its content-precise host-document END position if
+    /// the region is still FRESH — i.e. re-resolving it at the revision the
+    /// action was minted at yields the SAME offset — else `RegionUnavailable`.
     ///
     /// The resolve path translates the resolved edit using the envelope's
     /// SNAPSHOT offset (`RegionOffset::from(&envelope.offset)`). Re-resolve the
@@ -319,10 +339,10 @@ impl Kakehashi {
     /// directives exactly as minting did, so a region under one of them
     /// (markdown frontmatter, blockquote prose) compares equal while unchanged
     /// and its actions resolve.
-    async fn code_action_region_end_if_fresh(
+    async fn code_action_region_if_fresh(
         &self,
         envelope: &CodeActionEnvelope,
-    ) -> std::result::Result<Position, RegionEndUnavailable> {
+    ) -> std::result::Result<(RequestText, Position), RegionUnavailable> {
         // A malformed envelope is NOT staleness — the bridge only mints valid
         // URLs/ULIDs, so warn (mirroring the bridge-side host_uri warn) rather
         // than letting it hide under the "stale region" debug line; the
@@ -333,7 +353,7 @@ impl Kakehashi {
                 "codeAction/resolve: envelope host_uri {:?} is not a valid URL",
                 envelope.host_uri
             );
-            return Err(RegionEndUnavailable::MalformedEnvelope);
+            return Err(RegionUnavailable::MalformedEnvelope);
         };
         if envelope.region_id.parse::<Ulid>().is_err() {
             log::warn!(
@@ -341,34 +361,45 @@ impl Kakehashi {
                 "codeAction/resolve: envelope region_id {:?} is not a valid ULID",
                 envelope.region_id
             );
-            return Err(RegionEndUnavailable::MalformedEnvelope);
+            return Err(RegionUnavailable::MalformedEnvelope);
         }
         // A resolve issued while the post-edit reparse is still running would
         // find no snapshot and read as a stale region; wait (bounded) for the
         // current parse before rebuilding the region.
         self.wait_for_resolve_parse(&host_url).await;
-        self.code_action_region_end_live(envelope, &host_url)
-            .ok_or(RegionEndUnavailable::Stale)
+        self.code_action_region_live(envelope, &host_url)
+            .ok_or(RegionUnavailable::Stale)
     }
 
-    /// The live-lookup half of [`Self::code_action_region_end_if_fresh`]:
+    /// The live-lookup half of [`Self::code_action_region_if_fresh`]:
     /// every `None` here is the STALE class (region moved, invalidated, or
     /// diverged), never a malformed envelope.
-    fn code_action_region_end_live(
+    fn code_action_region_live(
         &self,
         envelope: &CodeActionEnvelope,
         host_url: &Url,
-    ) -> Option<Position> {
+    ) -> Option<(RequestText, Position)> {
         // Re-resolve the region from the LIVE parse (the same construction the
         // goto/showDocument/applyEdit offset paths use), yielding the current
-        // per-line offset and the exact mapped host end.
-        let (live_offset, region_end, contiguous, live_language) = resolve_region_offset(
+        // per-line offset and the exact mapped host end. Only at the revision
+        // the action was made for, which the text's token has to belong to.
+        let (incarnation, content_version) = (envelope.incarnation?, envelope.content_version?);
+        let region = resolve_regions_at(
             &self.documents,
             &self.language,
             &self.bridge,
             host_url,
-            &envelope.region_id,
-        )?;
+            &[&envelope.region_id],
+            Some((incarnation, content_version)),
+        )
+        .pop()
+        .flatten()?;
+        let text = RequestText::new(
+            region.virtual_content.as_str(),
+            self.documents
+                .superseded_token(host_url, incarnation, content_version),
+        );
+        let (live_offset, region_end, contiguous, live_language) = resolved_region_geometry(region);
         // The action may have been created while a single combined capture was
         // contiguous, then resolved after another capture introduced a masked
         // host gap. The stable first-region ID/offset alone cannot detect that
@@ -391,7 +422,7 @@ impl Kakehashi {
         if live_offset != RegionOffset::from(&envelope.offset) {
             return None;
         }
-        Some(region_end)
+        Some((text, region_end))
     }
 
     /// Virt layer: bridge the injection region under the requested range.
@@ -743,6 +774,54 @@ mod tests {
             tower_lsp_server::jsonrpc::ErrorCode::ServerError(-32803)
         );
         assert!(error.message.contains("Request code actions again"));
+    }
+
+    /// Settings can deselect a server under an action whose document revision is
+    /// still current. The resolve would open the document on that server again.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn resolve_is_sent_only_to_a_server_that_settings_select(
+        #[values(true, false)] host_layer: bool,
+        #[values(true, false)] selected: bool,
+    ) {
+        use super::super::completion_item::tests::Served;
+        let served = Served::new(host_layer).await;
+        let mut data = served.item.data.clone().unwrap();
+        data["kakehashi"]["original_title"] = "Fix it".into();
+        data["kakehashi"]["content_version"] = 0.into();
+        let action = CodeAction {
+            title: "Fix it — test".into(),
+            data: Some(data),
+            ..Default::default()
+        };
+        if !selected {
+            served.deselect_server();
+        }
+
+        let mut resolve = Box::pin(served.server().code_action_resolve_impl(action));
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    answer = &mut resolve => break Some(answer),
+                    () = tokio::task::yield_now() => {}
+                }
+                if served.origin.router().pending_count() > 0 {
+                    break None;
+                }
+            }
+        })
+        .await
+        .expect("the resolve is sent or refused");
+
+        match answered {
+            None => assert!(selected, "a deselected server must not be asked"),
+            Some(answer) => {
+                assert!(!selected, "a selected server must be asked: {answer:?}");
+                answer.expect_err("the action could not be resolved");
+            }
+        }
     }
 
     fn action(title: &str, preferred: Option<bool>) -> CodeActionOrCommand {

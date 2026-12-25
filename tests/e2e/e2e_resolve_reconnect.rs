@@ -2,6 +2,7 @@
 
 use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lua_bridge::shutdown_client;
+use crate::helpers::wire_log::replacement_segment;
 use serde_json::{Value, json};
 
 const URI: &str = "file:///producer_resolve.md";
@@ -188,4 +189,209 @@ fn assert_resolved(response: &Value, completion: bool, new_pid: u64, data_pid: u
         actual,
         format!("resolved-pid:{new_pid};data-pid:{data_pid}")
     );
+}
+
+/// A client whose server answered one resolve and then exited.
+struct CrashedServer {
+    client: LspClient,
+    /// The item that was resolved, with the exited process's data.
+    item: Value,
+    pid: u64,
+    log: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl CrashedServer {
+    /// The server crashes instead of being replaced by a settings reload,
+    /// because a reload opens the document by itself. `stall` holds the re-open
+    /// sweep of the process that replaces it.
+    fn new(completion: bool, host: bool, stall: std::time::Duration) -> Self {
+        let mode = if completion {
+            "completion-resolve-plain"
+        } else {
+            "code-action-lazy"
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("wire.log");
+        let config_path = dir.path().join("producer.toml");
+        std::fs::write(&config_path, "").unwrap();
+        let mut client = LspClient::builder()
+            .arg("--config-file")
+            .arg(config_path.to_str().unwrap())
+            // The replacement inherits both: one wire log, one crash marker.
+            .env("MOCK_LSP_WIRE_LOG", log.to_str().unwrap())
+            .env(
+                "KAKEHASHI_E2E_STALL_REOPEN_MS",
+                stall.as_millis().to_string(),
+            )
+            .build();
+        let settings = json!({
+            "languageServers": { "mock-producer": {
+                "cmd": [
+                    env!("CARGO_BIN_EXE_mock-lsp-formatter"),
+                    mode,
+                    "--stamp-resolve-process",
+                    "--exit-after-resolve-once"
+                ],
+                "languages": [if host { "markdown" } else { "lua" }]
+            }},
+            "languages": { "markdown": { "bridge": {
+                "_self": { "enabled": host },
+                "lua": { "enabled": true }
+            }}}
+        });
+        let init = client.send_request(
+            "initialize",
+            json!({
+                "processId": std::process::id(), "rootUri": null, "workspaceFolders": null,
+                "capabilities": { "textDocument": { "codeAction": {
+                    "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } },
+                    "dataSupport": true, "resolveSupport": { "properties": ["edit"] }
+                }}},
+                "initializationOptions": settings
+            }),
+        );
+        assert!(init.get("error").is_none(), "{init}");
+        client.send_notification("initialized", json!({}));
+        client.send_notification(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": URI, "languageId": "markdown", "version": 1,
+                "text": "# Test\n\n```lua\nlocal x = 1\n```\n"
+            }}),
+        );
+        let item = item_until(&mut client, completion, host, |_| true);
+        let pid = item["data"]["kakehashi"]["inner"]["mockPid"]
+            .as_u64()
+            .unwrap();
+        let resolved = client.send_request(resolve_method(completion), item.clone());
+        assert_resolved(&resolved, completion, pid, pid);
+        Self {
+            client,
+            item,
+            pid,
+            log,
+            _dir: dir,
+        }
+    }
+
+    fn wire(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+/// A resolve opens its own document on a process that replaced a crashed one:
+/// it needs nothing from the re-open sweep, which is held here.
+#[rstest::rstest]
+#[case::host_action(false, true)]
+#[case::virtual_action(false, false)]
+fn e2e_first_resolve_on_a_replacement_opens_its_document(
+    #[case] completion: bool,
+    #[case] host: bool,
+) {
+    // Longer than any wait for the sweep, so a resolve that depended on it
+    // could not succeed meanwhile.
+    let stall = std::time::Duration::from_millis(5000);
+    let mut server = CrashedServer::new(completion, host, stall);
+    let method = resolve_method(completion);
+
+    // Resolve the carried item with no other request in between. An attempt
+    // that meets the dead process or the handshake may fail; one that starts
+    // on the ready replacement may not.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut last_seen_unready = std::time::Instant::now();
+    let response = loop {
+        let looked_at = std::time::Instant::now();
+        let ready = received(&server.wire(), "initialized") >= 2;
+        if !ready {
+            last_seen_unready = looked_at;
+        } else {
+            // `initialized` is on the wire slightly before the connection
+            // counts as ready.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let response = server.client.send_request(method, server.item.clone());
+        if ready || is_resolved(&response, completion) {
+            break response;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no replacement process:\n{}",
+            server.wire()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // The wire looks the same if the resolve waits for the sweep to open the
+    // document. The sweep is held from when the replacement is ready.
+    let answered_after = last_seen_unready.elapsed();
+    let wire = server.wire();
+    assert!(
+        answered_after < stall,
+        "the answer took {answered_after:?}, so the sweep may have opened the document:\n{wire}"
+    );
+    assert!(
+        is_resolved(&response, completion),
+        "the first resolve on the replacement failed: {response}\n{wire}"
+    );
+    let new_pid = replacement_pid(&response, completion);
+    assert_ne!(new_pid, server.pid, "the replacement must answer");
+    assert_resolved(&response, completion, new_pid, server.pid);
+    let segment: Vec<&str> = replacement_segment(&wire)
+        .into_iter()
+        .map(method_of)
+        .collect();
+    assert_eq!(
+        segment,
+        ["initialize", "initialized", "textDocument/didOpen", method],
+        "one resolve, behind the didOpen of its document"
+    );
+
+    // The sweep, once released, finds the document open.
+    std::thread::sleep(stall + std::time::Duration::from_millis(1000));
+    assert_eq!(
+        received(&server.wire(), "textDocument/didOpen"),
+        2,
+        "the late sweep opened the document again:\n{}",
+        server.wire()
+    );
+    shutdown_client(&mut server.client);
+}
+
+fn resolve_method(completion: bool) -> &'static str {
+    if completion {
+        "completionItem/resolve"
+    } else {
+        "codeAction/resolve"
+    }
+}
+
+fn is_resolved(response: &Value, completion: bool) -> bool {
+    let field = if completion { "detail" } else { "edit" };
+    !response["result"][field].is_null()
+}
+
+/// How often all processes together received `method`.
+fn received(wire: &str, method: &str) -> usize {
+    wire.lines()
+        .filter(|line| method_of(line) == method)
+        .count()
+}
+
+fn method_of(line: &str) -> &str {
+    line.split('\t').next().unwrap_or_default()
+}
+
+/// The process that answered, from the stamp in what it resolved.
+fn replacement_pid(response: &Value, completion: bool) -> u64 {
+    let stamp = if completion {
+        &response["result"]["detail"]
+    } else {
+        &response["result"]["edit"]["changes"][URI][0]["newText"]
+    };
+    stamp
+        .as_str()
+        .and_then(|text| text.strip_prefix("resolved-pid:"))
+        .and_then(|rest| rest.split(';').next())
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(|| panic!("no process stamp in {response}"))
 }

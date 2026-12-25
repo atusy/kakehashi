@@ -33,9 +33,7 @@ use tower_lsp_server::ls_types::{
 };
 use url::Url;
 
-use super::super::pool::{
-    ConnectionHandle, ConnectionKey, ConnectionState, LanguageServerPool, UpstreamId,
-};
+use super::super::pool::{ConnectionHandle, ConnectionKey, LanguageServerPool, UpstreamId};
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, encode_command,
     host_position_within_region, response_has_jsonrpc_error, strip_bridge_local_versions,
@@ -502,7 +500,15 @@ impl LanguageServerPool {
         // envelope, so resolve those actions downstream now (bounded: only the
         // lazy ones). Failures fall through to the phase-3 REASON_RESOLVE path.
         if !upstream_caps.can_envelope() {
-            self.eager_resolve_lazy_actions(&handle, &mut actions, upstream_request_id)
+            let region = ResolveRegion {
+                host_uri,
+                injection_language,
+                region_id,
+                offset: &offset,
+                text: virtual_content,
+                incarnation: Some(revision.incarnation),
+            };
+            self.eager_resolve_lazy_actions(&handle, &region, &mut actions, upstream_request_id)
                 .await;
         }
 
@@ -555,6 +561,7 @@ impl LanguageServerPool {
     async fn eager_resolve_lazy_actions(
         &self,
         handle: &Arc<ConnectionHandle>,
+        region: &ResolveRegion<'_>,
         actions: &mut [CodeActionOrCommand],
         upstream_id: Option<UpstreamId>,
     ) {
@@ -597,7 +604,7 @@ impl LanguageServerPool {
                 async move {
                     (
                         idx,
-                        self.send_code_action_resolve_on_handle(handle, action, upstream_id, None)
+                        self.send_virtual_code_action_resolve(handle, region, action, upstream_id)
                             .await,
                     )
                 }
@@ -635,13 +642,17 @@ impl LanguageServerPool {
     /// without an envelope (host-layer or foreign) passes through unchanged.
     /// Fails soft at every step: any failure returns the action unresolved
     /// with its envelope restored (mirrors `dispatch_code_lens_resolve`).
+    ///
+    /// `read_region` and `read_host` give the text the action's layer is
+    /// resolved against. They are asked once the connection is ready, and give
+    /// nothing when the document must not be opened on the origin any more.
     pub(crate) async fn dispatch_code_action_resolve(
         &self,
         mut action: CodeAction,
         settings: &WorkspaceSettings,
         upstream_caps: UpstreamCodeActionCaps,
         upstream_id: Option<UpstreamId>,
-        region_end: Position,
+        read_region: ResolveRegionReader<'_>,
         read_host: HostResolveReader<'_>,
     ) -> CodeAction {
         let Some(envelope) = strip_code_action_envelope(&mut action) else {
@@ -698,7 +709,7 @@ impl LanguageServerPool {
             envelope,
             upstream_caps,
             upstream_id,
-            region_end,
+            read_region,
         )
         .await
     }
@@ -781,19 +792,19 @@ impl LanguageServerPool {
             std::mem::replace(&mut outgoing.title, envelope.original_title.clone());
 
         let Some(resolved) = self
-            .send_code_action_resolve_on_handle(
+            .send_host_code_action_resolve_on_handle(
                 &handle,
                 outgoing,
                 upstream_id,
-                Some(HostResolveContext {
+                HostResolveContext {
                     uri: &host_url,
                     incarnation: envelope.incarnation,
                     content_version: envelope.content_version,
-                    // CodeAction envelopes do not carry a producer generation;
-                    // preserve their existing current-connection routing policy.
+                    // A code action is not bound to the process that made it:
+                    // a replacement may answer, or reject the action's `data`.
                     connection_generation: None,
                     read: read_host,
-                }),
+                },
             )
             .await
         else {
@@ -829,7 +840,7 @@ impl LanguageServerPool {
         envelope: CodeActionEnvelope,
         upstream_caps: UpstreamCodeActionCaps,
         upstream_id: Option<UpstreamId>,
-        region_end: Position,
+        read_region: ResolveRegionReader<'_>,
     ) -> CodeAction {
         let server_name = &envelope.origin;
         // Client-supplied `host_uri` (see the host path): a malformed value must
@@ -888,6 +899,10 @@ impl LanguageServerPool {
             return action;
         }
 
+        let Some((text, region_end)) = read_region() else {
+            re_envelope_action(&mut action, &envelope);
+            return action;
+        };
         let offset = RegionOffset::from(&envelope.offset);
         let host_uri_lsp = crate::lsp::lsp_impl::url_to_uri(&host_url).ok();
 
@@ -899,8 +914,16 @@ impl LanguageServerPool {
             std::mem::replace(&mut outgoing.title, envelope.original_title.clone());
         translate_action_ranges_host_to_virtual(&mut outgoing, &offset);
 
+        let region = ResolveRegion {
+            host_uri: &host_url,
+            injection_language: &envelope.injection_language,
+            region_id: &envelope.region_id,
+            offset: &offset,
+            text: &text,
+            incarnation: envelope.incarnation,
+        };
         let Some(resolved) = self
-            .send_code_action_resolve_on_handle(&handle, outgoing, upstream_id, None)
+            .send_virtual_code_action_resolve(&handle, &region, outgoing, upstream_id)
             .await
         else {
             // Per-selection warn (bounded: one per user-selected action) — the
@@ -1062,16 +1085,75 @@ fn finalize_virt_resolved_action(
     resolved
 }
 
+/// Gives the text and the host end of the region a virtual action is resolved
+/// against (see [`LanguageServerPool::dispatch_code_action_resolve`]).
+pub(crate) type ResolveRegionReader<'a> =
+    &'a (dyn Fn() -> Option<(RequestText, Position)> + Send + Sync);
+
+/// The injection region a virtual `codeAction/resolve` is sent for.
+struct ResolveRegion<'a> {
+    host_uri: &'a Url,
+    injection_language: &'a str,
+    region_id: &'a str,
+    offset: &'a RegionOffset,
+    text: &'a RequestText,
+    incarnation: Option<u64>,
+}
+
 impl LanguageServerPool {
-    /// Send a `codeAction/resolve` request on an already-connected handle and
-    /// parse the response into a resolved `CodeAction`. Returns `None` on any
-    /// failure (register/send/wait/parse) so callers can fail soft.
-    async fn send_code_action_resolve_on_handle(
+    /// Send a virtual `codeAction/resolve` as every other request on a region
+    /// is sent: behind the text it is for, with a `didOpen` if the server does
+    /// not have the document yet, as after a restart. Returns `None` on any
+    /// failure so callers can fail soft.
+    async fn send_virtual_code_action_resolve(
+        &self,
+        handle: &Arc<ConnectionHandle>,
+        region: &ResolveRegion<'_>,
+        action: CodeAction,
+        upstream_id: Option<UpstreamId>,
+    ) -> Option<CodeAction> {
+        let resolved = self
+            .execute_bridge_request_observed(
+                Arc::clone(handle),
+                region.host_uri,
+                region.injection_language,
+                region.region_id,
+                region.offset,
+                region.text,
+                upstream_id,
+                region.incarnation,
+                |_, request_id| {
+                    JsonRpcRequest::new(request_id.as_i64(), "codeAction/resolve", action)
+                },
+                |response, _| parse_code_action_resolve_response(response),
+                None,
+            )
+            .await;
+        match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // DEBUG: this runs once per action on the eager fan-out
+                // (unbounded by a hostile lazy-action list); the callers own
+                // the bounded warn (aggregate / per-selection).
+                log::debug!(
+                    target: "kakehashi::bridge",
+                    "codeAction/resolve failed for {:?}: {error}",
+                    handle.key()
+                );
+                None
+            }
+        }
+    }
+
+    /// Send a host-layer `codeAction/resolve` on an already-connected handle
+    /// and parse the response into a resolved `CodeAction`. Returns `None` on
+    /// any failure (register/send/wait/parse) so callers can fail soft.
+    async fn send_host_code_action_resolve_on_handle(
         &self,
         handle: &Arc<ConnectionHandle>,
         action: CodeAction,
         upstream_id: Option<UpstreamId>,
-        host_context: Option<HostResolveContext<'_>>,
+        context: HostResolveContext<'_>,
     ) -> Option<CodeAction> {
         let connection_key = handle.key();
         if let Some(ref id) = upstream_id {
@@ -1081,9 +1163,6 @@ impl LanguageServerPool {
             match handle.register_request_with_upstream(upstream_id.clone()) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    // DEBUG: this helper runs once per action on the eager
-                    // fan-out (unbounded by a hostile lazy-action list); the
-                    // callers own the bounded warn (aggregate / per-selection).
                     log::debug!(
                         target: "kakehashi::bridge",
                         "codeAction/resolve: failed to register request on {connection_key:?}: {e}"
@@ -1098,50 +1177,15 @@ impl LanguageServerPool {
         let request = JsonRpcRequest::new(request_id.as_i64(), "codeAction/resolve", &action);
         let mut router_guard = RouterCleanupGuard::new(Arc::clone(handle.router()), request_id);
 
-        // Verify `handle` is still the pool's LIVE connection for its key
-        // before sending, under the `connections` lock (the same guard the
-        // executeCommand and generic execute paths use): a respawn between
-        // fetching the handle — earliest on the eager-resolve pass — and this
-        // send would queue the resolve and its cancel bookkeeping on a dead
-        // handle, losing cancel forwarding and waiting out the full timeout.
-        if let Some(context) = host_context {
-            if let Err(error) = self
-                .enqueue_host_resolve(handle, context, request, request_id)
-                .await
-            {
-                log::debug!(target: "kakehashi::bridge", "codeAction/resolve: host enqueue failed: {error}");
-                if let Some(ref id) = upstream_id {
-                    self.unregister_upstream_request(id, connection_key);
-                }
-                return None;
+        if let Err(error) = self
+            .enqueue_host_resolve(handle, context, request, request_id)
+            .await
+        {
+            log::debug!(target: "kakehashi::bridge", "codeAction/resolve: host enqueue failed: {error}");
+            if let Some(ref id) = upstream_id {
+                self.unregister_upstream_request(id, connection_key);
             }
-        } else {
-            let connections = self.connections().await;
-            if !connections.get(connection_key).is_some_and(|current| {
-                Arc::ptr_eq(current, handle) && current.state() == ConnectionState::Ready
-            }) {
-                drop(connections);
-                warn!(
-                    target: "kakehashi::bridge",
-                    "codeAction/resolve: connection {connection_key} was replaced before send"
-                );
-                if let Some(ref id) = upstream_id {
-                    self.unregister_upstream_request(id, connection_key);
-                }
-                return None;
-            }
-            if let Err(e) = handle.send_request(request, request_id) {
-                drop(connections);
-                // DEBUG: see the register-failure note above.
-                log::debug!(
-                    target: "kakehashi::bridge",
-                    "codeAction/resolve: failed to send request on {connection_key:?}: {e}"
-                );
-                if let Some(ref id) = upstream_id {
-                    self.unregister_upstream_request(id, connection_key);
-                }
-                return None;
-            }
+            return None;
         }
 
         let response = handle.wait_for_response(request_id, response_rx).await;
@@ -1150,9 +1194,7 @@ impl LanguageServerPool {
             self.unregister_upstream_request(id, connection_key);
         }
 
-        // Fail soft, but not silently. DEBUG here: this helper runs once per
-        // action on the eager fan-out (unbounded by a hostile lazy-action
-        // list); the callers own the bounded warn (aggregate / per-selection).
+        // DEBUG: the caller warns once per selected action.
         let response = match response {
             Ok(r) => r,
             Err(e) => {
@@ -1696,6 +1738,7 @@ fn disable_action(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::lsp::bridge::ConnectionState;
     use crate::lsp::bridge::test_helpers::create_handle_with_key;
     use serde_json::json;
     use tower_lsp_server::ls_types::{CodeActionKind, CodeActionTriggerKind, Diagnostic, Position};
@@ -1720,20 +1763,29 @@ mod tests {
         let key = ConnectionKey::for_server("ruff");
         let handle = create_handle_with_key(ConnectionState::Ready, key).await;
         pool.insert_connection(Arc::clone(&handle)).await;
+        pool.open_host_incarnation(&Url::parse("file:///test.md").unwrap(), 1)
+            .await;
         let upstream_id = UpstreamId::Number(77);
         let request = {
             let pool = Arc::clone(&pool);
             let handle = Arc::clone(&handle);
             let upstream_id = upstream_id.clone();
             tokio::spawn(async move {
-                pool.send_code_action_resolve_on_handle(
+                pool.send_virtual_code_action_resolve(
                     &handle,
+                    &ResolveRegion {
+                        host_uri: &Url::parse("file:///test.md").unwrap(),
+                        injection_language: "lua",
+                        region_id: "region-0",
+                        offset: &RegionOffset::new(0, 0),
+                        text: &RequestText::detached("local x = 1"),
+                        incarnation: Some(1),
+                    },
                     CodeAction {
                         title: "old".into(),
                         ..Default::default()
                     },
                     Some(upstream_id),
-                    None,
                 )
                 .await
             })
@@ -3375,7 +3427,7 @@ mod tests {
                 &settings,
                 caps_resolve(),
                 None,
-                Position::default(),
+                &|| None,
                 &|_| None,
             )
             .await;
@@ -3400,7 +3452,7 @@ mod tests {
                 &settings,
                 caps_resolve(),
                 None,
-                Position::default(),
+                &|| None,
                 &|_| None,
             )
             .await;

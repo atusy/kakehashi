@@ -77,9 +77,32 @@ pub(super) struct HostResolveContext<'a> {
 }
 
 impl LanguageServerPool {
-    /// Flush received host changes before resolve, without reopening a closed
-    /// document or replacing the process that owns the item's opaque data.
-    /// Lifecycle, connection and sync locks cover enqueue only, not the reply.
+    /// What must be settled before a resolve sends the `didOpen` of a host
+    /// document: whether routing gives the document to this server, and the
+    /// workspace folders it chose. Takes the `connections` lock, and waits for a
+    /// routing answer that is on its way as every request on a host document
+    /// does, so the caller must not hold the document's side effect lock.
+    pub(super) async fn prepare_host_open(
+        &self,
+        uri: &Url,
+        handle: &Arc<ConnectionHandle>,
+    ) -> io::Result<()> {
+        self.wait_for_host_routing(uri).await;
+        if self.is_host_routing_suppressed(uri, handle.key()) {
+            return Err(io::Error::other("host document routing disabled"));
+        }
+        self.apply_host_routing_workspace_folders(uri, handle.key().server(), handle)
+            .await
+    }
+
+    /// Bring the server to the document's current text and send a resolve
+    /// behind it. Lifecycle, connection and sync locks cover enqueue only, not
+    /// the reply.
+    ///
+    /// An item bound to the process that made it (`connection_generation`) is
+    /// of no use to another one, so its resolve never opens the document. Any
+    /// other resolve may be the first message about the document on a process
+    /// that replaced the producer, and opens it like an ordinary request.
     pub(super) async fn enqueue_host_resolve<P: serde::Serialize>(
         &self,
         handle: &Arc<ConnectionHandle>,
@@ -87,6 +110,10 @@ impl LanguageServerPool {
         request: JsonRpcRequest<P>,
         request_id: RequestId,
     ) -> io::Result<()> {
+        let may_open = context.connection_generation.is_none();
+        if may_open {
+            self.prepare_host_open(context.uri, handle).await?;
+        }
         let lifecycle = self.request_host_lifecycle(context.uri).await?;
         if context
             .incarnation
@@ -109,9 +136,10 @@ impl LanguageServerPool {
             return Err(io::Error::other("host resolve producer generation changed"));
         }
         let mut docs = self.host_documents().await;
-        if !docs
-            .get(context.uri.as_str())
-            .is_some_and(|servers| servers.contains_key(key))
+        if !may_open
+            && !docs
+                .get(context.uri.as_str())
+                .is_some_and(|servers| servers.contains_key(key))
         {
             return Err(io::Error::other("host resolve document is no longer open"));
         }
@@ -1135,6 +1163,41 @@ mod tests {
             !can_notify_host_document(&handle, &|_| true),
             "a mapped but failed handle is not a live notification target"
         );
+    }
+
+    /// The document is not open on the server, as on a new process.
+    #[rstest::rstest]
+    #[case::bound_to_its_process(true)]
+    #[case::for_any_process(false)]
+    #[tokio::test]
+    async fn only_a_resolve_that_any_process_may_answer_opens_the_document(#[case] bound: bool) {
+        use super::super::super::pool::test_helpers::create_handle_with_key;
+        use super::super::test_helpers::resolve_host_snapshot;
+        let pool = LanguageServerPool::new();
+        let key = ConnectionKey::for_server("test");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(Arc::clone(&handle)).await;
+        let uri = Url::parse("file:///test.lua").unwrap();
+        pool.open_host_incarnation(&uri, 1).await;
+        let (request_id, _response) = handle.register_request_with_upstream(None).unwrap();
+
+        let sent = pool
+            .enqueue_host_resolve(
+                &handle,
+                HostResolveContext {
+                    uri: &uri,
+                    incarnation: Some(1),
+                    content_version: None,
+                    connection_generation: bound.then(|| pool.document_connection_generation(&key)),
+                    read: &resolve_host_snapshot,
+                },
+                JsonRpcRequest::new(request_id.as_i64(), "test/resolve", ()),
+                request_id,
+            )
+            .await;
+
+        assert_eq!(sent.is_ok(), !bound, "{sent:?}");
+        assert_eq!(pool.is_host_document_opened(&uri, "test").await, !bound);
     }
 
     #[test]
