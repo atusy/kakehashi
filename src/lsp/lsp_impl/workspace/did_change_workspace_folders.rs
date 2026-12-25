@@ -689,26 +689,76 @@ mod tests {
         assert!(!has_language_server(server, "old-server"));
     }
 
-    /// `null` is the client saying it cannot answer, not that it configures
-    /// nothing: the previous answer stays in effect.
+    /// Editors answer `null` for a section that is not set, so it withdraws
+    /// the previous answer as an empty section does, and so does an answer
+    /// that leaves the section out.
+    #[rstest::rstest]
+    #[case::null(serde_json::json!([null]))]
+    #[case::missing(serde_json::json!([]))]
     #[tokio::test]
     #[serial(xdg_env)]
-    async fn a_null_answer_keeps_the_previous_one() {
+    async fn an_answer_without_a_section_withdraws_the_previous_one(
+        #[case] response: serde_json::Value,
+    ) {
         let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
         let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
         let first = tempfile::tempdir().expect("failed to create workspace dir");
 
-        let (service, _pulls) = initialized_server_answering(
+        let (service, _pulls) = initialized_server_holding_answers(
             serde_json::json!([folder(first.path(), "first")]),
-            vec![language_server("old-server"), serde_json::Value::Null],
+            None,
+            vec![section(language_server("old-server")), Ok(response)],
+            None,
         )
         .await;
         let server = service.inner();
 
         pull_now(server).await;
+        assert!(has_language_server(server, "old-server"), "precondition");
         pull_now(server).await;
 
-        assert!(has_language_server(server, "old-server"));
+        assert!(!has_language_server(server, "old-server"));
+    }
+
+    /// `null` withdraws only what an earlier answer configured. A client that
+    /// configures kakehashi through `initializationOptions` or pushes, and
+    /// answers `null` from the start-up pull on, keeps all of it.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn a_null_answer_keeps_initialization_options_and_pushes() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let first = tempfile::tempdir().expect("failed to create workspace dir");
+
+        let null = || section(serde_json::Value::Null);
+        let (service, _pulls) = initialized_server_holding_answers(
+            serde_json::json!([folder(first.path(), "first")]),
+            Some(language_server("from-options")),
+            vec![null(), null(), section(language_server("pulled")), null()],
+            None,
+        )
+        .await;
+        let server = service.inner();
+        let configured = |server: &Kakehashi| {
+            ["from-options", "pushed", "pulled"].map(|name| has_language_server(server, name))
+        };
+
+        // The first pull stands in for the one `initialized` makes.
+        pull_now(server).await;
+        assert_eq!(configured(server), [true, false, false], "at start-up");
+        server
+            .did_change_configuration_impl(
+                tower_lsp_server::ls_types::DidChangeConfigurationParams {
+                    settings: serde_json::json!({ "kakehashi": language_server("pushed") }),
+                },
+            )
+            .await;
+        pull_now(server).await;
+        assert_eq!(configured(server), [true, true, false], "after a push");
+        pull_now(server).await;
+        assert_eq!(configured(server), [true, true, true], "after an answer");
+        pull_now(server).await;
+        assert_eq!(configured(server), [true, true, false], "after withdrawing");
     }
 
     /// An error response says nothing about the client's configuration, so
@@ -933,6 +983,7 @@ mod tests {
     /// no earlier answer to withdraw, changes nothing — so nothing is rebuilt
     /// or republished, however the emptiness is spelled.
     #[rstest::rstest]
+    #[case::null(serde_json::Value::Null)]
     #[case::empty_section(serde_json::json!({}))]
     #[case::editor_keys_only(serde_json::json!({ "trace": { "server": "off" } }))]
     #[tokio::test]

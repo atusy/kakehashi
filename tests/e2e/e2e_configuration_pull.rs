@@ -181,6 +181,51 @@ fn an_identical_answer_is_not_announced() {
     assert_eq!(announced, 0, "messages: {messages:?}");
 }
 
+/// Neovim and vscode-languageclient answer `null` for a section the user has
+/// not set, so that is what removing the last setting looks like.
+#[test]
+fn removing_the_last_setting_restores_what_was_below_it() {
+    let project = TempDir::new().unwrap();
+    let mut client = start(
+        &project,
+        json!({ "searchPaths": ["/from-initialization-options"] }),
+        json!({ "searchPaths": ["/from-settings"] }),
+    );
+    poll_settings(&mut client, "the setting should apply", |settings| {
+        settings["searchPaths"] == json!(["/from-settings"])
+    });
+
+    change_settings(&mut client, Value::Null);
+
+    poll_settings(&mut client, "the setting should be gone", |settings| {
+        settings["searchPaths"] == json!(["/from-initialization-options"])
+    });
+}
+
+#[test]
+fn switching_to_a_project_without_settings_drops_the_previous_projects() {
+    let configured = TempDir::new().unwrap();
+    let plain = TempDir::new().unwrap();
+    let mut client = start(
+        &configured,
+        Value::Null,
+        json!({ "languageServers": { "project-server": { "cmd": ["x"], "languages": ["zz"] } } }),
+    );
+    let has_server =
+        |settings: &Value| settings["languageServers"]["project-server"]["cmd"] == json!(["x"]);
+    poll_settings(&mut client, "the project's server should apply", has_server);
+
+    switch_project(&mut client, &configured, &plain);
+    let scope = answer_pull(&mut client, Value::Null);
+    assert_eq!(scope, folder(&plain)["uri"], "asked for the new project");
+
+    poll_settings(
+        &mut client,
+        "the previous project's server should be gone",
+        |settings| !has_server(settings),
+    );
+}
+
 /// The messages `kakehashi` showed the user while it dealt with `section`.
 fn shown_while_applying(client: &mut LspClient, section: Value) -> Vec<String> {
     change_settings(client, section.clone());

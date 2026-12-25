@@ -290,13 +290,18 @@ impl Kakehashi {
             }
         };
 
-        // A missing element or `null` is the client saying it cannot provide a
-        // value for this item — no answer, so nothing changes. Anything else is
-        // an answer, including a malformed one: routing it through says so,
-        // where swallowing it would leave the user with a client that is
-        // answering wrongly and a server that looks like it never asked.
+        // `null` or a missing element holds nothing for kakehashi. LSP words
+        // `null` as "can't provide", but Neovim and vscode-languageclient send
+        // it whenever the section is not set, so it is what removing the last
+        // setting looks like. Anything else is a section, including a
+        // malformed one: routing it through says so, where swallowing it would
+        // leave the user with a client that is answering wrongly and a server
+        // that looks like it never asked.
         let section = match answered.into_iter().next() {
-            None | Some(Value::Null) => return,
+            None | Some(Value::Null) => {
+                self.apply_pulled_layer(None, asked_at).await;
+                return;
+            }
             Some(section) => section,
         };
 
