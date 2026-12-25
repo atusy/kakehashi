@@ -24,7 +24,7 @@ use tower_lsp_server::ls_types::ExecuteCommandParams;
 use super::super::Kakehashi;
 
 /// How long a command waits for the edits that arrived before it to be sent to
-/// the servers. Past that, it goes out ahead of them, as it would without the wait.
+/// the servers of the blocks. Past that, it goes out ahead of them, as it would without the wait.
 const FORWARD_WAIT_LIMIT: Duration = Duration::from_secs(1);
 
 impl Kakehashi {
@@ -55,7 +55,9 @@ impl Kakehashi {
             // work on the text from before the edit. A command does not say which
             // document it is about, so this waits for all of them. An edit that is
             // itself still waiting for a `didOpen` is not seen here; if the command
-            // overtakes it, an unversioned edit from the command is refused.
+            // overtakes it, an unversioned edit from the command is refused. Nor
+            // does this cover the servers of the host document, which are brought
+            // up to date only after a pause in typing.
             self.parse_scheduler
                 .wait_for_running(FORWARD_WAIT_LIMIT)
                 .await;

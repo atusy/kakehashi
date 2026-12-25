@@ -41,8 +41,9 @@
 //! the present text was sent only after the edit had arrived, or behind a
 //! command (`workspace/executeCommand`) that the server had not answered by
 //! then: a command can go on working with the text it started from. If the user
-//! runs a command and does not type, no text is sent behind it, and nothing is
-//! refused.
+//! runs a command and does not type, no text is sent behind it, and its edit
+//! goes through. A second edit from the same command is refused once the first
+//! has changed the block, because it could be for the text from before.
 //!
 //! What remains unseen: an unversioned edit that the server starts on its own,
 //! or sends after answering the command, and that crosses a `didChange`; and an
