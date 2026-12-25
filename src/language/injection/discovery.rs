@@ -1015,6 +1015,7 @@ impl InjectionResolver {
                     &group,
                     None,
                     text,
+                    None,
                 )
             } else {
                 Self::build_resolved_injection(
@@ -1117,8 +1118,9 @@ impl InjectionResolver {
         coordinator: &LanguageCoordinator,
         raw_identifier: &str,
         content: &str,
-    ) -> String {
-        coordinator.canonical_injection_language(raw_identifier, content)
+        cancel: Option<&crate::cancel::CancelToken>,
+    ) -> Option<String> {
+        coordinator.canonical_injection_language(raw_identifier, content, cancel)
     }
 
     /// Build a [`ResolvedInjection`] from a raw injection region.
@@ -1142,7 +1144,7 @@ impl InjectionResolver {
         let (virtual_content, line_column_offsets) =
             extract_virtual_content_and_offsets(region, &cacheable_region, text)?;
         let resolved_language =
-            Self::resolve_language(coordinator, &region.language, &virtual_content);
+            Self::resolve_language(coordinator, &region.language, &virtual_content, None)?;
         Some(ResolvedInjection {
             region: cacheable_region,
             injection_language: resolved_language,
@@ -1157,13 +1159,15 @@ impl InjectionResolver {
     /// recorded as per-line offsets, while host-only gaps between captures are
     /// represented by empty or whitespace-only lines. The downstream parser
     /// sees one document and retains cross-block context without inheriting
-    /// indentation from host prefixes.
+    /// indentation from host prefixes. `None` also when `cancel` fired: a
+    /// caller passing one checks it before using the absence.
     fn build_combined_injection(
         coordinator: &LanguageCoordinator,
         identity: Option<RegionIdentity<'_>>,
         regions: &[&InjectionRegionInfo<'_>],
         prebuilt: Option<&[&CacheableInjectionRegion]>,
         text: &str,
+        cancel: Option<&crate::cancel::CancelToken>,
     ) -> Option<ResolvedInjection> {
         debug_assert!(!regions.is_empty());
         let owned_cacheable;
@@ -1193,7 +1197,7 @@ impl InjectionResolver {
             let (virtual_content, line_column_offsets) =
                 extract_virtual_content_and_offsets(first, first_cacheable, text)?;
             let injection_language =
-                Self::resolve_language(coordinator, &first.language, &virtual_content);
+                Self::resolve_language(coordinator, &first.language, &virtual_content, cancel)?;
             let mut region = first_cacheable.clone();
             region.content_hash = CacheableInjectionRegion::hash_content(&virtual_content);
             return Some(ResolvedInjection {
@@ -1234,7 +1238,7 @@ impl InjectionResolver {
             let (virtual_content, line_column_offsets) =
                 extract_virtual_content_and_offsets(first, first_cacheable, text)?;
             let injection_language =
-                Self::resolve_language(coordinator, &first.language, &virtual_content);
+                Self::resolve_language(coordinator, &first.language, &virtual_content, cancel)?;
             let mut region = first_cacheable.clone();
             region.content_hash = CacheableInjectionRegion::hash_content(&virtual_content);
             return Some(ResolvedInjection {
@@ -1292,7 +1296,7 @@ impl InjectionResolver {
             .unwrap_or(combined_region.line_range.end);
         combined_region.content_hash = CacheableInjectionRegion::hash_content(&virtual_content);
         let resolved_language =
-            Self::resolve_language(coordinator, &first.language, &virtual_content);
+            Self::resolve_language(coordinator, &first.language, &virtual_content, cancel)?;
         Some(ResolvedInjection {
             region: combined_region,
             injection_language: resolved_language,
@@ -1443,6 +1447,7 @@ impl InjectionResolver {
                 &group,
                 None,
                 text,
+                None,
             )
         } else {
             let resolved = Self::build_resolved_injection(
@@ -1558,6 +1563,7 @@ impl InjectionResolver {
                         &group,
                         prebuilt_group.as_deref(),
                         text,
+                        cancel,
                     ) {
                         resolved.push(combined);
                     }
@@ -1572,8 +1578,12 @@ impl InjectionResolver {
                 else {
                     continue;
                 };
-                let resolved_language =
-                    Self::resolve_language(coordinator, &region.language, &virtual_content);
+                let resolved_language = Self::resolve_language(
+                    coordinator,
+                    &region.language,
+                    &virtual_content,
+                    cancel,
+                )?;
                 resolved.push(ResolvedInjection {
                     region: cacheable[index].clone(),
                     injection_language: resolved_language,
@@ -2374,16 +2384,18 @@ mod tests {
         let coordinator = LanguageCoordinator::new();
 
         assert_eq!(
-            InjectionResolver::resolve_language(&coordinator, "py", "print('hello')"),
-            "python"
+            InjectionResolver::resolve_language(&coordinator, "py", "print('hello')", None)
+                .as_deref(),
+            Some("python")
         );
 
         coordinator
             .language_registry_for_parallel()
             .register("py".to_string(), tree_sitter_python::LANGUAGE.into());
         assert_eq!(
-            InjectionResolver::resolve_language(&coordinator, "py", "print('hello')"),
-            "python"
+            InjectionResolver::resolve_language(&coordinator, "py", "print('hello')", None)
+                .as_deref(),
+            Some("python")
         );
     }
 
@@ -2399,8 +2411,10 @@ mod tests {
                 &coordinator,
                 "py",
                 "#!/usr/bin/env lua\nprint('hello')",
-            ),
-            "python"
+                None
+            )
+            .as_deref(),
+            Some("python")
         );
     }
 
@@ -2419,8 +2433,8 @@ mod tests {
         });
 
         assert_eq!(
-            InjectionResolver::resolve_language(&coordinator, "py", ""),
-            "custom-python"
+            InjectionResolver::resolve_language(&coordinator, "py", "", None).as_deref(),
+            Some("custom-python")
         );
     }
 
@@ -2433,8 +2447,10 @@ mod tests {
                 &coordinator,
                 "unknown",
                 "#!/usr/bin/env python\nprint('hello')",
-            ),
-            "python"
+                None
+            )
+            .as_deref(),
+            Some("python")
         );
     }
 
@@ -2453,8 +2469,8 @@ mod tests {
         });
 
         assert_eq!(
-            InjectionResolver::resolve_language(&coordinator, "plaintext", ""),
-            "python"
+            InjectionResolver::resolve_language(&coordinator, "plaintext", "", None).as_deref(),
+            Some("python")
         );
     }
 
@@ -2467,8 +2483,10 @@ mod tests {
                 &coordinator,
                 "plaintext",
                 "#!/usr/bin/env python\nprint('hello')",
-            ),
-            "plaintext"
+                None
+            )
+            .as_deref(),
+            Some("plaintext")
         );
     }
 
@@ -2855,6 +2873,7 @@ mod tests {
             &[&empty, &active],
             None,
             text,
+            None,
         )
         .unwrap();
 

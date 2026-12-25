@@ -17,10 +17,93 @@
 
 use std::path::Path;
 use std::sync::LazyLock;
-use syntect::parsing::SyntaxSet;
+use syntect::parsing::{Regex, SyntaxSet};
+
+use crate::cancel::{CancelToken, is_cancelled};
 
 /// Lazily initialized syntax set with extended syntaxes (via two-face).
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
+
+/// The first-line pattern (shebang, mode line) of one syntax.
+struct FirstLinePattern {
+    /// Compiled by syntect on first use.
+    regex: Regex,
+    /// Canonical language name of the syntax.
+    language: String,
+}
+
+/// The first-line patterns in the order `SyntaxSet::find_syntax_by_first_line`
+/// tries them: the syntax added last wins.
+///
+/// Not that method itself, because it cannot be interrupted, and the first
+/// scan of a process compiles every pattern: about 10 ms in a release build,
+/// 80 ms and more in a debug build, and a multiple of that on a busy machine.
+static FIRST_LINE_PATTERNS: LazyLock<Vec<FirstLinePattern>> = LazyLock::new(|| {
+    SYNTAX_SET
+        .syntaxes()
+        .iter()
+        .rev()
+        .filter_map(|syntax| {
+            Some(FirstLinePattern {
+                regex: Regex::new(syntax.first_line_match.clone()?),
+                language: normalize_syntax_name(&syntax.name),
+            })
+        })
+        .collect()
+});
+
+#[cfg(not(test))]
+fn first_line_patterns(_first_line: &str) -> impl Iterator<Item = &'static FirstLinePattern> {
+    FIRST_LINE_PATTERNS.iter()
+}
+
+/// Like the production function, but goes round and round while a test holds
+/// the scan of `first_line`: a scan that takes as long as the test wants.
+#[cfg(test)]
+fn first_line_patterns(first_line: &str) -> impl Iterator<Item = &'static FirstLinePattern> {
+    std::iter::from_fn(|| {
+        HELD_SCANS.get(first_line)?.notify_one();
+        Some(FIRST_LINE_PATTERNS.iter())
+    })
+    .flatten()
+    .chain(FIRST_LINE_PATTERNS.iter())
+}
+
+#[cfg(test)]
+static HELD_SCANS: LazyLock<dashmap::DashMap<String, std::sync::Arc<tokio::sync::Notify>>> =
+    LazyLock::new(dashmap::DashMap::new);
+
+/// Keeps every scan of one first line from finishing until dropped.
+#[cfg(test)]
+pub(crate) struct FirstLineScanHold {
+    first_line: String,
+    running: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+pub(crate) fn hold_first_line_scan(first_line: &str) -> FirstLineScanHold {
+    let running = std::sync::Arc::new(tokio::sync::Notify::new());
+    HELD_SCANS.insert(first_line.to_string(), std::sync::Arc::clone(&running));
+    FirstLineScanHold {
+        first_line: first_line.to_string(),
+        running,
+    }
+}
+
+#[cfg(test)]
+impl FirstLineScanHold {
+    /// Returns once a scan is being held.
+    pub(crate) async fn scan_running(&self) {
+        self.running.notified().await;
+    }
+}
+
+#[cfg(test)]
+impl Drop for FirstLineScanHold {
+    fn drop(&mut self) {
+        HELD_SCANS.remove(&self.first_line);
+    }
+}
 
 /// Scans per token, for the memo tests: other tests look tokens and lines up
 /// concurrently, so a process-wide total would count their scans too.
@@ -131,22 +214,43 @@ pub(crate) fn detect_from_token(token: &str) -> Option<String> {
 /// Uses syntect's regex-based detection from Sublime Text syntax definitions.
 /// Returns the syntax name in lowercase if found, None otherwise.
 pub(crate) fn detect_from_first_line(content: &str) -> Option<String> {
-    let first_line = content.lines().next()?;
+    detect_from_first_line_cancellable(content, None)
+        .expect("a scan without cancellation cannot be cancelled")
+}
+
+/// [`detect_from_first_line`] for a caller whose result can become obsolete
+/// while the scan runs. `None` means the scan was given up, which says nothing
+/// about the line; `Some(None)` means that no syntax claims it.
+pub(crate) fn detect_from_first_line_cancellable(
+    content: &str,
+    cancel: Option<&CancelToken>,
+) -> Option<Option<String>> {
+    let Some(first_line) = content.lines().next() else {
+        return Some(None);
+    };
     let memoized = first_line.len() <= MEMO_KEY_MAX_LEN;
     if memoized && let Some(known) = FIRST_LINE_MEMO.get(first_line) {
-        return known.clone();
+        return Some(known.clone());
     }
     record_syntax_scan(first_line);
-    let detected = SYNTAX_SET
-        .find_syntax_by_first_line(first_line)
-        .map(|syntax| normalize_syntax_name(&syntax.name));
+    let line = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
+    let mut detected = None;
+    for pattern in first_line_patterns(first_line) {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        if pattern.regex.is_match(line) {
+            detected = Some(pattern.language.clone());
+            break;
+        }
+    }
     if memoized {
         if FIRST_LINE_MEMO.len() >= TOKEN_MEMO_CAP {
             FIRST_LINE_MEMO.clear();
         }
         FIRST_LINE_MEMO.insert(first_line.to_string(), detected.clone());
     }
-    detected
+    Some(detected)
 }
 
 /// Extract a token from a file path for language detection.
@@ -234,6 +338,43 @@ mod tests {
             "sentinel line unexpectedly matched syntax {:?}; \
              pick a new sentinel so all first-line regexes still get compiled",
             result.map(|s| s.name.clone())
+        );
+    }
+
+    /// The patterns are tried here rather than by syntect, so that a scan can
+    /// be given up; the answers must stay syntect's.
+    #[rstest]
+    #[case::shebang("#!/usr/bin/env python3")]
+    #[case::shell("#!/bin/sh")]
+    #[case::byte_order_mark("\u{feff}#!/usr/bin/env ruby")]
+    #[case::mode_line("# -*- mode: ruby -*-")]
+    #[case::xml("<?xml version=\"1.0\"?>")]
+    #[case::diff("diff --git a/x b/x")]
+    #[case::dockerfile("FROM rust:1")]
+    #[case::prose("Some prose")]
+    fn first_line_scan_agrees_with_syntect(#[case] line: &str) {
+        let expected = SYNTAX_SET
+            .find_syntax_by_first_line(line)
+            .map(|syntax| normalize_syntax_name(&syntax.name));
+        assert_eq!(detect_from_first_line(line), expected);
+    }
+
+    #[test]
+    fn a_cancelled_first_line_scan_stops_and_leaves_no_answer_behind() {
+        let line = "#!/usr/bin/env python  # cancelled-scan-probe";
+        let hold = hold_first_line_scan(line);
+        let cancel = CancelToken::default();
+        cancel.cancel_after_polls(3);
+        assert_eq!(
+            detect_from_first_line_cancellable(line, Some(&cancel)),
+            None,
+            "the scan must end at the next pattern once cancelled"
+        );
+        drop(hold);
+        assert_eq!(
+            detect_from_first_line(line).as_deref(),
+            Some("python"),
+            "a scan that was given up must not be remembered as a miss"
         );
     }
 

@@ -1791,20 +1791,29 @@ impl LanguageCoordinator {
     /// not change bridge keys/URIs: bridge configuration uses
     /// `python`/`javascript` unless the explicit identifier itself has an
     /// eligible base mapping (for example, `py.base`).
-    pub(crate) fn canonical_injection_language(&self, identifier: &str, content: &str) -> String {
+    ///
+    /// `None` only when `cancel` fired during the first-line scan.
+    pub(crate) fn canonical_injection_language(
+        &self,
+        identifier: &str,
+        content: &str,
+        cancel: Option<&crate::cancel::CancelToken>,
+    ) -> Option<String> {
         if let Some(base) = self.resolve_base(identifier) {
-            return base;
+            return Some(base);
         }
         if identifier == "plaintext" {
-            return identifier.to_string();
+            return Some(identifier.to_string());
         }
         if let Some(candidate) = super::heuristic::detect_from_token(identifier) {
-            return self.resolve_base(&candidate).unwrap_or(candidate);
+            return Some(self.resolve_base(&candidate).unwrap_or(candidate));
         }
-        if let Some(candidate) = super::heuristic::detect_from_first_line(content) {
-            return self.resolve_base(&candidate).unwrap_or(candidate);
+        if let Some(candidate) =
+            super::heuristic::detect_from_first_line_cancellable(content, cancel)?
+        {
+            return Some(self.resolve_base(&candidate).unwrap_or(candidate));
         }
-        identifier.to_string()
+        Some(identifier.to_string())
     }
 
     fn detect_language_logged(
