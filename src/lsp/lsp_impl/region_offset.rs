@@ -720,6 +720,30 @@ mod tests {
         );
     }
 
+    /// The item's only sign is the closing fence: text at column 0 would end
+    /// the item, and the fence with it.
+    #[test]
+    fn text_is_refused_in_a_nested_fence_of_blank_lines() {
+        let insert = |host, new_text| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                0,
+                new_text,
+            )
+        };
+        assert_eq!(
+            insert("- item\n\n  ```lua\n\n  ```\n\nafter\n", "x\n"),
+            None
+        );
+        assert_eq!(insert("> - item\n>\n>   ```lua\n>\n>   ```\n", "x"), None);
+        assert_eq!(
+            insert("```lua\n\n```\n", "x\n").as_deref(),
+            Some("```lua\nx\n\n```\n")
+        );
+    }
+
     /// An LF put right behind a lone CR ends no further line.
     #[test]
     fn a_line_break_that_joins_a_lone_cr_is_refused_in_a_nested_fence() {
