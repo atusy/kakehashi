@@ -129,11 +129,16 @@ mod tests {
 
         let close = tokio::task::block_in_place(|| {
             server.documents.if_current(&uri, incarnation, 0, || {
+                let (started, start) = std::sync::mpsc::channel();
                 let close = tokio::spawn({
                     let (service, uri) = (Arc::clone(&service), uri.clone());
-                    async move { service.inner().clear_document_state_on_close(&uri).await }
+                    async move {
+                        started.send(()).unwrap();
+                        service.inner().clear_document_state_on_close(&uri).await
+                    }
                 });
                 // The close goes as far as it can before the result is stored.
+                start.recv().unwrap();
                 std::thread::sleep(Duration::from_millis(100));
                 server
                     .captures_cache
