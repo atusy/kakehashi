@@ -591,6 +591,26 @@ mod tests {
         assert_eq!(session.text().as_deref(), Some("third"));
     }
 
+    #[tokio::test]
+    async fn messages_behind_a_close_leave_nothing_behind() {
+        let mut session = Session::start().await;
+        session.open("text").await.unwrap();
+
+        // The document is still there when they arrive.
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+        let close = session.send("textDocument/didClose", json!({}));
+        let save = session.send("textDocument/didSave", json!({}));
+        let edit = session.edit(0, "more ");
+        drop(holder);
+        drop(lock);
+        close.await.unwrap();
+        save.await.unwrap();
+        assert!(!session.ingress.documents.has_edit_lock(&session.uri));
+        edit.await.unwrap();
+        assert!(!session.ingress.documents.has_edit_lock(&session.uri));
+    }
+
     /// An edit behind an open is stored with the open's text, before the open has
     /// loaded the language. Its reparse must not settle for the grammar that the
     /// path suggests: the tree of the right one could not replace that one.

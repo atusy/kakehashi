@@ -38,7 +38,10 @@ impl Kakehashi {
                 applied_here.as_ref()
             }
         };
-        let Some(applied) = applied else {
+        // The document is also gone if the edit arrived while the close before it
+        // was still waiting.
+        let is_open = self.documents.get(&uri).is_some();
+        let Some(applied) = applied.filter(|_| is_open) else {
             self.notifier()
                 .log_warning("Document not found for change event")
                 .await;
