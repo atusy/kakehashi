@@ -23,7 +23,8 @@ use crate::lsp::bridge::protocol::{DID_OPEN_VERSION, VirtualDocumentUri};
 
 #[derive(Default)]
 struct VirtualUriProvenance {
-    issued: DashSet<String>,
+    /// Each with the last version it had when it was closed.
+    issued: DashMap<String, i32>,
     scratch: DashSet<String>,
     queued: DashSet<String>,
     reservations: DashSet<String>,
@@ -37,19 +38,19 @@ pub(super) const MAX_VIRTUAL_URI_PROVENANCE_PER_GENERATION: usize = 65_536;
 
 impl VirtualUriProvenance {
     fn contains(&self, uri: &str) -> bool {
-        self.issued.contains(uri) || self.scratch.contains(uri) || self.queued.contains(uri)
+        self.issued.contains_key(uri) || self.scratch.contains(uri) || self.queued.contains(uri)
     }
 
     fn insert_issued(&self, uri: String) {
         if VirtualDocumentUri::canonical_uri_for_scratch(&uri).is_some() {
             self.scratch.insert(uri);
         } else {
-            self.issued.insert(uri);
+            self.issued.entry(uri).or_insert(DID_OPEN_VERSION);
         }
     }
 
     fn reserve(&self, uri: &str) -> bool {
-        if self.issued.contains(uri) || self.scratch.contains(uri) {
+        if self.issued.contains_key(uri) || self.scratch.contains(uri) {
             return true;
         }
         if self.reservations.insert(uri.to_string()) {
@@ -303,7 +304,7 @@ impl DocumentTracker {
         for index in 0..MAX_VIRTUAL_URI_PROVENANCE_PER_GENERATION {
             provenance
                 .issued
-                .insert(format!("file:///virtual-{index}.lua"));
+                .insert(format!("file:///virtual-{index}.lua"), DID_OPEN_VERSION);
         }
         provenance
             .admitted
@@ -372,13 +373,17 @@ impl DocumentTracker {
                 return false; // Already claimed by another caller
             }
             let generation = self.connection_generation(connection_key);
-            if !self
-                .provenance_for_generation(connection_key, generation)
-                .reserve(&uri_string)
-            {
+            let provenance = self.provenance_for_generation(connection_key, generation);
+            if !provenance.reserve(&uri_string) {
                 return false;
             }
-            docs.insert(uri_string.clone(), DID_OPEN_VERSION);
+            // An edit the server computed before the document was closed can
+            // still arrive. A version used twice would make it look current.
+            let version = provenance
+                .issued
+                .get(&uri_string)
+                .map_or(DID_OPEN_VERSION, |closed_at| *closed_at + 1);
+            docs.insert(uri_string.clone(), version);
             self.open_claims
                 .insert(claim_key, Arc::new(tokio::sync::Notify::new()));
         }
@@ -394,6 +399,18 @@ impl DocumentTracker {
         self.open_claims
             .get(&(connection_key.clone(), virtual_uri.to_uri_string()))
             .map(|entry| Arc::clone(&entry))
+    }
+
+    /// The version of the last `didOpen` or `didChange`, or of the one about to
+    /// be sent.
+    pub(super) async fn document_version(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+    ) -> Option<i32> {
+        let versions = self.document_versions.lock().await;
+        let docs = versions.get(connection_key)?;
+        docs.get(&virtual_uri.to_uri_string()).copied()
     }
 
     pub(super) fn is_document_opened_on_connection(
@@ -776,24 +793,25 @@ impl DocumentTracker {
         }
     }
 
-    /// Record a `didOpen`'s content like [`Self::record_sent_content_fingerprint`],
-    /// unless the connection was purged since the open was confirmed for
-    /// `expected_generation`. The purge clears this connection's records before
-    /// it waits for the open to finish, so that may come first; a record left
-    /// after it would vouch, under a key a replacement process reuses, for a
-    /// document that process never received. A purge bumps the generation
-    /// before it clears the records, so either it clears this record or the
-    /// check below sees the bump and takes the record back.
+    /// Record a `didOpen`'s content and version like
+    /// [`Self::record_sent_content_fingerprint`], unless the connection was
+    /// purged since the open was confirmed for `expected_generation`. The purge
+    /// clears this connection's records before it waits for the open to finish,
+    /// so that may come first; a record left after it would vouch, under a key a
+    /// replacement process reuses, for a document that process never received. A
+    /// purge bumps the generation before it clears the records, so either it
+    /// clears this record or the check below sees the bump and takes the record
+    /// back.
     pub(super) fn record_opened_content(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
         content: &str,
+        version: i32,
         expected_generation: u64,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence =
-            self.record_sent_content(&uri_string, connection_key, content, DID_OPEN_VERSION);
+        let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
         if self.connection_generation(connection_key) != expected_generation {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
@@ -877,8 +895,17 @@ impl DocumentTracker {
         let uri_string = virtual_uri.to_uri_string();
 
         let mut versions = self.document_versions.lock().await;
-        if let Some(docs) = versions.get_mut(connection_key) {
-            docs.remove(&uri_string);
+        let closed_at = versions
+            .get_mut(connection_key)
+            .and_then(|docs| docs.remove(&uri_string));
+        let generation = self.connection_generation(connection_key);
+        if let Some(closed_at) = closed_at
+            && let Some(provenance) = self
+                .virtual_uri_provenance
+                .get(&(connection_key.clone(), generation))
+            && let Some(mut last_version) = provenance.issued.get_mut(&uri_string)
+        {
+            *last_version = closed_at;
         }
         drop(versions);
         if let Some(docs) = self
@@ -1708,6 +1735,7 @@ mod tests {
             &virtual_uri,
             &conn,
             "local x = 1",
+            DID_OPEN_VERSION,
             tracker.connection_generation(&conn),
         );
         let sent = tracker
@@ -1740,6 +1768,7 @@ mod tests {
             &virtual_uri,
             &conn,
             "local x = 1",
+            DID_OPEN_VERSION,
             tracker.connection_generation(&conn),
         );
 
@@ -1792,6 +1821,7 @@ mod tests {
             &virtual_uri,
             &conn,
             "local x = 1",
+            DID_OPEN_VERSION,
             tracker.connection_generation(&conn),
         );
         tracker
@@ -1822,6 +1852,7 @@ mod tests {
             &virtual_uri,
             &conn,
             "local x = 1",
+            DID_OPEN_VERSION,
             tracker.connection_generation(&conn),
         );
 
@@ -2044,14 +2075,26 @@ mod tests {
 
         // The purge ran between the open's confirmation and its record.
         tracker.purge_connection(&conn).await;
-        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            DID_OPEN_VERSION,
+            generation,
+        );
         assert!(
             !tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()),
             "a replacement process under the same key never received this content"
         );
 
         let generation = tracker.connection_generation(&conn);
-        tracker.record_opened_content(&virtual_uri, &conn, "local x = 1", generation);
+        tracker.record_opened_content(
+            &virtual_uri,
+            &conn,
+            "local x = 1",
+            DID_OPEN_VERSION,
+            generation,
+        );
         assert!(tracker.downstream_holds(&uri, "local x = 1", &conn, tracker.sync_sequence()));
     }
 

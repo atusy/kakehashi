@@ -247,15 +247,15 @@ impl ApplyEditTranslator {
 
     /// Validate every versioned `TextDocumentEdit` targeting a VIRTUAL
     /// document against the version of the text last sent for that document on
-    /// `connection` (didOpen = 1, each content-changing didChange bumps it).
+    /// `connection` (each content-changing didChange bumps it, and so does
+    /// opening the document again).
     /// Returns the records validated against, for the text check.
     ///
     /// `Err` (→ `applied: false`) when the supplied version is STALE (older:
     /// the downstream computed the edit against content the bridge has since
-    /// replaced — its coordinates may be misplaced), AHEAD (newer: from before
-    /// the document was closed and reopened, which restarts the versions, or
-    /// never announced at all), or there is no such text (see
-    /// [`Self::last_sent`]). Only an equal version proceeds.
+    /// replaced — its coordinates may be misplaced), AHEAD (newer: never
+    /// announced), or there is no such text (see [`Self::last_sent`]). Only an
+    /// equal version proceeds.
     ///
     /// Unversioned edits (`version: null`) and the `changes` map (which
     /// carries no versions) have nothing to validate here — the spec defines a
