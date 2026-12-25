@@ -15,11 +15,11 @@ async fn spawn_synthetic_diagnostic_for_parse<F>(
 ) where
     F: std::future::Future<Output = ()>,
 {
-    let edit_lock = documents.edit_lock(&uri);
-    let _lifecycle = edit_lock.lock().await;
+    let side_effect_lock = documents.side_effect_lock(&uri);
+    let _lifecycle = side_effect_lock.lock().await;
     after_lifecycle_lock.await;
     let Some(document) = documents.get(&uri) else {
-        documents.remove_edit_lock_if_unshared(&uri, &edit_lock);
+        documents.remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
         return;
     };
     let eligible = lineage.matches(&document) && document.has_current_tree();
@@ -62,9 +62,9 @@ impl Kakehashi {
         // didClose cleanup. didClose deliberately retains this map entry while
         // the document itself is absent, so reopening cannot mint a fresh mutex
         // and expose new state to URI-scoped old-lifetime teardown.
-        let edit_lock = self.documents.edit_lock(&uri);
+        let side_effect_lock = self.documents.side_effect_lock(&uri);
         before_lifecycle_lock.await;
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_guard = side_effect_lock.lock().await;
 
         // Insert document immediately (without tree) so concurrent requests can find it.
         // This handles race conditions where semanticTokens/full arrives before
@@ -124,7 +124,7 @@ impl Kakehashi {
             );
         }
 
-        drop(edit_guard);
+        drop(side_effect_guard);
 
         // Check if we need to auto-install
         let mut deferred_events = Vec::new();
@@ -389,13 +389,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_install_recovery_document_reclaims_inserted_edit_lock() {
+    async fn missing_install_recovery_document_reclaims_inserted_side_effect_lock() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
         let uri = Url::parse("file:///test/closed-during-install.rs").unwrap();
-        let edit_lock = server.documents.edit_lock(&uri);
-        let weak_lock = std::sync::Arc::downgrade(&edit_lock);
-        drop(edit_lock);
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
+        let weak_lock = std::sync::Arc::downgrade(&side_effect_lock);
+        drop(side_effect_lock);
 
         spawn_synthetic_diagnostic_for_parse(
             &server.documents,
@@ -410,7 +410,7 @@ mod tests {
         .await;
         assert!(
             weak_lock.upgrade().is_none(),
-            "the missing-document path must remove its inserted edit lock"
+            "the missing-document path must remove its inserted side effect lock"
         );
     }
 
@@ -462,10 +462,10 @@ mod tests {
         let close_uri = uri.clone();
         let (close_started_tx, close_started_rx) = tokio::sync::oneshot::channel();
         let mut close = tokio::spawn(async move {
-            let edit_lock = close_documents.edit_lock(&close_uri);
+            let side_effect_lock = close_documents.side_effect_lock(&close_uri);
             let _ = close_started_tx.send(());
-            let _lifecycle = edit_lock.lock().await;
-            close_documents.remove_preserving_edit_lock(&close_uri);
+            let _lifecycle = side_effect_lock.lock().await;
+            close_documents.remove_preserving_side_effect_lock(&close_uri);
             close_diagnostics.remove_document(&close_uri);
         });
         close_started_rx.await.unwrap();
@@ -1926,8 +1926,8 @@ print("hello")
             })
             .await
             .expect("reconciliation cancelled the old eager batch");
-            let edit_lock = server.documents.edit_lock(&uri);
-            let edit_guard = timeout(Duration::from_secs(1), edit_lock.lock())
+            let side_effect_lock = server.documents.side_effect_lock(&uri);
+            let side_effect_guard = timeout(Duration::from_secs(1), side_effect_lock.lock())
                 .await
                 .expect("waiting for a host response must not block edits");
             if reload_before_reconciliation {
@@ -1947,7 +1947,7 @@ print("hello")
                     .documents
                     .update_document(uri.clone(), "print(1)".into(), None);
             }
-            drop(edit_guard);
+            drop(side_effect_guard);
             parse.abort();
             assert!(parse.await.unwrap_err().is_cancelled());
             drop(resolution_hold);
@@ -2109,8 +2109,8 @@ print("hello")
         );
         server.bridge.open_host_incarnation(&uri, incarnation).await;
 
-        let edit_lock = server.documents.edit_lock(&uri);
-        let lifecycle = edit_lock.lock().await;
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
+        let lifecycle = side_effect_lock.lock().await;
         let parser = server.parse_coordinator();
         let mut open =
             Box::pin(parser.parse_document(uri.clone(), initial_label, None, Some(incarnation)));

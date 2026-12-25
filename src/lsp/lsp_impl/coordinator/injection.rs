@@ -26,27 +26,27 @@ use super::install::InstallCoordinatorDeps;
 /// Keeps closed-document lock cleanup tied to the future's lifetime, including
 /// cancellation while routing or waiting for a connection. This owns a lock
 /// reference; the bridge acquires the mutex only around revision admission.
-struct ReopenEditLock<'a> {
+struct ReopenSideEffectLock<'a> {
     documents: &'a DocumentStore,
     uri: &'a Url,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
-impl<'a> ReopenEditLock<'a> {
+impl<'a> ReopenSideEffectLock<'a> {
     fn new(documents: &'a DocumentStore, uri: &'a Url) -> Self {
         Self {
             documents,
             uri,
-            lock: documents.edit_lock(uri),
+            lock: documents.side_effect_lock(uri),
         }
     }
 }
 
-impl Drop for ReopenEditLock<'_> {
+impl Drop for ReopenSideEffectLock<'_> {
     fn drop(&mut self) {
         if self.documents.get(self.uri).is_none() {
             self.documents
-                .remove_edit_lock_if_unshared(self.uri, &self.lock);
+                .remove_side_effect_lock_if_unshared(self.uri, &self.lock);
         }
     }
 }
@@ -457,14 +457,15 @@ impl InjectionCoordinator {
         // this guard; holding the same lifecycle lock through
         // cancellation, close/update, and eager-open prevents an old task from
         // mutating a fast-reopened lifetime between check and side effect.
-        let edit_lock = self.documents.edit_lock(uri);
-        let _lifecycle_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(uri);
+        let _lifecycle_guard = side_effect_lock.lock().await;
         after_lifecycle_lock.await;
         let Some(document) = self.documents.get(uri) else {
             if required.is_none() {
                 self.bridge.cancel_eager_open(uri);
             }
-            self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+            self.documents
+                .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
             return false;
         };
         if required.is_some_and(|target| !target.matches(&document)) {
@@ -509,7 +510,8 @@ impl InjectionCoordinator {
                     required,
                 );
             }
-            self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+            self.documents
+                .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
             return true;
         };
         // Stop the previous pass before closing a replaced language-bearing URI;
@@ -605,7 +607,7 @@ impl InjectionCoordinator {
     /// An edit cancels the eager opens it finds. It does not wait for a running
     /// pass, so it can come and go before that pass registers its own. Those
     /// could open the document of a region the edit removed. The caller holds
-    /// the edit lock, so the opens found here are its own; the pass for the
+    /// the side effect lock, so the opens found here are its own; the pass for the
     /// edited text registers new ones.
     fn drop_eager_opens_of_an_edited_document(&self, uri: &Url, content_version: u64) {
         if self
@@ -1144,7 +1146,7 @@ impl InjectionCoordinator {
         }
     }
 
-    /// Retry the actual Ready-only open, outside the lifecycle edit guard.
+    /// Retry the actual Ready-only open, outside the side effect lock.
     /// A detached eager-open task cannot confirm that an untracked didOpen was
     /// enqueued. This waiter owns that outcome without changing the failed barrier.
     fn retry_reopen_when_settled(
@@ -1187,7 +1189,7 @@ impl InjectionCoordinator {
                         continue;
                     };
                     let settings = this.settings_manager.load_settings();
-                    let edit_lock = ReopenEditLock::new(&this.documents, &uri);
+                    let side_effect_lock = ReopenSideEffectLock::new(&this.documents, &uri);
                     let read = || this.reopen_document_revision(&uri, revision);
                     let outcome = this
                         .bridge
@@ -1201,7 +1203,7 @@ impl InjectionCoordinator {
                                 expected_connection: None,
                                 revision: Some(crate::lsp::bridge::OpenRevision {
                                     content_version: revision.document.content_version,
-                                    edit_lock: &edit_lock.lock,
+                                    side_effect_lock: &side_effect_lock.lock,
                                     read: &read,
                                 }),
                             },
@@ -1233,7 +1235,7 @@ impl InjectionCoordinator {
         key: &crate::lsp::bridge::ConnectionKey,
         injections: Vec<BridgeInjection>,
     ) -> crate::lsp::bridge::OpenOutcome {
-        let edit_lock = ReopenEditLock::new(&self.documents, uri);
+        let side_effect_lock = ReopenSideEffectLock::new(&self.documents, uri);
         let read = || self.reopen_document_revision(uri, revision);
         let outcome = self
             .bridge
@@ -1247,7 +1249,7 @@ impl InjectionCoordinator {
                     expected_connection: None,
                     revision: Some(crate::lsp::bridge::OpenRevision {
                         content_version: revision.document.content_version,
-                        edit_lock: &edit_lock.lock,
+                        side_effect_lock: &side_effect_lock.lock,
                         read: &read,
                     }),
                 },
@@ -1280,10 +1282,10 @@ impl InjectionCoordinator {
             self.retry_reopen_when_settled(uri, revision.document.incarnation, key);
         }
         // Routing can decide that none of the resolved regions belongs to
-        // this connection without reaching the open's edit guard. An edit
+        // this connection without reaching the open's side effect lock. An edit
         // during that decision may introduce an applicable region, so confirm
         // the original revision before accepting a no-target result. Also
-        // recheck successful opens: the edit lock holds back neither edits nor
+        // recheck successful opens: the side effect lock holds back neither edits nor
         // query reloads.
         if matches!(
             outcome,
@@ -1501,25 +1503,25 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(std::time::Duration::from_millis(50)).await;
         for _ in 0..100 {
-            if server.documents.has_edit_lock(&uri) {
+            if server.documents.has_side_effect_lock(&uri) {
                 break;
             }
             tokio::task::yield_now().await;
         }
         assert!(
-            server.documents.has_edit_lock(&uri),
+            server.documents.has_side_effect_lock(&uri),
             "retry must reach blocked open"
         );
         {
-            let closing = server.documents.edit_lock(&uri);
+            let closing = server.documents.side_effect_lock(&uri);
             let _guard = closing.lock().await;
-            server.documents.remove_preserving_edit_lock(&uri);
+            server.documents.remove_preserving_side_effect_lock(&uri);
             server
                 .documents
-                .remove_edit_lock_if_unshared(&uri, &closing);
+                .remove_side_effect_lock_if_unshared(&uri, &closing);
         }
         assert!(
-            server.documents.has_edit_lock(&uri),
+            server.documents.has_side_effect_lock(&uri),
             "in-flight retry owns the lock"
         );
         if shutdown {
@@ -1541,7 +1543,7 @@ mod tests {
         }
         assert!(finished, "retry must finish by cancellation");
         assert!(
-            !server.documents.has_edit_lock(&uri),
+            !server.documents.has_side_effect_lock(&uri),
             "cancelled retry must reclaim closed document lock"
         );
     }
@@ -1779,15 +1781,15 @@ mod tests {
         });
         entered.notified().await;
 
-        let edit_lock = server.documents.edit_lock(&uri);
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
         assert!(
-            edit_lock.try_lock().is_err(),
+            side_effect_lock.try_lock().is_err(),
             "the old injection pass must still own the lifecycle guard"
         );
         release.notify_one();
         process.await.unwrap();
-        let _guard = edit_lock.lock().await;
-        server.documents.remove_preserving_edit_lock(&uri);
+        let _guard = side_effect_lock.lock().await;
+        server.documents.remove_preserving_side_effect_lock(&uri);
         let new_incarnation =
             server
                 .documents
@@ -1857,7 +1859,7 @@ mod tests {
                 false,
                 Some(InjectionTarget::Incarnation(old_incarnation)),
                 async {
-                    server.documents.remove_preserving_edit_lock(&uri);
+                    server.documents.remove_preserving_side_effect_lock(&uri);
                     let new_incarnation =
                         server
                             .documents

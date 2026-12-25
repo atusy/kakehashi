@@ -341,8 +341,8 @@ its documents.
 
 A nonempty resolution carries the same captured incarnation and content
 version into the open, together with the query generation. After routing
-completes, each injection takes the host edit lock, checks the document revision
-and query currency, and retains the edit lock through enqueue. An edit
+completes, each injection takes the host's side effect lock, checks the document
+revision and query currency, and retains the lock through enqueue. An edit
 that supersedes the resolved text makes the repair incomplete. Routing runs
 before this lock is acquired because it may wait on downstream queries.
 Query currency is rechecked after acquiring the connection and after the open

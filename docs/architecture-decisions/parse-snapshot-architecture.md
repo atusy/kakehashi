@@ -78,8 +78,8 @@ gates:
   arrives. Formatting, rename, `prepareRename` and the other requests that wait for
   all earlier writes also wait for the handler of a save. Between a save and an
   edit sent at once behind it, they are therefore answered for the text with that
-  edit. The per-URI `edit_lock` no longer
-  protects the text. It still serializes the work around it that awaits: opening
+  edit. The per-URI `side_effect_lock`, once
+  `edit_lock`, does not protect the text. It serializes the work around it that awaits: opening
   and closing a lifetime, sending to language servers, and publishing
   diagnostics.
 - **Language detection is split by layer.** The input `language_id` starts as the
@@ -662,7 +662,7 @@ inside the existing safety contracts at each step:
   `ensure_injection_languages_loaded_for_document` inline): the parse loop
   *detects* a missing injected grammar and spawns the install as a **detached
   off-ingress task**. The download + compile (seconds) runs entirely on that task,
-  **never on the ingress path and never under `edit_lock`** — only the O(1)
+  **never on the ingress path and never under `side_effect_lock`** — only the O(1)
   detect-and-spawn is near the lock, and even that need not hold it. The region is
   re-minted on a later reconciliation once the grammar lands. Only the fast
   latch-gated tracker-mint itself runs inside the tracker's shifting lock. Convert
@@ -814,7 +814,7 @@ inside the existing safety contracts at each step:
   cross-lifetime snapshot is discarded rather than served — it degrades to the
   empty/`null` path, not stale data.
 - The `ParseScheduler` (one loop per document, coalescing, panic re-arm),
-  `incarnation`, the `edit_lock`, and the incremental-seed concept are retained —
+  `incarnation`, the `side_effect_lock`, and the incremental-seed concept are retained —
   re-homed, not removed.
 - The bounded pool's size and the focused-document priority are a single knob;
   strict fairness (a per-document concurrency cap) can be added later without

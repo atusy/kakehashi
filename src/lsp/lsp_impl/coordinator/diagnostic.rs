@@ -119,19 +119,19 @@ async fn commit_synthetic_diagnostics_when_current(
     expected_content_version: u64,
     outcome: PullLayerOutcome,
 ) {
-    // Keep the saved-lineage check and cache/wire commit in the same edit-lock
+    // Keep the saved-lineage check and cache/wire commit in the same side effect lock
     // critical section, so that a close clears what is committed here. An edit
     // does not wait for the lock: it can abort this task even while it sends.
     // The wire gate then still counts the send as owed, and the next publish
     // makes up for it.
-    let edit_lock = documents.edit_lock(uri);
-    let edit_guard = edit_lock.lock().await;
+    let side_effect_lock = documents.side_effect_lock(uri);
+    let side_effect_guard = side_effect_lock.lock().await;
     let is_current = documents.get(uri).is_some_and(|document| {
         document_matches_lineage(&document, expected_incarnation, expected_content_version)
     });
     if !is_current {
-        drop(edit_guard);
-        documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+        drop(side_effect_guard);
+        documents.remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
         return;
     }
 

@@ -367,7 +367,7 @@ impl LanguageServerPool {
 
     /// Revalidate the store label after waiting for host requests, then fence
     /// lazy requests before freeing downstream slots. The caller must not hold
-    /// its edit lock while waiting here: host responses can take many seconds.
+    /// its side effect lock while waiting here: host responses can take many seconds.
     pub(crate) async fn reconcile_host_language(
         &self,
         uri: &Url,

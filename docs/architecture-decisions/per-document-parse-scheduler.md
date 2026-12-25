@@ -63,7 +63,8 @@ couples concerns that are hard to reason about independently:
 - `did_change_impl` serializes the non-atomic read-old-text → reparse → persist
   cycle with a per-URI `edit_lock` (`src/document/store.rs`). (Since then the
   parse moved out of the handler, and the text changes without that lock as the
-  message arrives; see parse-snapshot-architecture.)
+  message arrives; see parse-snapshot-architecture. What is left of the lock is
+  called `side_effect_lock`.)
 - `reload_language_after_install` can re-insert and re-parse a document after a
   network/compile delay; if the document was closed meanwhile, that late
   re-parse resurrects a closed document.
@@ -93,7 +94,7 @@ writer ticket. Snapshot publication instead checks the incarnation and orders
 snapshots by parsed content version; `install_parse` does not receive an ingress
 ticket. A published snapshot is current only when its parsed version equals the
 document's content version. These checks protect publication independently of
-the `edit_lock`, which serializes document registration and teardown.
+the `side_effect_lock`, which serializes document registration and teardown.
 
 The owner is deliberately a scheduler rather than a mailbox actor that owns the
 document's text (the actor is Option 4, not chosen; see below). Because

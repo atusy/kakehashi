@@ -20,7 +20,7 @@ pub struct DocumentStore {
     /// move on at any time. Only starting and ending a lifetime needs the lock.
     /// Nor is it needed to store a result for a text: see
     /// [`if_current`](Self::if_current).
-    edit_locks: DashMap<Url, Arc<Mutex<()>>>,
+    side_effect_locks: DashMap<Url, Arc<Mutex<()>>>,
     /// Source of the process-wide-unique **open incarnation** stamped onto every
     /// [`Document`] this store constructs (see [`Document::incarnation`] and
     /// [`next_incarnation`](Self::next_incarnation)). Starts at 1, so a document
@@ -88,7 +88,7 @@ impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             documents: DashMap::new(),
-            edit_locks: DashMap::new(),
+            side_effect_locks: DashMap::new(),
             open_counter: std::sync::atomic::AtomicU64::new(1),
             watermarks: DashMap::new(),
         }
@@ -120,8 +120,8 @@ impl DocumentStore {
     }
 
     /// Register a new document lifetime. Production callers must hold this URI's
-    /// edit lock across registration, serializing both watermark seeding and
-    /// document insertion with `remove_preserving_edit_lock` and close cleanup.
+    /// side effect lock across registration, serializing both watermark seeding and
+    /// document insertion with `remove_preserving_side_effect_lock` and close cleanup.
     pub fn insert(
         &self,
         uri: Url,
@@ -278,48 +278,48 @@ impl DocumentStore {
         (doc.incarnation() == incarnation && doc.content_version() == content_version).then(act)
     }
 
-    /// The document's lock, created on first use. See the `edit_locks` field for
+    /// The document's lock, created on first use. See the `side_effect_locks` field for
     /// what it covers and what it does not.
-    pub(crate) fn edit_lock(&self, uri: &Url) -> Arc<Mutex<()>> {
-        self.edit_locks
+    pub(crate) fn side_effect_lock(&self, uri: &Url) -> Arc<Mutex<()>> {
+        self.side_effect_locks
             .entry(uri.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
 
-    /// Drop the per-URI edit lock entry without touching the document itself.
+    /// Drop the side effect lock entry without touching the document itself.
     ///
-    /// `edit_lock` get-or-inserts, so a handler that takes the lock and then
+    /// `side_effect_lock` get-or-inserts, so a handler that takes the lock and then
     /// finds the document missing (a `didChange`/semantic request for a never-
     /// opened or already-closed URI, e.g. a reordered notification) would leave a
     /// lock entry behind forever. Such handlers call this on their miss path to
     /// keep the map bounded. Safe to call while holding the lock's `Arc` guard —
     /// the guard keeps the mutex alive; only the map entry is removed.
     #[cfg(test)]
-    pub(crate) fn remove_edit_lock(&self, uri: &Url) {
-        self.edit_locks.remove(uri);
+    pub(crate) fn remove_side_effect_lock(&self, uri: &Url) {
+        self.side_effect_locks.remove(uri);
     }
 
     #[cfg(test)]
-    pub(crate) fn has_edit_lock(&self, uri: &Url) -> bool {
-        self.edit_locks.contains_key(uri)
+    pub(crate) fn has_side_effect_lock(&self, uri: &Url) -> bool {
+        self.side_effect_locks.contains_key(uri)
     }
 
-    /// Remove the edit-lock entry, but only while the map
+    /// Remove the side effect lock entry, but only while the map
     /// still holds the exact `Arc` the caller acquired AND nobody else
     /// holds a clone — for miss paths that probe liveness some time after
-    /// their `edit_lock()` call. A close+reopen in that gap can hand the
-    /// SAME entry to the new lifetime's first handler (`edit_lock`
+    /// their `side_effect_lock()` call. A close+reopen in that gap can hand the
+    /// SAME entry to the new lifetime's first handler (`side_effect_lock`
     /// get-or-inserts), and removing it from under that queued handler would
     /// let the lifetime's next handler mint a fresh mutex and run
     /// concurrently. The strong count identifies the safe case: exactly 2
     /// means the caller's clone plus the map's copy and no queued waiter
-    /// (every waiter cloned via `edit_lock`, whose or-insert serializes
+    /// (every waiter cloned via `side_effect_lock`, whose or-insert serializes
     /// with this predicate on the entry's shard lock, so a pre-predicate
     /// clone is always visible in the count). On a waiter, the entry stays
     /// — it is in live use, not a leak.
-    pub(crate) fn remove_edit_lock_if_unshared(&self, uri: &Url, held: &Arc<Mutex<()>>) {
-        self.edit_locks.remove_if(uri, |_, current| {
+    pub(crate) fn remove_side_effect_lock_if_unshared(&self, uri: &Url, held: &Arc<Mutex<()>>) {
+        self.side_effect_locks.remove_if(uri, |_, current| {
             Arc::ptr_eq(current, held) && Arc::strong_count(current) == 2
         });
     }
@@ -424,7 +424,7 @@ impl DocumentStore {
     /// ticket write happen together inside `send_if_modified`, under the watch's
     /// own lock, against one consistent value — there is no check-then-write seam
     /// for a concurrent reopen to slip through (the off-ingress advance holds no
-    /// `edit_lock`, so a `didClose`+`didOpen` *does* run concurrently with it).
+    /// `side_effect_lock`, so a `didClose`+`didOpen` *does* run concurrently with it).
     /// Whichever channel this resolves against, the compare is against *that*
     /// channel's incarnation: the reopen's fresh channel (incarnation mismatch →
     /// skip) or the prior lifetime's now-detached channel (a harmless bump of a
@@ -452,20 +452,20 @@ impl DocumentStore {
     // Lock safety: Single remove() call - no read lock held before or during write
     #[cfg(test)]
     pub(crate) fn remove(&self, uri: &Url) -> Option<Document> {
-        self.edit_locks.remove(uri);
-        self.remove_preserving_edit_lock(uri)
+        self.side_effect_locks.remove(uri);
+        self.remove_preserving_side_effect_lock(uri)
     }
 
-    /// Remove a document while retaining its per-URI edit lock entry.
+    /// Remove a document while retaining its side effect lock entry.
     ///
-    /// Production callers must hold this URI's edit lock, shared with document
+    /// Production callers must hold this URI's side effect lock, shared with document
     /// registration, across removal and the remaining lifecycle cleanup.
     /// The test-only `remove` helper bypasses this lifecycle protocol: it drops
-    /// the edit-lock entry and calls here without holding the lock.
+    /// the side effect lock entry and calls here without holding the lock.
     /// Lifecycle teardown holds that lock across cleanup after the document is
     /// gone. Keeping the map entry makes a fast reopen wait on the same mutex
     /// instead of creating a fresh lock and racing the old lifetime's cleanup.
-    pub(crate) fn remove_preserving_edit_lock(&self, uri: &Url) -> Option<Document> {
+    pub(crate) fn remove_preserving_side_effect_lock(&self, uri: &Url) -> Option<Document> {
         // Dropping the watermark sender wakes any reader still blocked on
         // the watermark for this document, so a reader racing the close
         // proceeds into the empty fallback instead of stalling to the timeout.
@@ -2352,42 +2352,45 @@ mod tests {
     }
 
     #[test]
-    fn test_edit_lock_is_stable_per_uri_and_cleared_on_remove() {
+    fn test_side_effect_lock_is_stable_per_uri_and_cleared_on_remove() {
         let store = DocumentStore::new();
         let uri_a = Url::parse("file:///a.rs").unwrap();
         let uri_b = Url::parse("file:///b.rs").unwrap();
 
         // Same URI yields the same lock instance, so concurrent didChange
         // handlers for one document serialize on a shared mutex.
-        let a1 = store.edit_lock(&uri_a);
-        let a2 = store.edit_lock(&uri_a);
-        assert!(Arc::ptr_eq(&a1, &a2), "same URI must share one edit lock");
-
-        // Different URIs get distinct locks so unrelated documents stay parallel.
-        let b1 = store.edit_lock(&uri_b);
+        let a1 = store.side_effect_lock(&uri_a);
+        let a2 = store.side_effect_lock(&uri_a);
         assert!(
-            !Arc::ptr_eq(&a1, &b1),
-            "different URIs must not share an edit lock"
+            Arc::ptr_eq(&a1, &a2),
+            "same URI must share one side effect lock"
         );
 
-        // Removing the document drops its lock entry; a later edit_lock call
+        // Different URIs get distinct locks so unrelated documents stay parallel.
+        let b1 = store.side_effect_lock(&uri_b);
+        assert!(
+            !Arc::ptr_eq(&a1, &b1),
+            "different URIs must not share a side effect lock"
+        );
+
+        // Removing the document drops its lock entry; a later side_effect_lock call
         // mints a fresh, distinct lock (open/close cycles don't reuse a stale
         // mutex). Compare pointer identity directly — `a1` is kept alive so the
         // check doesn't depend on incidental Arc clone counts.
         store.remove(&uri_a);
-        let a3 = store.edit_lock(&uri_a);
+        let a3 = store.side_effect_lock(&uri_a);
         assert!(
             !Arc::ptr_eq(&a1, &a3),
             "lock after remove must be a fresh instance, not the cleared one"
         );
 
-        // remove_edit_lock drops the entry on the document-missing path, so the
+        // remove_side_effect_lock drops the entry on the document-missing path, so the
         // next lock for the same URI is again a fresh instance.
-        store.remove_edit_lock(&uri_a);
-        let a4 = store.edit_lock(&uri_a);
+        store.remove_side_effect_lock(&uri_a);
+        let a4 = store.side_effect_lock(&uri_a);
         assert!(
             !Arc::ptr_eq(&a3, &a4),
-            "lock after remove_edit_lock must be a fresh instance"
+            "lock after remove_side_effect_lock must be a fresh instance"
         );
     }
 

@@ -3,7 +3,7 @@
 //! the original completion fan-out. Uses `send_request()` for FIFO ordering
 //! through the single writer task (ls-bridge-message-ordering).
 //!
-//! The caller supplies current text and geometry under the document edit lock.
+//! The caller supplies current text and geometry under the document side effect lock.
 //! Sync and resolve are enqueued together, then the lock is released before
 //! waiting for the reply. This prevents a resolve from overtaking the edit's
 //! deferred downstream synchronization.
@@ -45,7 +45,7 @@ use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::nests_reserved_key;
 use crate::lsp::bridge::{HostRevision, VirtualDocumentUri};
 
-/// Resolve text and coordinates as read under the edit lock. Until sync +
+/// Resolve text and coordinates as read under the side effect lock. Until sync +
 /// enqueue, the lock keeps other senders and a close out, but not an edit.
 /// The preparer is awaited only after connection acquisition.
 pub(crate) struct CompletionResolveDocument {
@@ -54,7 +54,7 @@ pub(crate) struct CompletionResolveDocument {
     pub(crate) text: Arc<str>,
     pub(crate) geometry: Option<(RegionOffset, Position)>,
     pub(crate) revision: HostRevision,
-    pub(crate) edit_guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(crate) side_effect_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// The document is being opened, closed or reopened on a server right now, or
@@ -69,7 +69,7 @@ impl LanguageServerPool {
     /// already queued are done. Another one can follow at once, so this
     /// promises nothing about what the caller finds afterwards.
     ///
-    /// The caller must not hold the document's edit lock: close takes that
+    /// The caller must not hold the document's side effect lock: close takes that
     /// lock first and then waits for the same lifecycle lock.
     pub(crate) async fn wait_for_host_lifecycle(&self, host_uri: &Url) {
         let Some(lifecycle) = self.existing_host_lifecycle_lock(host_uri) else {
@@ -94,7 +94,7 @@ impl LanguageServerPool {
     /// translation + region guard) otherwise. If any routing step fails (no
     /// envelope, server not configured), the item is returned as-is.
     /// `document` captures current text and geometry after connection setup;
-    /// the edit guard is consumed by transport and released after enqueue.
+    /// the side effect guard is consumed by transport and released after enqueue.
     /// `Err` leaves it to the caller whether to try again.
     pub(crate) async fn dispatch_completion_resolve(
         &self,
@@ -401,10 +401,10 @@ impl LanguageServerPool {
         // the same connection the completion ran on, recovered from the
         // envelope's host URI by the caller.
         let connection_key = handle.key();
-        // The edit lock must not park behind a lifecycle writer waiting for
+        // The side effect lock must not park behind a lifecycle writer waiting for
         // another downstream reply. Reordering these locks would conflict
-        // with close (edit -> lifecycle); contention therefore gives the edit
-        // lock back and leaves the waiting to the caller.
+        // with close (side effect -> lifecycle); contention therefore gives the
+        // side effect lock back and leaves the waiting to the caller.
         let Some(lifecycle) = self.existing_host_lifecycle_lock(&document.host_uri) else {
             return Ok(None);
         };
@@ -534,7 +534,7 @@ impl LanguageServerPool {
         .await;
         // Editing, close/reopen, and background forwarding must be able to
         // proceed while the origin computes the reply.
-        drop(document.edit_guard);
+        drop(document.side_effect_guard);
         drop(lifecycle);
         if let Err(error) = queued {
             debug!(target: "kakehashi::bridge", "completionItem/resolve: {error}; returning unresolved");
@@ -690,7 +690,7 @@ mod tests {
         pool.open_host_incarnation(&uri, 1).await;
         let lifecycle = pool.existing_host_lifecycle_lock(&uri).unwrap();
         let _writer = lifecycle.write().await;
-        let edit_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let side_effect_lock = Arc::new(tokio::sync::Mutex::new(()));
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: "markdown".into(),
@@ -700,7 +700,7 @@ mod tests {
                 incarnation: 1,
                 content_version: 1,
             },
-            edit_guard: Arc::clone(&edit_lock).lock_owned().await,
+            side_effect_guard: Arc::clone(&side_effect_lock).lock_owned().await,
         };
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(1),
@@ -713,12 +713,12 @@ mod tests {
             ),
         )
         .await
-        .expect("a lifecycle writer must not park resolve while it holds the edit lock");
+        .expect("a lifecycle writer must not park resolve while it holds the side effect lock");
         assert!(
             response.is_err(),
             "the caller must learn that it can try again"
         );
-        assert!(edit_lock.try_lock().is_ok());
+        assert!(side_effect_lock.try_lock().is_ok());
     }
 
     /// A matched reply remains usable when the connection retires after send.
@@ -761,7 +761,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let edit_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let side_effect_lock = Arc::new(tokio::sync::Mutex::new(()));
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: envelope.injection_language.clone(),
@@ -771,7 +771,7 @@ mod tests {
                 incarnation: 1,
                 content_version: 1,
             },
-            edit_guard: Arc::clone(&edit_lock).lock_owned().await,
+            side_effect_guard: Arc::clone(&side_effect_lock).lock_owned().await,
         };
         let upstream_id = UpstreamId::Number(77);
         let request = {
@@ -829,7 +829,7 @@ mod tests {
     /// run. Seed exactly that state and observe the downstream wire order.
     #[cfg(unix)]
     #[tokio::test]
-    async fn virtual_completion_syncs_before_resolve_and_releases_edit_lock() {
+    async fn virtual_completion_syncs_before_resolve_and_releases_side_effect_lock() {
         use crate::lsp::bridge::pool::test_helpers::create_handle_with_command;
         use crate::lsp::bridge::{ConnectionKey, ConnectionState};
         let output = tempfile::NamedTempFile::new().unwrap();
@@ -866,7 +866,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let edit_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let side_effect_lock = Arc::new(tokio::sync::Mutex::new(()));
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: envelope.injection_language.clone(),
@@ -876,7 +876,7 @@ mod tests {
                 incarnation: 1,
                 content_version: 2,
             },
-            edit_guard: Arc::clone(&edit_lock).lock_owned().await,
+            side_effect_guard: Arc::clone(&side_effect_lock).lock_owned().await,
         };
         let upstream = UpstreamId::Number(123);
         let reply = pool.send_completion_resolve_on_handle(
@@ -893,9 +893,9 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::select! {
                 _ = &mut reply => panic!("reply must still be pending"),
-                guard = edit_lock.lock() => drop(guard),
+                guard = side_effect_lock.lock() => drop(guard),
             }
-            // Releasing the edit lock must not require a response. Once the
+            // Releasing the side effect lock must not require a response. Once the
             // writer drains, the current text must precede the request.
             let wire = loop {
                 let wire = std::fs::read_to_string(output.path()).unwrap();

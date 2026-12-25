@@ -82,8 +82,8 @@ impl Kakehashi {
         // The saved text is the one that was current when the save arrived; a
         // later edit may be stored already. Every recipient must first receive
         // any pending full-text didChange on the same downstream queue.
-        let edit_lock = self.documents.edit_lock(&uri);
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(&uri);
+        let side_effect_guard = side_effect_lock.lock().await;
         let ingress = self.text_ingress();
         let saved_document = match save_on_arrival() {
             Some(slot) => slot
@@ -107,10 +107,10 @@ impl Kakehashi {
             )
             .await;
         }
-        drop(edit_guard);
+        drop(side_effect_guard);
         if saved_document.is_none() {
             self.documents
-                .remove_edit_lock_if_unshared(&uri, &edit_lock);
+                .remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
             crate::lsp::reclaim_current_writer_sequence();
         }
 
@@ -149,7 +149,7 @@ impl Kakehashi {
 
     /// Forward the save to `uri`'s virtual documents, but only while the
     /// document still carries the saved lineage. The regions are read for a
-    /// current parse only, and the edit lock keeps a pass for a later edit from
+    /// current parse only, and the side effect lock keeps a pass for a later edit from
     /// sending before the save is queued, so the save never follows later text.
     async fn forward_virtual_did_save_for_saved_version(
         &self,
@@ -158,8 +158,8 @@ impl Kakehashi {
         saved_incarnation: u64,
         saved_content_version: u64,
     ) {
-        let edit_lock = self.documents.edit_lock(uri);
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(uri);
+        let side_effect_guard = side_effect_lock.lock().await;
         let current_lineage = self
             .documents
             .get(uri)
@@ -170,11 +170,12 @@ impl Kakehashi {
             pool.sync_and_forward_did_save_to_virtual_docs(uri, saved_incarnation, &injections)
                 .await;
         }
-        drop(edit_guard);
-        // `edit_lock` get-or-inserts, so a close during the settle leaves this
+        drop(side_effect_guard);
+        // `side_effect_lock` get-or-inserts, so a close during the settle leaves this
         // path holding an entry the closed document will never reclaim.
         if current_lineage.is_none() {
-            self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+            self.documents
+                .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
         }
     }
 }
@@ -269,12 +270,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn closed_document_virtual_save_reclaims_its_edit_lock() {
+    async fn closed_document_virtual_save_reclaims_its_side_effect_lock() {
         // A close that lands after the settle vouched for the saved parse
-        // leaves this path minting an edit-lock entry for a URI that no
+        // leaves this path minting a side effect lock entry for a URI that no
         // longer has a document, and no other path reclaims it: the
         // background diagnostic waiter bails out before its own reclaim, and
-        // `remove_preserving_edit_lock` retains the entry on purpose.
+        // `remove_preserving_side_effect_lock` retains the entry on purpose.
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
         let uri = url::Url::parse("file:///test/closed-virtual-save.md").unwrap();
@@ -285,13 +286,13 @@ mod tests {
             .await;
 
         assert!(
-            !server.documents.has_edit_lock(&uri),
-            "a save for a closed document must not retain its edit-lock entry"
+            !server.documents.has_side_effect_lock(&uri),
+            "a save for a closed document must not retain its side effect lock entry"
         );
     }
 
     #[tokio::test]
-    async fn missing_document_did_save_reclaims_its_edit_lock() {
+    async fn missing_document_did_save_reclaims_its_side_effect_lock() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
         let uri = url::Url::parse("file:///test/missing-save.md").unwrap();
@@ -304,6 +305,6 @@ mod tests {
 
         server.did_save_impl(params).await;
 
-        assert!(!server.documents.has_edit_lock(&uri));
+        assert!(!server.documents.has_side_effect_lock(&uri));
     }
 }
