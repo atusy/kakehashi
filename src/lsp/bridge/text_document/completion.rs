@@ -1828,6 +1828,36 @@ mod tests {
     }
 
     #[test]
+    fn transform_indents_an_import_added_at_a_list_items_blank_line() {
+        let offset = RegionOffset::with_per_line_offsets(3, vec![0, 0, 2, 0]).with_line_prefixes(
+            Some(std::sync::Arc::new(
+                crate::language::injection::LinePrefixes::for_test("  ", &[(0, ""), (1, "")]),
+            )),
+        );
+        let region_end = Position::new(6, 0);
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": [
+                { "label": "item",
+                  "additionalTextEdits": [
+                      { "range": { "start": { "line": 0, "character": 0 },
+                                   "end": { "line": 0, "character": 0 } },
+                        "newText": "import x\n" }
+                  ] }
+            ]
+        });
+
+        let list = transform_for_non_resolving_server(response, &offset, region_end, None).unwrap();
+
+        let edits = list.items[0]
+            .additional_text_edits
+            .as_ref()
+            .expect("the import stays with the item");
+        assert_eq!(edits[0].new_text, "  import x\n");
+        assert_eq!(edits[0].range.start, Position::new(3, 0));
+    }
+
+    #[test]
     fn the_envelope_remembers_additional_edits_only_when_they_were_rewritten() {
         let prefixed = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0]).with_line_prefixes(
             Some(std::sync::Arc::new(

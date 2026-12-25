@@ -13,6 +13,10 @@
 //! - `append` — advertises `documentFormattingProvider`; appends a
 //!   `-- mock-marker` line (lowercase, so a later `upper` step would be
 //!   detectable).
+//! - `fill-blank` — advertises `documentFormattingProvider`; answers one
+//!   insertion of `    pass` at the first blank line of the text, or no edit
+//!   when it has none. Used by `tests/e2e/e2e_prefixed_region_edits.rs` for
+//!   the blank lines of a nested fence, whose host prefix is a shorter one.
 //! - `range-upper` — advertises ONLY `documentRangeFormattingProvider`;
 //!   uppercases the text. Exercises the pipeline's capability-based
 //!   whole-region rangeFormatting fallback (concatenated-formatting-pipeline
@@ -2768,6 +2772,22 @@ fn main() {
                     // protocol-invalid formatter that must count as a request
                     // failure, not as "no edits".
                     respond(&mut writer, id, json!("not-a-textedit-array"));
+                    continue;
+                }
+                if mode == "fill-blank" {
+                    let blank_line = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .and_then(|uri| documents.get(uri))
+                        .and_then(|text| text.lines().position(str::is_empty));
+                    let edits = blank_line.map_or_else(
+                        || json!([]),
+                        |line| {
+                            let at = json!({ "line": line, "character": 0 });
+                            json!([{ "range": { "start": at, "end": at }, "newText": "    pass" }])
+                        },
+                    );
+                    respond(&mut writer, id, edits);
                     continue;
                 }
                 let options = message.pointer("/params/options").cloned();

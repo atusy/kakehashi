@@ -793,6 +793,41 @@ mod tests {
     }
 
     #[test]
+    fn transform_indents_text_written_on_a_list_items_blank_line() {
+        // The item's blank lines have no indentation: as written, the text
+        // would stand at the host line's start and end the item.
+        let host = "- item\n\n  ```py\n  a = 1\n\n\n  ```\n";
+        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 0, 0, 0]).with_line_prefixes(
+            Some(std::sync::Arc::new(
+                crate::language::injection::LinePrefixes::for_test("  ", &[(1, ""), (2, "")]),
+            )),
+        );
+        let region_end = Position::new(6, 0);
+
+        for (new_text, expected) in [
+            ("b = 2", "  b = 2\n\n"),
+            ("b = 2\n", "  b = 2\n\n\n"),
+            ("  b = 2\n", "    b = 2\n\n\n"),
+        ] {
+            let response = json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": [
+                    { "range": { "start": { "line": 1, "character": 0 },
+                                 "end": { "line": 1, "character": 0 } },
+                      "newText": new_text }
+                ]
+            });
+            let edits =
+                transform_formatting_response_to_host(response, &offset, "a = 1\n\n\n", region_end)
+                    .unwrap();
+            assert_eq!(
+                crate::text::edit::apply_text_edits(host, &edits),
+                format!("- item\n\n  ```py\n  a = 1\n{expected}  ```\n")
+            );
+        }
+    }
+
+    #[test]
     fn transform_keeps_an_all_safe_response_in_blockquote_regions() {
         // Same region: single-line, newline-free edits behind the prefix are
         // safe and must pass through (translated), not be caught by the

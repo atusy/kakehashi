@@ -2,6 +2,8 @@
 //! selection-range paths: clean-content extraction, per-line column offsets,
 //! parsing with included ranges, and byte→`Point` coordinate conversion.
 
+use std::collections::HashSet;
+
 use crate::text::clamped_slice;
 use crate::text::terminal::escape_terminal_controls;
 
@@ -124,52 +126,58 @@ pub(super) fn compute_line_column_offsets(
 /// an edit adding lines to the region can be given the prefix those lines
 /// need.
 ///
-/// It exists only for a region where that prefix is one text, made of
-/// container markers (`>`) and indentation: every line holding text carries
-/// the same prefix. A blank line may carry another one (a blockquote keeps a
-/// bare `>` there, a list item nothing at all) and is recorded on its own.
+/// It exists only for a region whose lines of text stand behind container
+/// markers (`>`) and indentation. A blank line may carry another prefix than
+/// they do (a blockquote keeps a bare `>` there, a list item nothing at all)
+/// and is recorded on its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinePrefixes {
-    /// The prefix of every line that holds text. Never empty.
-    uniform: Box<str>,
-    /// The blank lines whose prefix is not `uniform`, by virtual line,
+    /// The prefix of every line that holds text; `None` when those lines do
+    /// not agree on one beyond its trailing whitespace. Never empty.
+    uniform: Option<Box<str>>,
+    /// The blank lines whose prefix no line of text has, by virtual line,
     /// ascending.
     blank_lines: Vec<(u32, Box<str>)>,
 }
 
 impl LinePrefixes {
-    /// The prefix of every line that holds text.
-    pub(crate) fn uniform(&self) -> &str {
-        &self.uniform
+    /// The prefix of every line that holds text, if they agree on one.
+    pub(crate) fn uniform(&self) -> Option<&str> {
+        self.uniform.as_deref()
     }
 
-    /// The prefix the host has on `virtual_line`.
+    /// The prefix the host has on `virtual_line`, when that is a blank line
+    /// with a prefix no line of text has.
     ///
     /// The line after the region's final line break is not a line of the
     /// region: the host continues there with text of its own (a closing
-    /// fence behind its own prefix), and this answers the blank line the
-    /// region ends with — nothing.
-    pub(crate) fn of_line(&self, virtual_line: u32) -> &str {
-        match self
-            .blank_lines
-            .binary_search_by_key(&virtual_line, |(line, _)| *line)
-        {
-            Ok(index) => &self.blank_lines[index].1,
-            Err(_) => &self.uniform,
-        }
-    }
-
-    /// Whether `virtual_line` carries the prefix of the lines holding text.
-    pub(crate) fn is_uniform_at(&self, virtual_line: u32) -> bool {
+    /// fence behind its own prefix).
+    pub(crate) fn of_blank_line(&self, virtual_line: u32) -> Option<&str> {
         self.blank_lines
             .binary_search_by_key(&virtual_line, |(line, _)| *line)
-            .is_err()
+            .ok()
+            .map(|index| &*self.blank_lines[index].1)
+    }
+
+    /// Whether text put on `virtual_line` lacks a part of the prefix the
+    /// region's lines of text have: a blank line whose own prefix is, but
+    /// for trailing whitespace, no more than the beginning of theirs. The
+    /// line a region opens on behind a delimiter is none — the host's own
+    /// text stands there, and nothing of a prefix is missing.
+    pub(crate) fn is_short_at(&self, virtual_line: u32) -> bool {
+        self.of_blank_line(virtual_line).is_some_and(|own| {
+            self.uniform()
+                .is_none_or(|uniform| uniform.starts_with(own.trim_end()))
+        })
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(uniform: &str, blank_lines: &[(u32, &str)]) -> Self {
+    pub(crate) fn for_test<'a>(
+        uniform: impl Into<Option<&'a str>>,
+        blank_lines: &[(u32, &str)],
+    ) -> Self {
         Self {
-            uniform: uniform.into(),
+            uniform: uniform.into().map(Into::into),
             blank_lines: blank_lines
                 .iter()
                 .map(|(line, prefix)| (*line, (*prefix).into()))
@@ -179,19 +187,27 @@ impl LinePrefixes {
 }
 
 /// Read the text of a region's line prefixes from the host, or `None` when
-/// the region has no single prefix to speak of.
+/// they tell nothing about where an edit's text belongs.
 ///
 /// The region must be made of whole lines behind their prefixes: each
 /// included range opens a line, right after the host bytes excluded ahead of
 /// it, and runs to a line end (the last one may stop short). A range that
 /// resumes a line the previous one left — a child excluded mid-line — makes
-/// the excluded bytes something other than a line prefix, and two lines of
-/// text with different prefixes leave no telling which one a new line takes.
-/// Both answer `None`, as does a region with no included ranges (nothing is
-/// excluded), one whose prefix is empty (nothing to add), and one whose
-/// prefix holds anything but `>` markers and whitespace: text a query left
-/// out of the region, like a comment's `// `, is not a prefix the host's
-/// structure gives every line.
+/// the excluded bytes something other than a line prefix. That answers
+/// `None`, as does a region with no included ranges (nothing is excluded),
+/// one whose prefix is empty (nothing to add), and one whose prefix holds
+/// anything but `>` markers and whitespace: text a query left out of the
+/// region, like a comment's `// `, is not a prefix the host's structure gives
+/// every line.
+///
+/// Two lines of text with different prefixes leave no telling which one a new
+/// line takes. If they differ in trailing whitespace alone (`>` and `> `, or
+/// indentation by tabs and by spaces), they are still prefixes of one
+/// container, and the region is recorded without a uniform one, for the
+/// blank lines whose prefix is none of theirs: text put there needs one of
+/// them, and which is not known. Any other difference (a lazy continuation
+/// line, a child excluded at a line's start) says nothing about its blank
+/// lines either, and answers `None`.
 ///
 /// Lines are LSP lines, as in [`compute_line_column_offsets`]: a lone CR
 /// ends one too.
@@ -214,7 +230,10 @@ pub(super) fn compute_line_prefixes(
             .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
     };
 
-    let mut uniform: Option<&str> = None;
+    // The prefixes the lines of text have, and what those share: all of the
+    // prefix but its trailing whitespace.
+    let mut text_prefixes: HashSet<&str> = HashSet::new();
+    let mut marker: Option<&str> = None;
     let mut blank_lines: Vec<(u32, &str)> = Vec::new();
     let mut line: u32 = 0;
     let mut previous_end: Option<usize> = None;
@@ -254,8 +273,8 @@ pub(super) fn compute_line_prefixes(
             return None;
         }
 
-        // A blank line is kept with whatever prefix it has; a line of text
-        // must have the one every other line of text has.
+        // A blank line is kept with whatever prefix it has; the lines of text
+        // must agree on theirs, but for trailing whitespace.
         let mut record = |line: u32, prefix_start: usize, prefix_end: usize, content: &str| {
             let Some(prefix) = host_text.get(prefix_start..prefix_end) else {
                 return false;
@@ -264,7 +283,8 @@ pub(super) fn compute_line_prefixes(
                 blank_lines.push((line, prefix));
                 true
             } else {
-                *uniform.get_or_insert(prefix) == prefix
+                text_prefixes.insert(prefix);
+                *marker.get_or_insert(prefix.trim_end()) == prefix.trim_end()
             }
         };
         let mut line_start = start;
@@ -306,14 +326,28 @@ pub(super) fn compute_line_prefixes(
     // formatting pipeline reads one: any other text ahead of a line (a
     // comment leader a query left out, a delimiter the region opens after)
     // is the host's own, and nothing says the lines an edit adds repeat it.
-    let uniform = uniform.filter(|prefix| {
-        !prefix.is_empty() && prefix.chars().all(|c| c == '>' || c.is_whitespace())
-    })?;
+    let marker = marker?;
+    if !marker.chars().all(|c| c == '>' || c.is_whitespace()) {
+        return None;
+    }
+    blank_lines.retain(|(_, prefix)| !text_prefixes.contains(prefix));
+    let uniform = if text_prefixes.len() == 1 {
+        let uniform = text_prefixes.into_iter().next()?;
+        if uniform.is_empty() {
+            return None;
+        }
+        Some(uniform)
+    } else {
+        blank_lines.retain(|(_, prefix)| marker.starts_with(prefix.trim_end()));
+        if blank_lines.is_empty() {
+            return None;
+        }
+        None
+    };
     Some(LinePrefixes {
-        uniform: uniform.into(),
+        uniform: uniform.map(Into::into),
         blank_lines: blank_lines
             .into_iter()
-            .filter(|(_, prefix)| *prefix != uniform)
             .map(|(line, prefix)| (line, prefix.into()))
             .collect(),
     })
@@ -750,9 +784,8 @@ mod tests {
             .expect("one prefix on every line");
 
         assert_eq!(prefixes, LinePrefixes::for_test("> ", &[]));
-        assert_eq!(prefixes.uniform(), "> ");
-        assert_eq!(prefixes.of_line(0), "> ");
-        assert_eq!(prefixes.of_line(1), "> ");
+        assert_eq!(prefixes.uniform(), Some("> "));
+        assert_eq!(prefixes.of_blank_line(0), None);
     }
 
     #[test]
@@ -761,9 +794,8 @@ mod tests {
         let quoted = line_prefixes_of("> ```lua\n> local x = 1\n>\n> local y = 2\n> ```\n")
             .expect("the lines holding text share a prefix");
         assert_eq!(quoted, LinePrefixes::for_test("> ", &[(1, ">")]));
-        assert_eq!(quoted.of_line(1), ">");
-        assert!(!quoted.is_uniform_at(1));
-        assert!(quoted.is_uniform_at(2));
+        assert_eq!(quoted.of_blank_line(1), Some(">"));
+        assert_eq!(quoted.of_blank_line(2), None);
 
         // A list item keeps nothing at all.
         let listed =
@@ -829,6 +861,37 @@ mod tests {
             compute_line_prefixes(">\n>\n", 0..4, 1, Some(&ranges(&[1..2, 3..4]))),
             None
         );
+    }
+
+    #[test]
+    fn line_prefixes_that_differ_in_whitespace_are_kept_for_the_blank_lines() {
+        // Which of the two a text on the blank line needs is not known, but
+        // that it needs one is.
+        assert_eq!(
+            line_prefixes_of("> ```lua\n>a\n>\n> b\n>\t\n> ```\n"),
+            // The bare `>` is what the first line of text has: nothing is
+            // missing there.
+            Some(LinePrefixes::for_test(None, &[(3, ">\t")]))
+        );
+        assert_eq!(
+            line_prefixes_of("- item\n\n  ```lua\n\ta\n\n  b\n  ```\n"),
+            Some(LinePrefixes::for_test(None, &[(1, "")]))
+        );
+
+        // A lazy continuation line has no such prefix, and neither has a
+        // line opening with a child the region leaves out.
+        for (text, spans) in [
+            ("> ab\n>\ncd\n", [2..5, 6..7, 7..10]),
+            ("{x}a\n\nbcd\n", [3..5, 5..6, 6..10]),
+        ] {
+            let start_column = spans[0].start as u32;
+            let end = text.len();
+            assert_eq!(
+                compute_line_prefixes(text, 0..end, start_column, Some(&ranges(&spans))),
+                None,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]
