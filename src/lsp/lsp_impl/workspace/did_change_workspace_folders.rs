@@ -128,11 +128,12 @@ impl Kakehashi {
             }
             Err(error) => {
                 drop(reload);
-                self.notifier()
-                    .log_warning(format!(
-                        "Workspace root changed, but reloaded settings were invalid: {error}"
-                    ))
-                    .await;
+                let event = crate::lsp::SettingsEvent::error(format!(
+                    "The workspace root changed, but its configuration is invalid: {error}. \
+                     Previous settings remain in effect. \
+                     Please correct the invalid settings or remove them from your config.",
+                ));
+                self.notifier().log_settings_events(&[event]).await;
             }
         }
     }

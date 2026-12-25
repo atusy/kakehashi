@@ -19,8 +19,9 @@ pub(super) struct Recomposed {
 impl Kakehashi {
     /// Fold every layer again — defaults, the configuration files, and the
     /// client's `layers` in order — anchored to `root_path`, and validate the
-    /// result. Reports the fold's own events and notices; publishing is the
-    /// caller's, under the settings-reload transaction it already holds.
+    /// result. Reports what the fold found on the way. Reporting a result that
+    /// is not valid is the caller's, and so is publishing a valid one, under
+    /// the settings-reload transaction it already holds.
     ///
     /// The implicit user and project files are re-read, since a rebuilt fold
     /// must see what they say now. Explicit `--config-file` layers are not:
@@ -63,7 +64,8 @@ impl Kakehashi {
         self.finish_recomposition(outcome).await
     }
 
-    /// Report a rebuild's events and notices, and validate its result.
+    /// Report a rebuild's events and notices, and return its result, or why it
+    /// is not valid.
     async fn finish_recomposition(
         &self,
         outcome: SettingsLoadOutcome,
@@ -85,22 +87,17 @@ impl Kakehashi {
         {
             self.notifier().show_warning(notice).await;
         }
-        let raw = outcome
-            .raw_settings
-            .unwrap_or_else(crate::config::defaults::default_settings);
-        let base = outcome
-            .base
-            .unwrap_or_else(crate::config::defaults::default_settings);
-        WorkspaceSettings::try_from_settings(
-            &raw,
-            self.home_dir.as_deref(),
-            crate::config::expand::with_kakehashi_defaults(|var| std::env::var(var).ok()),
-        )
-        .map(|settings| Recomposed {
-            raw,
-            settings,
-            base,
-        })
-        .map_err(|error| error.to_string())
+        match outcome.settings {
+            Some(settings) => Ok(Recomposed {
+                raw: outcome
+                    .raw_settings
+                    .unwrap_or_else(crate::config::defaults::default_settings),
+                settings,
+                base: outcome
+                    .base
+                    .unwrap_or_else(crate::config::defaults::default_settings),
+            }),
+            None => Err(outcome.rejection.unwrap_or_default()),
+        }
     }
 }
