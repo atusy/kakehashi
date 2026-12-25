@@ -246,6 +246,22 @@ impl UriEntries {
         }
     }
 
+    /// The ids of `batch`, whose keys are distinct, if its keys are exactly the
+    /// tracked region keys.
+    fn predicted_regions(&self, batch: &[PositionKey], incarnation: u64) -> Option<Vec<Ulid>> {
+        let tracked_regions = self.forward.keys().filter(|key| key.is_region()).count();
+        if tracked_regions != batch.len() {
+            return None;
+        }
+        batch
+            .iter()
+            .map(|key| {
+                let tracked = self.forward.get(key)?;
+                (tracked.incarnation == incarnation).then_some(tracked.ulid)
+            })
+            .collect()
+    }
+
     /// Returns the number of (key, ulid) pairs currently tracked.
     fn len(&self) -> usize {
         debug_assert_eq!(
@@ -1412,17 +1428,31 @@ impl NodeTracker {
         {
             return None;
         }
+        let retires = matches!(other_layers, OtherNamedLayers::Retire { .. });
         let mut active = HashSet::new();
+        // Discovery sorts by this, so distinct keys need no set to prove it.
+        let mut previous = None;
+        let mut is_distinct = true;
         let keys: Vec<_> = keys
             .into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
-                active.insert((pattern_index, language));
+                if retires {
+                    active.insert((pattern_index, language));
+                    let region = (start, end, pattern_index, language);
+                    is_distinct &= previous
+                        .replace(region)
+                        .is_none_or(|before| before < region);
+                }
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
                 let layer = REGION_IDENTITY_LAYER_BASE.checked_add(slot)?;
                 Some(PositionKey::new(start, end, kind, layer))
             })
             .collect::<Option<_>>()?;
-        if matches!(other_layers, OtherNamedLayers::Retire { .. }) {
+        if retires {
+            if is_distinct && let Some(ids) = entry.predicted_regions(&keys, incarnation) {
+                entry.free_unnamed_layers(&active);
+                return Some(ids);
+            }
             entry.reconcile_regions(&keys, incarnation);
             entry.free_unnamed_layers(&active);
         }
@@ -1959,6 +1989,19 @@ mod tests {
         let after = mint_regions(&tracker, &uri, 1, &[(10, 25, "code"), (10, 25, "code")]);
 
         assert_eq!(after, [region, region]);
+    }
+
+    /// As many as before, yet one of them is gone.
+    #[test]
+    fn a_region_named_twice_does_not_hide_one_that_is_gone() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("named_twice_one_gone");
+        let before = mint_regions(&tracker, &uri, 1, &[(10, 20, "code"), (30, 40, "code")]);
+
+        let after = mint_regions(&tracker, &uri, 1, &[(10, 20, "code"), (10, 20, "code")]);
+
+        assert_eq!(after, [before[0], before[0]]);
+        assert_eq!(tracker.lookup_node(&uri, &before[1]), None);
     }
 
     #[test]
