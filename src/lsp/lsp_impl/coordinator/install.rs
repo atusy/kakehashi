@@ -516,7 +516,8 @@ impl InstallCoordinator {
             // `apply_finished_install`).
             self.auto_install
                 .resolve_query_repair_retry(language, failure_revision);
-            parsed = self
+            let loaded;
+            (loaded, parsed) = self
                 .reload_language_after_install(
                     language,
                     &data_dir,
@@ -532,7 +533,7 @@ impl InstallCoordinator {
                 return InstallCompletion {
                     same_lifetime: true,
                     parsed,
-                    queries_reloaded: true,
+                    queries_reloaded: loaded,
                 };
             }
             drop(result);
@@ -577,13 +578,14 @@ impl InstallCoordinator {
             if let Some(data_dir) = terminal.data_dir()
                 && self.same_document_incarnation(&uri, expected_incarnation)
             {
+                let mut queries_reloaded = query_repair;
                 if query_repair && !completion_token.owner_settled() {
                     // A cancelled owner may publish its successful install
                     // outcome before reloading. Refresh explicitly rather than
                     // treating a terminal artifact outcome as a query-store ack.
                     // An owner that completed the claim itself already
                     // reloaded; repeating it would refresh every document again.
-                    parsed = self
+                    (queries_reloaded, parsed) = self
                         .reload_language_after_install(
                             language,
                             data_dir,
@@ -608,7 +610,7 @@ impl InstallCoordinator {
                     return InstallCompletion {
                         same_lifetime: true,
                         parsed,
-                        queries_reloaded: query_repair,
+                        queries_reloaded,
                     };
                 }
                 if request.allow_recovery {
@@ -630,7 +632,7 @@ impl InstallCoordinator {
                         },
                     ))
                     .await;
-                    retried.queries_reloaded |= query_repair;
+                    retried.queries_reloaded |= queries_reloaded;
                     return retried;
                 }
                 return InstallCompletion::default();
@@ -679,6 +681,9 @@ impl InstallCoordinator {
     /// The re-parse re-reads the latest store text itself
     /// ([`reparse_installed_document`](ParseCoordinator::reparse_installed_document)),
     /// so no open-time text is threaded here.
+    ///
+    /// Also returns whether the language was loaded. That it can be used does
+    /// not say so: an older version stays in use when the load panics.
     pub(crate) async fn reload_language_after_install(
         &self,
         language: &str,
@@ -687,7 +692,7 @@ impl InstallCoordinator {
         is_injection: bool,
         expected_incarnation: Option<u64>,
         mut claim: Option<&mut InstallResult>,
-    ) -> Option<super::parse::ParseLineage> {
+    ) -> (bool, Option<super::parse::ParseLineage>) {
         // From here on, the install reaches the languages, the waiters and the
         // client even if the request that owns it is cancelled. Cancelled
         // earlier, it leaves the reload to a waiter or to the next need.
@@ -713,7 +718,7 @@ impl InstallCoordinator {
             claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
         }
 
-        if global_loaded && !is_injection {
+        let parsed = if global_loaded && !is_injection {
             // Resurrection-safe, off-ingress reparse: re-detects the language from
             // the current document lifetime and persists through a non-inserting
             // `install_parse`, so a didClose/reopen during the install can't receive a tree for
@@ -724,7 +729,8 @@ impl InstallCoordinator {
                 .await
         } else {
             None
-        }
+        };
+        (global_loaded, parsed)
     }
 
     /// Load what an install put on disk, settle its claim, and tell the client.
@@ -1294,6 +1300,55 @@ mod tests {
         );
     }
 
+    /// The old parser and tree still answer after a load that panicked, but
+    /// the documents must not be processed as if they had the new queries.
+    #[rstest::rstest]
+    #[case::the_owner(true)]
+    #[case::a_waiter_for_a_cancelled_owner(false)]
+    #[tokio::test]
+    async fn a_reload_that_panicked_has_not_reloaded_the_queries(#[case] owner: bool) {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register(PANICS_ON_LOAD.into(), tree_sitter_rust::LANGUAGE.into());
+        let uri = Url::parse("file:///workspace/panics.md").unwrap();
+        let incarnation = server
+            .documents
+            .insert(uri.clone(), String::new(), None, None);
+        let success = crate::lsp::auto_install::InstallOutcome::Success {
+            data_dir: "/installed".into(),
+        };
+        let install = server.install_coordinator();
+        let mut repair = Box::pin(install.maybe_auto_install_language(
+            PANICS_ON_LOAD,
+            uri,
+            true,
+            Some(incarnation),
+            InstallRequest::new(true),
+        ));
+
+        let completion = if owner {
+            server
+                .auto_install
+                .script_next_install(PANICS_ON_LOAD, success);
+            repair.await
+        } else {
+            let claim = server.auto_install.begin_test_claim(
+                PANICS_ON_LOAD,
+                query_dependency_paths(&server.settings_manager.load_settings(), PANICS_ON_LOAD),
+            );
+            assert!(futures::poll!(&mut repair).is_pending());
+            claim.publish_without_reload(success);
+            repair.await
+        };
+
+        assert!(completion.same_lifetime);
+        assert!(!completion.queries_reloaded);
+    }
+
     #[tokio::test]
     async fn query_repair_request_survives_a_siblings_publication() {
         let (service, _socket) = LspService::new(Kakehashi::new);
@@ -1377,7 +1432,7 @@ mod tests {
             .reparse_installed_document(uri.clone(), "rust", Some(incarnation))
             .await
             .expect("initial parse");
-        let parsed = server
+        let (loaded, parsed) = server
             .install_coordinator()
             .reload_language_after_install(
                 "rust",
@@ -1388,6 +1443,7 @@ mod tests {
                 None,
             )
             .await;
+        assert!(loaded);
         assert!(parsed.is_none(), "reload retains the current tree");
         let mut completion = InstallCompletion {
             same_lifetime: true,
@@ -2117,6 +2173,7 @@ mod tests {
         assert!(completion.same_lifetime);
         assert!(
             owner_parse
+                .1
                 .expect("owner produced a parse")
                 .matches(&server.documents.get(&first).unwrap())
         );
