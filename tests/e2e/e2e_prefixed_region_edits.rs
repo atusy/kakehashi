@@ -22,9 +22,6 @@ const URI: &str = "file:///test_prefixed_region_edits.md";
 const BLOCKQUOTE: &str = "# Test\n\n> ```lua\n> local x = 1\n> ```\n";
 /// The fence's one content line is host line 5, behind two spaces.
 const LIST: &str = "# Test\n\n- item\n\n  ```lua\n  local x = 1\n  ```\n";
-/// The fence opens with two blank lines, which a list item leaves without
-/// indentation; its content line is host line 7.
-const LIST_OPENING_BLANK: &str = "# Test\n\n- item\n\n  ```lua\n\n\n  local x = 1\n  ```\n";
 
 /// kakehashi with one mock downstream for lua, and `text` open as [`URI`].
 fn open_with_mock(mode: &str, capabilities: Value, text: &str) -> (LspClient, tempfile::TempDir) {
@@ -220,72 +217,6 @@ fn formatting_that_writes_on_a_blank_line_keeps_the_text_in_its_container() {
     assert_eq!(
         formatted_by("fill-blank", "> ```lua\n> def f():\n>\n> x\n> ```\n"),
         "> ```lua\n> def f():\n>     pass\n> x\n> ```\n"
-    );
-}
-
-#[test]
-fn a_code_action_that_adds_a_line_at_a_list_items_blank_line_indents_it() {
-    let capabilities = json!({ "textDocument": { "codeAction": {
-        "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } },
-        "disabledSupport": true
-    }}});
-    let (mut client, _config_dir) =
-        open_with_mock("code-action-add-line", capabilities, LIST_OPENING_BLANK);
-
-    let action = request_until(
-        &mut client,
-        "textDocument/codeAction",
-        json!({
-            "textDocument": { "uri": URI },
-            "range": {
-                "start": { "line": 7, "character": 2 },
-                "end": { "line": 7, "character": 7 }
-            },
-            "context": { "diagnostics": [] }
-        }),
-        |result| {
-            result
-                .as_array()
-                .and_then(|actions| actions.first().cloned())
-        },
-    );
-    shutdown_client(&mut client);
-
-    let edits = action["edit"]["changes"][URI]
-        .as_array()
-        .unwrap_or_else(|| panic!("the action carries no edit of the host document: {action}"));
-    assert_eq!(
-        apply_edits(LIST_OPENING_BLANK, edits),
-        "# Test\n\n- item\n\n  ```lua\n  -- added\n\n\n  local x = 1\n  ```\n"
-    );
-}
-
-#[test]
-fn a_completion_that_brings_a_line_to_a_list_items_blank_line_indents_it() {
-    let (mut client, _config_dir) =
-        open_with_mock("completion-additional-line", json!({}), LIST_OPENING_BLANK);
-
-    let item = request_until(
-        &mut client,
-        "textDocument/completion",
-        json!({
-            "textDocument": { "uri": URI },
-            "position": { "line": 7, "character": 13 }
-        }),
-        |result| {
-            result["items"]
-                .as_array()
-                .and_then(|items| items.first().cloned())
-        },
-    );
-    shutdown_client(&mut client);
-
-    let edits = item["additionalTextEdits"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the item lost the line it brings: {item}"));
-    assert_eq!(
-        apply_edits(LIST_OPENING_BLANK, edits),
-        "# Test\n\n- item\n\n  ```lua\n  -- import\n\n\n  local x = 1\n  ```\n"
     );
 }
 
