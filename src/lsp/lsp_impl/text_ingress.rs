@@ -248,6 +248,9 @@ impl TextIngress {
         }
     }
 
+    /// Only an open can be waited for. Behind a close that still waits, without an
+    /// open in between, the protocol allows no edit. One that comes anyway fits
+    /// the text there is, and the close drops both.
     fn queue_or_run(&self, uri: &Url, message: Queued) {
         {
             let mut pending = self
