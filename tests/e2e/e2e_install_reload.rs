@@ -180,6 +180,11 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
             asked.len()
         );
         let Some(message) = client.receive_any_message(Duration::from_secs(1)) else {
+            assert!(
+                client.is_running(),
+                "the server died: {}",
+                client.drain_stderr()
+            );
             continue;
         };
         loaded |= message["params"]["message"]
