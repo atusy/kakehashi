@@ -394,11 +394,12 @@ The rule compares texts inside the bridge. It does not cover:
   ingress gate for the edit in front of it. Hover, completion, signature help,
   on-type formatting and the other requests that wait for that edit only do so for
   at most 200 ms after they arrive (see per-document-parse-scheduler). After that
-  they read the previous text, which is still current, and are answered for it. An
-  edit can be that late while something else holds the document's edit lock, such
-  as the re-opening of a respawned server's documents, or while it is queued
-  behind a slow save, open or close. Range formatting and diagnostic pulls, for
-  example, wait for all earlier edits without this limit.
+  they take the document as it is. Usually that is the previous text, which is
+  still current, so they are answered for it. An edit can be that late while
+  something else holds the document's edit lock, such as the re-opening of a
+  respawned server's documents, or while it is queued behind a slow save, open or
+  close. Range formatting and diagnostic pulls, for example, wait for all earlier
+  edits without this limit.
 - **A client that moves on** after sending the request. Only the client can tell.
 - **A configuration reload during an edit's forwarding.** The forwarding can
   finish after a newer request and put the older block text back until the
