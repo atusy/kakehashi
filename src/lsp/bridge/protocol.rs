@@ -41,6 +41,7 @@ pub(crate) use routing::*;
 pub(crate) use translation::*;
 pub(crate) use virtual_uri::VirtualDocumentUri;
 pub(crate) use workspace_edit::{
-    RegionEditRefusal, place_text_edits_in_region, region_host_end, strip_bridge_local_versions,
-    text_edit_safe_in_region, transform_workspace_edit_into_region, workspace_edit_has_effect,
+    RegionEditRefusal, place_text_edits_in_region, region_host_end, rewritten_text_edits,
+    strip_bridge_local_versions, text_edit_safe_in_region, text_edits_as_written,
+    transform_workspace_edit_into_region, workspace_edit_has_effect,
 };

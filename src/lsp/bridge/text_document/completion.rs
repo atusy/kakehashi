@@ -23,7 +23,8 @@ use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
-    place_text_edits_in_region, response_has_jsonrpc_error, text_edit_safe_in_region,
+    place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
+    text_edit_safe_in_region, text_edits_as_written,
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
@@ -169,12 +170,13 @@ fn transform_completion_response_to_host(
     // under the same policy as the host layer.
     let before = list.items.len();
     list.items.retain_mut(|item| {
-        let written = additional_edits_as_written(item, offset);
+        let written = text_edits_as_written(item.additional_text_edits.as_ref(), offset);
         if !transform_completion_item(item, offset, region_end, request_host_line) {
             return false;
         }
         if should_envelope(item.data.as_ref(), server_resolves) {
-            let written = rewritten_additional_edits(written, item, offset);
+            let written =
+                rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset);
             envelope_item_data(item, envelope_ctx, written);
         }
         true
@@ -555,7 +557,7 @@ pub(crate) struct EnvelopeContext<'a> {
 /// serialized as `{"kakehashi": {...}}`.
 ///
 /// `written` is the item's `additionalTextEdits` as the server wrote them when
-/// the bridge rewrote them ([`rewritten_additional_edits`]), kept for the
+/// the bridge rewrote them ([`rewritten_text_edits`]), kept for the
 /// item's resolve; `None` for every other item.
 pub(crate) fn envelope_item_data(
     item: &mut CompletionItem,
@@ -576,38 +578,6 @@ pub(crate) fn envelope_item_data(
         host_layer: ctx.host_layer,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
-}
-
-/// The item's `additionalTextEdits` as the server wrote them, set aside
-/// before [`transform_completion_item`] when the region's lines carry
-/// prefixes the offset knows — the only case in which the transform can
-/// rewrite them.
-pub(super) fn additional_edits_as_written(
-    item: &CompletionItem,
-    offset: &RegionOffset,
-) -> Option<Vec<TextEdit>> {
-    offset.line_prefixes()?;
-    item.additional_text_edits.clone()
-}
-
-/// `written` if [`transform_completion_item`] rewrote the edits rather than
-/// only translating their ranges: what the item's envelope must remember
-/// ([`KakehashiEnvelope::written_additional_text_edits`]). `None` when the
-/// item keeps no edits, or keeps them as plain translation would leave them.
-pub(super) fn rewritten_additional_edits(
-    written: Option<Vec<TextEdit>>,
-    item: &CompletionItem,
-    offset: &RegionOffset,
-) -> Option<Vec<TextEdit>> {
-    let written = written?;
-    let served = item.additional_text_edits.as_ref()?;
-    let rewritten = written.len() != served.len()
-        || written.iter().zip(served).any(|(written, served)| {
-            let mut range = written.range;
-            translate_virtual_range_to_host(&mut range, offset);
-            written.new_text != served.new_text || range != served.range
-        });
-    rewritten.then_some(written)
 }
 
 /// Apply the HOST-layer completion policy to a host response (#958): envelope
@@ -1881,11 +1851,11 @@ mod tests {
         };
         let remembered = |new_text: &str, offset: &RegionOffset| {
             let mut item = item_with(new_text);
-            let written = additional_edits_as_written(&item, offset);
+            let written = text_edits_as_written(item.additional_text_edits.as_ref(), offset);
             assert!(transform_completion_item(
                 &mut item, offset, region_end, None
             ));
-            rewritten_additional_edits(written, &item, offset)
+            rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset)
         };
 
         // A line added behind a prefix: the edits as the server wrote them.
