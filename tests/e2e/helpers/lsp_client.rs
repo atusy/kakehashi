@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 /// We always set `KAKEHASHI_DATA_DIR` on the spawned binary to this
 /// path — the binary itself runs without `cfg(test)`, so it cannot
 /// auto-redirect like lib unit tests do.
-fn test_data_dir() -> &'static Path {
+pub(crate) fn test_data_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         // Shares the same path and install logic as the lib-side

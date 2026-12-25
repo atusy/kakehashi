@@ -1,0 +1,196 @@
+//! A finished parser install leaves the languages of the open documents alone.
+//!
+//! The server installs `lua` for a Markdown fence by itself. The test holds the
+//! installer's lock file until the document answers, puts the files in place and
+//! lets go, so the install settles at a known moment and without network.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::helpers::lsp_client::{LspClient, test_data_dir};
+
+const URI: &str = "file:///install_reload.md";
+
+/// A data directory whose `lua` install waits for [`Self::finish`].
+struct HeldInstall {
+    dir: tempfile::TempDir,
+    lock: File,
+}
+
+impl HeldInstall {
+    fn new() -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("kakehashi");
+        copy_dir(&test_data_dir().join("parser"), &root.join("parser"));
+        copy_dir(&test_data_dir().join("queries"), &root.join("queries"));
+        // Fresh metadata, so that the support check asks no one.
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        std::fs::write(
+            root.join("cache/parsers.lua"),
+            "return {\n  lua = {\n    install_info = {\n      revision = 'abc123',\n      \
+             url = 'https://example.invalid/tree-sitter-lua',\n    },\n    tier = 2,\n  },\n}\n",
+        )
+        .unwrap();
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("queries/.lua.language.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let held = Self { dir, lock };
+        for file in Self::LUA {
+            std::fs::rename(held.root().join(file()), held.aside(&file())).unwrap();
+        }
+        held
+    }
+
+    const LUA: [fn() -> String; 2] = [
+        || "queries/lua".to_string(),
+        || format!("parser/lua.{}", std::env::consts::DLL_EXTENSION),
+    ];
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().join("kakehashi")
+    }
+
+    fn aside(&self, file: &str) -> PathBuf {
+        self.dir.path().join(file.replace('/', "-"))
+    }
+
+    fn finish(&self) {
+        for file in Self::LUA {
+            std::fs::rename(self.aside(&file()), self.root().join(file())).unwrap();
+        }
+        self.lock.unlock().unwrap();
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn ask_code_action(client: &mut LspClient) -> i64 {
+    client.send_request_async(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": {
+                "start": { "line": 3, "character": 0 },
+                "end": { "line": 3, "character": 5 }
+            },
+            "context": { "diagnostics": [] }
+        }),
+    )
+}
+
+fn has_actions(response: &Value) -> bool {
+    response["result"]
+        .as_array()
+        .is_some_and(|actions| !actions.is_empty())
+}
+
+#[test]
+fn an_open_document_keeps_answering_while_and_after_another_language_is_installed() {
+    let install = HeldInstall::new();
+    let config = install.dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut client = LspClient::builder()
+        .arg("--config-file")
+        .arg(config.to_str().unwrap())
+        .env("KAKEHASHI_DATA_DIR", install.root().to_str().unwrap())
+        .env("RUST_LOG", "kakehashi::auto_install=debug")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .build();
+    client.send_request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "capabilities": { "textDocument": { "codeAction": {
+                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } }
+            }}},
+            "workspaceFolders": null,
+            "initializationOptions": { "languageServers": { "mock-codeaction": {
+                "cmd": [env!("CARGO_BIN_EXE_mock-lsp-formatter"), "code-action"],
+                "languages": ["lua"]
+            }}}
+        }),
+    );
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n"
+        }}),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let id = ask_code_action(&mut client);
+        let response = client.receive_response_for_id_public(id);
+        if has_actions(&response) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no code action before the install"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Files put in place earlier than this would load without an install.
+    let mut log = String::new();
+    while !log.contains("Installing language 'lua'") {
+        assert!(Instant::now() < deadline, "no install began: {log}");
+        std::thread::sleep(Duration::from_millis(20));
+        log += &client.drain_stderr();
+    }
+
+    // Always several requests on the way, because something else may load a
+    // lost language again within milliseconds. They are answered in any order.
+    let mut asked: HashSet<i64> = (0..8).map(|_| ask_code_action(&mut client)).collect();
+    install.finish();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut answers = 0;
+    let mut answers_after_load = 0;
+    let mut loaded = false;
+    while answers_after_load < 100 {
+        assert!(Instant::now() < deadline, "the install never finished");
+        let Some(message) = client.receive_any_message(Duration::from_secs(1)) else {
+            continue;
+        };
+        loaded |= message["params"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Dynamically loaded language lua"));
+        if message["id"].as_i64().is_some_and(|id| asked.remove(&id)) {
+            assert!(
+                has_actions(&message),
+                "the document lost its code actions after {answers} answers \
+                 (install reported: {loaded})"
+            );
+            answers += 1;
+            answers_after_load += u32::from(loaded);
+            asked.insert(ask_code_action(&mut client));
+        }
+    }
+
+    let _ = client.send_request("shutdown", json!(null));
+    client.send_notification("exit", json!(null));
+}

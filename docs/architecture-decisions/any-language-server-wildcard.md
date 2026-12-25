@@ -172,12 +172,10 @@ same reason. The deselected
 server's pushed diagnostics for those regions are evicted — a sibling server
 on the same region keeps its own — and pull-mode clients are asked to re-pull.
 
-Three limits remain. A request-path open that resolved its server under the
+Two limits remain. A request-path open that resolved its server under the
 old settings can still land after the retraction (the resurrection class of
 #1055), as can a respawn re-open whose own routing awaits straddle the
-change; the next pass closes it again. The auto-install reload does not
-reparse open documents, so a settings change arriving only through it is
-reconciled at the document's next pass. And the host-document layer
+change; the next pass closes it again. And the host-document layer
 (`bridge._self`) is not retracted: turning it off only filters its
 diagnostics out of the next publish, while the host document stays open on
 its server.

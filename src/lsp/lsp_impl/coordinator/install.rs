@@ -10,8 +10,7 @@ use crate::lsp::bridge::BridgeCoordinator;
 use crate::lsp::cache::CacheCoordinator;
 use crate::lsp::client::ClientNotifier;
 use crate::lsp::lsp_impl::{
-    Kakehashi, ReloadLanguageState, ReloadTrigger, SettingsReloadInput,
-    apply_shared_settings_locked, build_notifier, lock_settings_reload,
+    InstallApplied, Kakehashi, apply_install, build_notifier, lock_settings_reload,
 };
 use crate::lsp::settings_manager::SettingsManager;
 use tower_lsp_server::Client;
@@ -694,12 +693,44 @@ impl InstallCoordinator {
             &settings_snapshot.settings,
             data_dir,
         );
+        let added_search_path = (updated_settings.search_paths
+            != settings_snapshot.settings.search_paths)
+            .then_some(updated_raw_settings);
 
-        self.apply_raw_settings_locked(&reload, updated_raw_settings, updated_settings)
-            .await;
-
-        let load_result = self.language.ensure_language_loaded_async(language).await;
-        let global_loaded = self.language.has_parser_available(language);
+        // One closure that owns the lock: a caller cancelled at the await
+        // leaves the languages swapped completely, and no other reload can get
+        // in between.
+        let (applied, reload) = {
+            let coordinator = std::sync::Arc::clone(&self.language);
+            let parser_pool = std::sync::Arc::clone(&self.parser_pool);
+            let cache = std::sync::Arc::clone(&self.cache);
+            let settings_manager = std::sync::Arc::clone(&self.settings_manager);
+            let installed = language.to_string();
+            tokio::task::spawn_blocking(move || {
+                let applied = apply_install(
+                    &coordinator,
+                    &parser_pool,
+                    &cache,
+                    &settings_manager,
+                    &updated_settings,
+                    added_search_path,
+                    &installed,
+                );
+                (applied, reload)
+            })
+            .await
+            .map_or_else(
+                |error| {
+                    log::error!(
+                        target: "kakehashi::install",
+                        "Loading {language:?} after its install did not finish: {error}"
+                    );
+                    (InstallApplied::default(), None)
+                },
+                |(applied, reload)| (applied, Some(reload)),
+            )
+        };
+        let global_loaded = applied.loaded;
         if !global_loaded && let Some(expected_incarnation) = expected_incarnation {
             self.documents
                 .publish_giveup_snapshot(&uri, expected_incarnation);
@@ -716,9 +747,13 @@ impl InstallCoordinator {
         }
         drop(reload);
 
-        self.notifier()
-            .log_language_events(&load_result.events)
-            .await;
+        // One request to refresh, whatever the load reported: unchanged
+        // documents may hold regions of the installed language.
+        let mut events = applied.load_events;
+        events.push(crate::language::LanguageEvent::semantic_tokens_refresh(
+            language,
+        ));
+        self.notifier().log_language_events(&events).await;
 
         if global_loaded && !is_injection {
             // Resurrection-safe, off-ingress reparse: re-detects the language from
@@ -732,33 +767,6 @@ impl InstallCoordinator {
         } else {
             None
         }
-    }
-
-    async fn apply_raw_settings_locked(
-        &self,
-        reload: &tokio::sync::MutexGuard<'static, ()>,
-        raw_settings: crate::config::RawWorkspaceSettings,
-        settings: WorkspaceSettings,
-    ) {
-        let _outcome = apply_shared_settings_locked(
-            reload,
-            &self.client,
-            ReloadLanguageState {
-                language: &self.language,
-                parser_pool: &self.parser_pool,
-                documents: &self.documents,
-                trigger: ReloadTrigger::Install,
-                reload_required: false,
-            },
-            &self.settings_manager,
-            &self.cache,
-            &self.bridge,
-            SettingsReloadInput {
-                raw_settings: Some(raw_settings),
-                settings,
-            },
-        )
-        .await;
     }
 
     fn notifier(&self) -> ClientNotifier<'_> {
@@ -1670,6 +1678,34 @@ mod tests {
         );
     }
 
+    /// Publishing settings fences work in flight, such as the re-open of a
+    /// host document, and an install reparses no document to repair it.
+    #[tokio::test]
+    async fn reload_after_install_publishes_settings_only_for_a_new_search_path() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        // Unread messages would block the second install.
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        let install = async || {
+            server
+                .install_coordinator()
+                .reload_language_after_install(
+                    "missing",
+                    Path::new("/installed"),
+                    Url::parse("file:///workspace/missing.txt").unwrap(),
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+            server.settings_manager.settings_generation()
+        };
+        let before = server.settings_manager.settings_generation();
+        let added = install().await;
+        assert!(added > before, "the install directory is new");
+        assert_eq!(install().await, added, "it is known by now");
+    }
+
     #[tokio::test]
     async fn reload_failure_completes_claim_as_failed() {
         let (service, _socket) = LspService::new(Kakehashi::new);
@@ -1714,6 +1750,12 @@ mod tests {
         assert_eq!(
             claim.outcome,
             crate::lsp::auto_install::InstallOutcome::Failed
+        );
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(language, server.cache.semantic_token_generation()),
+            "the failure must count in the generation the reload ends in"
         );
         assert_eq!(
             completion.borrow_and_update().clone(),

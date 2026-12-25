@@ -144,11 +144,6 @@ pub(super) enum ReloadTrigger {
     /// `initialize`: no document is open and no client has consumed tokens,
     /// and a refresh request is not valid before `initialized`.
     Initialize,
-    /// A parser/query install finished: new files on disk, and possibly the
-    /// install directory newly added to the search paths. The install path
-    /// reparses the documents that waited for it itself, so only the refresh
-    /// is requested here.
-    Install,
     /// A workspace-root change re-read the project configuration. Always a
     /// full reload: the root feeds bridge connection keying (the client-root
     /// fallback), an input no settings comparison sees.
@@ -163,7 +158,7 @@ pub(super) enum ReloadTrigger {
 impl ReloadTrigger {
     fn invalidates_documents(self) -> bool {
         match self {
-            Self::Initialize | Self::Install => false,
+            Self::Initialize => false,
             Self::WorkspaceFolders | Self::Configuration => true,
         }
     }
@@ -171,7 +166,7 @@ impl ReloadTrigger {
     fn requests_semantic_refresh(self) -> bool {
         match self {
             Self::Initialize => false,
-            Self::Install | Self::WorkspaceFolders | Self::Configuration => true,
+            Self::WorkspaceFolders | Self::Configuration => true,
         }
     }
 }
@@ -249,9 +244,9 @@ pub(super) struct SettingsReloadInput {
 }
 
 /// One server process owns one effective workspace settings snapshot. Keep the
-/// complete async reload transaction ordered across didChangeConfiguration and
-/// post-install reloads, including downstream propagation and SettingsManager
-/// publication after the synchronous language/query swap.
+/// complete async reload transaction ordered across didChangeConfiguration
+/// (including downstream propagation and SettingsManager publication after the
+/// synchronous language/query swap) and finished installs ([`apply_install`]).
 static SETTINGS_RELOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) async fn lock_settings_reload() -> tokio::sync::MutexGuard<'static, ()> {
@@ -363,6 +358,49 @@ fn swap_languages<T>(
     swapped
 }
 
+/// What [`apply_install`] did.
+#[derive(Default)]
+struct InstallApplied {
+    load_events: Vec<crate::language::LanguageEvent>,
+    /// Whether the installed language can be used now.
+    loaded: bool,
+}
+
+/// Make a finished install of `installed` usable, leaving every language that
+/// did not change alone. Blocking; the caller holds the settings reload lock.
+///
+/// `added_search_path` carries the settings to publish when the install
+/// directory was not among the search paths. Nothing else of the settings
+/// changes, so the servers behind the bridge are not told.
+fn apply_install(
+    language: &LanguageCoordinator,
+    parser_pool: &std::sync::Mutex<DocumentParserPool>,
+    cache: &CacheCoordinator,
+    settings_manager: &SettingsManager,
+    settings: &WorkspaceSettings,
+    added_search_path: Option<RawWorkspaceSettings>,
+    installed: &str,
+) -> InstallApplied {
+    let mut reload = language.prepare_install_reload(settings, installed);
+    let mut load_events = std::mem::take(&mut reload.events);
+    if reload.changes_languages() {
+        swap_languages(parser_pool, cache, || {
+            language.publish_install_reload(reload)
+        });
+    }
+    if let Some(raw_settings) = added_search_path {
+        settings_manager.apply_settings_with_raw(raw_settings, settings.clone());
+    }
+    load_events.extend(language.ensure_language_loaded(installed).events);
+    // Once the language is there: everything built without it is out of date,
+    // and what is built from now on finds it.
+    cache.bump_semantic_token_generation();
+    InstallApplied {
+        load_events,
+        loaded: language.has_parser_available(installed),
+    }
+}
+
 pub(super) async fn apply_shared_settings_locked(
     _reload: &tokio::sync::MutexGuard<'static, ()>,
     client: &Client,
@@ -431,7 +469,7 @@ pub(super) async fn apply_shared_settings_locked(
     // the whole of this application a no-admittance window for stale acquires.
     bridge.supersede_force_start();
     // Path c: apply downstream config at this single reload choke point
-    // (initialize, didChangeConfiguration, auto-install reload): push runtime
+    // (initialize, didChangeConfiguration, workspace folders): push runtime
     // settings in place and recycle connections whose launch config changed.
     // At initialize time there are no connections yet, so it is a clean no-op
     // (downstream-settings-propagation).
@@ -461,9 +499,9 @@ pub(super) async fn apply_shared_settings_locked(
     // apply (kills stamps that read the new queries but the OLD
     // settings-side inputs, e.g. capture mappings, during the awaited
     // propagate).
-    // Done at this single choke point so every language reload
-    // (initialize, didChangeConfiguration, the workspace-folder change and
-    // the auto-install reload) is covered — a configuration application that
+    // Done at this single choke point so every settings application
+    // (initialize, didChangeConfiguration, the workspace-folder change) is
+    // covered — a configuration application that
     // skipped the language reload changed nothing it would fence — and
     // *before* the refresh below so the editor's re-request recomputes. The
     // generation bump (not a bare clear) also defeats a request that was

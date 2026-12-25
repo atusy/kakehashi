@@ -58,7 +58,7 @@ struct DebouncedDiagnosticData {
     /// the same URI must not let this prior lifetime register new work.
     incarnation: u64,
     content_version: u64,
-    settings_generation: u64,
+    surface: crate::lsp::synthetic_diagnostics::SurfaceGeneration,
     /// Reference to synthetic diagnostics manager for task registration
     synthetic_diagnostics: Arc<SyntheticDiagnosticsManager>,
     /// The single proactive publisher: feeds the pull result into the cache and
@@ -169,19 +169,19 @@ impl DebouncedDiagnosticsManager {
                 uri
             );
         }
-        let Some((incarnation, content_version, settings_generation)) = snapshot_data
+        let Some((incarnation, content_version, surface)) = snapshot_data
             .as_ref()
             .map(|snapshot| {
                 (
                     snapshot.lineage.incarnation,
                     snapshot.lineage.content_version,
-                    snapshot.lineage.settings_generation,
+                    snapshot.lineage.surface,
                 )
             })
             .or_else(|| {
                 documents
                     .get(&uri)
-                    .map(|doc| (doc.incarnation(), doc.content_version(), 0))
+                    .map(|doc| (doc.incarnation(), doc.content_version(), Default::default()))
             })
         else {
             return;
@@ -197,7 +197,7 @@ impl DebouncedDiagnosticsManager {
             documents,
             incarnation,
             content_version,
-            settings_generation,
+            surface,
             #[cfg(test)]
             execution_gate: self.execution_gate.lock().unwrap().clone(),
         };
@@ -291,7 +291,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
         documents,
         incarnation,
         content_version,
-        settings_generation,
+        surface,
         #[cfg(test)]
         execution_gate,
     } = data;
@@ -427,7 +427,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
         uri,
         incarnation,
         content_version,
-        settings_generation,
+        surface,
         SyntheticDiagnosticTrigger::Change,
         future,
     );

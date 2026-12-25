@@ -398,13 +398,13 @@ impl DiagnosticPublisher {
     /// on every downstream refresh. A consecutive-absorbed backoff is
     /// follow-up material.
     async fn complete_forwarded_refresh_cycle(&self, generation: u64) -> bool {
-        // Cycle-level settings fence: the per-commit lineage check can pass
-        // just before a `didChangeConfiguration` stores a wider surface, so
+        // Cycle-level surface fence: the per-commit lineage check can pass
+        // just before a `didChangeConfiguration` or an install brings a wider surface, so
         // re-check across the WHOLE prefetch — any reload during it means
         // this cycle cannot vouch for the editor's (new-config) re-pull. A
         // reload after this fence postdates the refresh being handled; the
         // config-apply path owns signaling its own changes.
-        let settings_generation = self.settings_manager.settings_generation();
+        let surface = self.snapshot_preparer.surface_generation();
         let Some(summary) = self.prefetch_open_pull_fallback_diagnostics().await else {
             return false;
         };
@@ -412,8 +412,7 @@ impl DiagnosticPublisher {
             return false;
         }
         let mut summary = summary;
-        summary.coverage_incomplete |=
-            self.settings_manager.settings_generation() != settings_generation;
+        summary.coverage_incomplete |= self.snapshot_preparer.surface_generation() != surface;
         // Read the pull-view lag at DECISION time, after the prefetch
         // joined. This read is race-free against the nudge-less writers
         // because their marks are revision-stamped with the mutation and
@@ -583,10 +582,10 @@ impl DiagnosticPublisher {
         // vouch for the editor's re-pull, and (unlike the lineage discard
         // below) nothing else is guaranteed to re-pull after a pure config
         // change, so committing the possibly-narrower result is skipped too.
-        if lineage.settings_generation != self.settings_manager.settings_generation() {
+        if lineage.surface != self.snapshot_preparer.surface_generation() {
             log::debug!(
                 target: LOG_TARGET,
-                "Discarding refresh prefetch resolved under stale settings for {uri}"
+                "Discarding refresh prefetch resolved under stale settings or languages for {uri}"
             );
             drop(edit_guard);
             return ForwardedPrefetchSummary {
@@ -1285,8 +1284,8 @@ impl DiagnosticPublisher {
                     );
                     // A deferral with a parse snapshot present is the
                     // language still publishing or a reload in progress, not
-                    // a pending tree — and no reparse follows an injected
-                    // language's auto-install reload. Retry once it settles;
+                    // a pending tree — and no reparse follows the install of
+                    // an injected language. Retry once it settles;
                     // a document whose language stays unsettled (a load that
                     // failed for good) ends the retry at its deadline.
                     let lifetime = self.documents.get(host).and_then(|doc| {
@@ -1793,11 +1792,11 @@ impl DiagnosticPublisher {
                 let Some(language) = this.settled_snapshot_language(&host) else {
                     return; // A pending parse owns recovery instead.
                 };
-                // Auto-install reloads invalidate dynamically discovered parser
-                // registrations without reparsing other open hosts. Keep the
-                // reload lock through publication and geometry validation, as
-                // the install path does, so another reload cannot unpublish the
-                // parser between loading it and consuming recovery debt.
+                // A settings reload invalidates dynamically discovered parser
+                // registrations. Keep the reload lock through publication and
+                // geometry validation, as the install path does, so another
+                // reload cannot unpublish the parser between loading it and
+                // consuming recovery debt.
                 if !this.language.has_parser_available(&language) {
                     let _ = this.language.ensure_language_loaded_async(&language).await;
                 }
@@ -2545,16 +2544,16 @@ mod tests {
             let doc = server.documents.get(&uri).expect("doc just inserted");
             (doc.incarnation(), doc.content_version())
         };
+        let publisher = DiagnosticPublisher::new(server);
         let lineage =
             crate::lsp::lsp_impl::text_document::publish_diagnostic::DiagnosticSnapshotLineage {
                 incarnation,
                 content_version,
-                settings_generation: server.settings_manager.settings_generation(),
+                surface: publisher.snapshot_preparer.surface_generation(),
             };
         // The mid-flight config change: any apply bumps the generation.
         server.settings_manager.apply_settings(rust_settings(true));
 
-        let publisher = DiagnosticPublisher::new(server);
         let summary = publisher
             .commit_refresh_prefetch(
                 &uri,
@@ -2575,6 +2574,83 @@ mod tests {
             server.diagnostics.snapshot(&uri).is_empty(),
             "the old-surface result must not reach the cache"
         );
+    }
+
+    /// An install may have repaired the queries a pull found its regions
+    /// with. It touches neither the document nor, usually, the settings, so
+    /// only the languages tell the pull from before it from the one after.
+    #[tokio::test]
+    async fn a_pull_from_before_an_install_gives_way_to_one_from_after_it() {
+        use crate::lsp::synthetic_diagnostics::SyntheticDiagnosticTrigger;
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        register_rust(server);
+        let mut settings = rust_settings(true);
+        settings.search_paths.push("/installed".to_string());
+        server.settings_manager.apply_settings(settings);
+        let uri = Url::parse("file:///test/pull_across_install.rs").unwrap();
+        server.documents.insert(
+            uri.clone(),
+            "fn main() {}".to_string(),
+            Some("rust".to_string()),
+            None,
+        );
+        server
+            .parse_coordinator()
+            .parse_document(uri.clone(), Some("rust"), None, None)
+            .await;
+        let publisher = DiagnosticPublisher::new(server);
+        let prepare = || {
+            publisher
+                .snapshot_preparer
+                .prepare_diagnostic_snapshot(&uri)
+                .expect("a parsed self-host document yields a snapshot")
+                .lineage
+        };
+        let spawn = |lineage: DiagnosticSnapshotLineage, trigger| {
+            server.synthetic_diagnostics.spawn_task_for_lineage(
+                uri.clone(),
+                lineage.incarnation,
+                lineage.content_version,
+                lineage.surface,
+                trigger,
+                std::future::ready(()),
+            )
+        };
+
+        let before = prepare();
+        assert!(spawn(before, SyntheticDiagnosticTrigger::Save));
+        server
+            .install_coordinator()
+            .reload_language_after_install(
+                "missing",
+                std::path::Path::new("/installed"),
+                uri.clone(),
+                true,
+                None,
+                None,
+            )
+            .await;
+        let after = prepare();
+
+        assert_eq!(after.surface.settings, before.surface.settings);
+        assert!(
+            spawn(after, SyntheticDiagnosticTrigger::Open),
+            "the pull with the installed queries must run"
+        );
+        assert!(
+            !spawn(before, SyntheticDiagnosticTrigger::Change),
+            "a late pull with the old queries must not replace it"
+        );
+        let summary = publisher
+            .commit_refresh_prefetch(
+                &uri,
+                before,
+                PullLayerOutcome::Publish(vec![diag("old-queries")]),
+            )
+            .await;
+        assert!(summary.coverage_incomplete);
+        assert!(server.diagnostics.snapshot(&uri).is_empty());
     }
 
     /// A tree-less editor pull cannot see the virt layer at all — its answer

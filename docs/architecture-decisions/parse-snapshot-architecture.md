@@ -120,7 +120,7 @@ remain until their callers migrate. The contracts are distinct:
   placeholder at the first and leaves the document at the second. The placeholder
   trails the document, so a reader needs no case of its own for it and treats it
   as it treats an edit whose reparse is pending. What a reader does have to know
-  is that a reload retires languages loaded on demand: one that looks its language
+  is that such a reload retires languages loaded on demand: one that looks its language
   up before it waits can find none, or another one that the path points to, until
   the document's own language has been loaded again. No parse ever reads the
   placeholder's version, so the equal-version arm below cannot attach a tree
@@ -128,6 +128,12 @@ remain until their callers migrate. The contracts are distinct:
   not it produces a tree. Stamping
   the placeholder at the document's own version made it look like a finished
   parse without a tree, and readers answered `null` or no tokens (#923).
+- A finished install retires nothing. It only adds and replaces: what differs on
+  disk is worked out on a scratch copy, and only that is published, so no request
+  finds another language gone (`src/language/coordinator/install_reload.rs`). A
+  query that can no longer be read keeps answering, and a loaded grammar stays,
+  because the open trees belong to it and an install reparses only the documents
+  that waited for it. The next reload that invalidates the documents settles both.
 - `parsed_version` is the document content version consumed by the parse;
   `current_incarnation` is the per-lifetime guard. The separately retained
   watermark tracks ingress writer tickets, which are not content versions.
@@ -207,7 +213,7 @@ region set. Pull diagnostics retains degraded-answer debt instead of
 marking the document covered. Its immediate recovery check requires settled
 queries as well as a current tree. An unsettled recovery check also starts one
 reload-completion waiter for the current document lifetime, because
-auto-install reloads do not reparse other hosts. The initial read may have been
+a finished install does not reparse other hosts. The initial read may have been
 tree-less even though its parse finished before debt registration. The waiter
 reloads a missing host parser and requests recovery once geometry is readable;
 a still-pending parse retains the post-parse recovery path. The waiter survives

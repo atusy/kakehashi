@@ -180,7 +180,7 @@ async fn identical_reload_neither_reparses_nor_refreshes() {
 
 /// A failed query repair is retried only by a reparse in a new generation;
 /// before the skip existed every configuration push was one. So a push still
-/// reloads while a failure waits — also after a post-install reload moved the
+/// reloads while a failure waits — also after an install moved the
 /// generation without reparsing — and that reload is the retry: the next
 /// identical push skips again unless the failure recurs.
 #[tokio::test]
@@ -194,7 +194,7 @@ async fn identical_reload_still_reloads_once_while_a_query_repair_failure_waits(
     server
         .auto_install
         .record_query_repair_failure("lua", server.cache.semantic_token_generation());
-    // A post-install reload moves the generation without reparsing: the
+    // An install moves the generation without reparsing: the
     // failure is no longer this generation's, yet nothing retried it.
     server.cache.bump_semantic_token_generation();
 

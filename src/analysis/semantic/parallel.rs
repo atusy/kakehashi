@@ -1062,9 +1062,9 @@ pub(crate) fn build_document_discovery_cancellable(
             // inline path's own drop of that region — the reuse output stays
             // byte-identical. Storing (rather than the reference impl's
             // never-store-partial taint) is sound because a failed load can
-            // only become a success through a settings/post-install reload
-            // (`ensure_language_loaded` negative-caches failures until
-            // `load_settings`), and that reload bumps the semantic-token
+            // only become a success through a settings reload or an install
+            // (`ensure_language_loaded` negative-caches failures until one of
+            // them), and both bump the semantic-token
             // generation — which invalidates this discovery and forces the
             // inline re-discovery that picks the region back up.
             SingleDiscovery::Incomplete => {}
@@ -3704,8 +3704,8 @@ local b = 2
     /// DROPPED from the stored discovery — matching the inline path, which
     /// drops it too, so reuse output stays byte-identical. Storing (rather
     /// than the former never-store-partial taint) is sound because a failed
-    /// load is negative-cached until a settings/post-install reload, and that
-    /// reload bumps the semantic-token generation, invalidating this
+    /// load is negative-cached until a settings reload or an install, and both
+    /// bump the semantic-token generation, invalidating this
     /// discovery. Here EVERY region is unresolvable, so the stored discovery
     /// is present but empty.
     #[test]

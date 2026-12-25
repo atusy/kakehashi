@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tree_sitter::Language;
 
+mod install_reload;
+
 /// How many failed language loads are remembered (see
 /// `LanguageCoordinator::failed_loads`). Every one is re-read by each reload
 /// trial, and names can come from document text (code-fence info strings).
@@ -78,8 +80,7 @@ pub(crate) struct LanguageCoordinator {
     /// re-scanning the filesystem. Validity lives in the READ: an entry only
     /// suppresses when its generation equals the current one, so an insert
     /// racing a reload (any check-then-insert window) lands inert instead of
-    /// re-poisoning — no clear-vs-store ordering to get right. The clear on
-    /// `load_settings` is memory hygiene, not the correctness mechanism.
+    /// re-poisoning — no clear-vs-store ordering to get right.
     failed_loads: dashmap::DashMap<String, u64>,
     /// Serializes [`Self::record_failed_load`]'s bound check with its insert.
     failed_load_bound: Mutex<()>,
@@ -89,8 +90,8 @@ pub(crate) struct LanguageCoordinator {
     configured_load_failures: dashmap::DashMap<String, u64>,
     /// Reload-scoped registry entries, tagged with the settings generation that
     /// resolved their library path. Manually pre-registered/built-in entries are
-    /// untagged; configured and dynamically discovered parsers must match the
-    /// current generation before they are cache hits.
+    /// untagged; configured and dynamically discovered parsers are cache hits
+    /// only from [`Self::registrations_valid_from`] on.
     reload_scoped_registrations: dashmap::DashMap<String, u64>,
     /// Original query kinds displaced by configured overrides on untagged
     /// built-in registrations. Keeping each kind separately lets a partial
@@ -101,11 +102,11 @@ pub(crate) struct LanguageCoordinator {
     /// parser registered by a newer reload.
     registration_lock: Mutex<()>,
     /// Makes each config/query/registry reload one state transition. Without
-    /// this, concurrent didChangeConfiguration and post-install reloads can
+    /// this, a concurrent didChangeConfiguration and a finished install could
     /// combine one settings payload's languages with another's search paths.
     settings_reload_lock: Mutex<()>,
-    /// Bumped by every `load_settings` (the only event that can make a
-    /// failed load succeed) before the hygiene clear. Read-validated against
+    /// Bumped by every `load_settings` and every finished install (the only
+    /// events that can make a failed load succeed). Read-validated against
     /// `failed_loads` entries; see there.
     load_generation: std::sync::atomic::AtomicU64,
     /// The oldest [`load_generation`](Self::load_generation) whose
@@ -565,13 +566,13 @@ impl LanguageCoordinator {
         self.prune_compiled_queries();
         self.config_store.update_from_settings(settings);
         self.clear_derived_languages();
-        // A reload (new search paths, or the post-install reload) is the only
-        // event that can turn a failed load into a success — bump the
+        // A reload is one of the two events (a finished install is the other)
+        // that can turn a failed load into a success — bump the
         // generation so every existing negative entry stops suppressing
         // (validity is read-side; see `failed_loads`). The stale entries stay:
         // they are how a later reload trial knows which languages documents
-        // were waiting for, which a reload that reparses nothing (the
-        // post-install one) does not retry. A success removes its entry.
+        // were waiting for, which a finished install does not retry. A success
+        // removes its entry.
         {
             let _registration = self
                 .registration_lock
@@ -709,10 +710,10 @@ impl LanguageCoordinator {
         // Snapshot before the trial: the held `Arc`s keep every currently
         // published query interned, so an unchanged re-read resolves to it.
         // Every registration and every recorded failure counts, whatever
-        // generation tagged it: a reload that invalidates no parse (the
-        // post-install one) leaves languages that open documents still use
-        // tagged with an older generation, and their re-read is as much this
-        // reload's job as a current one's.
+        // generation tagged it: a finished install leaves the failures from
+        // before it to the next document that needs them, and what an earlier
+        // reload retired may not have been loaded again yet. Their re-read is
+        // as much this reload's job as a current one's.
         let current = self.registered_languages();
         let failed: Vec<String> = self
             .failed_loads
@@ -4253,9 +4254,9 @@ mod tests {
         assert!(coordinator.failed_loads.len() <= MAX_REMEMBERED_FAILED_LOADS);
     }
 
-    /// A reload that reparses nothing (the post-install one) must not make
-    /// the trial forget a language a document failed to load: when its
-    /// parser appears later, an identical push has to pick it up.
+    /// An intervening reload must not make the trial forget a language a
+    /// document failed to load: when its parser appears later, an identical
+    /// push has to pick it up.
     #[test]
     fn reload_trial_retries_a_language_that_failed_before_an_intervening_reload() {
         let grammars = std::env::var("TREE_SITTER_GRAMMARS").unwrap_or_else(|_| {
@@ -4280,7 +4281,6 @@ mod tests {
         let coordinator = LanguageCoordinator::new();
         coordinator.load_settings(&settings);
         assert!(!coordinator.ensure_language_loaded("lua").success);
-        // The post-install reload of some other language.
         coordinator.load_settings(&settings);
 
         fs::create_dir_all(dir.path().join("parser")).unwrap();
@@ -4303,8 +4303,8 @@ mod tests {
         assert!(coordinator.ensure_language_loaded("lua").success);
     }
 
-    /// A reload that invalidates no parse (the post-install one) leaves a
-    /// language open documents still use tagged with an older generation.
+    /// A reload leaves a language open documents still use tagged with an
+    /// older generation until something loads it again.
     /// The trial must re-read it like a current one: here it no longer loads
     /// at all, which documents would see on the next reload.
     #[test]

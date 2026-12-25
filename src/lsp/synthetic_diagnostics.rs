@@ -39,11 +39,19 @@ pub(crate) enum SyntheticDiagnosticTrigger {
     Save,
 }
 
+/// Which settings and languages a pull was resolved with. Two parts, because
+/// an install changes the languages alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SurfaceGeneration {
+    pub(crate) settings: u64,
+    pub(crate) languages: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct SyntheticDiagnosticTaskKey {
     incarnation: u64,
     content_version: u64,
-    settings_generation: u64,
+    surface: SurfaceGeneration,
     trigger: SyntheticDiagnosticTrigger,
 }
 
@@ -77,19 +85,26 @@ impl SyntheticDiagnosticsManager {
     /// Also opportunistically cleans up finished tasks to prevent memory buildup.
     #[cfg(test)]
     pub(crate) fn register_task(&self, uri: Url, abort_handle: AbortHandle) -> bool {
-        self.register_task_for_lineage(uri, 0, 0, 0, SyntheticDiagnosticTrigger::Open, abort_handle)
+        self.register_task_for_lineage(
+            uri,
+            0,
+            0,
+            SurfaceGeneration::default(),
+            SyntheticDiagnosticTrigger::Open,
+            abort_handle,
+        )
     }
 
     /// Register work for one document version and trigger. Lexicographic
     /// lineage ordering prevents late old-lifetime/version work from replacing
-    /// newer work; at the same version and settings generation, save outranks
+    /// newer work; at the same version and surface generation, save outranks
     /// change, which outranks open.
     pub(crate) fn register_task_for_lineage(
         &self,
         uri: Url,
         incarnation: u64,
         content_version: u64,
-        settings_generation: u64,
+        surface: SurfaceGeneration,
         trigger: SyntheticDiagnosticTrigger,
         abort_handle: AbortHandle,
     ) -> bool {
@@ -106,7 +121,7 @@ impl SyntheticDiagnosticsManager {
         let key = SyntheticDiagnosticTaskKey {
             incarnation,
             content_version,
-            settings_generation,
+            surface,
             trigger,
         };
         match self.active_tasks.entry(uri) {
@@ -145,7 +160,7 @@ impl SyntheticDiagnosticsManager {
         uri: Url,
         incarnation: u64,
         content_version: u64,
-        settings_generation: u64,
+        surface: SurfaceGeneration,
         trigger: SyntheticDiagnosticTrigger,
         future: F,
     ) -> bool
@@ -162,7 +177,7 @@ impl SyntheticDiagnosticsManager {
             uri,
             incarnation,
             content_version,
-            settings_generation,
+            surface,
             trigger,
             task.abort_handle(),
         );
@@ -265,7 +280,7 @@ mod tests {
             key: SyntheticDiagnosticTaskKey {
                 incarnation: 0,
                 content_version: 0,
-                settings_generation: 0,
+                surface: SurfaceGeneration::default(),
                 trigger: SyntheticDiagnosticTrigger::Open,
             },
             abort_handle: Some(abort_handle),
@@ -317,7 +332,7 @@ mod tests {
             uri.clone(),
             2,
             0,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Open,
             reopened_handle.clone(),
         );
@@ -328,7 +343,7 @@ mod tests {
             uri,
             1,
             0,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             late_old_handle.clone(),
         );
@@ -355,7 +370,7 @@ mod tests {
             uri.clone(),
             1,
             2,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             saved_handle.clone(),
         );
@@ -366,7 +381,7 @@ mod tests {
             uri,
             1,
             1,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Open,
             late_open_handle.clone(),
         );
@@ -387,7 +402,7 @@ mod tests {
             uri.clone(),
             1,
             2,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             saved_handle.clone(),
         );
@@ -398,7 +413,7 @@ mod tests {
             uri,
             1,
             2,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Change,
             late_change_handle.clone(),
         );
@@ -424,7 +439,7 @@ mod tests {
             uri.clone(),
             1,
             2,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             async move {
                 let _ = finished_tx.send(());
@@ -440,7 +455,7 @@ mod tests {
             uri,
             1,
             2,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Change,
             async move {
                 task_ran.store(true, Ordering::Release);
@@ -459,7 +474,10 @@ mod tests {
             uri.clone(),
             1,
             2,
-            1,
+            SurfaceGeneration {
+                settings: 1,
+                languages: 0
+            },
             SyntheticDiagnosticTrigger::Save,
             async move {
                 let _ = saved_tx.send(());
@@ -474,7 +492,10 @@ mod tests {
             uri,
             1,
             2,
-            2,
+            SurfaceGeneration {
+                settings: 2,
+                languages: 0
+            },
             SyntheticDiagnosticTrigger::Change,
             async move {
                 let _ = change_tx.send(());
@@ -493,7 +514,7 @@ mod tests {
             uri.clone(),
             1,
             1,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             saved_handle.clone(),
         );
@@ -504,7 +525,7 @@ mod tests {
             uri,
             1,
             1,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Open,
             async move {
                 task_ran.store(true, Ordering::Release);
@@ -525,7 +546,7 @@ mod tests {
             Url::parse("file:///after-shutdown.md").unwrap(),
             1,
             1,
-            0,
+            SurfaceGeneration::default(),
             SyntheticDiagnosticTrigger::Save,
             async move {
                 task_ran.store(true, Ordering::Release);
