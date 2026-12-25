@@ -249,7 +249,8 @@ Partially implemented:
     because the next edit would wait with it. In a document at rest, it arrives even
     with an edit right behind it.
 
-    Measured on an idle machine with ten cores, as lost saves of the edited block:
+    Measured on a machine with ten cores, about 80% or more of them idle, as lost
+    saves of the edited block:
 
     | Messages | Blocks | Lost |
     |---|---|---|
@@ -260,11 +261,12 @@ Partially implemented:
     | edit, 5 ms, save and next edit | 1,500 | 7 of 200; 111 if an overtaken save is always dropped |
     | document at rest, save and next edit | 301 and 1,501 | none of 20 each |
     | edit and save, 20 ms, next edit | 13,000 (400 KB) | all |
-    | the same after 50 ms | 13,000 | 1 of 10; with full-text sync all |
-    | the same after 100 ms | 13,000 | 2 of 10; with full-text sync 0 to 4 of 10 |
+    | the same after 50 ms | 13,000 | 2 of 20; with full-text sync all |
+    | the same after 100 ms | 13,000 | 2 of 20; with full-text sync none of 10 in one run, 9 of 10 in another |
     | the same after 200 ms, full-text sync | 13,000 | none of 10 |
 
-    On a busy machine these times grow.
+    With 13,000 blocks, parsing takes about as long as the 100 ms, so the result
+    changes from run to run. On a busy machine these times grow.
 
     Synthetic diagnostic collection registers an abortable background waiter
     for that exact saved incarnation/version and snapshots only after its tree
