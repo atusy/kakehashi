@@ -492,6 +492,29 @@ mod tests {
         );
     }
 
+    /// Settings holding nothing are a trigger, also when they are the empty
+    /// Lua table that Neovim writes as `[]`.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn an_empty_lua_table_pushed_as_settings_pulls() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let (service, pulls) =
+            initialized_server_answering(serde_json::Value::Null, vec![serde_json::json!({})])
+                .await;
+
+        service
+            .inner()
+            .did_change_configuration_impl(
+                tower_lsp_server::ls_types::DidChangeConfigurationParams {
+                    settings: serde_json::json!([]),
+                },
+            )
+            .await;
+
+        assert_eq!(pulls.lock().unwrap().len(), 1);
+    }
+
     /// Adding a folder behind the first one leaves the selected root where it
     /// was, so the configuration already read still describes it.
     #[tokio::test]
@@ -564,21 +587,24 @@ mod tests {
     }
 
     /// An answer that holds nothing for kakehashi — only keys the editor keeps
-    /// in the same section — says the client configures nothing here now, so
-    /// it withdraws what the previous answer configured.
+    /// in the same section, or the empty Lua table that Neovim writes as `[]` —
+    /// says the client configures nothing here now, so it withdraws what the
+    /// previous answer configured.
+    #[rstest::rstest]
+    #[case::editor_keys_only(serde_json::json!({ "trace": { "server": "off" } }))]
+    #[case::empty_lua_table(serde_json::json!([]))]
     #[tokio::test]
     #[serial(xdg_env)]
-    async fn an_answer_with_nothing_for_kakehashi_withdraws_the_previous_one() {
+    async fn an_answer_with_nothing_for_kakehashi_withdraws_the_previous_one(
+        #[case] nothing: serde_json::Value,
+    ) {
         let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
         let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
         let first = tempfile::tempdir().expect("failed to create workspace dir");
 
         let (service, _pulls) = initialized_server_answering(
             serde_json::json!([folder(first.path(), "first")]),
-            vec![
-                language_server("old-server"),
-                serde_json::json!({ "trace": { "server": "off" } }),
-            ],
+            vec![language_server("old-server"), nothing],
         )
         .await;
         let server = service.inner();

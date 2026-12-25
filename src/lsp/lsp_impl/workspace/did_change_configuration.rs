@@ -74,14 +74,16 @@ fn kakehashi_targeted_payload(object: serde_json::Map<String, Value>) -> serde_j
     Value::Object(object)
 }
 
-/// Whether a pushed `settings` says nothing at all — `null`, or an object with
-/// no keys. Distinct from a payload that mentions only settings kakehashi does
+/// Whether client settings say nothing at all — `null`, or an object with no
+/// keys, which Neovim writes as `[]` when it comes from an empty Lua table.
+/// Distinct from a payload that mentions only settings kakehashi does
 /// not own, which is a statement about other servers and still says nothing
 /// about this one, but which the unknown-key path reports on.
 fn carries_no_payload(settings: &Value) -> bool {
     match settings {
         Value::Null => true,
         Value::Object(object) => object.is_empty(),
+        Value::Array(array) => array.is_empty(),
         _ => false,
     }
 }
@@ -409,10 +411,7 @@ impl Kakehashi {
 
         // Nothing for kakehashi: a push that says nothing changes nothing, but
         // an answer that says nothing withdraws the previous answer.
-        let parsed = if settings_value
-            .as_object()
-            .is_some_and(serde_json::Map::is_empty)
-        {
+        let parsed = if carries_no_payload(&settings_value) {
             None
         } else {
             match serde_json::from_value::<RawWorkspaceSettings>(settings_value) {
