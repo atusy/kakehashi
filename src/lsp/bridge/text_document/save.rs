@@ -170,7 +170,9 @@ impl LanguageServerPool {
     /// under the transition the record is what the didSave will follow.
     ///
     /// The next edit and the requests behind it wait for the caller. This
-    /// therefore waits for nothing: a region whose locks are taken is left out.
+    /// therefore waits neither for the connections nor for a transition, which
+    /// others keep while they wait themselves: a region for which one of them is
+    /// taken is left out.
     /// Requests of other documents need the connections as well, so they are
     /// given back after each region.
     pub(crate) fn forward_did_save_to_docs_holding_saved_content(
