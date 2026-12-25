@@ -27,9 +27,10 @@ struct SchedState {
     /// watermark). The latest scheduled edit wins; a single coalesced parse
     /// covers the whole contiguous run up to here.
     ticket: Option<u64>,
-    /// Never sent on: it is dropped with this entry when the loop ends, which
-    /// tells [`ParseScheduler::wait_for_running`].
-    running: tokio::sync::watch::Sender<()>,
+    /// Those that [`ParseScheduler::wait_until_forwarded`], in order of arrival.
+    /// Dropping a sender releases its waiter, so the end of the loop releases
+    /// them, too, however it ends.
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Coalescing scheduler: at most one parse loop runs per document at a time.
@@ -84,7 +85,7 @@ impl ParseScheduler {
                     parsing: true,
                     dirty: false,
                     ticket,
-                    running: tokio::sync::watch::Sender::default(),
+                    waiters: Vec::new(),
                 });
                 true
             }
@@ -146,22 +147,40 @@ impl ParseScheduler {
         self.states.remove(uri);
     }
 
-    /// Wait until the loops that run now have ended, for at most `limit`. A loop
-    /// also sends the servers the text it parsed, so they have been sent every
-    /// edit that was scheduled before the call. Typing on keeps a loop running,
-    /// which is what the limit is for.
-    pub(crate) async fn wait_for_running(&self, limit: Duration) {
-        let running: Vec<_> = self
+    /// The current pass has sent the servers the text it parsed. Releases those
+    /// who wait for that, unless an edit came in meanwhile: then the pass may
+    /// have been overtaken and have sent nothing.
+    pub(crate) fn forwarded(&self, uri: &Url) {
+        if let Some(mut state) = self.states.get_mut(uri)
+            && !state.dirty
+        {
+            state.waiters.clear();
+        }
+    }
+
+    /// Wait until the loops that run now have [forwarded](Self::forwarded) the
+    /// edits scheduled so far, or have ended. Returns `false` if that takes
+    /// longer than `limit`, which it can while the user goes on typing.
+    ///
+    /// Waiters are released in the order of their calls: two commands behind one
+    /// edit must not change places.
+    pub(crate) async fn wait_until_forwarded(&self, limit: Duration) -> bool {
+        let forwarded: Vec<_> = self
             .states
-            .iter()
-            .map(|state| state.running.subscribe())
+            .iter_mut()
+            .map(|mut state| {
+                let (waiter, forwarded) = tokio::sync::oneshot::channel();
+                state.waiters.push(waiter);
+                forwarded
+            })
             .collect();
-        let all_ended = async {
-            for mut loop_running in running {
-                while loop_running.changed().await.is_ok() {}
+        let all_forwarded = async {
+            for forwarded in forwarded {
+                // An error, always: nothing is sent, the sender is dropped.
+                let _ = forwarded.await;
             }
         };
-        let _ = tokio::time::timeout(limit, all_ended).await;
+        tokio::time::timeout(limit, all_forwarded).await.is_ok()
     }
 }
 
@@ -325,55 +344,74 @@ mod tests {
         );
     }
 
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    /// Start to wait, and note `name` when it is over.
+    async fn waiter(
+        s: &Arc<ParseScheduler>,
+        over: &Arc<std::sync::Mutex<Vec<usize>>>,
+        name: usize,
+    ) -> tokio::task::JoinHandle<()> {
+        let (s, over) = (Arc::clone(s), Arc::clone(over));
+        let waiting = tokio::spawn(async move {
+            assert!(s.wait_until_forwarded(LIMIT).await);
+            over.lock().unwrap().push(name);
+        });
+        tokio::task::yield_now().await;
+        waiting
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn waiting_ends_with_the_loops_that_ran_at_its_start_or_at_the_limit() {
-        const LIMIT: Duration = Duration::from_secs(1);
+    async fn waiters_go_on_in_order_once_their_edits_are_forwarded() {
         let s = Arc::new(ParseScheduler::default());
-        let (u, other) = (uri(), Url::parse("file:///other.rs").unwrap());
+        let u = uri();
+        let over = Arc::default();
         let start = tokio::time::Instant::now();
-        s.wait_for_running(LIMIT).await;
-        assert_eq!(start.elapsed(), Duration::ZERO, "nothing runs");
+        assert!(s.wait_until_forwarded(LIMIT).await, "nothing runs");
 
         s.schedule(&u, Some(1));
-        let waiting = tokio::spawn({
-            let s = Arc::clone(&s);
-            async move { s.wait_for_running(LIMIT).await }
-        });
-        tokio::task::yield_now().await;
-        s.schedule(&other, Some(1));
+        let mut waiting = Vec::new();
+        for name in 0..20 {
+            waiting.push(waiter(&s, &over, name).await);
+        }
         s.start_pass(&u);
         s.schedule(&u, Some(2));
+        s.forwarded(&u);
         assert!(s.finish(&u), "another pass follows");
         tokio::task::yield_now().await;
-        assert!(!waiting.is_finished(), "the loop goes on");
-        s.start_pass(&u);
-        s.finish(&u);
-        waiting.await.unwrap();
-        assert_eq!(
-            start.elapsed(),
-            Duration::ZERO,
-            "a later loop is not waited for"
-        );
+        assert!(over.lock().unwrap().is_empty(), "the pass was overtaken");
 
-        s.finish(&other);
+        s.start_pass(&u);
+        // The loop goes on with other work, and with edits that come later.
+        s.forwarded(&u);
         s.schedule(&u, Some(3));
-        let waiting = tokio::spawn({
-            let s = Arc::clone(&s);
-            async move { s.wait_for_running(LIMIT).await }
-        });
-        tokio::task::yield_now().await;
-        s.start_pass(&u);
-        s.finish(&u);
-        s.schedule(&u, Some(4));
+        for waiting in waiting {
+            waiting.await.unwrap();
+        }
+        assert_eq!(*over.lock().unwrap(), Vec::from_iter(0..20));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ends_with_the_loop_or_at_the_limit() {
+        let s = Arc::new(ParseScheduler::default());
+        let (u, other) = (uri(), Url::parse("file:///other.rs").unwrap());
+        let over = Arc::default();
+        let start = tokio::time::Instant::now();
+        s.schedule(&u, Some(1));
+        let waiting = waiter(&s, &over, 0).await;
+        s.schedule(&other, Some(1));
+        s.clear(&u);
+        s.schedule(&u, Some(2));
         waiting.await.unwrap();
         assert_eq!(
             start.elapsed(),
             Duration::ZERO,
-            "nor one of the same document"
+            "loops that start later are not waited for"
         );
 
-        s.wait_for_running(LIMIT).await;
-        assert_eq!(start.elapsed(), LIMIT, "the last loop never ends");
+        assert!(!s.wait_until_forwarded(LIMIT).await);
+        assert_eq!(start.elapsed(), LIMIT);
     }
 
     #[test]
