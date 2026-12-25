@@ -794,13 +794,15 @@ impl InstallCoordinator {
             self.documents
                 .publish_giveup_snapshot(uri, expected_incarnation);
         }
+        if !applied.loaded {
+            // An install that cannot be loaded failed like any other: it waits
+            // for a retry.
+            self.auto_install
+                .record_query_repair_failure(language, self.cache.semantic_token_generation());
+        }
         if let Some(mut claim) = claim {
             if !applied.loaded {
                 claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
-                // An owned install that cannot be loaded failed like any
-                // other: it waits for a retry.
-                self.auto_install
-                    .record_query_repair_failure(language, self.cache.semantic_token_generation());
             }
             claim.complete_claim();
         }
@@ -1347,6 +1349,12 @@ mod tests {
 
         assert!(completion.same_lifetime);
         assert!(!completion.queries_reloaded);
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(PANICS_ON_LOAD, server.cache.semantic_token_generation()),
+            "the repair must wait for a retry"
+        );
     }
 
     #[tokio::test]
