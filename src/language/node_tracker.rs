@@ -2,8 +2,8 @@
 //!
 //! This module provides ULID-based identifiers for tree-sitter nodes — originally
 //! used for injection regions, now generalized for [node-reference-protocol](../../docs/architecture-decisions/node-reference-protocol.md) —
-//! that remain stable across document edits using position-based composite keys
-//! with START-priority invalidation.
+//! that remain stable across document edits using position-based composite keys.
+//! Nodes follow START-priority invalidation; bridge regions follow the tree.
 
 mod tree_scope;
 pub(crate) use tree_scope::{NodeTreeScope, UnresolvedTreeScope};
@@ -41,7 +41,8 @@ pub(crate) enum OtherNamedLayers<'a> {
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
 ///
 /// Uses position-based composite keys (start_byte, end_byte, kind, layer) per lazy-node-identity-tracking
-/// and applies START-priority invalidation rules to maintain stable ULIDs across edits.
+/// and maintains stable ULIDs across edits: START-priority invalidation for nodes, and for
+/// bridge regions the widest place, which the next parse pass checks against the tree.
 /// Originally introduced for injection regions; generalized for the Node Reference
 /// Protocol ([node-reference-protocol](../../docs/architecture-decisions/node-reference-protocol.md)).
 ///
@@ -282,8 +283,9 @@ impl UriEntries {
     /// Insert a (key, ulid) pair; both maps must remain in sync.
     ///
     /// Returns `Err(existing_ulid)` if a different ULID already occupies the
-    /// position. Caller decides what to do with the collision (the current
-    /// adjust_for_edits policy is "first wins").
+    /// position. Caller decides what to do with the collision (for nodes, the
+    /// current adjust_for_edits policy is "first wins"; contested regions all
+    /// end).
     fn insert(&mut self, key: PositionKey, tracked: TrackedUlid) -> std::result::Result<(), Ulid> {
         match self.forward.entry(key) {
             Entry::Vacant(e) => {
@@ -2211,7 +2213,8 @@ mod tests {
         assert_eq!(tracker.entries.get(&uri).unwrap().len(), 1);
     }
 
-    /// A request cannot tell whether the region that was at a start is gone.
+    /// A request does not name every region, so it cannot tell whether one that
+    /// overlaps is gone.
     #[test]
     fn a_request_does_not_pass_an_id_on() {
         let tracker = NodeTracker::new();

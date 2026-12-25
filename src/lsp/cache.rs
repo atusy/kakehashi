@@ -209,9 +209,8 @@ impl CacheCoordinator {
     /// Enables targeted cache invalidation: when an edit occurs, we can check
     /// which injection regions overlap and only invalidate those.
     ///
-    /// Region IDs are generated using `NodeTracker` which provides position-based
-    /// ULIDs. The same (uri, start_byte, end_byte, kind) always produces the same ULID,
-    /// enabling stable IDs across document edits when position adjustments are applied.
+    /// Region IDs come from `NodeTracker`, which passes the ID of a tracked region
+    /// on to the region of this tree that it must be.
     ///
     /// Also clears stale InjectionTokenCache entries for removed regions.
     ///
@@ -397,13 +396,13 @@ impl CacheCoordinator {
 
             // Mint reconciliation step (parse-snapshot ADR §3): map the
             // pass's region geometry to tracker ULIDs in ONE latch-gated
-            // batch — reusing an existing id by position, minting a fresh
-            // one for a genuinely new region — instead of an inline
+            // batch — reusing the id of the region it must be, minting a
+            // fresh one where that is unclear — instead of an inline
             // per-region mint. The latch check runs under the tracker
             // entry's exclusive lock (the lock the didChange edit-shift also
             // takes), so a passing batch is correct-at-birth and needs no
             // purge set; a refused batch minted NOTHING. Refusal means an
-            // edit outran this pass: withhold every region-id-bearing
+            // edit, a close or a reload outran this pass: withhold every region-id-bearing
             // product (readers fall back inline, byte-identically to the
             // pre-lever path) and defer identity to the next current pass —
             // the tracker is meanwhile kept live by the ordinary didChange
