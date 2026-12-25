@@ -120,9 +120,10 @@ async fn commit_synthetic_diagnostics_when_current(
     outcome: PullLayerOutcome,
 ) {
     // Keep the saved-lineage check and cache/wire commit in the same edit-lock
-    // critical section. A didChange therefore either aborts this task before
-    // mutating the document, or runs strictly after the saved diagnostics have
-    // been published; it cannot let an older pull overwrite a newer edit.
+    // critical section, so that a close clears what is committed here. An edit
+    // does not wait for the lock: it can abort this task even while it sends.
+    // The wire gate then still counts the send as owed, and the pull of the
+    // edited text replaces the result.
     let edit_lock = documents.edit_lock(uri);
     let edit_guard = edit_lock.lock().await;
     let is_current = documents.get(uri).is_some_and(|document| {
