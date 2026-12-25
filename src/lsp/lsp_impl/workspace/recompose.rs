@@ -35,9 +35,8 @@ impl Kakehashi {
 
     /// Fold the client's `layers` over `base`, the defaults-and-files prefix of
     /// an earlier load, without reading any file — for when only a client
-    /// layer changed. The files keep the reading they had when the root was
-    /// selected, so a file saved half-edited since cannot drop out of effect
-    /// because the editor's settings changed.
+    /// layer changed. A file saved half-edited since that load cannot drop out
+    /// of effect then because the editor's settings changed.
     pub(super) async fn recompose_client_layers(
         &self,
         base: RawWorkspaceSettings,
