@@ -38,7 +38,9 @@ use crate::language::injection::LinePrefixes;
 /// they are all the edit holds for the document, in one array. Spread over
 /// several `TextDocumentEdit`s, which apply one after another, they are only
 /// checked; so they are beside edits the server addressed to the host
-/// document itself, which they would share an array or a sequence with.
+/// document itself, which they would share an array or a sequence with, and
+/// beside a file operation on it (a rename, a deletion), which leaves open
+/// what document the edit then finds under that URI.
 /// Such a host-addressed edit is only ever checked
 /// ([`workspace_edit_within_region`],
 /// [`workspace_edit_preserves_line_prefixes`]): it is in host coordinates
@@ -80,8 +82,9 @@ pub(crate) fn transform_workspace_edit_into_region(
 
     // Counted before the transform re-keys anything: afterwards the two
     // kinds share the host URI.
-    let one_array =
-        arrays_of(edit, request_virtual_uri) == 1 && arrays_of(edit, host_uri.as_str()) == 0;
+    let one_array = arrays_of(edit, request_virtual_uri) == 1
+        && arrays_of(edit, host_uri.as_str()) == 0
+        && !has_file_operation_on(edit, host_uri.as_str());
     let mut refusal = None;
     let mut place = |edits: &mut dyn Iterator<Item = &mut TextEdit>| {
         let mut edits: Vec<&mut TextEdit> = edits.collect();
@@ -138,6 +141,21 @@ fn arrays_of(edit: &WorkspaceEdit, uri: &str) -> usize {
             .count(),
     };
     usize::from(in_changes) + in_document_changes
+}
+
+/// Whether `edit` creates, renames (from or to) or deletes `uri`.
+fn has_file_operation_on(edit: &WorkspaceEdit, uri: &str) -> bool {
+    let Some(DocumentChanges::Operations(ops)) = &edit.document_changes else {
+        return false;
+    };
+    ops.iter().any(|op| match op {
+        DocumentChangeOperation::Edit(_) => false,
+        DocumentChangeOperation::Op(ResourceOp::Create(create)) => create.uri.as_str() == uri,
+        DocumentChangeOperation::Op(ResourceOp::Rename(rename)) => {
+            rename.old_uri.as_str() == uri || rename.new_uri.as_str() == uri
+        }
+        DocumentChangeOperation::Op(ResourceOp::Delete(delete)) => delete.uri.as_str() == uri,
+    })
 }
 
 /// Whether a `WorkspaceEdit` contains at least one actual change.
@@ -2655,6 +2673,49 @@ mod tests {
                 "{shape}"
             );
         }
+    }
+
+    #[test]
+    fn transform_into_region_only_checks_beside_a_file_operation_on_the_host_document() {
+        // `documentChanges` apply in order: after such an operation the host
+        // URI names no document, or another one than the prefixes were read
+        // from.
+        let region = quoted_ab();
+        let virtual_uri = make_virtual_uri_string();
+        let host_uri = make_host_uri();
+        let beside = |operation: serde_json::Value, text_edit: serde_json::Value| {
+            transform_workspace_edit_into_region(
+                &mut parse_workspace_edit(json!({ "documentChanges": [
+                    operation,
+                    { "textDocument": { "uri": virtual_uri, "version": 1 }, "edits": [text_edit] }
+                ] })),
+                &virtual_uri,
+                &host_uri,
+                &region.offset,
+                region.region_end,
+            )
+        };
+        let host = host_uri.as_str();
+        for operation in [
+            json!({ "kind": "rename", "oldUri": host, "newUri": "file:///new.md" }),
+            json!({ "kind": "rename", "oldUri": "file:///old.md", "newUri": host }),
+            json!({ "kind": "delete", "uri": host }),
+            json!({ "kind": "create", "uri": host }),
+        ] {
+            assert_eq!(
+                beside(operation.clone(), adds_a_line()),
+                Err(RegionEditRefusal::BreaksLinePrefixes),
+                "{operation}"
+            );
+        }
+        // An operation on another file says nothing about the host document.
+        assert_eq!(
+            beside(
+                json!({ "kind": "create", "uri": "file:///new.lua" }),
+                adds_a_line()
+            ),
+            Ok(())
+        );
     }
 
     #[test]
