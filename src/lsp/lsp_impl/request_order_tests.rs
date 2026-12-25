@@ -307,7 +307,9 @@ async fn applying_the_edit_wakes_the_request_while_the_handler_still_runs() {
             polls += 1;
             if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
                 assert!(request.is_woken(), "waits for more than the edit");
-                assert_eq!(text(request.into_inner()).await, new);
+                let mut request = request.into_inner();
+                assert!(poll(&mut request), "woken, but still waits");
+                assert_eq!(text(request).await, new);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
