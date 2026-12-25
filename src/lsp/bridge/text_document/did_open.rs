@@ -398,6 +398,9 @@ impl LanguageServerPool {
             let (_edit_guard, lifecycle_guard) = match revision.as_ref() {
                 Some(revision) => loop {
                     let edit_guard = revision.edit_lock.lock().await;
+                    if is_superseded() {
+                        return OpenOutcome::NotOpened;
+                    }
                     if let Ok(lifecycle_guard) = lifecycle.try_write() {
                         break (Some(edit_guard), lifecycle_guard);
                     }
@@ -412,9 +415,6 @@ impl LanguageServerPool {
                 },
                 None => (None, lifecycle.write().await),
             };
-            if is_superseded() {
-                return OpenOutcome::NotOpened;
-            }
             let current_incarnation = self.current_host_incarnation(host_uri);
             if current_incarnation != Some(expected_incarnation) {
                 drop(lifecycle_guard);
@@ -1063,6 +1063,54 @@ mod tests {
             edit_lock.try_lock().is_ok(),
             "repair must release the edit lock"
         );
+    }
+
+    /// In line for the lifecycle lock, it would hold up every later request.
+    #[tokio::test]
+    async fn repair_of_a_superseded_text_does_not_wait_for_a_host_request() {
+        let pool = LanguageServerPool::new();
+        let key = crate::lsp::bridge::ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(handle).await;
+        let host_uri = test_host_uri("superseded_behind_request");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let edit_lock = tokio::sync::Mutex::new(());
+        let read = || {
+            Some(crate::lsp::bridge::HostRevision {
+                incarnation: 1,
+                content_version: 2,
+            })
+        };
+
+        let lifecycle = pool.host_lifecycle_lock(&host_uri);
+        let _host_request = lifecycle.read().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pool.eager_open_virtual_documents(
+                "test-server",
+                &devnull_config(),
+                &host_uri,
+                &url_to_uri(&host_uri),
+                OpenExpectation {
+                    incarnation: 1,
+                    connection: Some(&key),
+                    expected_connection: None,
+                    revision: Some(super::OpenRevision {
+                        content_version: 1,
+                        edit_lock: &edit_lock,
+                        read: &read,
+                    }),
+                },
+                vec![super::super::super::coordinator::BridgeInjection {
+                    language: "lua".into(),
+                    region_id: TEST_ULID_LUA_0.into(),
+                    content: "print('old')".into(),
+                }],
+            ),
+        )
+        .await
+        .expect("the repair must not wait for the request");
+        assert_eq!(outcome, OpenOutcome::NotOpened);
     }
 
     #[tokio::test]
