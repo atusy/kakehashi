@@ -467,7 +467,12 @@ impl DiagnosticPublisher {
     async fn prefetch_open_pull_fallback_diagnostics(&self) -> Option<ForwardedPrefetchSummary> {
         let mut tasks = tokio::task::JoinSet::new();
         let mut summary = ForwardedPrefetchSummary::default();
+        let revision_of = |uri: &Url| {
+            let document = self.documents.get(uri)?;
+            Some((document.incarnation(), document.content_version()))
+        };
         for uri in self.documents.open_uris() {
+            let revision = revision_of(&uri);
             let Some(snapshot) = self.snapshot_preparer.prepare_diagnostic_snapshot(&uri) else {
                 // No snapshot conflates two very different states. A document
                 // that is gone or has no detectable language is covered: the
@@ -476,11 +481,14 @@ impl DiagnosticPublisher {
                 // (didChange cleared the tree, parse pending or given up,
                 // settings-reload invalidate) IS answerable by the editor's
                 // re-pull (bounded tree wait + tree-less host layer), so this
-                // prefetch cannot vouch for it — safe direction: nudge.
+                // prefetch cannot vouch for it — safe direction: nudge. The same
+                // goes for a document that was edited meanwhile, whose parse can
+                // be complete again by now.
                 if self
                     .documents
                     .get(&uri)
                     .is_some_and(|doc| !doc.has_current_tree())
+                    || revision_of(&uri).is_some_and(|now| Some(now) != revision)
                 {
                     summary.coverage_incomplete = true;
                 }
