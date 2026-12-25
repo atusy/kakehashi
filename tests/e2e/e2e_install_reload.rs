@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -25,8 +25,18 @@ impl HeldInstall {
     fn new() -> Self {
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path().join("kakehashi");
-        copy_dir(&test_data_dir().join("parser"), &root.join("parser"));
-        copy_dir(&test_data_dir().join("queries"), &root.join("queries"));
+        // Not the whole directory: other tests may be installing into it.
+        std::fs::create_dir_all(root.join("parser")).unwrap();
+        for language in ["markdown", "markdown_inline", "lua"] {
+            let library = format!("parser/{language}.{}", std::env::consts::DLL_EXTENSION);
+            std::fs::copy(test_data_dir().join(&library), root.join(&library)).unwrap();
+            let queries = format!("queries/{language}");
+            std::fs::create_dir_all(root.join(&queries)).unwrap();
+            for file in std::fs::read_dir(test_data_dir().join(&queries)).unwrap() {
+                let file = file.unwrap();
+                std::fs::copy(file.path(), root.join(&queries).join(file.file_name())).unwrap();
+            }
+        }
         // Fresh metadata, so that the support check asks no one.
         std::fs::create_dir_all(root.join("cache")).unwrap();
         std::fs::write(
@@ -67,19 +77,6 @@ impl HeldInstall {
             std::fs::rename(self.aside(&file()), self.root().join(file())).unwrap();
         }
         self.lock.unlock().unwrap();
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
     }
 }
 
