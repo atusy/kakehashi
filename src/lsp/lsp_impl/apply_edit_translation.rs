@@ -5,8 +5,8 @@
 //! in virtual coordinates. Before the bridge forwards the request to the
 //! editor, [`ApplyEditTranslator`] rewrites those edits back to the host
 //! document via the shared
-//! [`transform_workspace_edit_to_host`] (the same transform rename responses
-//! use), so the editor applies the edit to the real file at the right spot.
+//! [`transform_workspace_edit_into_region`] (the same transform rename
+//! responses use), so the editor applies the edit to the real file at the right spot.
 //!
 //! The host/virt distinction is made from the edit itself, not the connection:
 //! an edit that touches **no** virtual URIs (every edit from a host-layer
@@ -81,7 +81,7 @@
 //! whole edit instead, so responses for edits that actually apply anything
 //! keep their index.
 //!
-//! [`transform_workspace_edit_to_host`]: crate::lsp::bridge::transform_workspace_edit_to_host
+//! [`transform_workspace_edit_into_region`]: crate::lsp::bridge::transform_workspace_edit_into_region
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1312,9 +1312,9 @@ mod tests {
     fn transform_params_to_host_rejects_prefix_breaking_edit() {
         // A blockquote region (per-line `> ` prefixes, width 2): a downstream
         // multi-line replacement translates to a host range containing the
-        // interior lines' prefixes, but its newText carries none — applying it
-        // would strip the prefixes and break the blockquote. Reject with
-        // applied:false, never corrupt.
+        // interior lines' prefixes, but its newText carries none, and this
+        // offset does not tell what they say. Reject with applied:false,
+        // never corrupt.
         let uri = virtual_uri("01ARZ3NDEKTSV4RRFFQ69G5FAV");
         let mut params = params_with_edit(json!({
             "changes": { uri.clone(): [{

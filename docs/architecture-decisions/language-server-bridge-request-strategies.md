@@ -199,11 +199,21 @@ its first with it.
 Such an edit is rewritten, not refused, when the region has **one prefix**:
 every line holding text carries the same host text ahead of it, made of `>`
 markers and whitespace only — the reading the formatting pipeline uses
-(concatenated-formatting-pipeline). Text of any other kind ahead of a line,
-such as a comment leader a query left out of the region, is the host's own and
-is never repeated. That every line has the same text ahead of it is no evidence
-to the contrary: a string whose lines all open with an escape its query excludes
-looks just like that. With one prefix:
+(concatenated-formatting-pipeline). The prefixes are read by comparison: each
+line of the region must be the host's line behind its prefix, character for
+character, and nothing but a prefix may follow the last one. Text of any other
+kind that a query left out of the region — a comment leader ahead of a line, an
+expansion in the middle or at the end of one — is the host's own: it is never
+repeated, and a region with such text has no prefix at all, for a line added
+beside it could tear it from what it belongs to. That every line has the same
+text ahead of it is no evidence to the contrary: a string whose lines all open
+with an escape its query excludes looks just like that.
+
+The comparison is made when an edit is first placed in a region, from the
+snapshot the region was read from. It is not part of discovery, which visits
+every region on every change of the host.
+
+With one prefix:
 
 - A line the edit adds takes the prefix. Left empty, it takes the prefix
   without its trailing whitespace (`>`, or nothing in a list item), as the host
@@ -256,30 +266,28 @@ refused whole, never clamped:
   apply one after another, so the later ones are not positioned in the
   document the prefixes were read from.
 - **The request's own edits beside ones the server addressed to the host
-  document**, or beside a file operation on it. They would share an array or a
-  sequence with edits the rewrite never read, or follow an operation that leaves
-  open which document they reach.
+  document**, or beside a file operation. They would share an array or a
+  sequence with edits the rewrite never read, or follow an operation that may
+  leave another document under that URI. An array without edits is none.
 - **A region without one prefix** (lines of text behind different prefixes,
   such as a lazy continuation line). Where all of them are markers and
   indentation but not the same (a list item indented by tabs here and by spaces
   there), text on a blank line with yet another prefix is refused as well: what
-  it lacks is not known.
-- **A line opening with whitespace behind a bare marker** (`>a` rather than
-  `> a`). The container would take the first of it for its own.
-- **A new text ending in a lone CR.** Right ahead of an LF it adds no line —
-  the two read as one CRLF, as when a formatter turns LF into CRLF — and the
-  offsets do not tell what stands behind the range. For the same reason a new
-  text that opens with an LF at a line's start is refused where a lone CR ends a
-  line of the region.
+  it lacks is not known. So is text in a region of blank lines only, once the
+  closing fence or a marker shows that it is in a container.
+- **A block written right behind its marker** (`>a` rather than `> a`). The
+  container would take the first space of an added line, or of text on a blank
+  one, for its own.
+- **A region with a lone CR ending a line, or the line ahead of it.** An added
+  LF could join the CR into one line break. A new text ending in a lone CR is
+  refused in any region: right ahead of an LF it adds no line — the two read as
+  one CRLF, as when a formatter turns LF into CRLF — and the offsets do not tell
+  what stands behind the range.
 
 One gap is open: a fence that nothing closes, holding a single line of text
 (`> ```lua` and `> a` at the end of the document). The grammar excludes nothing
 from such a region, so it looks like one that opens after a delimiter on its
 line, whose further lines have no prefix, and a line added there gets none.
-
-Refusal was the only rule at first, because a region's offsets recorded how
-wide each prefix is and not what it says. The text now travels with an offset
-built from a live parse.
 
 #### textDocument/completion
 
