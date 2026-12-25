@@ -57,8 +57,9 @@ impl LanguageCoordinator {
     /// and the loaded languages, publishing none of it yet.
     ///
     /// Loads that began earlier may have read older files or search paths, so
-    /// they are refused, and failures from before count no more. What is
-    /// registered stays valid. Blocking: reads files, and compiles the queries
+    /// they are refused, and on-demand failures from before count no more. What
+    /// is registered stays valid, and a configured parser that failed stays
+    /// refused until it loads. Blocking: reads files, and compiles the queries
     /// whose text is new.
     pub(crate) fn prepare_install_reload(
         &self,
