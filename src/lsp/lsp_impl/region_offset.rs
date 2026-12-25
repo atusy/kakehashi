@@ -612,6 +612,10 @@ mod tests {
         "10.   item\n\n      ```lua\n      a\n\t\n      b\n      ```\n",
         "      x"
     )]
+    #[case::marker_indented_differently(
+        "> - item\n>\n>   ```lua\n>   a\n >\n>   b\n>   ```\n",
+        ">   x"
+    )]
     // The line already has all of it.
     #[case::full_whitespace("- item\n\n  ```lua\n  a\n  \n  b\n  ```\n", "  x")]
     fn text_on_a_blank_line_of_a_nested_fence_is_given_the_lines_prefix(

@@ -2959,7 +2959,7 @@ mod tests {
             Container {
                 above: "",
                 prefix: "> ",
-                blank: &[">", "> ", ">\t"],
+                blank: &[">", "> ", ">\t", " >"],
             },
             Container {
                 above: "- item\n\n",
@@ -2984,7 +2984,7 @@ mod tests {
             Container {
                 above: "> - item\n>\n",
                 prefix: ">   ",
-                blank: &[">", ">   ", "> ", ">\t"],
+                blank: &[">", ">   ", "> ", ">\t", " >"],
             },
         ];
 
@@ -3003,7 +3003,7 @@ mod tests {
                     Just("if y then")
                 ]
                 .prop_map(Ok),
-                2 => (0usize..4).prop_map(Err),
+                2 => (0usize..20).prop_map(Err),
             ];
             (
                 proptest::sample::select(CONTAINERS),
