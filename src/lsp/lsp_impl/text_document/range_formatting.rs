@@ -115,7 +115,7 @@ impl Kakehashi {
                 return Ok(None);
             };
 
-            let all_regions = self.regions_to_format(&uri, &snapshot, injection_query.as_ref());
+            let all_regions = self.regions_to_format(&uri, &snapshot, injection_query.as_ref())?;
 
             if all_regions.is_empty() {
                 return Ok(None);
@@ -385,7 +385,7 @@ impl Kakehashi {
                 )
             });
 
-            finalize_formatting_edits(&snapshot, outer_join_set, cancel_state.token.clone()).await
+            finalize_formatting_edits(outer_join_set, cancel_state.token.clone()).await
         };
 
         // layer_method keys off "textDocument/formatting" ON PURPOSE: range
