@@ -640,10 +640,18 @@ mod tests {
 
     /// The parse of a host edit is published before the `didChange` goes
     /// downstream. An edit arriving in between was computed for the old text;
-    /// the new geometry would put it on the space after `x` (#1200).
+    /// the new geometry would put it on another character (#1200). The block keeps its
+    /// document wherever the host edit was, so its id refuses nothing.
     #[rstest::rstest]
+    #[case::inside(8..9, "", 5)]
+    #[case::first_byte_deleted(7..8, "", 5)]
+    #[case::first_word_replaced(7..12, "q", 2)]
+    #[case::text_added_at_the_start(7..7, "zz", 8)]
     #[tokio::test]
     async fn rejects_an_edit_until_the_server_was_sent_the_current_text(
+        #[case] range: std::ops::Range<usize>,
+        #[case] replacement: &str,
+        #[case] x_after: u32,
         #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
     ) {
         let connection = test_connection();
@@ -656,8 +664,7 @@ mod tests {
             .expect("the server holds the current text");
         assert_eq!(host_start(&translated), (1, 6));
 
-        // `local x` becomes `lcal x`.
-        host.edit(8..9, "");
+        host.edit(range, replacement);
         let reason = translator
             .translate(replace_char(&host, shape, 1, 6), &connection, 0)
             .await
@@ -668,11 +675,17 @@ mod tests {
         );
 
         assert_eq!(host.forward_to(&connection).await, Some(2));
+        if let Shape::Versioned = shape {
+            translator
+                .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+                .await
+                .expect_err("the version is that of the old text");
+        }
         let translated = translator
-            .translate(replace_char(&host, shape, 2, 5), &connection, 0)
+            .translate(replace_char(&host, shape, 2, x_after), &connection, 0)
             .await
             .expect("the server was sent the current text");
-        assert_eq!(host_start(&translated), (1, 5));
+        assert_eq!(host_start(&translated), (1, x_after));
     }
 
     /// A host edit outside the block sends no `didChange`: the server's text
