@@ -724,6 +724,27 @@ mod tests {
         );
     }
 
+    /// The code stands right behind the marker, which would take the added
+    /// line's first space for its own.
+    #[test]
+    fn an_indented_line_is_not_added_behind_a_bare_marker() {
+        let insert = |new_text| {
+            let host = "> ```lua\n>a\n>b\n> ```\n";
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                1,
+                new_text,
+            )
+        };
+        assert_eq!(insert("  x\n"), None);
+        assert_eq!(
+            insert("x\n").as_deref(),
+            Some("> ```lua\n>a\n>x\n>b\n> ```\n")
+        );
+    }
+
     /// An LF put right behind a lone CR ends no further line.
     #[test]
     fn a_line_break_that_joins_a_lone_cr_is_refused_in_a_nested_fence() {
