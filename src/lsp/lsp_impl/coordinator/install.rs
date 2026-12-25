@@ -768,7 +768,13 @@ impl InstallCoordinator {
                 target: "kakehashi::install",
                 "Loading {language:?} after its install did not finish: {error}"
             );
-            InstallApplied::default()
+            // How far it came is unknown, so nothing built until now may count
+            // as current.
+            self.cache.bump_semantic_token_generation();
+            InstallApplied {
+                load_events: Vec::new(),
+                loaded: self.language.has_parser_available(language),
+            }
         });
         if !applied.loaded
             && let Some(expected_incarnation) = expected_incarnation
