@@ -75,6 +75,9 @@ impl SettingsSource {
 pub struct SettingsLoadOutcome {
     pub settings: Option<WorkspaceSettings>,
     pub raw_settings: Option<RawWorkspaceSettings>,
+    /// Why `settings` is `None`. [`load_settings`] also puts it in `events`;
+    /// a replay leaves the report to its caller, who knows what happens next.
+    pub(crate) rejection: Option<String>,
     pub events: Vec<SettingsEvent>,
     /// Which deprecated keys the loaded layers spelled — see
     /// [`DeprecatedKeysSeen`] for why this is not an `events` entry.
@@ -632,13 +635,21 @@ pub fn load_settings(
     env_fn: impl Fn(&str) -> Option<String>,
     explicit: Option<ConfigFileLayers>,
 ) -> SettingsLoadOutcome {
-    load_settings_impl(
+    let mut outcome = load_settings_impl(
         root_path,
         ClientSettingsLayers::Serialized(override_settings),
         home,
         env_fn,
         explicit,
-    )
+    );
+    if let Some(rejection) = &outcome.rejection {
+        outcome.events.push(SettingsEvent::error(format!(
+            "Invalid configuration: {rejection}. \
+             This configuration has been discarded. \
+             Please correct the invalid settings or remove them from your config.",
+        )));
+    }
+    outcome
 }
 
 /// Reload settings while replaying already parsed client layers in their
@@ -740,12 +751,13 @@ fn load_settings_impl(
     // two are folded on their own first — a prefix, so the result is the
     // same — and kept, so the client layers can be rebuilt over them later.
     let base = fold_layers(std::iter::once(defaults).chain(config_layers));
-    let (raw_settings, settings) =
-        fold_client_layers(base.clone(), client_layers, home, &env_fn, &mut events);
+    let (raw_settings, settings, rejection) =
+        fold_client_layers(base.clone(), client_layers, home, &env_fn);
 
     SettingsLoadOutcome {
         settings,
         raw_settings,
+        rejection,
         events,
         deprecated_keys,
         empty_container_notice,
@@ -769,18 +781,18 @@ pub(crate) fn load_settings_over_base(
     env_fn: impl Fn(&str) -> Option<String>,
 ) -> SettingsLoadOutcome {
     let env_fn = crate::config::expand::with_kakehashi_defaults(env_fn);
-    let mut events = Vec::new();
     for settings in &mut client_layers {
         let _ = anchor_settings_paths(settings, root_path);
     }
     let empty_container_notice = empty_container_notice_for_layers(client_layers.iter());
     let base = Some(base);
-    let (raw_settings, settings) =
-        fold_client_layers(base.clone(), client_layers, home, &env_fn, &mut events);
+    let (raw_settings, settings, rejection) =
+        fold_client_layers(base.clone(), client_layers, home, &env_fn);
     SettingsLoadOutcome {
         settings,
         raw_settings,
-        events,
+        rejection,
+        events: Vec::new(),
         deprecated_keys: DeprecatedKeysSeen::default(),
         empty_container_notice,
         base,
@@ -788,19 +800,31 @@ pub(crate) fn load_settings_over_base(
 }
 
 /// Fold already-anchored client layers over `base`, and expand the result.
+/// Returns the merged settings, their expansion, and why there is none.
+///
+/// Failure here is never fatal on its own: it is the last, most permissive
+/// gate, and the layers that *are* strict have already been judged by the
+/// caller. Discarding the merge leaves `initialize` to start on programmed
+/// defaults, which is the documented policy for a client-supplied override.
 fn fold_client_layers(
     base: Option<RawWorkspaceSettings>,
     client_layers: Vec<RawWorkspaceSettings>,
     home: Option<&str>,
     env_fn: impl Fn(&str) -> Option<String>,
-    events: &mut Vec<SettingsEvent>,
-) -> (Option<RawWorkspaceSettings>, Option<WorkspaceSettings>) {
+) -> (
+    Option<RawWorkspaceSettings>,
+    Option<WorkspaceSettings>,
+    Option<String>,
+) {
     let merged = fold_layers(std::iter::once(base).chain(client_layers.into_iter().map(Some)));
-    let raw_settings = merged.clone();
-    (
-        raw_settings,
-        expand_merged_settings(merged, home, env_fn, events),
-    )
+    let expanded = merged
+        .as_ref()
+        .map(|settings| WorkspaceSettings::try_from_settings(settings, home, env_fn))
+        .transpose();
+    match expanded {
+        Ok(settings) => (merged, settings, None),
+        Err(errors) => (merged, None, Some(errors.to_string())),
+    }
 }
 
 /// Report settings written as an explicitly empty container, where that used to
@@ -895,34 +919,6 @@ fn emptied_container_names(settings: &RawWorkspaceSettings) -> Vec<String> {
     }
 
     named
-}
-
-/// Expand and validate the fully merged configuration, `initializationOptions`
-/// included.
-///
-/// Failure here is never fatal on its own: it is the last, most permissive
-/// gate, and the layers that *are* strict have already been judged by the
-/// caller. Discarding the merge leaves `initialize` to start on programmed
-/// defaults, which is the documented policy for a client-supplied override.
-fn expand_merged_settings(
-    merged: Option<RawWorkspaceSettings>,
-    home: Option<&str>,
-    env_fn: impl Fn(&str) -> Option<String>,
-    events: &mut Vec<SettingsEvent>,
-) -> Option<WorkspaceSettings> {
-    merged.and_then(|settings| {
-        match WorkspaceSettings::try_from_settings(&settings, home, env_fn) {
-            Ok(settings) => Some(settings),
-            Err(errs) => {
-                events.push(SettingsEvent::error(format!(
-                    "Invalid configuration: {errs}. \
-                     This configuration has been discarded. \
-                     Please correct the invalid settings or remove them from your config.",
-                )));
-                None
-            }
-        }
-    })
 }
 
 fn expand_implicit_file_entry(
@@ -2672,19 +2668,23 @@ mod tests {
     /// The last expansion gate stays non-fatal: it also carries
     /// `initializationOptions`, whose failures must not abort startup.
     #[test]
+    #[serial(xdg_env)]
     fn merged_expansion_failure_discards_settings_without_aborting() {
-        let merged = RawWorkspaceSettings {
-            search_paths: Some(vec!["$UNDEFINED_VAR/parsers".to_string()]),
-            ..Default::default()
-        };
-        let mut events = Vec::new();
-
-        let settings = expand_merged_settings(
-            Some(merged),
-            None,
-            crate::config::make_env(&[]),
-            &mut events,
-        );
+        let config_home = TempDir::new().expect("config home");
+        let SettingsLoadOutcome {
+            settings, events, ..
+        } = with_xdg_config_home(config_home.path(), || {
+            load_settings(
+                None,
+                Some((
+                    SettingsSource::InitializationOptions,
+                    serde_json::json!({ "searchPaths": ["$UNDEFINED_VAR/parsers"] }),
+                )),
+                None,
+                crate::config::make_env(&[]),
+                None,
+            )
+        });
 
         assert!(settings.is_none());
         assert!(

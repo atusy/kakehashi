@@ -60,6 +60,13 @@ fn change_settings(client: &mut LspClient, section: Value) {
     answer_pull(client, section);
 }
 
+fn switch_project(client: &mut LspClient, from: &TempDir, to: &TempDir) {
+    client.send_notification(
+        "workspace/didChangeWorkspaceFolders",
+        json!({ "event": { "added": [folder(to)], "removed": [folder(from)] } }),
+    );
+}
+
 fn effective_settings(client: &mut LspClient) -> Value {
     client.send_request("kakehashi/internal/effectiveConfiguration", json!({}))["result"]
         ["settings"]
@@ -172,4 +179,68 @@ fn an_identical_answer_is_not_announced() {
         })
         .count();
     assert_eq!(announced, 0, "messages: {messages:?}");
+}
+
+/// The messages `kakehashi` showed the user while it dealt with `section`.
+fn shown_while_applying(client: &mut LspClient, section: Value) -> Vec<String> {
+    change_settings(client, section.clone());
+    // Asked only after the answer before was dealt with, so whatever that
+    // answer had to say precedes this request.
+    client.send_notification(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": null }),
+    );
+    let (id, _, messages) = client
+        .wait_for_server_request_watching(
+            "workspace/configuration",
+            Duration::from_secs(10),
+            &["window/showMessage"],
+        )
+        .expect("kakehashi should ask again");
+    client.send_response(id, json!([section]));
+    messages
+        .iter()
+        .filter_map(|(_, params)| params["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn an_invalid_answer_is_reported_once() {
+    let project = TempDir::new().unwrap();
+    let mut client = start(&project, Value::Null, Value::Null);
+
+    let shown = shown_while_applying(&mut client, publish_diagnostics(json!({ "maxWaitMs": 0 })));
+
+    assert_eq!(shown.len(), 1, "messages: {shown:#?}");
+    assert!(shown[0].contains("maxWaitMs"), "messages: {shown:#?}");
+}
+
+fn publish_diagnostics(settings: Value) -> Value {
+    json!({ "features": { "textDocument/publishDiagnostics": settings } })
+}
+
+/// The new project's own file is what is wrong, so nothing can put it in
+/// effect; the user has to hear about it.
+#[test]
+fn switching_to_a_project_with_an_invalid_file_is_reported() {
+    let first = TempDir::new().unwrap();
+    let broken = TempDir::new().unwrap();
+    std::fs::write(
+        broken.path().join("kakehashi.toml"),
+        "[features.\"textDocument/publishDiagnostics\"]\nmaxWaitMs = 0\n",
+    )
+    .unwrap();
+    let mut client = start(&first, Value::Null, Value::Null);
+
+    switch_project(&mut client, &first, &broken);
+
+    let shown = client
+        .wait_for_notification("window/showMessage", Duration::from_secs(10))
+        .expect("the rejected configuration should be shown");
+    assert!(
+        shown["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("maxWaitMs")),
+        "shown: {shown}"
+    );
 }
