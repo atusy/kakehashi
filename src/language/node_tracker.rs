@@ -1918,6 +1918,53 @@ mod tests {
             tracker.lookup_position(&uri, &region),
             Some((10, 20, "code", 2))
         );
+        assert!(
+            !tracker.entries.get(&uri).unwrap().named_layers[&0].contains_key("python"),
+            "nor does it reserve a layer"
+        );
+    }
+
+    #[test]
+    fn a_pass_of_an_older_lifetime_without_regions_retires_none() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("empty_batch_older_lifetime");
+        let region = mint_regions(&tracker, &uri, 2, &[(10, 20, "code")])[0];
+
+        let refused = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            tracker.mint_epoch(&uri),
+            1,
+            OtherNamedLayers::Retire {
+                is_live: &|| true,
+                text: BLANK,
+            },
+            std::iter::empty(),
+        );
+
+        assert_eq!(refused, None);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
+    }
+
+    /// A close can be that of the document itself, whose regions must not return.
+    #[test]
+    fn a_region_batch_from_before_a_close_is_refused() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("batch_before_close");
+        let latch = tracker.mint_epoch(&uri);
+        tracker.cleanup(&test_uri("another_document"), 1);
+
+        let refused = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            latch,
+            1,
+            OtherNamedLayers::Retire {
+                is_live: &|| true,
+                text: BLANK,
+            },
+            [(10, 20, "code", 0, "lua")],
+        );
+
+        assert_eq!(refused, None);
     }
 
     /// Mint `keys` as a request does, which need not name every region.
@@ -1989,6 +2036,38 @@ mod tests {
             tracker.lookup_position(&uri, &region),
             Some((in_tree.0, in_tree.1, "code", 1))
         );
+    }
+
+    /// With one region, a wrong prediction still overlaps it.
+    #[rstest::rstest]
+    #[case::text_added_in_the_one_behind(
+        &[(10, 20), (30, 40)], &[(35, 35, 60)], &[(10, 20), (30, 65)]
+    )]
+    #[case::text_replaced_up_to_the_start_from_the_one_before(
+        &[(0, 8), (10, 20)], &[(7, 10, 20)], &[(0, 12), (20, 30)]
+    )]
+    #[case::text_added_at_the_end_and_the_old_text_deleted(
+        &[(10, 20)], &[(20, 20, 25), (10, 20, 10)], &[(10, 15)]
+    )]
+    fn every_region_keeps_its_id(
+        #[case] before: &[(usize, usize)],
+        #[case] edits: &[(usize, usize, usize)],
+        #[case] in_tree: &[(usize, usize)],
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("regions_keep_ids");
+        let code = |keys: &[(usize, usize)]| -> Vec<_> {
+            keys.iter()
+                .map(|&(start, end)| (start, end, "code"))
+                .collect()
+        };
+        let before = mint_regions(&tracker, &uri, 1, &code(before));
+
+        for &(start, old_end, new_end) in edits {
+            tracker.apply_input_edits(&uri, &[EditInfo::new(start, old_end, new_end)]);
+        }
+
+        assert_eq!(mint_regions(&tracker, &uri, 1, &code(in_tree)), before);
     }
 
     #[rstest::rstest]
@@ -2268,6 +2347,36 @@ mod tests {
 
         assert!(tracker.lookup_node(&uri, &host).is_some());
         assert!(tracker.lookup_node(&uri, &injected).is_some());
+    }
+
+    /// The key of a region in a freed layer would pass its id to a region of the
+    /// language that gets the layer next.
+    #[test]
+    fn a_request_frees_no_layer_it_does_not_name() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("request_frees_no_layer");
+        let mint = |other_layers, keys: &[(usize, usize, &'static str)]| {
+            tracker
+                .mint_named_batch_if_unshifted_for_incarnation(
+                    &uri,
+                    tracker.mint_epoch(&uri),
+                    1,
+                    other_layers,
+                    keys.iter()
+                        .map(|&(start, end, language)| (start, end, "code", 0, language)),
+                )
+                .unwrap()
+        };
+        let pass = OtherNamedLayers::Retire {
+            is_live: &|| true,
+            text: BLANK,
+        };
+        let regions = mint(pass, &[(10, 20, "lua"), (30, 40, "python")]);
+
+        mint(OtherNamedLayers::Keep, &[(10, 20, "lua")]);
+        let ruby = mint(OtherNamedLayers::Keep, &[(30, 40, "ruby")]);
+
+        assert_ne!(ruby[0], regions[1]);
     }
 
     #[test]

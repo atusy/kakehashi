@@ -1228,6 +1228,18 @@ mod tests {
         assert_eq!(document.populate("no fences\n"), Some(Vec::new()));
     }
 
+    /// The tracker saw no edit here, so its key misses the region.
+    #[test]
+    fn a_pass_passes_the_id_on_to_a_region_that_grew() {
+        let document = FencedDocument::new();
+        let regions = document.populate("```lua\nprint(1)\n```\n");
+
+        assert_eq!(
+            document.populate("```lua\nprint(1)\nprint(2)\n```\n"),
+            regions
+        );
+    }
+
     #[test]
     fn a_pass_that_finds_no_regions_retires_them_all() {
         let document = FencedDocument::new();
