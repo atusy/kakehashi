@@ -16,6 +16,17 @@ use std::collections::hash_map::Entry;
 use ulid::Ulid;
 use url::Url;
 
+/// What a named batch does with the layers of the languages it does not name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherNamedLayers {
+    Keep,
+    /// Drop them and their ids. Only for the parse pass, which derives the regions
+    /// anew for each tree. Anyone else can hold regions of an older query: a
+    /// reload after an installation changes the queries, but not the text, so the
+    /// latch does not refuse them.
+    Retire,
+}
+
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
 ///
 /// Uses position-based composite keys (start_byte, end_byte, kind, layer) per lazy-node-identity-tracking
@@ -1240,6 +1251,7 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         layer_base: usize,
+        other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
@@ -1256,6 +1268,7 @@ impl NodeTracker {
                 expected,
                 incarnation,
                 layer_base,
+                other_layers,
                 keys,
             );
         }
@@ -1265,7 +1278,14 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, layer_base, keys)
+        self.mint_named_batch_in_entry(
+            &mut entry,
+            expected,
+            incarnation,
+            layer_base,
+            other_layers,
+            keys,
+        )
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1274,6 +1294,7 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         layer_base: usize,
+        other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         let epoch = self
@@ -1283,11 +1304,13 @@ impl NodeTracker {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        let active = keys
-            .iter()
-            .map(|(_, _, _, pattern, language)| (*pattern, *language))
-            .collect();
-        entry.reconcile_named_layers(&active, layer_base);
+        if other_layers == OtherNamedLayers::Retire {
+            let active = keys
+                .iter()
+                .map(|(_, _, _, pattern, language)| (*pattern, *language))
+                .collect();
+            entry.reconcile_named_layers(&active, layer_base);
+        }
         keys.into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
@@ -1674,6 +1697,7 @@ mod tests {
                     stale_epoch,
                     1,
                     usize::MAX / 2 + 1,
+                    OtherNamedLayers::Retire,
                     [(0, 4, "word", 0, "javascript")],
                 )
                 .is_none()
@@ -1698,6 +1722,7 @@ mod tests {
                 epoch,
                 1,
                 usize::MAX / 2 + 1,
+                OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "old-language")],
             )
             .unwrap()[0];
@@ -1708,6 +1733,7 @@ mod tests {
                 epoch,
                 1,
                 usize::MAX / 2 + 1,
+                OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "new-language")],
             )
             .unwrap();

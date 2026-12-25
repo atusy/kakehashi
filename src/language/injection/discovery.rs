@@ -16,7 +16,7 @@ use super::ranges::{
     has_include_children_for_pattern,
 };
 use crate::language::LanguageCoordinator;
-use crate::language::node_tracker::NodeTracker;
+use crate::language::node_tracker::{NodeTracker, OtherNamedLayers};
 use crate::language::query_predicates::check_match_predicates;
 use crate::text::{LoneCarriageReturns, clamped_slice, fnv1a_hash};
 
@@ -1473,9 +1473,8 @@ impl InjectionResolver {
     }
 
     /// [`resolve_all`](Self::resolve_all) for a caller that already collected the
-    /// regions and that an edit can overtake. `None`, with nothing minted, when the tracker is
-    /// no longer at `mint_epoch`. `regions` must be all regions of the
-    /// document: the batch retires the languages it does not name.
+    /// regions and that an edit can overtake. `None`, with nothing minted, when the
+    /// tracker is no longer at `mint_epoch`.
     pub(crate) fn resolve_from_regions_at_epoch(
         coordinator: &LanguageCoordinator,
         tracker: &NodeTracker,
@@ -1490,6 +1489,7 @@ impl InjectionResolver {
             mint_epoch,
             incarnation,
             REGION_IDENTITY_LAYER_BASE,
+            OtherNamedLayers::Keep,
             regions.iter().map(|region| {
                 (
                     region.content_node.start_byte(),
@@ -2775,6 +2775,48 @@ mod tests {
             &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
         );
         assert!(resolve(epoch).is_none());
+    }
+
+    #[test]
+    fn a_resolution_with_an_old_query_keeps_the_ids_of_other_regions() {
+        let mut parser = create_rust_parser();
+        let text = r#"fn main() { let page = "<div>"; } // note"#;
+        let tree = parse_rust_code(&mut parser, text);
+        let query = |source: &str| Query::new(&tree_sitter_rust::LANGUAGE.into(), source).unwrap();
+        let strings = r#"((string_literal (string_content) @injection.content)
+            (#set! injection.language "html"))"#;
+        let old_query = query(strings);
+        let new_query = query(&format!(
+            r#"{strings} ((line_comment) @injection.content (#set! injection.language "comment"))"#
+        ));
+        let tracker = NodeTracker::new();
+        let uri = test_uri("old_query");
+        let coordinator = test_coordinator();
+        let epoch = tracker.mint_epoch(&uri);
+        let resolve = |query| {
+            let regions = collect_all_injections(&tree.root_node(), text, Some(query)).unwrap();
+            InjectionResolver::resolve_from_regions_at_epoch(
+                &coordinator,
+                &tracker,
+                &uri,
+                &regions,
+                text,
+                0,
+                epoch,
+            )
+            .expect("the text is current")
+        };
+        let ids = |resolved: Vec<ResolvedInjection>| -> Vec<String> {
+            resolved.into_iter().map(|r| r.region.region_id).collect()
+        };
+
+        // A language that was installed meanwhile changed the query, but not the
+        // text. The new parse is done before the resolution that began earlier.
+        let current = ids(resolve(&new_query));
+        assert_eq!(current.len(), 2);
+        resolve(&old_query);
+
+        assert_eq!(ids(resolve(&new_query)), current);
     }
 
     #[test]
