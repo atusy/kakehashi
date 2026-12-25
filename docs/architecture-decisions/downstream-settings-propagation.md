@@ -108,10 +108,10 @@ The handler needs two things the dispatch does not carry today:
 ### (c) Re-propagate on merge change, diffing per server
 
 Propagation hooks the single settings-apply choke point (`apply_shared_settings`)
-that every settings change already funnels through — `didChangeConfiguration`, a
-workspace-folder change, and initialize. A finished install does not: it changes
-no more than the search paths, which no server's settings depend on. For each
-**live** downstream connection
+that `didChangeConfiguration`, a workspace-folder change and initialize funnel
+through. A finished install does not: the only setting it can change is the search
+paths, which no server's settings depend on. So it neither propagates settings nor
+starts `forceStart` servers that are down. For each **live** downstream connection
 kakehashi re-resolves that server's `settings` (through the same wildcard merge
 used at spawn) and compares it against the connection's current settings cell;
 on a difference it re-stores the cell and, **for a `Ready` connection only**,
