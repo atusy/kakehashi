@@ -109,6 +109,26 @@ fn expect_single_document(
     panic!("the server must hold {text:?} in its only open document, last saw {last:?}");
 }
 
+/// Wait until the server holds the region as another text than `text`, and return
+/// it. An edit sent before that could cancel out the last one unseen.
+fn expect_other_text(
+    client: &mut LspClient,
+    uri: &str,
+    position: (u32, u32),
+    text: &str,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some((held, ..)) = downstream_state(client, uri, position)
+            && held != text
+        {
+            return held;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the server must get another text than {text:?}");
+}
+
 fn shutdown(client: &mut LspClient) {
     client.send_request("shutdown", json!(null));
     client.send_notification("exit", json!(null));
@@ -143,6 +163,7 @@ fn documents_around(
         }),
     );
     let document_before = expect_single_document(&mut client, uri, (line, 4), block_text);
+    let mut held = block_text.to_string();
     for (index, (start, end, text)) in edits.iter().enumerate() {
         client.send_notification(
             "textDocument/didChange",
@@ -157,8 +178,7 @@ fn documents_around(
                 }]
             }),
         );
-        // Answered for the edited text, so no two edits share a parse.
-        downstream_state(&mut client, uri, (line, 4));
+        held = expect_other_text(&mut client, uri, (line, 4), &held);
     }
     let (line, block_text) = after;
     let document_after = expect_single_document(&mut client, uri, (line, 4), block_text);
