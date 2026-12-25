@@ -1,5 +1,5 @@
-//! A request sees the edit in front of it. An edit behind a `didOpen` whose text
-//! cannot be stored yet is waited for, unless that takes longer than the limit of
+//! A request sees the edit in front of it. If a `didOpen` in front of that edit is
+//! not done, the request waits for it, unless that takes longer than the limit of
 //! the wait. The request may see later edits as well.
 //!
 //! The messages go through [`IngressOrderGate`]. Notifications reach the real
@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::lsp::IngressOrderGate;
-use futures::future::{Either, select};
 use futures::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -80,7 +79,6 @@ fn text_of(server: &Kakehashi, uri: &str) -> Option<String> {
 struct Editor {
     gate: IngressOrderGate<Handlers>,
     service: Arc<LspService<Kakehashi>>,
-    stop_reading: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl Editor {
@@ -88,11 +86,7 @@ impl Editor {
     async fn with_open_documents(uris: &[&str]) -> Self {
         let (service, mut socket) = LspService::new(Kakehashi::new);
         // Unread messages to the editor block the handlers that log.
-        let (stop_reading, mut stopped) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            while let Either::Left((Some(_), _)) = select(socket.next(), &mut stopped).await {}
-            std::future::pending::<()>().await;
-        });
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
         // Opening a document must not go and install a parser.
         let settings = &service.inner().settings_manager;
         settings.apply_settings(WorkspaceSettings {
@@ -104,7 +98,6 @@ impl Editor {
         let mut editor = Self {
             gate: IngressOrderGate::new(Handlers(Arc::clone(&service)), text, 64),
             service,
-            stop_reading: Some(stop_reading),
         };
         for uri in uris {
             editor.open(uri, "old").await.unwrap();
@@ -222,7 +215,7 @@ async fn a_request_behind_an_edit_sees_the_edited_text() {
 }
 
 #[tokio::test]
-async fn every_request_that_names_a_document_waits_for_the_edit_before_it() {
+async fn every_request_that_names_a_document_sees_the_edit_before_it() {
     let mut editor = Editor::with_open_documents(&[URI]).await;
     let _held = editor.hold_writes(URI).await;
     let methods = [
@@ -247,7 +240,7 @@ async fn every_request_that_names_a_document_waits_for_the_edit_before_it() {
 
     for method in methods {
         let mut request = editor.request(method, document.clone());
-        assert!(!poll(&mut request), "{method} overtook the edit");
+        assert!(!poll(&mut request), "{method} overtook the queued edit");
     }
 
     let mut request = editor.request("workspace/symbol", json!({ "query": "" }));
@@ -313,42 +306,26 @@ async fn an_edit_that_ends_without_being_applied_releases_the_request() {
     drop(open);
     drop(held);
     close.await.unwrap();
-    assert!(!poll(&mut request));
+    assert!(poll(&mut request), "waits for an edit that is lost");
     edit.await.unwrap();
-    assert!(poll(&mut request), "still waits for an edit that is lost");
 }
 
-/// `didOpen` logs to the editor after it stored the text and applied the edits
-/// behind it, and is stuck there while the editor reads nothing. The text is up to
-/// date by then, so that must wake the request; the end of the handler or of the
-/// limit would do so too late.
+/// The end of the limit would do so too late.
 #[tokio::test]
-async fn applying_the_edit_wakes_the_request_while_the_handler_still_runs() {
+async fn the_end_of_the_open_wakes_the_request() {
     let mut editor = Editor::with_open_documents(&[URI]).await;
-    editor.stop_reading.take();
+    let held = editor.hold_writes(URI).await;
+    let [close, open, _edit] = editor.reopen_and_edit(URI, "new");
+    let mut request = tokio_test::task::spawn(editor.hover(URI));
+    assert!(request.poll().is_pending());
+    drop(held);
+    close.await.unwrap();
+    let _ = request.poll();
+    assert!(!request.is_woken());
 
-    for n in 0..20 {
-        let new = format!("new{n}");
-        let held = editor.hold_writes(URI).await;
-        let [mut close, mut open, _edit] = editor.reopen_and_edit(URI, &new);
-        let mut request = tokio_test::task::spawn(editor.hover(URI));
-        poll(&mut close);
-        poll(&mut open);
-        assert!(request.poll().is_pending());
-        drop(held);
-        let mut polls = 0;
-        while !(poll(&mut close) && poll(&mut open)) {
-            assert!(polls < 1000, "the edit is not applied");
-            polls += 1;
-            if text_of(editor.service.inner(), URI).as_ref() == Some(&new) {
-                assert!(request.is_woken(), "waits for more than the edit");
-                assert_eq!(text(request.into_inner()), new);
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    }
-    panic!("no didOpen got stuck");
+    open.await.unwrap();
+    assert!(request.is_woken());
+    assert_eq!(text(request.into_inner()), "new");
 }
 
 #[tokio::test]

@@ -60,12 +60,6 @@ tokio::task_local! {
 }
 
 impl Arrival {
-    /// Whether this is an edit that has not changed the text: it is queued behind
-    /// an open, or the document is not open.
-    pub(crate) fn is_waiting_edit(&self) -> bool {
-        matches!(self, Self::Change(slot) if slot.get().is_none())
-    }
-
     /// Run a handler with access to what happened when its message arrived.
     pub(crate) async fn scope<F: Future>(self, handler: F) -> F::Output {
         ARRIVAL.scope(self, handler).await
@@ -290,15 +284,8 @@ impl TextIngress {
         let incarnation = self.documents.insert(uri.clone(), text, language_id, None);
         self.bridge.open_tracker_incarnation(uri, incarnation);
         if let Some(open) = ticket.and_then(|ticket| take_pending(&mut pending, uri, ticket)) {
-            let last_edit = open.queued.iter().rev().find_map(|message| match message {
-                Queued::Change { ticket, .. } => Some(*ticket),
-                Queued::Save(_) => None,
-            });
             for message in open.queued {
                 self.run(uri, message);
-            }
-            if let Some(ticket) = last_edit {
-                crate::lsp::mark_edits_applied(ticket);
             }
         }
         incarnation
@@ -753,6 +740,13 @@ mod tests {
             let _edit = session.edit(2, "pub fn");
             assert!(futures::poll!(open.as_mut()).is_pending());
             assert_eq!(session.text().as_deref(), Some("pub fn main() {}"));
+            // No matter whether the edit arrived before the text was stored.
+            let _later_edit = session.edit(0, " ");
+            let mut request = std::pin::pin!(session.hover());
+            assert!(
+                futures::poll!(request.as_mut()).is_pending(),
+                "there is no answer without the language"
+            );
 
             let documents = Arc::clone(&session.ingress.documents);
             let mut snapshots = documents.subscribe_snapshots(&session.uri).unwrap();

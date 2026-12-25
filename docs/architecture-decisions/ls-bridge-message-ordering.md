@@ -394,7 +394,7 @@ The rule compares texts inside the bridge. It does not cover:
   while the close before it still waits, for example for a language server, and
   an edit behind it has nothing to change until then. Hover, completion, signature
   help, on-type formatting and the other requests that do not wait for all earlier
-  writes wait for such an edit for at most 200 ms after they arrive (see
+  writes wait for that open for at most 200 ms after they arrive (see
   per-document-parse-scheduler). After that they take the document as it is, which
   can be the text from before the close.
 - **A client that moves on** after sending the request. Only the client can tell.

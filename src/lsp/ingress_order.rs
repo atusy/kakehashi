@@ -15,12 +15,14 @@
 //!   exception, because the previous lifetime may still be closing. Edits and
 //!   saves behind it are queued until it is stored.
 //! - **Tickets are assigned there**, for the work that has to wait. Messages take
-//!   part in one of two roles:
+//!   part in one of three ways:
 //!
 //! - **Writers** (`didOpen` / `didChange` / `didSave` / `didClose`) take the next ticket
 //!   and run only after the previous writer for the same document finished,
-//!   so what opens, edits, saves, and closes do besides changing the text
-//!   happens in strict wire order. Gating `didOpen` (#374) keeps a reopen from
+//!   so the handlers of opens, edits, saves, and closes run in strict wire
+//!   order. (What has to change together with the text of an edit changes on
+//!   arrival: node positions, the diagnostics and eager opens that it cancels, and
+//!   the reparse that it schedules.) Gating `didOpen` (#374) keeps a reopen from
 //!   inserting ahead of a gated `didClose` that then evicts it. The historical deadlock
 //!   rationale for leaving `didOpen` ungated — its handler awaiting
 //!   downstream spawn that itself waits on the client — no longer applies:
@@ -43,9 +45,12 @@
 //!   the wire, such as the closed documents of removed regions — without
 //!   serializing its computation against later edits or other documents.
 //! - **Every other request that names a document** (hover, completion,
-//!   on-type formatting, ...) needs only the text, so it waits for no ticket. Only
-//!   if the closest `didChange` in front of it is queued behind a `didOpen`, it
-//!   waits until that edit is *applied*, for at most [`EDIT_WAIT_LIMIT`].
+//!   on-type formatting, ...) needs no side effects of earlier messages, so it
+//!   normally does not wait here. Its handler may still wait for a parse. The
+//!   exception is a request with a `didOpen` and, after that, a `didChange` in front
+//!   of it: it waits until the handler of that open is done, for at most
+//!   [`EDIT_WAIT_LIMIT`]. Until the open has stored its text, the edit is queued, and
+//!   until it has loaded the language, there would be no answer.
 //!
 //! Everything else passes through.
 //!
@@ -82,11 +87,12 @@ use tower_lsp_server::jsonrpc::{Request, Response};
 
 use crate::error::LockResultExt;
 use crate::lsp::bridge::envelope::ENVELOPE_KEY;
-use crate::lsp::lsp_impl::text_ingress::{Arrival, TextIngress};
+use crate::lsp::lsp_impl::text_ingress::TextIngress;
 
-/// How long after its arrival a request waits for an edit that is queued behind a
-/// `didOpen`. Past that, it runs on the text there is, as it would without the
-/// wait. The open can take long: it waits for the close of the previous lifetime.
+/// How long after its arrival a request waits for a `didOpen` that an edit
+/// follows. Past that, it runs on the text there is, as it would without the wait.
+/// The open can take long: it waits for the close of the previous lifetime, and
+/// loads the parser.
 const EDIT_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 tokio::task_local! {
@@ -111,10 +117,6 @@ tokio::task_local! {
     /// has no live document. The outer gate then removes idle sequencing state
     /// without resetting tickets for a live document.
     static RECLAIM_WRITER_SEQUENCE: Arc<AtomicBool>;
-
-    /// The completion state of the current writer's document, so that a `didOpen`
-    /// handler can report the edits queued behind it as applied.
-    static WRITER_COMPLETION: Arc<DocCompletion>;
 }
 
 /// The ingress writer ticket of the currently-running gated writer handler, or
@@ -141,20 +143,14 @@ pub(crate) fn reclaim_current_writer_sequence() {
     let _ = RECLAIM_WRITER_SEQUENCE.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
-/// Release the requests that wait for the edits of the current writer's document
-/// up to `ticket`: they are in the document store. An edit that never gets there
-/// releases them when its own ticket completes.
-pub(crate) fn mark_edits_applied(ticket: u64) {
-    let _ = WRITER_COMPLETION.try_with(|completion| completion.mark_applied(ticket));
-}
-
 /// Per-document sequencing state.
 struct DocSeq {
     /// Last issued writer ticket (tickets start at 1; 0 = none issued).
     tail: u64,
-    /// The ticket of the last `didChange` that did not change the text on arrival
-    /// (0 = there was none).
-    last_waiting_edit: u64,
+    /// The ticket of the last `didOpen` (0 = none issued).
+    last_open: u64,
+    /// The ticket of the last `didOpen` that a `didChange` follows (0 = none).
+    edited_open: u64,
     /// Completion channel + out-of-order ledger shared with issued guards.
     completion: Arc<DocCompletion>,
 }
@@ -166,10 +162,6 @@ struct DocCompletion {
     /// this channel; dropping the sender (entry removal after a close) wakes
     /// them with an error, which they treat as "nothing left to wait for".
     done: watch::Sender<u64>,
-    /// Every edit up to this ticket is applied, or has ended without that. At
-    /// least `done`, and ahead of it once a `didOpen` has applied the edits queued
-    /// behind it, whose handlers run later.
-    applied: watch::Sender<u64>,
     /// Tickets completed ahead of a still-running predecessor. `done` only
     /// advances through consecutive tickets, so a hypothetical selectively
     /// cancelled middle writer can never unblock its successor while an
@@ -202,19 +194,6 @@ impl DocCompletion {
                 false
             }
         });
-        // An edit whose handler ended without applying it has nothing left to
-        // wait for either.
-        self.mark_applied(*self.done.borrow());
-    }
-
-    fn mark_applied(&self, ticket: u64) {
-        self.applied.send_if_modified(|applied| {
-            let advances = ticket > *applied;
-            if advances {
-                *applied = ticket;
-            }
-            advances
-        });
     }
 }
 
@@ -239,10 +218,10 @@ impl DocumentSequencer {
         }
         let mut entry = self.docs.entry(uri.to_string()).or_insert_with(|| DocSeq {
             tail: 0,
-            last_waiting_edit: 0,
+            last_open: 0,
+            edited_open: 0,
             completion: Arc::new(DocCompletion {
                 done: watch::Sender::new(0),
-                applied: watch::Sender::new(0),
                 early: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             }),
         });
@@ -297,22 +276,28 @@ impl DocumentSequencer {
         (barrier, (tail > 0).then_some(tail))
     }
 
-    /// Record that `ticket`, just issued for `uri`, belongs to a `didChange` that
-    /// did not change the text on arrival.
-    fn note_waiting_edit(&self, uri: &str, ticket: u64) {
+    /// Record that `ticket`, just issued for `uri`, belongs to a `didOpen`.
+    fn note_open(&self, uri: &str, ticket: u64) {
         if let Some(mut entry) = self.docs.get_mut(uri) {
-            entry.last_waiting_edit = ticket;
+            entry.last_open = ticket;
         }
     }
 
-    /// What a request for `uri` must wait behind to see the edits before it, or
-    /// `None` when they are all applied.
-    fn edit_barrier(&self, uri: &str) -> Option<ReaderBarrier> {
+    /// Record that a `didChange` for `uri` arrived.
+    fn note_edit(&self, uri: &str) {
+        if let Some(mut entry) = self.docs.get_mut(uri) {
+            entry.edited_open = entry.last_open;
+        }
+    }
+
+    /// What a request for `uri` that is no reader must wait behind: the last
+    /// `didOpen` that an edit follows, or `None` when it is done.
+    fn edited_open_barrier(&self, uri: &str) -> Option<ReaderBarrier> {
         let entry = self.docs.get(uri)?;
-        let applied = &entry.completion.applied;
-        (*applied.borrow() < entry.last_waiting_edit).then(|| ReaderBarrier {
-            target: entry.last_waiting_edit,
-            rx: applied.subscribe(),
+        let done = &entry.completion.done;
+        (*done.borrow() < entry.edited_open).then(|| ReaderBarrier {
+            target: entry.edited_open,
+            rx: done.subscribe(),
         })
     }
 
@@ -355,20 +340,19 @@ impl Drop for WriterGate {
     }
 }
 
-/// A wait target snapshotted at `call` time: the ticket that `rx` must reach.
-/// For a reader, the writer tail ticket is to complete; for another request, the
-/// last waiting edit is to be applied.
+/// A wait target snapshotted at `call` time: the ticket that `rx` must reach. For
+/// a reader, that is the writer tail; for another request, a `didOpen`.
 pub(crate) struct ReaderBarrier {
     target: u64,
     rx: watch::Receiver<u64>,
 }
 
 impl ReaderBarrier {
-    /// Wait until `rx` reaches the target.
+    /// Wait until every writer up to the target completed.
     pub(crate) async fn wait(mut self) {
         // Err means the sender was dropped (entry removed after a close):
         // every prior writer finished, so proceed.
-        let _ = self.rx.wait_for(|reached| *reached >= self.target).await;
+        let _ = self.rx.wait_for(|done| *done >= self.target).await;
     }
 }
 
@@ -377,13 +361,15 @@ enum Role {
     /// Mutates document state; applies in strict wire order per URI.
     Writer {
         uri: String,
+        open: bool,
+        edit: bool,
         close: bool,
         reclaim_if_missing: bool,
     },
     /// Reads the document tree; waits for writers that preceded it.
     Reader { uri: String },
-    /// Any other request that names a document; waits, for a limited time, if an
-    /// edit that preceded it is queued.
+    /// Any other request that names a document; waits, for a limited time, for a
+    /// `didOpen` if an edit follows that and precedes the request.
     BehindEdit { uri: String },
 }
 
@@ -402,13 +388,11 @@ enum Role {
 /// `textDocument/codeLens` and `textDocument/documentLink`, whose items are
 /// stamped with their block's text. They always read the text with the edits
 /// before them; the barrier adds what the handlers of those edits do.
-/// `codeLens/resolve`, `codeAction/resolve`,
-/// `documentLink/resolve`, `inlayHint/resolve` and `completionItem/resolve` are readers too (#355, #568):
-/// their freshness gates read tracker/document
-/// document snapshot (#568). `codeLens/resolve`, `codeAction/resolve`, and
-/// `documentLink/resolve`, `inlayHint/resolve`, and
-/// `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`, and
-/// `typeHierarchy/supertypes` and `typeHierarchy/subtypes` are readers too (#355, #568): their freshness gates read tracker/document
+/// `codeLens/resolve`, `codeAction/resolve`, `documentLink/resolve`,
+/// `inlayHint/resolve`, `completionItem/resolve`, `callHierarchy/incomingCalls`,
+/// `callHierarchy/outgoingCalls`, `typeHierarchy/supertypes` and
+/// `typeHierarchy/subtypes` are readers too (#355, #568): their freshness gates read
+/// tracker/document
 /// state, so they must observe every `didChange` that preceded them on the
 /// wire — but their params carry no `textDocument`, so the URI comes from the
 /// routing envelope (`params.data` for resolve methods and `params.item.data`
@@ -438,6 +422,8 @@ fn classify(req: &Request) -> Option<Role> {
             let uri = text_document_uri(req)?;
             Some(Role::Writer {
                 uri,
+                open: false,
+                edit: false,
                 close: false,
                 reclaim_if_missing: true,
             })
@@ -446,6 +432,8 @@ fn classify(req: &Request) -> Option<Role> {
             let uri = text_document_uri(req)?;
             Some(Role::Writer {
                 uri,
+                open: method == "textDocument/didOpen",
+                edit: method == "textDocument/didChange",
                 close: method == "textDocument/didClose",
                 reclaim_if_missing: false,
             })
@@ -669,15 +657,19 @@ where
         // Everything up to the returned future runs in wire order, so this is
         // where the message takes effect on the stored text.
         let writer = match &role {
-            Some(Role::Writer { uri, .. }) => {
+            Some(Role::Writer {
+                uri, open, edit, ..
+            }) => {
                 let gate = self.sequencer.issue_writer_ticket(uri);
+                if *open {
+                    self.sequencer.note_open(uri, gate.ticket());
+                } else if *edit {
+                    self.sequencer.note_edit(uri);
+                }
                 let arrival = self
                     .text
                     .as_ref()
                     .and_then(|text| text.arrive(&req, gate.ticket()));
-                if arrival.as_ref().is_some_and(Arrival::is_waiting_edit) {
-                    self.sequencer.note_waiting_edit(uri, gate.ticket());
-                }
                 Some((gate, arrival))
             }
             _ => None,
@@ -691,11 +683,11 @@ where
                 uri,
                 close,
                 reclaim_if_missing,
+                ..
             }) => {
                 let sequencer = Arc::clone(&self.sequencer);
                 let (mut gate, arrival) = writer.expect("a writer has a ticket");
                 let ticket = gate.ticket();
-                let inner_fut = WRITER_COMPLETION.scope(Arc::clone(&gate.completion), inner_fut);
                 Box::pin(async move {
                     gate.wait_turn().await;
                     let inner_fut = async move {
@@ -743,7 +735,7 @@ where
             Some(Role::BehindEdit { uri }) => {
                 // Like a reader's, the barrier is snapshotted at `call` time, so
                 // that an edit arriving later is not waited for.
-                match self.sequencer.edit_barrier(&uri) {
+                match self.sequencer.edited_open_barrier(&uri) {
                     None => Box::pin(inner_fut),
                     Some(barrier) => {
                         // Not counted from the first poll of the returned future,
@@ -1056,7 +1048,7 @@ mod tests {
         let save = classify(&notification("textDocument/didSave", URI));
         assert!(
             matches!(save, Some(Role::Writer { close: false, .. })),
-            "didSave must fence later didChange writers"
+            "didSave must hold back the handlers of later writers"
         );
 
         for method in [

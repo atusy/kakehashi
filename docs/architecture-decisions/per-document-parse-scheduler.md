@@ -451,10 +451,12 @@ scheduler keeps the text in the store in the first place.
   watermark order still equals wire order.
 - Requests that name a document but do not wait for all earlier writes, such as
   hover and completion, normally do not wait at the gate, because the text already
-  has every edit before them. If the last one is queued behind a `didOpen` that has
-  not stored its text, they wait until both are stored, for at most 200 ms. The
-  wait is limited because the open itself waits for the previous lifetime's
-  teardown, which can take much longer. This wait does not cover the parse.
+  has every edit before them. The exception is a request behind an edit that
+  follows a `didOpen` whose handler is not done. That open may not have stored its
+  text, so the edit is queued, or not have loaded the language, so there would be no
+  answer. The request then waits for the open, for at most 200 ms. The wait is
+  limited because the open itself waits for the previous lifetime's teardown,
+  which can take much longer. This wait does not cover the parse.
 - Host-tier work is out of scope here — it neither needs the tree nor waits on the
   parse; see parse-decoupled-document-lifecycle.
 
