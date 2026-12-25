@@ -399,11 +399,11 @@ impl DiagnosticPublisher {
     /// follow-up material.
     async fn complete_forwarded_refresh_cycle(&self, generation: u64) -> bool {
         // Cycle-level surface fence: the per-commit lineage check can pass
-        // just before a `didChangeConfiguration` or an install brings a wider surface, so
-        // re-check across the WHOLE prefetch — any reload during it means
-        // this cycle cannot vouch for the editor's (new-config) re-pull. A
-        // reload after this fence postdates the refresh being handled; the
-        // config-apply path owns signaling its own changes.
+        // just before a `didChangeConfiguration` or an install widens the
+        // surface, so re-check across the WHOLE prefetch: if either landed
+        // during it, this cycle cannot vouch for the editor's re-pull. One
+        // that lands after this fence postdates the refresh being handled; a
+        // configuration change signals itself.
         let surface = self.snapshot_preparer.surface_generation();
         let Some(summary) = self.prefetch_open_pull_fallback_diagnostics().await else {
             return false;
@@ -576,12 +576,13 @@ impl DiagnosticPublisher {
                 && document.content_version() == lineage.content_version
         };
         drop(document);
-        // A `didChangeConfiguration` landing mid-prefetch can widen the
-        // editor's pull surface (new server/layer/priorities) without
-        // touching the document fields — an old-surface result must not
-        // vouch for the editor's re-pull, and (unlike the lineage discard
-        // below) nothing else is guaranteed to re-pull after a pure config
-        // change, so committing the possibly-narrower result is skipped too.
+        // A `didChangeConfiguration` or an install landing mid-prefetch can
+        // widen the editor's pull surface (new server/layer/priorities, or
+        // regions of a repaired query) without touching the document fields —
+        // an old-surface result must not vouch for the editor's re-pull, and
+        // (unlike the lineage discard below) nothing else is guaranteed to
+        // re-pull after it, so committing the possibly-narrower result is
+        // skipped too.
         if lineage.surface != self.snapshot_preparer.surface_generation() {
             log::debug!(
                 target: LOG_TARGET,
