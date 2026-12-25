@@ -1829,6 +1829,40 @@ mod tests {
         )));
     }
 
+    /// The parsers and queries in use are only replaced behind the fence of a
+    /// reload, so parsers checked out before do not return to the pool.
+    #[test]
+    fn an_install_gives_a_loaded_dependent_its_parents_new_queries() {
+        use crate::language::parser_pool::ParserCheckout;
+        let dir = lua_search_path();
+        let write_highlights = |language: &str, text: &str| {
+            let queries = dir.path().join("queries").join(language);
+            std::fs::create_dir_all(&queries).unwrap();
+            std::fs::write(queries.join("highlights.scm"), text).unwrap();
+        };
+        write_highlights("lua", "; inherits: parent\n");
+        write_highlights("parent", "(identifier) @old\n");
+        let settings = only_search_path(&dir);
+        let language = LanguageCoordinator::new();
+        language.load_settings(&settings);
+        assert!(language.ensure_language_loaded("lua").success);
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+        let checked_out = || match parser_pool.lock().unwrap().acquire_versioned("lua") {
+            ParserCheckout::Acquired(_, generation) => generation,
+            _ => panic!("lua is loaded and nothing is reloading"),
+        };
+        let before = checked_out();
+
+        write_highlights("parent", "(identifier) @new\n");
+        apply(&language, &parser_pool, &settings, "parent");
+
+        assert_eq!(
+            language.highlight_query("lua").unwrap().capture_names(),
+            ["new"]
+        );
+        assert_ne!(checked_out(), before);
+    }
+
     /// A retired grammar can still sit in the parser cache of a thread that
     /// tokenized during the reload. The queries of the grammar installed in
     /// its place do not belong to it.
