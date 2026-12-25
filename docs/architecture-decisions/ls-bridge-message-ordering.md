@@ -373,6 +373,14 @@ closed since the request read it.
 - The first row holds however old the request is. If the server already has the
   request's text, an edit in another block, or one that was undone, does not cost
   the request its answer.
+- **Fast typing in a very large document therefore leaves some requests without an
+  answer.** The host document counts as edited as soon as the next `didChange`
+  arrives. If the parse and the regions take about as long as the pause between two
+  keys, that edit can come before the request is queued, while the server still
+  holds older text. Measured with 13,000 blocks (400 KB) and a key every 50 ms: 13
+  of 120 hovers came back empty, each for this reason. With 2,001 blocks and a key
+  every 20 ms it was 2 of 300. Sending them anyway would take the server back to
+  older text or get an answer for the wrong one.
 - A request also fails if the `didChange` or `didOpen` ahead of it cannot be
   queued.
 - A request that fails here counts as a failure of that one server. Another
