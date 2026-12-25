@@ -32,6 +32,7 @@ fn markdown() -> (String, u64) {
     (text, edited_line)
 }
 
+/// The config directory it returns also has the server's `wire.log`.
 fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("server_edit.toml");
@@ -39,6 +40,10 @@ fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
     let mut client = LspClient::builder()
         .arg("--config-file")
         .arg(config_path.to_str().expect("utf-8 path"))
+        .env(
+            "MOCK_LSP_WIRE_LOG",
+            wire_log(&config_dir).to_str().expect("utf-8 path"),
+        )
         .build();
     client.send_request(
         "initialize",
@@ -69,6 +74,10 @@ fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
         }}),
     );
     (client, config_dir)
+}
+
+fn wire_log(config_dir: &tempfile::TempDir) -> std::path::PathBuf {
+    config_dir.path().join("wire.log")
 }
 
 fn execute(command: &str) -> Value {
@@ -154,6 +163,99 @@ fn e2e_apply_edit_computed_before_a_host_edit_is_not_placed_in_the_new_text() {
     // Which refusals occurred depends on timing; shown to tell whether a run
     // hit the time between the parse and the `didChange`.
     eprintln!("refusals: {}", edited["result"]["refusals"]);
+
+    shutdown_client(&mut client);
+}
+
+/// Turning the bridge off for a language closes the documents of its blocks,
+/// and turning it on again opens them under the same names. An edit the server
+/// computed for the first opening must not pass as one for the second.
+#[test]
+fn e2e_apply_edit_computed_before_a_reopening_is_not_placed_in_the_reopened_text() {
+    let (mut client, config_dir) = init_client("```lua\nlocal target = victim\n```\n");
+    let documents = |method: &str| -> Vec<String> {
+        std::fs::read_to_string(wire_log(&config_dir))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.strip_prefix(method)?.strip_prefix('\t'))
+            .map(str::to_string)
+            .collect()
+    };
+    let bridge_lua = |client: &mut LspClient, enabled: bool| {
+        client.send_notification(
+            "workspace/didChangeConfiguration",
+            json!({ "settings": { "languages": { "markdown": {
+                "bridge": { "lua": { "enabled": enabled } }
+            } } } }),
+        );
+    };
+    poll_until(300, 100, || {
+        let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+        (held["result"] == json!(true)).then_some(())
+    })
+    .expect("the block is open downstream");
+    client.send_request("workspace/executeCommand", execute("mock.compute"));
+
+    bridge_lua(&mut client, false);
+    poll_until(300, 100, || {
+        (documents("textDocument/didClose").len() == 1).then_some(())
+    })
+    .expect("the block's document is closed");
+    // The word moves by one column.
+    let position = json!({ "line": 1, "character": 5 });
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": { "start": position, "end": position },
+                "text": " "
+            }]
+        }),
+    );
+    bridge_lua(&mut client, true);
+    let opened = poll_until(300, 100, || {
+        let opened = documents("textDocument/didOpen");
+        (opened.len() == 2).then_some(opened)
+    })
+    .expect("the block's document is opened again");
+    assert_eq!(opened[0], opened[1], "the document keeps its name");
+
+    // The server can have the `didOpen` a moment before kakehashi notes its
+    // version. Until then the edit is refused because no text is on record.
+    let deadline = Instant::now() + EDIT_TIMEOUT;
+    let mut refused_for_its_version = false;
+    while !refused_for_its_version {
+        let sending =
+            client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+        let answer = loop {
+            let message = client
+                .receive_any_message(deadline.saturating_duration_since(Instant::now()))
+                .expect("the server's edit is refused for its version");
+            assert_ne!(
+                message["method"], "workspace/applyEdit",
+                "an edit computed for the first opening was placed in the second: {message}"
+            );
+            if message["id"] == json!(sending) && message.get("method").is_none() {
+                break message;
+            }
+        };
+        assert_eq!(answer["result"]["applied"], json!(false), "{answer}");
+        refused_for_its_version = answer["result"]["failureReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("computed against version 1 "));
+    }
+
+    // One computed for the second opening goes through.
+    client.send_request("workspace/executeCommand", execute("mock.compute"));
+    let sending =
+        client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+    assert_eq!(
+        next_forwarded_edit(&mut client, Instant::now() + EDIT_TIMEOUT),
+        ("computed earlier".to_string(), 1, 16)
+    );
+    let answer = client.receive_response_for_id_public(sending);
+    assert_eq!(answer["result"]["applied"], json!(true), "{answer}");
 
     shutdown_client(&mut client);
 }
