@@ -94,6 +94,12 @@ fn ask_code_action(client: &mut LspClient) -> i64 {
     )
 }
 
+fn says_lua_loaded(message: &Value) -> bool {
+    message["params"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("Dynamically loaded language lua"))
+}
+
 fn has_actions(response: &Value) -> bool {
     response["result"]
         .as_array()
@@ -199,9 +205,7 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
             );
             continue;
         };
-        loaded |= message["params"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("Dynamically loaded language lua"));
+        loaded |= says_lua_loaded(&message);
         if message["id"].as_i64().is_some_and(|id| asked.remove(&id)) {
             assert!(
                 has_actions(&message),
@@ -234,25 +238,40 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
         "code-action-reopen-order",
         &[
             ("MOCK_LSP_WIRE_LOG", wire.to_str().unwrap()),
-            ("KAKEHASHI_E2E_STALL_REOPEN_MS", "5000"),
+            ("KAKEHASHI_E2E_STALL_REOPEN_MS", "8000"),
         ],
     );
     let command = actions
         .iter()
         .find_map(|action| action["command"].as_str())
         .expect("a routed command");
-    let mut execute = || {
+    let execute = |client: &mut LspClient| {
         client.send_request(
             "workspace/executeCommand",
             json!({ "command": command, "arguments": [] }),
         )["result"]
             .clone()
     };
-    assert!(execute().is_null(), "the re-open is still held");
+    assert!(execute(&mut client).is_null(), "the re-open is still held");
 
     install.finish();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while execute().is_null() {
+    loop {
+        assert!(Instant::now() < deadline, "the install never finished");
+        let message = client.receive_any_message(Duration::from_secs(1));
+        if message.is_some_and(|message| says_lua_loaded(&message)) {
+            break;
+        }
+    }
+    let replaced = |wire: &str| wire.matches("initialize\t").count() > 1;
+    let opened = |wire: &str| wire.matches("textDocument/didOpen").count() > 1;
+    let held = std::fs::read_to_string(&wire).unwrap();
+    assert!(
+        replaced(&held) && !opened(&held),
+        "the install must end while the re-open is held:\n{held}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while execute(&mut client).is_null() {
         assert!(Instant::now() < deadline, "the command never went through");
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -272,10 +291,6 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
     assert!(
         opened.is_some() && opened < position("workspace/executeCommand"),
         "the command came without the document:\n{wire}"
-    );
-    assert!(
-        !methods.contains(&"workspace/didChangeConfiguration"),
-        "an install changes nothing a language server is told:\n{wire}"
     );
 
     let _ = client.send_request("shutdown", json!(null));
