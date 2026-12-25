@@ -768,10 +768,13 @@ impl InstallCoordinator {
             // as current.
             self.cache.bump_semantic_token_generation();
             InstallApplied {
-                load_events: vec![crate::language::LanguageEvent::log(
-                    crate::language::LanguageLogLevel::Error,
-                    format!("Loading {language:?} after its install did not finish: {error}"),
-                )],
+                load_events: vec![
+                    crate::language::LanguageEvent::log(
+                        crate::language::LanguageLogLevel::Error,
+                        format!("Loading {language:?} after its install did not finish: {error}"),
+                    ),
+                    crate::language::LanguageEvent::semantic_tokens_refresh(language),
+                ],
                 loaded: self.language.has_parser_available(language),
             }
         });
@@ -793,13 +796,9 @@ impl InstallCoordinator {
         }
         drop(reload);
 
-        // One request to refresh, whatever the load reported: unchanged
-        // documents may hold regions of the installed language.
-        let mut events = applied.load_events;
-        events.push(crate::language::LanguageEvent::semantic_tokens_refresh(
-            language,
-        ));
-        self.notifier().log_language_events(&events).await;
+        self.notifier()
+            .log_language_events(&applied.load_events)
+            .await;
         applied.loaded
     }
 
@@ -1774,45 +1773,81 @@ mod tests {
         );
     }
 
+    /// A search path that holds a Lua parser without queries.
+    fn lua_search_path() -> tempfile::TempDir {
+        let library = format!("parser/lua.{}", std::env::consts::DLL_EXTENSION);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("parser")).unwrap();
+        std::fs::copy(
+            crate::install::test_data_dir().join(&library),
+            dir.path().join(&library),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn only_search_path(dir: &tempfile::TempDir) -> WorkspaceSettings {
+        WorkspaceSettings {
+            search_paths: vec![dir.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        }
+    }
+
+    fn apply(
+        language: &LanguageCoordinator,
+        parser_pool: &std::sync::Mutex<DocumentParserPool>,
+        settings: &WorkspaceSettings,
+        installed: &str,
+    ) -> InstallApplied {
+        apply_install(
+            language,
+            parser_pool,
+            &CacheCoordinator::new(),
+            &SettingsManager::new(),
+            settings,
+            None,
+            installed,
+        )
+    }
+
+    /// A language without highlights asks for no refresh when it loads, but
+    /// documents may have it as an injection host.
+    #[test]
+    fn an_install_asks_for_a_refresh_whatever_the_language_brings() {
+        let dir = lua_search_path();
+        let settings = only_search_path(&dir);
+        let language = LanguageCoordinator::new();
+        language.load_settings(&settings);
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+
+        let applied = apply(&language, &parser_pool, &settings, "lua");
+
+        assert!(applied.loaded);
+        assert!(applied.load_events.iter().any(|event| matches!(
+            event,
+            crate::language::LanguageEvent::SemanticTokensRefresh { .. }
+        )));
+    }
+
     /// A retired grammar can still sit in the parser cache of a thread that
     /// tokenized during the reload. The queries of the grammar installed in
     /// its place do not belong to it.
     #[test]
     fn an_installed_grammar_replaces_the_parsers_threads_have_cached() {
-        let library = format!("parser/lua.{}", std::env::consts::DLL_EXTENSION);
-        let search_path = || {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir_all(dir.path().join("parser")).unwrap();
-            std::fs::copy(
-                crate::install::test_data_dir().join(&library),
-                dir.path().join(&library),
-            )
-            .unwrap();
-            dir
-        };
-        let settings = |dir: &tempfile::TempDir| WorkspaceSettings {
-            search_paths: vec![dir.path().to_string_lossy().into_owned()],
-            ..Default::default()
-        };
-        let (removed, installed) = (search_path(), search_path());
+        let (removed, installed) = (lua_search_path(), lua_search_path());
+        let settings = only_search_path(&installed);
         let language = LanguageCoordinator::new();
-        language.load_settings(&settings(&removed));
+        language.load_settings(&only_search_path(&removed));
         assert!(language.ensure_language_loaded("lua").success);
-        language.load_settings(&settings(&installed));
+        language.load_settings(&settings);
         let parsers = crate::analysis::semantic::ThreadLocalParserFactory::new(
             language.language_registry_for_parallel(),
         );
         assert!(parsers.parse("lua", "x = 1", None).is_some());
 
-        let applied = apply_install(
-            &language,
-            &std::sync::Mutex::new(language.create_document_parser_pool()),
-            &CacheCoordinator::new(),
-            &SettingsManager::new(),
-            &settings(&installed),
-            None,
-            "lua",
-        );
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+
+        let applied = apply(&language, &parser_pool, &settings, "lua");
 
         assert!(applied.loaded);
         let tree = parsers.parse("lua", "x = 1", None).unwrap();

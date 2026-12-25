@@ -391,6 +391,11 @@ fn apply_install(
     // Once the language is there: everything built without it is out of date,
     // and what is built from now on finds it.
     cache.bump_semantic_token_generation();
+    // One request to refresh, whatever the load reported: unchanged documents
+    // may hold regions of the installed language.
+    load_events.push(crate::language::LanguageEvent::semantic_tokens_refresh(
+        installed,
+    ));
     InstallApplied {
         load_events,
         loaded: language.has_parser_available(installed),
