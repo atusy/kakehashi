@@ -1,8 +1,8 @@
 //! didChangeConfiguration notification handler for Kakehashi.
 
 use crate::config::unknown_keys::{
-    KNOWN_WORKSPACE_SETTING_KEYS, is_feature_setting_key_or_typo, is_workspace_setting_key_or_typo,
-    sort_and_dedup_unknown_keys, unknown_workspace_setting_keys,
+    is_feature_setting_key_or_typo, is_workspace_setting_key_or_typo, sort_and_dedup_unknown_keys,
+    unknown_workspace_setting_keys,
 };
 use serde_json::Value;
 use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams};
@@ -377,7 +377,7 @@ impl Kakehashi {
                 // vscode-languageclient's near-universal convention, inside
                 // the very section being pulled. Rejecting the layer over one
                 // of those would make the pull useless for the editors it
-                // exists for; the keys are dropped before parsing instead.
+                // exists for; parsing skips the keys instead.
                 ConfigurationIngress::Pull { .. } => {
                     self.notifier()
                         .log_info(format!(
@@ -394,16 +394,11 @@ impl Kakehashi {
         let parsed = if carries_no_payload(&settings_value) {
             None
         } else {
-            // The keys just reported as ignored. An answer holding only those
-            // is an empty layer, not nothing: it replaces the previous answer
-            // all the same, and it is what an editor keeps repeating, so it is
-            // when changed parser and query files are looked for.
-            let mut settings_value = settings_value;
-            if let ConfigurationIngress::Pull { .. } = ingress
-                && let Some(object) = settings_value.as_object_mut()
-            {
-                object.retain(|key, _| KNOWN_WORKSPACE_SETTING_KEYS.contains(&key.as_str()));
-            }
+            // Parsing skips the keys just reported as ignored. An answer
+            // holding only those is an empty layer, not nothing: it replaces
+            // the previous answer all the same, and it is what an editor keeps
+            // repeating, so it is when changed parser and query files are
+            // looked for.
             match serde_json::from_value::<RawWorkspaceSettings>(settings_value) {
                 Ok(settings) => Some(settings),
                 Err(err) => {
