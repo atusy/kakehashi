@@ -239,7 +239,9 @@ In a block nested in a blockquote or a list item, every line has text in
 front of it that the formatter never sees: `> `, or the item's indentation.
 An edit that adds, joins or removes lines there is rewritten to keep it. Each
 line it adds starts with that prefix; a line added empty gets the prefix
-without its trailing whitespace (`>`, or nothing in a list item).
+without its trailing whitespace (`>`, or nothing in a list item). Text put on
+one of the block's blank lines, which have only that shorter prefix, gets the
+rest of it.
 
 A response whose edits would still corrupt the host document around the
 embedded block (escape the region, write onto the closing fence's line, or
@@ -327,12 +329,10 @@ the host server's hints are not shown (combining both layers is tracked in
 `virt`, the reverse holds: non-empty host hints replace the embedded blocks'.
 
 Accept-time text edits that add lines in a block nested in a blockquote or a
-list item keep the block's line prefix, as in formatting — in the initial
-response only: edits that `inlayHint/resolve` fills in are read against offsets
-echoed back from the hint, which hold the prefixes' widths and not their text,
-so such an edit is dropped and the hint keeps the edits it was served with. A
-hint whose accept-time text edits would still corrupt the host document around
-the embedded block is served without them (the edits drop as one atomic set).
+list item keep the block's line prefix, as in formatting, whether they come
+with the hint or from `inlayHint/resolve`. A hint whose accept-time text edits
+would still corrupt the host document around the embedded block is served
+without them (the edits drop as one atomic set).
 Label-part commands are re-keyed so `workspace/executeCommand` routes them back to the producing server (the re-keyed names are not
 registered, so a client that only dispatches registered command ids shows the
 part without running its command, as for bridged code actions), and a label
