@@ -76,7 +76,12 @@ impl LinePrefixes {
             let is_last = line_break.is_empty();
             if is_last && text.is_empty() && column == 0 {
                 // The region ends with a line break. The host's line behind
-                // it is not a line of the region.
+                // it is not a line of the region — but with no line of text
+                // ahead of it, its column is all there is to keep a text
+                // from being put at its start.
+                if text_prefixes.is_empty() {
+                    blank_lines.push((line, ""));
+                }
                 break;
             }
             let (host_line, host_break) = host_lines.next()?;
@@ -109,7 +114,14 @@ impl LinePrefixes {
         }
         // A line of text with nothing ahead of it is in no container: nothing
         // says that a blank line lacks something either.
-        if text_prefixes.is_empty() || text_prefixes.contains(&"") {
+        if text_prefixes.contains(&"") {
+            return None;
+        }
+        // Without a line of text, any prefix there is shows the container.
+        if text_prefixes.is_empty()
+            && behind.is_empty()
+            && blank_lines.iter().all(|(_, prefix)| prefix.is_empty())
+        {
             return None;
         }
 
@@ -298,6 +310,16 @@ mod tests {
         assert_eq!(read("  a\n  $x\n", 2..8, "a\n", &[2, 2]), None);
         // A lazy continuation line stands in no container.
         assert_eq!(read("> a\n>\nb\n", 2..8, "a\n\nb\n", &[2, 1, 0]), None);
+    }
+
+    #[test]
+    fn blank_lines_alone_are_short_in_a_container_only() {
+        // The closing fence's indentation shows the container.
+        assert_eq!(
+            read("\n\n  ```\n", 0..4, "\n\n", &[0, 0, 0]),
+            Some(LinePrefixes::for_test(None, &[(0, ""), (1, ""), (2, "")]))
+        );
+        assert_eq!(read("\n\n```\n", 0..2, "\n\n", &[0, 0, 0]), None);
     }
 
     #[test]

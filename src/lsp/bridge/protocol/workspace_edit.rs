@@ -2232,6 +2232,29 @@ mod tests {
     }
 
     #[test]
+    fn placing_refuses_text_where_no_line_shows_the_prefix() {
+        // The closing fence shows that the blank lines are in a container.
+        // Text at the start of one would leave it.
+        for region in [
+            prefixed_region("  ", &[("", ""), ("", "")], true),
+            prefixed_region(">   ", &[(">", "")], true),
+        ] {
+            let end = region.region_end.line - region.offset.line();
+            for edit in [
+                text_edit((0, 0), (0, 0), "x"),
+                text_edit((0, 0), (0, 0), "x\n"),
+                text_edit((end, 0), (end, 0), "x\n"),
+            ] {
+                assert_eq!(
+                    host_after(&region, std::slice::from_ref(&edit)),
+                    None,
+                    "{edit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn placing_reads_each_edit_of_a_set_against_the_document_as_it_was() {
         // Two lines inserted at one position, and a third edit starting on
         // the line the first two end at.
@@ -2906,7 +2929,7 @@ mod tests {
         /// line in the container's n-th form.
         type Line = Result<&'static str, usize>;
 
-        /// A nested fence holding at least one line of text.
+        /// A nested fence with at least one line.
         fn document() -> impl Strategy<Value = (Container, Vec<Line>)> {
             let line = prop_oneof![
                 3 => prop_oneof![
@@ -2923,9 +2946,6 @@ mod tests {
                 proptest::sample::select(CONTAINERS),
                 proptest::collection::vec(line, 1..6),
             )
-                .prop_filter("a line of text to read the prefix from", |(_, lines)| {
-                    lines.iter().any(Result::is_ok)
-                })
         }
 
         fn host_of(container: &Container, lines: &[Line], line_break: &str) -> String {
@@ -3182,7 +3202,11 @@ mod tests {
                     .filter(|edit| {
                         let on_a_blank_line = rows
                             .get(edit.range.start.line as usize - 1)
-                            .is_some_and(|(_, content)| content.is_empty());
+                            // The line behind the region is one where nothing
+                            // but it shows the container.
+                            .map_or(rows.iter().all(|(_, content)| content.is_empty()), |row| {
+                                row.1.is_empty()
+                            });
                         !on_a_blank_line || edit.new_text.trim_matches(['\r', '\n']).is_empty()
                     })
                     .collect();
