@@ -18,14 +18,20 @@ use ulid::Ulid;
 use url::Url;
 
 /// What a named batch does with the layers of the languages it does not name.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OtherNamedLayers {
+#[derive(Clone, Copy)]
+pub(crate) enum OtherNamedLayers<'a> {
     Keep,
     /// Drop them and their ids. Only for the parse pass, which derives the regions
     /// anew for each tree. Anyone else can hold regions of an older query: a
     /// reload after an installation changes the queries, but not the text, so the
     /// latch does not refuse them.
-    Retire,
+    ///
+    /// `is_live` says whether the query the pass read is still the current one; if
+    /// not, the batch is refused. It is asked under the entry lock, so it must not
+    /// touch the tracker.
+    Retire {
+        is_live: &'a dyn Fn() -> bool,
+    },
 }
 
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
@@ -1246,7 +1252,7 @@ impl NodeTracker {
         uri: &Url,
         expected: (u64, u64),
         incarnation: u64,
-        other_layers: OtherNamedLayers,
+        other_layers: OtherNamedLayers<'_>,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
@@ -1280,17 +1286,24 @@ impl NodeTracker {
         entry: &mut UriEntries,
         expected: (u64, u64),
         incarnation: u64,
-        other_layers: OtherNamedLayers,
+        other_layers: OtherNamedLayers<'_>,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         let epoch = self
             .cleanup_epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        if (entry.shift_gen, epoch) != expected {
+        // All refusals come before the first change. (The one left after it is
+        // running out of layer slots, half of `usize`.)
+        if (entry.shift_gen, epoch) != expected || incarnation < entry.latest_incarnation {
+            return None;
+        }
+        if let OtherNamedLayers::Retire { is_live } = other_layers
+            && !is_live()
+        {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        if other_layers == OtherNamedLayers::Retire {
+        if matches!(other_layers, OtherNamedLayers::Retire { .. }) {
             let active = keys
                 .iter()
                 .map(|(_, _, _, pattern, language)| (*pattern, *language))
@@ -1682,7 +1695,7 @@ mod tests {
                     &uri,
                     stale_epoch,
                     1,
-                    OtherNamedLayers::Retire,
+                    OtherNamedLayers::Retire { is_live: &|| true },
                     [(0, 4, "word", 0, "javascript")],
                 )
                 .is_none()
@@ -1692,6 +1705,52 @@ mod tests {
                 .entries
                 .get(&uri)
                 .is_none_or(|entry| entry.named_layers.is_empty())
+        );
+    }
+
+    /// Mint `keys` as the region batch of a parse pass.
+    fn mint_regions(
+        tracker: &NodeTracker,
+        uri: &Url,
+        incarnation: u64,
+        keys: &[(usize, usize, &'static str)],
+    ) -> Vec<Ulid> {
+        tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                uri,
+                tracker.mint_epoch(uri),
+                incarnation,
+                OtherNamedLayers::Retire { is_live: &|| true },
+                keys.iter()
+                    .map(|&(start, end, kind)| (start, end, kind, 0, "lua")),
+            )
+            .expect("an unshifted latch mints")
+    }
+
+    /// Neither a pass whose query a reload replaced nor one of an older
+    /// lifetime names the current regions, so it must not drop any.
+    #[rstest::rstest]
+    #[case::replaced_query(2, false)]
+    #[case::older_lifetime(1, true)]
+    fn a_refused_region_batch_changes_nothing(#[case] incarnation: u64, #[case] is_live: bool) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("refused_region_batch");
+        let region = mint_regions(&tracker, &uri, 2, &[(10, 20, "code")])[0];
+
+        let refused = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            &uri,
+            tracker.mint_epoch(&uri),
+            incarnation,
+            OtherNamedLayers::Retire {
+                is_live: &|| is_live,
+            },
+            [(30, 40, "code", 0, "python")],
+        );
+
+        assert_eq!(refused, None);
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((10, 20, "code", 2))
         );
     }
 
@@ -1706,7 +1765,7 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire { is_live: &|| true },
                 [(0, 4, "word", 0, "old-language")],
             )
             .unwrap()[0];
@@ -1716,7 +1775,7 @@ mod tests {
                 &uri,
                 epoch,
                 1,
-                OtherNamedLayers::Retire,
+                OtherNamedLayers::Retire { is_live: &|| true },
                 [(0, 4, "word", 0, "new-language")],
             )
             .unwrap();
