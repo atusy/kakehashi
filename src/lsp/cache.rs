@@ -56,8 +56,8 @@ pub(crate) struct CacheCoordinator {
     injection_map: InjectionMap,
     injection_token_cache: std::sync::Arc<InjectionTokenCache>,
     request_tracker: SemanticRequestTracker,
-    /// Settings generation folded into every semantic-token `cache_key`. Bumped
-    /// on a query/config reload so cached tokens computed under the old queries
+    /// Token generation folded into every semantic-token `cache_key`. Bumped on a
+    /// query/config reload and by an install so cached tokens computed under the old queries
     /// stop matching — even one stored *after* the reload's `clear` by a request
     /// that was already computing (it captured the pre-bump generation), which a
     /// bare clear could not prevent.
@@ -691,7 +691,7 @@ impl CacheCoordinator {
         self.served_semantic_versions.get(uri).map(|v| *v)
     }
 
-    /// Snapshot the current settings generation. Take this in a token handler
+    /// Snapshot the current token generation. Take this in a token handler
     /// before reading ANY settings-dependent tokenization input
     /// (`ensure_language_loaded`, highlight query, capture mappings), and pass
     /// it to [`cache_key_for`](Self::cache_key_for) once the text is available.
@@ -783,8 +783,8 @@ impl CacheCoordinator {
             .get_if_same_snapshot(uri, language, snapshot)
     }
 
-    /// Bump the settings generation on a settings/query reload so every cached
-    /// token (computed under the old queries) stops matching, and clear the map
+    /// Bump the token generation on a settings/query reload or an install so
+    /// every cached token (computed under the old queries) stops matching, and clear the map
     /// to reclaim the now-dead entries. The bump — not the clear — is what makes
     /// this race-safe against a request that stores tokens after the clear.
     pub(crate) fn bump_semantic_token_generation(&self) {
