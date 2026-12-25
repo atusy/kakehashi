@@ -1796,9 +1796,10 @@ async fn serve_lsp() {
     // bursts of concurrent requests per keystroke (Neovim: semanticTokens +
     // captures lineages + diagnostics + …), and handlers park awaiting the
     // per-URI parse snapshot. With only 4 slots, parked readers exhaust the
-    // buffer and the very didChange notifications that would release them
-    // queue behind — a priority inversion observed as multi-second
-    // handler-start delays. Ordering is IngressOrderGate's job (tickets are
+    // buffer, and the handlers that others wait for (a didOpen, which starts the
+    // first parse, or an earlier writer) queue behind — a priority inversion
+    // observed as multi-second handler-start delays. (An edit needs no slot for
+    // its text and its reparse: the gate handles both as it arrives.) Ordering is IngressOrderGate's job (tickets are
     // assigned synchronously in wire order, independent of this value) and
     // CPU is the bounded ComputePool's, so a wider admission costs only
     // parked futures. This NARROWS the inversion rather than removing it:

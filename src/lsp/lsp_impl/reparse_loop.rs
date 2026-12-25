@@ -117,7 +117,7 @@ impl ReparseLoop {
                     break;
                 }
 
-                // Tree-dependent downstream, in the order did_change ran it inline:
+                // Tree-dependent downstream, in this order:
                 // injected-language processing + forwarding, then geometry re-merge
                 // (which re-anchors region push slots against the now-current
                 // injection geometry).
@@ -146,8 +146,8 @@ impl ReparseLoop {
                 }
 
                 // Schedule the debounced diagnostic HERE, after the reparse published
-                // a current tree — NOT in the did_change handler, where the tree has
-                // just gone stale. `prepare_diagnostic_snapshot` returns `None` without
+                // a current tree — NOT together with the edit, which has just made the
+                // tree stale. `prepare_diagnostic_snapshot` returns `None` without
                 // a tree (`Document::snapshot()` requires one), and a `None` snapshot
                 // makes the debounce a no-op — skipping the on-edit host re-sync
                 // (#431) that keeps a push-only `_self` host server's diagnostics

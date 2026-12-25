@@ -1511,7 +1511,7 @@ impl InjectionResolver {
         Self::resolve_from_prebuilt_cancellable(coordinator, regions, &cacheable, text, None)
     }
 
-    /// [`resolve_from_regions`](Self::resolve_from_regions) fed with the
+    /// [`resolve_from_regions_at_epoch`](Self::resolve_from_regions_at_epoch) fed with the
     /// `CacheableInjectionRegion`s the caller already built from the SAME
     /// `regions` (populate's path): skips the duplicate per-region id mint
     /// and content hash — populate runs on the pre-publish critical path,
