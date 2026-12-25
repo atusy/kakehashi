@@ -417,6 +417,8 @@ The rule compares texts inside the bridge. It does not cover:
 - **Other blocks.** A server may still hold old text for a block the request is
   not about.
 - **`workspace/executeCommand`.** It does not say which text it was made for.
+  It waits, for at most a second, until the edits that arrived before it are
+  sent to the servers.
 - **Resolve requests for code lenses and document links.** An item of an embedded
   block carries a stamp of the block's text, and a resolve is refused when the
   document's block has another text. What the server holds is not compared: after

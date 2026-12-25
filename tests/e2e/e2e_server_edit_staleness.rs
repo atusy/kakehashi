@@ -368,3 +368,38 @@ fn e2e_apply_edit_keeps_its_shape_for_an_editor_without_document_changes() {
 
     shutdown_client(&mut client);
 }
+
+/// Accepting a completion edits the document and runs the item's command at
+/// once. The command has to find the server with that edit.
+#[test]
+fn e2e_command_right_behind_an_edit_runs_on_the_edited_text() {
+    let (text, edited_line) = markdown();
+    let (mut client, _config_dir) = init_client(&text);
+    poll_until(300, 100, || {
+        let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+        (held["result"] == json!(true)).then_some(())
+    })
+    .expect("the last block is open downstream");
+
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": edited_line, "character": 15 },
+                    "end": { "line": edited_line, "character": 21 }
+                },
+                "text": "other"
+            }]
+        }),
+    );
+    let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+    assert_eq!(
+        held["result"],
+        json!(false),
+        "the server still had the text from before the edit"
+    );
+
+    shutdown_client(&mut client);
+}

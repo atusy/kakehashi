@@ -10,6 +10,7 @@
 //! `ReparseLoop`; this type owns only the spawn-or-mark-dirty decision and is the one piece that must be race-tight.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -32,6 +33,8 @@ struct SchedState {
 #[derive(Default)]
 pub(crate) struct ParseScheduler {
     states: DashMap<Url, SchedState>,
+    /// Wakes [`Self::wait_for_running`] when a loop ends.
+    ended: tokio::sync::Notify,
 }
 
 impl ParseScheduler {
@@ -128,6 +131,9 @@ impl ParseScheduler {
                 true
             }
         });
+        if !continue_loop {
+            self.ended.notify_waiters();
+        }
         continue_loop
     }
 
@@ -139,6 +145,31 @@ impl ParseScheduler {
     /// (every later edit only marks it `dirty`, never re-spawning).
     pub(crate) fn clear(&self, uri: &Url) {
         self.states.remove(uri);
+        self.ended.notify_waiters();
+    }
+
+    /// Wait until the loops that run now have ended, for at most `limit`. A loop
+    /// also sends the servers the text it parsed, so they have been sent every
+    /// edit that was scheduled before the call. Typing on keeps a loop running,
+    /// which is what the limit is for.
+    pub(crate) async fn wait_for_running(&self, limit: Duration) {
+        let mut running: Vec<Url> = self
+            .states
+            .iter()
+            .map(|state| state.key().clone())
+            .collect();
+        let all_ended = async {
+            loop {
+                // Created before the check, so that no end in between is missed.
+                let ended = self.ended.notified();
+                running.retain(|uri| self.states.contains_key(uri));
+                if running.is_empty() {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, all_ended).await;
     }
 }
 
@@ -300,6 +331,40 @@ mod tests {
             !s.finish(&u),
             "finish on a missing entry must stop the loop, not continue"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_ends_with_the_loops_that_ran_at_its_start_or_at_the_limit() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let s = Arc::new(ParseScheduler::default());
+        let (u, other) = (uri(), Url::parse("file:///other.rs").unwrap());
+        let start = tokio::time::Instant::now();
+        s.wait_for_running(LIMIT).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "nothing runs");
+
+        s.schedule(&u, Some(1));
+        let waiting = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.wait_for_running(LIMIT).await }
+        });
+        tokio::task::yield_now().await;
+        s.schedule(&other, Some(1));
+        s.start_pass(&u);
+        s.schedule(&u, Some(2));
+        assert!(s.finish(&u), "another pass follows");
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "the loop goes on");
+        s.start_pass(&u);
+        s.finish(&u);
+        waiting.await.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "a later loop is not waited for"
+        );
+
+        s.wait_for_running(LIMIT).await;
+        assert_eq!(start.elapsed(), LIMIT, "the other loop never ends");
     }
 
     #[test]
