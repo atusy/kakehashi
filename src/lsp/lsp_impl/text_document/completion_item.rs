@@ -129,9 +129,6 @@ impl Kakehashi {
         host_uri: &Url,
         upstream_id: Option<UpstreamId>,
     ) -> std::result::Result<CompletionItem, LifecycleBusy> {
-        if !envelope.is_host_layer() {
-            self.wait_for_resolve_parse(host_uri).await;
-        }
         // The resolve may have to start the origin and open the document on
         // it. Asked again once the connection is ready.
         if !self.settings_select_item_origin(envelope, host_uri) {
@@ -687,6 +684,30 @@ pub(super) mod tests {
         assert_eq!(item, served.item);
         assert!(start.elapsed() >= REOPEN_WAIT);
         assert!(start.elapsed() < REOPEN_WAIT * 2);
+    }
+
+    /// Only the wait for the parse is bounded here: the connection is ready.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn resolve_waits_only_once_for_a_pending_parse() {
+        let served = Served::new(false).await;
+        let server = served.server();
+        server
+            .documents
+            .update_document(served.uri.clone(), format!("{TEXT} "), None);
+        let start = tokio::time::Instant::now();
+        server.wait_for_resolve_parse(&served.uri).await;
+        let one_wait = start.elapsed();
+        assert!(!one_wait.is_zero(), "the parse must be pending");
+
+        let start = tokio::time::Instant::now();
+        let item = server
+            .completion_resolve_impl(served.item.clone())
+            .await
+            .expect("resolve never fails by itself");
+
+        assert_eq!(item, served.item);
+        assert_eq!(start.elapsed(), one_wait);
     }
 
     #[cfg(unix)]
