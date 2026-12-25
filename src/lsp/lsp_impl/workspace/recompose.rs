@@ -1,20 +1,10 @@
 //! Rebuilding the effective settings from their retained layers.
 
-use crate::config::{RawWorkspaceSettings, WorkspaceSettings};
+use crate::config::RawWorkspaceSettings;
 use crate::lsp::settings::SettingsLoadOutcome;
 use crate::lsp::{load_settings_over_base, load_settings_with_client_layers};
 
 use super::super::Kakehashi;
-
-/// Settings rebuilt from their layers.
-pub(super) struct Recomposed {
-    pub(super) raw: RawWorkspaceSettings,
-    /// The result to publish, or why it is not valid.
-    pub(super) settings: Result<WorkspaceSettings, String>,
-    /// The defaults-and-files prefix the rebuild folded the client layers
-    /// over, to be retained alongside the published settings.
-    pub(super) base: RawWorkspaceSettings,
-}
 
 impl Kakehashi {
     /// Fold every layer again — defaults, the configuration files, and the
@@ -31,7 +21,7 @@ impl Kakehashi {
         &self,
         root_path: Option<&std::path::Path>,
         layers: Vec<RawWorkspaceSettings>,
-    ) -> Recomposed {
+    ) -> SettingsLoadOutcome {
         let outcome = load_settings_with_client_layers(
             root_path,
             layers,
@@ -39,7 +29,8 @@ impl Kakehashi {
             |var| std::env::var(var).ok(),
             self.explicit_config.get().cloned().flatten(),
         );
-        self.finish_recomposition(outcome).await
+        self.report_recomposition(&outcome).await;
+        outcome
     }
 
     /// Fold the client's `layers` over `base`, the defaults-and-files prefix of
@@ -52,16 +43,17 @@ impl Kakehashi {
         base: RawWorkspaceSettings,
         root_path: Option<&std::path::Path>,
         layers: Vec<RawWorkspaceSettings>,
-    ) -> Recomposed {
+    ) -> SettingsLoadOutcome {
         let outcome =
             load_settings_over_base(base, layers, root_path, self.home_dir.as_deref(), |var| {
                 std::env::var(var).ok()
             });
-        self.finish_recomposition(outcome).await
+        self.report_recomposition(&outcome).await;
+        outcome
     }
 
-    /// Report a rebuild's events and notices, and return its result.
-    async fn finish_recomposition(&self, outcome: SettingsLoadOutcome) -> Recomposed {
+    /// Report what a rebuild found on the way.
+    async fn report_recomposition(&self, outcome: &SettingsLoadOutcome) {
         self.notifier().log_settings_events(&outcome.events).await;
         if outcome.deprecated_keys.capture_mappings
             && self
@@ -78,17 +70,6 @@ impl Kakehashi {
                 .claim_empty_container_migration_warning()
         {
             self.notifier().show_warning(notice).await;
-        }
-        Recomposed {
-            raw: outcome
-                .raw_settings
-                .unwrap_or_else(crate::config::defaults::default_settings),
-            settings: outcome
-                .settings
-                .ok_or_else(|| outcome.rejection.unwrap_or_default()),
-            base: outcome
-                .base
-                .unwrap_or_else(crate::config::defaults::default_settings),
         }
     }
 }

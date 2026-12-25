@@ -9,6 +9,7 @@ use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams
 
 use crate::config::{RawWorkspaceSettings, WorkspaceSettings, merge_workspace_settings};
 use crate::error::LockResultExt;
+use crate::lsp::settings::SettingsLoadOutcome;
 use crate::lsp::settings_manager::ConfigRoot;
 
 use super::super::{Kakehashi, ReloadTrigger, lock_settings_reload};
@@ -595,7 +596,11 @@ impl Kakehashi {
             .read()
             .recover_poison("settings_base pull")
             .clone();
-        let super::recompose::Recomposed { raw, settings, .. } = self
+        let SettingsLoadOutcome {
+            raw_settings,
+            settings,
+            ..
+        } = self
             .recompose_client_layers(base, asked_at.path.as_deref(), layers.to_fold_order())
             .await;
         match settings {
@@ -609,7 +614,12 @@ impl Kakehashi {
                     .recover_poison("client_layers pull") = layers;
                 let warnings = Self::misconfigured_settings_warnings(&settings);
                 let outcome = self
-                    .apply_raw_settings_locked(&reload, ReloadTrigger::Configuration, raw, settings)
+                    .apply_raw_settings_locked(
+                        &reload,
+                        ReloadTrigger::Configuration,
+                        raw_settings,
+                        settings,
+                    )
                     .await;
                 drop(reload);
                 // A pull-model editor asks on every settings change, most of
