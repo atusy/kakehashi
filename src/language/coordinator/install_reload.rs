@@ -550,6 +550,27 @@ mod tests {
         assert!(!coordinator.has_parser_available(LUA));
     }
 
+    /// Load `LUA`, and call `then` when it is published but not yet returned.
+    async fn load_and_then(
+        coordinator: LanguageCoordinator,
+        then: impl FnOnce(&LanguageCoordinator),
+    ) -> LanguageLoadResult {
+        let coordinator = Arc::new(coordinator);
+        let load = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move { coordinator.ensure_language_loaded_async(LUA).await }
+        });
+        tokio::task::yield_now().await;
+        // Without yielding, so that the load cannot return.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !coordinator.has_parser_available(LUA) {
+            assert!(std::time::Instant::now() < deadline, "the load never ended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        then(&coordinator);
+        load.await.unwrap()
+    }
+
     /// A load's messages are reported once. A skipped pattern in a query file
     /// must not go unnoticed because an install came just after the load.
     #[tokio::test]
@@ -558,24 +579,31 @@ mod tests {
             return;
         };
         let settings = settings(&[&base]);
-        let coordinator = Arc::new(started(&settings, &[]));
-        let load = tokio::spawn({
-            let coordinator = Arc::clone(&coordinator);
-            async move { coordinator.ensure_language_loaded_async(LUA).await }
-        });
-        tokio::task::yield_now().await;
-        // Without yielding, so that the load is published but not yet returned.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !coordinator.has_parser_available(LUA) {
-            assert!(std::time::Instant::now() < deadline, "the load never ended");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-
-        reload(&coordinator, &settings, MARKDOWN);
-
-        let result = load.await.unwrap();
+        let result = load_and_then(started(&settings, &[]), |coordinator| {
+            reload(coordinator, &settings, MARKDOWN);
+        })
+        .await;
         assert!(result.success);
         assert!(!result.events.is_empty());
+    }
+
+    /// They may be about files that a settings load has read again since.
+    #[tokio::test]
+    async fn a_load_just_before_a_settings_load_loses_its_messages() {
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
+        let mut settings = settings(&[&base]);
+        let coordinator = started(&settings, &[]);
+        settings
+            .languages
+            .insert(LUA.into(), LanguageSettings::default());
+        let result = load_and_then(coordinator, |coordinator| {
+            coordinator.load_settings(&settings);
+        })
+        .await;
+        assert!(result.success);
+        assert!(result.events.is_empty());
     }
 
     /// A settings load retires what was loaded on demand. An install must not
