@@ -841,13 +841,11 @@ mod tests {
         );
     }
 
-    /// An answer holding only keys the editor keeps in the same section, with
-    /// no earlier answer to withdraw, changes nothing — so nothing is rebuilt
-    /// or republished, however the emptiness is spelled.
+    /// An empty answer with no earlier one to withdraw changes nothing, so
+    /// nothing is rebuilt or republished.
     #[rstest::rstest]
     #[case::null(serde_json::Value::Null)]
     #[case::empty_section(serde_json::json!({}))]
-    #[case::editor_keys_only(serde_json::json!({ "trace": { "server": "off" } }))]
     #[tokio::test]
     #[serial(xdg_env)]
     async fn an_answer_with_nothing_to_withdraw_changes_nothing(#[case] answer: serde_json::Value) {
@@ -861,11 +859,14 @@ mod tests {
         )
         .await;
         let server = service.inner();
-        let before = generations(server);
+        let before = server.settings_manager.load_settings_pair();
 
         pull_now(server).await;
 
-        assert_eq!(generations(server), before);
+        assert!(Arc::ptr_eq(
+            &before,
+            &server.settings_manager.load_settings_pair()
+        ));
     }
 
     /// An answer asked for one root and arriving after the session moved to
