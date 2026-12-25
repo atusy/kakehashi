@@ -69,7 +69,8 @@ impl Kakehashi {
         // Insert document immediately (without tree) so concurrent requests can find it.
         // This handles race conditions where semanticTokens/full arrives before
         // parse_document completes. The tree will be updated by parse_document.
-        let incarnation = self.text_ingress().open(
+        let ingress = self.text_ingress();
+        let incarnation = ingress.open(
             &uri,
             text,
             language_name.clone(),
@@ -94,7 +95,7 @@ impl Kakehashi {
         // Text and version are read together from the store: an edit can already
         // have followed the opened text.
         if let Some(ref lang) = language_name
-            && let Some(opened) = self.text_ingress().current_text(&uri)
+            && let Some(opened) = ingress.current_text(&uri)
         {
             let settings = self.settings_manager.load_settings();
             // Read under the bridge's `host_documents` lock at send time (see
