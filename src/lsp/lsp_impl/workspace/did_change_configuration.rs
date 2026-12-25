@@ -5,7 +5,7 @@ use crate::config::unknown_keys::{
     unknown_workspace_setting_keys,
 };
 use serde_json::Value;
-use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams};
+use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams, Uri};
 
 use crate::config::{RawWorkspaceSettings, WorkspaceSettings, merge_workspace_settings};
 use crate::error::LockResultExt;
@@ -125,6 +125,22 @@ impl Drop for SingleFlightPull<'_> {
     }
 }
 
+/// `uri` with a slash at the end of its path, otherwise as it is spelled.
+///
+/// A root's URI often comes without one, and does not say then that it is a
+/// directory. A client may take such a scope for a file and answer for the
+/// directory around it: eglot 1.12 (Emacs 29) reads the parent's settings.
+fn as_directory(uri: &Uri) -> Uri {
+    if uri.path().as_str().ends_with('/') {
+        return uri.clone();
+    }
+    let text = uri.as_str();
+    let (path, rest) = text.split_at(text.find(['?', '#']).unwrap_or(text.len()));
+    format!("{path}/{rest}")
+        .parse()
+        .unwrap_or_else(|_| uri.clone())
+}
+
 /// How long to wait for the client to answer `workspace/configuration`.
 ///
 /// The await lives in a service future the server joins on, so an answer that
@@ -227,7 +243,7 @@ impl Kakehashi {
     async fn pull_client_configuration_once(&self) {
         let asked_at = self.settings_manager.config_root();
         let items = vec![ConfigurationItem {
-            scope_uri: asked_at.scope.clone(),
+            scope_uri: asked_at.scope.as_ref().map(as_directory),
             section: Some("kakehashi".to_string()),
         }];
         // Bounded by shutdown: this await lives in a service future —
@@ -620,6 +636,19 @@ impl Kakehashi {
 
 #[cfg(test)]
 mod tests {
+    /// The roots of a file system already end in the slash.
+    #[rstest::rstest]
+    #[case("file:///", "file:///")]
+    #[case::empty_path("file://", "file:///")]
+    #[case::empty_path_and_query("file://?q=x/#f/", "file:///?q=x/#f/")]
+    #[case("file:///c:/", "file:///c:/")]
+    #[case("file:///c:", "file:///c:/")]
+    #[case("file:///c%3A/p", "file:///c%3A/p/")]
+    #[case("file://server/share", "file://server/share/")]
+    fn a_directory_uri_ends_its_path_in_one_slash(#[case] uri: &str, #[case] directory: &str) {
+        assert_eq!(as_directory(&uri.parse().unwrap()).as_str(), directory);
+    }
+
     #[test]
     fn single_flight_pull_admits_one_claim_at_a_time() {
         use std::sync::atomic::AtomicBool;

@@ -485,6 +485,56 @@ mod tests {
         );
     }
 
+    /// The scope names the root as a directory: its path ends in a slash, also
+    /// when the client sent the folder without one. The rest stays as the
+    /// client spelled it.
+    #[rstest::rstest]
+    #[case::no_slash("", "/")]
+    #[case::slash("/", "/")]
+    #[case::percent_encoded("/a%20b%3Fc", "/a%20b%3Fc/")]
+    #[case::query_and_fragment("?q=x/#f/", "/?q=x/#f/")]
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn a_pull_names_the_root_as_a_directory(#[case] sent: &str, #[case] asked: &str) {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let uri = |dir: &tempfile::TempDir, rest: &str| {
+            let root = url::Url::from_file_path(dir.path()).unwrap();
+            format!("{root}{rest}")
+        };
+        let spelled = |dir: &tempfile::TempDir| WorkspaceFolder {
+            uri: uri(dir, sent).parse().unwrap(),
+            name: "project".to_string(),
+        };
+
+        let (service, pulls) = initialized_server_answering(
+            serde_json::json!([spelled(&first)]),
+            vec![serde_json::Value::Null],
+        )
+        .await;
+        pull_now(service.inner()).await;
+        change_folders(
+            service.inner(),
+            vec![spelled(&second)],
+            vec![spelled(&first)],
+        )
+        .await;
+
+        assert_eq!(
+            pulls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(scope_of)
+                .collect::<Vec<_>>(),
+            [
+                Some(uri(&first, asked).as_str()),
+                Some(uri(&second, asked).as_str())
+            ],
+        );
+    }
+
     /// Settings holding nothing are a trigger, also when they are the empty
     /// Lua table that Neovim writes as `[]`.
     #[tokio::test]
