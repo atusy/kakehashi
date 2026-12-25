@@ -628,7 +628,7 @@ impl ParseCoordinator {
                     &mut |discovered| {
                         log::trace!(
                             target: "kakehashi::parse",
-                            "first install of {pool_uri} v{} at settings generation {}",
+                            "first install of {pool_uri} v{} at token generation {}",
                             inputs.parsed_version,
                             discovered.generation
                         );
