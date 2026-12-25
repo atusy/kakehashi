@@ -1722,7 +1722,7 @@ mod tests {
     /// must become usable all the same, and those who wait must hear of it.
     #[tokio::test]
     async fn an_install_is_applied_although_its_request_is_cancelled() {
-        let (service, _socket) = LspService::new(Kakehashi::new);
+        let (service, mut socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
         let language = "missing";
         let install = server.install_coordinator();
@@ -1778,6 +1778,12 @@ mod tests {
                 .auto_install
                 .query_repair_failed(language, server.cache.semantic_token_generation())
         );
+        // The refresh goes the same way, but only to a client that supports it.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !format!("{:?}", socket.next().await.unwrap()).contains(language) {}
+        })
+        .await
+        .expect("the client must hear that the load failed");
     }
 
     /// A search path that holds a Lua parser without queries.
