@@ -915,9 +915,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_virtual_document_version_ahead_of_the_last_sent() {
-        // The document was reopened, which restarts the versions, and the edit
-        // was computed before that (or claims a version never announced): fail
-        // closed rather than un-version and apply.
+        // The edit claims a version that was never announced: fail closed rather
+        // than un-version and apply.
         let connection = test_connection();
         let (bridge, typed_uri) =
             bridge_with_open_document("01ARZ3NDEKTSV4RRFFQ69G5FAV", &connection).await;
