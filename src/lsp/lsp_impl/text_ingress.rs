@@ -43,7 +43,8 @@ pub(crate) struct SavedText {
 }
 
 /// Filled once the message took effect; stays empty when the document was not
-/// open, or when the open before it ended without storing its text. The handler starts after that point, so it never has to wait for it.
+/// open, or when the open before it ended without storing its text. The handler
+/// starts after that point, so it never has to wait for it.
 type Slot<T> = Arc<OnceLock<T>>;
 
 /// What the gate hands from a message's arrival to its handler.
@@ -186,7 +187,8 @@ impl TextIngress {
                 })
             }
             "textDocument/didChange" => {
-                // From the borrowed value: cloning it would copy a full text.
+                // From the borrowed value: cloning it would copy a full text once
+                // more.
                 let params = DidChangeTextDocumentParams::deserialize(request.params()?).ok()?;
                 let uri = uri_to_url(&params.text_document.uri).ok()?;
                 let slot = Slot::default();

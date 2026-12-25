@@ -344,7 +344,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
         // bridge `host_documents` lock — so the `DocumentStore` shard read below is
         // taken in the order `host_documents -> DocumentStore`. That is deadlock-free
         // because the *inverse* order never occurs: every host-request path
-        // (`resolve_host_bridge_context`, formatting, the diagnostic pull, `did_change`)
+        // (`resolve_host_bridge_context`, formatting, the diagnostic pull, `did_save`)
         // resolves an OWNED snapshot/text and drops its `DocumentStore` ref BEFORE
         // calling any bridge method that acquires `host_documents`. The `Ref` taken
         // here is dropped within the closure (`text_arc()` cheaply clones the

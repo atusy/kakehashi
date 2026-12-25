@@ -493,7 +493,7 @@ impl InjectionCoordinator {
             // injected language does not reparse hosts), so
             // arrange the retry here. Every cause but one is transient (a
             // language still publishing, a reload, a generation bump between
-            // the reads), and the cause is not re-sampled — it may already
+            // the reads, an edit that overtook the ids), and the cause is not re-sampled — it may already
             // have settled — so the retry is admitted whenever the document
             // could be looked at once things settle: it has a tree, or its
             // language is what is unsettled. The one non-transient cause, a
