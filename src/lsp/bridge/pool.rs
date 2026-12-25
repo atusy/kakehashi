@@ -2659,6 +2659,10 @@ impl LanguageServerPool {
             virtual_uri,
             connection_key,
             content,
+            self.document_tracker
+                .document_version(virtual_uri, connection_key)
+                .await
+                .expect("just registered"),
             generation,
         );
     }
@@ -2966,6 +2970,15 @@ impl LanguageServerPool {
             connection_key: connection_key.clone(),
             armed: true,
         };
+        let Some(version) = self
+            .document_tracker
+            .document_version(virtual_uri, connection_key)
+            .await
+        else {
+            return Err(io::Error::other(
+                "bridge: didOpen claim invalidated before enqueue",
+            ));
+        };
         // The request's token and the forwarded-content cache are read from here
         // on, after the claim, and not before it. A forward pass records its
         // text and then looks for connections that have the document open or
@@ -3004,7 +3017,11 @@ impl LanguageServerPool {
             Err(superseded_request_text(virtual_uri, connection_key))
         } else {
             sender
-                .send_notification(build_didopen_notification(virtual_uri, virtual_content))
+                .send_notification(build_didopen_notification(
+                    virtual_uri,
+                    virtual_content,
+                    version,
+                ))
                 .await
         };
         if let Err(e) = sent {
@@ -3057,6 +3074,7 @@ impl LanguageServerPool {
                     &promotion_virtual_uri,
                     &promotion_connection_key,
                     &opened_content,
+                    version,
                     connection_generation,
                 );
             } else {
