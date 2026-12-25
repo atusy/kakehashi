@@ -221,27 +221,30 @@ fn e2e_apply_edit_computed_before_a_reopening_is_not_placed_in_the_reopened_text
     .expect("the block's document is opened again");
     assert_eq!(opened[0], opened[1], "the document keeps its name");
 
-    let sending =
-        client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+    // The server can have the `didOpen` a moment before kakehashi notes its
+    // version. Until then the edit is refused because no text is on record.
     let deadline = Instant::now() + EDIT_TIMEOUT;
-    let answer = loop {
-        let message = client
-            .receive_any_message(deadline.saturating_duration_since(Instant::now()))
-            .expect("the server's edit is answered");
-        assert_ne!(
-            message["method"], "workspace/applyEdit",
-            "an edit computed for the first opening was placed in the second: {message}"
-        );
-        if message["id"] == json!(sending) && message.get("method").is_none() {
-            break message;
-        }
-    };
-    assert_eq!(answer["result"]["applied"], json!(false), "{answer}");
-    let reason = answer["result"]["failureReason"].as_str();
-    assert!(
-        reason.is_some_and(|reason| reason.contains("computed against version 1 ")),
-        "refused for its version, not for another reason: {answer}"
-    );
+    let mut refused_for_its_version = false;
+    while !refused_for_its_version {
+        let sending =
+            client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+        let answer = loop {
+            let message = client
+                .receive_any_message(deadline.saturating_duration_since(Instant::now()))
+                .expect("the server's edit is refused for its version");
+            assert_ne!(
+                message["method"], "workspace/applyEdit",
+                "an edit computed for the first opening was placed in the second: {message}"
+            );
+            if message["id"] == json!(sending) && message.get("method").is_none() {
+                break message;
+            }
+        };
+        assert_eq!(answer["result"]["applied"], json!(false), "{answer}");
+        refused_for_its_version = answer["result"]["failureReason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("computed against version 1 "));
+    }
 
     // One computed for the second opening goes through.
     client.send_request("workspace/executeCommand", execute("mock.compute"));
