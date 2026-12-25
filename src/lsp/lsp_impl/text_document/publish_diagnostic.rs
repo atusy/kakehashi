@@ -265,6 +265,7 @@ mod tests {
                 line_column_offsets: vec![],
                 contiguous: true,
             },
+            host_text: "".into(),
             region_end: None,
             configs: vec![ResolvedServerConfig {
                 server_name: server.to_string(),

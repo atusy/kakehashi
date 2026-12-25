@@ -351,6 +351,7 @@ mod tests {
                 line_column_offsets: vec![],
                 contiguous: true,
             },
+            host_text: "".into(),
             region_end: None,
             configs: vec![],
             upstream_request_id: None,

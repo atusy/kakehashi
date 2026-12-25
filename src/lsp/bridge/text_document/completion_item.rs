@@ -28,8 +28,8 @@ use super::super::pool::{
     ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool, UpstreamId,
 };
 use super::super::protocol::{
-    JsonRpcRequest, RegionOffset, RequestId, response_has_jsonrpc_error,
-    translate_host_range_to_virtual,
+    JsonRpcRequest, RegionOffset, RequestId, response_has_jsonrpc_error, rewritten_text_edits,
+    text_edits_as_written, translate_host_range_to_virtual,
 };
 use super::completion::{
     EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
@@ -346,21 +346,30 @@ impl LanguageServerPool {
         // later blockquote marker edited from `> ` to `>` changes a later
         // line's column while the start stays) belongs to the reply, which
         // the downstream computes against the virtual text as it is now.
-        let outgoing =
-            prepare_completion_resolve_item(&item, &RegionOffset::from(&envelope.offset));
+        let outgoing = prepare_completion_resolve_item(&item, &envelope);
 
         match self
             .send_completion_resolve_on_handle(&handle, outgoing, upstream_id, &envelope, document)
             .await?
         {
             Some(mut resolved) => {
+                let written =
+                    text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);
                 if transform_completion_item(&mut resolved, &offset, region_end, None) {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
-                    // must use that same geometry rather than the producer's.
+                    // must use that same geometry rather than the producer's
+                    // — and the edits it was answered with, if they were
+                    // rewritten, are the ones to send back then.
                     let mut resolved_envelope = envelope;
                     resolved_envelope.offset = (&offset).into();
                     resolved_envelope.region_end = Some((region_end.line, region_end.character));
+                    // Without any, the client may go on holding the edits it
+                    // has, which are those the envelope remembers.
+                    if let Some(served) = &resolved.additional_text_edits {
+                        resolved_envelope.written_additional_text_edits =
+                            rewritten_text_edits(written, Some(served), &offset);
+                    }
                     re_envelope_item(&mut resolved, &resolved_envelope);
                     Ok(resolved)
                 } else {
@@ -583,9 +592,25 @@ fn parse_completion_resolve_response(mut response: serde_json::Value) -> Option<
 /// would otherwise get them re-translated on the way back — a double shift
 /// the safety guard can't always catch). Mirrors the codeAction resolve path.
 /// The HOST path has no such translation to undo and skips this entirely.
-fn prepare_completion_resolve_item(item: &CompletionItem, offset: &RegionOffset) -> CompletionItem {
+fn prepare_completion_resolve_item(
+    item: &CompletionItem,
+    envelope: &KakehashiEnvelope,
+) -> CompletionItem {
     let mut outgoing = item.clone();
-    translate_item_ranges_host_to_virtual(&mut outgoing, offset);
+    translate_item_ranges_host_to_virtual(&mut outgoing, &RegionOffset::from(&envelope.offset));
+    // Edits the bridge rewrote to keep the region's line prefixes go back as
+    // the server wrote them, not as they were served — if the client still
+    // has them: the server may answer with what it is sent. Not only while the
+    // text is the one they were written for: like the ranges above, they are
+    // what the client holds and applies either way, and typing between
+    // completion and resolve is the usual case.
+    if let (Some(edits), Some(written)) = (
+        &mut outgoing.additional_text_edits,
+        &envelope.written_additional_text_edits,
+    ) && !edits.is_empty()
+    {
+        edits.clone_from(written);
+    }
     outgoing
 }
 
@@ -630,7 +655,7 @@ fn re_envelope_item(item: &mut CompletionItem, envelope: &KakehashiEnvelope) {
         // must still take the host path on the client's NEXT resolve of it.
         host_layer: envelope.host_layer,
     };
-    envelope_item_data(item, &ctx);
+    envelope_item_data(item, &ctx, envelope.written_additional_text_edits.clone());
 }
 
 #[cfg(test)]
@@ -657,6 +682,7 @@ mod tests {
                 line_column_offsets: None,
             },
             region_end: Some((9, 0)),
+            written_additional_text_edits: None,
             host_layer: false,
         }
     }
@@ -1053,6 +1079,7 @@ mod tests {
                 line_column_offsets: None,
             },
             region_end: Some((9, 0)),
+            written_additional_text_edits: None,
             host_layer: false,
         };
         let mut item = CompletionItem {
@@ -1336,7 +1363,7 @@ mod tests {
         // Go through the SAME request-preparation helper production uses, and
         // assert on the serialized request.
         let request = build_completion_resolve_request(
-            prepare_completion_resolve_item(&item, &RegionOffset::from(&envelope.offset)),
+            prepare_completion_resolve_item(&item, &envelope),
             RequestId::new(7),
         );
         let wire = serde_json::to_value(&request).unwrap();
@@ -1352,6 +1379,33 @@ mod tests {
             panic!("edit variant preserved");
         };
         assert_eq!(edit.range.start.line, 5);
+    }
+
+    #[test]
+    fn resolve_brings_back_no_edits_the_client_has_dropped() {
+        let text_edit = |new_text: &str| tower_lsp_server::ls_types::TextEdit {
+            range: Default::default(),
+            new_text: new_text.to_string(),
+        };
+        let mut envelope = test_envelope();
+        envelope.written_additional_text_edits = Some(vec![text_edit("import\n")]);
+        let mut item = CompletionItem {
+            additional_text_edits: Some(vec![text_edit("import\n> ")]),
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_completion_resolve_item(&item, &envelope).additional_text_edits,
+            envelope.written_additional_text_edits
+        );
+
+        // A client may take a resolved item without edits for the whole item.
+        for dropped in [None, Some(Vec::new())] {
+            item.additional_text_edits = dropped.clone();
+            assert_eq!(
+                prepare_completion_resolve_item(&item, &envelope).additional_text_edits,
+                dropped
+            );
+        }
     }
 
     /// The virt resolve path's capability miss is logged like the host one,

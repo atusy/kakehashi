@@ -168,6 +168,8 @@ pub(crate) struct DocumentRequestContext {
     pub(crate) uri: Url,
     /// The resolved injection region with virtual content and region metadata.
     pub(crate) resolved: ResolvedInjection,
+    /// The host document's text `resolved` was read from.
+    pub(crate) host_text: std::sync::Arc<str>,
     /// Cancelled once the document has moved past the revision `resolved` was
     /// read from; what [`RequestText`](crate::lsp::bridge::RequestText) carries
     /// to the servers.
@@ -269,6 +271,7 @@ pub(crate) struct RangeRequestContext {
 struct PreambleResult {
     uri: Url,
     resolved: ResolvedInjection,
+    host_text: std::sync::Arc<str>,
     language_name: String,
     upstream_request_id: Option<UpstreamId>,
     /// End-of-content derived for the bounds precheck, carried so no later
@@ -1138,6 +1141,7 @@ impl Kakehashi {
                 language_name,
                 upstream_request_id,
                 region_end,
+                host_text: snapshot.text_arc(),
                 incarnation: snapshot.incarnation(),
                 content_version: snapshot.content_version(),
                 superseded: snapshot.superseded(),
@@ -1331,6 +1335,7 @@ impl Kakehashi {
         Some(DocumentRequestContext {
             uri: preamble.uri,
             resolved: preamble.resolved,
+            host_text: preamble.host_text,
             superseded: preamble.superseded,
             region_end: Some(preamble.region_end),
             configs,
@@ -1957,6 +1962,7 @@ impl Kakehashi {
                 resolved,
                 language_name: language_name.clone(),
                 upstream_request_id: upstream_request_id.clone(),
+                host_text: snapshot.text_arc(),
                 incarnation: snapshot.incarnation(),
                 content_version: snapshot.content_version(),
                 superseded: snapshot.superseded(),

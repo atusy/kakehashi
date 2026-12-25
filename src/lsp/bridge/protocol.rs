@@ -20,6 +20,7 @@ mod client_capabilities;
 mod command_routing;
 mod jsonrpc;
 mod lifecycle;
+mod line_prefixes;
 mod request;
 mod request_id;
 mod response;
@@ -34,6 +35,7 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use line_prefixes::is_container_prefix;
 pub(crate) use request::*;
 pub(crate) use request_id::RequestId;
 pub(crate) use response::*;
@@ -41,7 +43,7 @@ pub(crate) use routing::*;
 pub(crate) use translation::*;
 pub(crate) use virtual_uri::VirtualDocumentUri;
 pub(crate) use workspace_edit::{
-    region_host_end, strip_bridge_local_versions, text_edit_safe_in_region,
-    transform_workspace_edit_to_host, workspace_edit_has_effect,
-    workspace_edit_preserves_line_prefixes, workspace_edit_within_region,
+    RegionEditRefusal, place_text_edits_in_region, region_host_end, rewritten_text_edits,
+    strip_bridge_local_versions, text_edit_safe_in_region, text_edits_as_written,
+    transform_workspace_edit_into_region, workspace_edit_has_effect,
 };

@@ -187,6 +187,112 @@ No position information in response—pass through directly.
 
 These methods return edits that must be carefully validated.
 
+#### Line prefixes in edits
+
+A region nested in a host container has host text ahead of its content on
+every line: a blockquote's `> `, a list item's indentation. Range translation
+skips that text, but an edit's new text is the server's, written for a
+document without it. A new text that adds a line would leave the line outside
+the container, and a range spanning lines takes the prefix of every line after
+its first with it.
+
+Such an edit is rewritten, not refused, when the region has **one prefix**:
+every line holding text carries the same host text ahead of it, made of `>`
+markers and whitespace only. The prefixes are read by comparison: each
+line of the region must be the host's line behind its prefix, character for
+character, and nothing but a prefix may follow the last one. Text of any other
+kind that a query left out of the region — a comment leader ahead of a line, an
+expansion in the middle or at the end of one — is the host's own: it is never
+repeated, and a region with such text has no prefix at all, for a line added
+beside it could tear it from what it belongs to. That every line has the same
+text ahead of it is no evidence to the contrary: a string whose lines all open
+with an escape its query excludes looks just like that.
+
+The comparison is made when an edit is first placed in a region, from the
+snapshot the region was read from. It is not part of discovery, which visits
+every region on every change of the host.
+
+With one prefix:
+
+- A line the edit adds takes the prefix. Left empty, it takes the prefix
+  without its trailing whitespace (`>`, or nothing in a list item), as the host
+  writes its own blank lines. The one exception is an empty line inserted at the
+  end of a line, or beside another edit at the start of one: the edit does not
+  tell that nothing follows, and the prefix stays whole.
+- The line the edit's range ends on takes the prefix as well. When the new
+  text ends with a line break right at that line's start, the line is left as
+  it was instead, behind the prefix it had.
+- Text landing on a blank line whose prefix is that shorter form brings the
+  rest of the prefix with it, and replaces a prefix that does not begin the
+  region's (a tab where the lines of text have spaces, a marker indented
+  differently). This is the one rewrite
+  of edits that break no prefix by their widths: behind the shorter form the
+  text would leave the list item, or lose a space to the blockquote's marker.
+  Every other edit that breaks no prefix is relayed as the server wrote it.
+- The line after the region's final line break is the host's (a closing fence
+  behind a prefix the region does not record). An edit reaching it must end
+  with a line break, lines added right there take the prefix from their first
+  character, and an edit removing whole lines up to it takes their first prefix
+  out too.
+
+The rewrite applies wherever the editor applies an edit's new text as written:
+the formatting family under `preferred`, completion `additionalTextEdits`,
+inlay-hint `textEdits`, and the request's own edits in a `WorkspaceEdit`
+(rename, code actions including `codeAction/resolve`, `workspace/applyEdit`).
+The edits of one array are rewritten one by one, each against the document as
+it stands. Two rewrites lean on a line's prefix being in the host as it is —
+completing a blank line's prefix, and taking a prefix out with trailing whole
+lines — and are refused when another edit of the array is on that line, unless
+all of them insert whole lines ahead of it.
+
+`completionItem/resolve` and `inlayHint/resolve` send an item back to its
+server. The envelope of an item with rewritten edits keeps them as the server
+wrote them, and those are sent: a server that fills fields into what it was sent
+would otherwise answer with the prefixes in its text, to be given them again.
+
+Everywhere else the earlier rule stands — an edit that would break a prefix is
+refused whole, never clamped:
+
+- **A completion item's own insertion** (and a color presentation's edits).
+  The editor indents the lines after the first by `insertTextMode`, whose
+  default is the client's, so no rewritten text is right for every client. An
+  insertion of one line is relayed as it is, also on a blank line with a shorter
+  prefix, where it lands like text typed at the cursor.
+- **An edit a server addressed to the host document itself.** It is in host
+  coordinates, and nothing tells whether its text already carries the
+  prefixes.
+- **Edits spread over several `TextDocumentEdit`s for the document.** Those
+  apply one after another, so the later ones are not positioned in the
+  document the prefixes were read from.
+- **The request's own edits beside ones the server addressed to the host
+  document**, or beside a file operation. They would share an array or a
+  sequence with edits the rewrite never read, or follow an operation that may
+  leave another document under that URI. An array without edits is none.
+- **A region without one prefix** (lines of text behind different prefixes,
+  such as a lazy continuation line). Where all of them are markers and
+  indentation but not the same (a list item indented by tabs here and by spaces
+  there), text on a blank line whose prefix begins with none of theirs is refused
+  as well: what it lacks is not known. So is text at the start of a line in a region of
+  blank lines only, once the closing fence or a marker shows that it is in a
+  container. Behind whitespace of the region's own, the container has all of its
+  prefix, there as in any region, and the text goes out as written.
+- **A block written right behind its marker** (`>a` rather than `> a`). The
+  container would take the first space of an added line, or of text on a blank
+  one, for its own.
+- **A region with a lone CR ending a line, or the line ahead of it.** An added
+  LF could join the CR into one line break. A new text ending in a lone CR is
+  refused wherever its lines would need a prefix: right ahead of an LF it adds
+  no line — the two read as one CRLF, as when a formatter turns LF into CRLF —
+  and the offsets do not tell what stands behind the range.
+
+Two gaps are open. An edit can leave a line that closes the fence early, by its
+own text or by joining two lines (`~~` and `~` in a `~~~` fence). A block at the
+top level takes the same edit with the same result, and what closes a region is
+the grammar's to know, so nothing is checked. The other is a fence that nothing closes, holding a single line of text
+(`> ```lua` and `> a` at the end of the document). The grammar excludes nothing
+from such a region, so it looks like one that opens after a delimiter on its
+line, whose further lines have no prefix, and a line added there gets none.
+
 #### textDocument/completion
 
 ```
@@ -232,17 +338,17 @@ whether it is what the user wants depends on the injection.
   whole item at completion time; at `completionItem/resolve` time the unsafe
   resolved response is discarded and the original (already-validated)
   unresolved item is served instead.
-- `additionalTextEdits` are validated as one atomic set: any unsafe member
-  drops the entire array (never a subset — the array can carry paired halves
-  of one operation). The item is kept; its primary insertion stays
-  mechanically applicable, though possibly semantically incomplete without
-  its auto-import (availability over fidelity, with a warn log).
-- The same guards apply to inlay-hint `textEdits` (the hint is kept, its
-  accept-edit set drops whole; lazily materialized edits from
-  `inlayHint/resolve` pass the same guard, and a rejected set leaves the
-  eager one in place) and color presentations (an unsafe explicit or
-  implicit label-replacement edit drops the presentation; unsafe
-  additionalTextEdits drop as an array).
+- `additionalTextEdits` are given their line prefixes (above) and validated
+  as one atomic set: any member that stays unsafe drops the entire array
+  (never a subset — the array can carry paired halves of one operation). The
+  item is kept; its primary insertion stays mechanically applicable, though
+  possibly semantically incomplete without its auto-import (availability over
+  fidelity, with a warn log).
+- The same holds for inlay-hint `textEdits` (the hint is kept, its
+  accept-edit set drops whole; where `inlayHint/resolve` answers with a
+  rejected set, the eager one stays in place). Color presentations are only guarded (an
+  unsafe explicit or implicit label-replacement edit drops the presentation;
+  unsafe additionalTextEdits drop as an array).
 
 #### textDocument/rename
 
@@ -250,14 +356,15 @@ whether it is what the user wants depends on the injection.
 |--------|----------|
 | Input | Position + newName |
 | Output | WorkspaceEdit (changes across files) |
-| Cross-file | Real-file edits preserved (shared WorkspaceEdit transform, incl. host-URI edits — not containment-checked on this path); edits keyed to OTHER regions' virtual URIs filtered |
+| Cross-file | Edits of other real files preserved (shared WorkspaceEdit transform); host-URI edits relayed as they come when they stay inside the region and keep its line prefixes, else the result is rejected; edits keyed to OTHER regions' virtual URIs filtered |
 | Position mapping | Own-virtual-URI TextEdit ranges: virtual → host; real/host-URI edits keep their ranges unchanged |
 
 Rename can affect multiple files. Real-file edits (a project-aware server's
 cross-file rename) are preserved — content and ranges untouched, though
 bridge-local `TextDocumentEdit.version` values are cleared before relaying —
 while entries addressed to other regions' virtual URIs (meaningless to the
-editor) are FILTERED out with usable siblings surviving. The whole result is
+editor) are FILTERED out with usable siblings surviving. The request's own
+edits are given their line prefixes (above). The whole result is
 rejected only when an edit fails the region-safety guards or the edit carries
 a create/rename/delete file operation referencing ANY virtual URI (including
 the request's own) — dropping just the op would misdirect the ordered
@@ -283,9 +390,10 @@ the request's own) — dropping just the op would misdirect the ordered
 | Multi-server | full formatting: `preferred` by default, `concatenated` opts into a sequential pipeline over `priorities` (also the membership allowlist — unlisted servers do not run). `textDocument/rangeFormatting`: `preferred` only |
 
 Formatting responses are validated per edit (virtual-EOF bounds, region
-containment, prefix preservation, fence-boundary rule) and dropped **whole**
-when any edit is unsafe — a formatter answer is one atomic diff, so applying
-only its safe edits could duplicate or lose content.
+containment, line prefixes — given where the rule above applies —,
+fence-boundary rule) and dropped **whole** when any edit stays unsafe — a
+formatter answer is one atomic diff, so applying only its safe edits could
+duplicate or lose content.
 For multiple servers, the `concatenated`
 behavior does **not** concatenate edit lists (that would overlap); it runs a
 sequential formatter pipeline over `priorities`, which is both the

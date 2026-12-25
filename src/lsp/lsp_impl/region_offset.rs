@@ -188,7 +188,8 @@ impl Kakehashi {
         // server the region now routes to. An envelope with no language
         // (cleared by the client) names no region.
         .is_some_and(|live| {
-            let same_text = text_stamp == Some(block_text_stamp(&live.virtual_content).as_str());
+            let same_text =
+                text_stamp == Some(block_text_stamp(&live.resolved.virtual_content).as_str());
             let (live_offset, _, _, live_language) = resolved_region_geometry(live);
             same_text
                 && live_offset == RegionOffset::from(offset)
@@ -215,6 +216,12 @@ pub(super) fn resolve_region_offset(
     resolve_region(documents, language, bridge, host_url, region_id).map(resolved_region_geometry)
 }
 
+/// A region as the live parse has it, and the host text it was read from.
+pub(super) struct LiveRegion {
+    pub(super) resolved: ResolvedInjection,
+    host_text: Arc<str>,
+}
+
 /// Resolve geometry and content from the same current snapshot.
 pub(super) fn resolve_region(
     documents: &DocumentStore,
@@ -222,7 +229,7 @@ pub(super) fn resolve_region(
     bridge: &BridgeCoordinator,
     host_url: &Url,
     region_id: &str,
-) -> Option<ResolvedInjection> {
+) -> Option<LiveRegion> {
     resolve_regions_at(documents, language, bridge, host_url, &[region_id], None)
         .pop()
         .flatten()
@@ -242,7 +249,7 @@ pub(super) fn resolve_regions_at(
     host_url: &Url,
     region_ids: &[&str],
     revision: Option<(u64, u64)>,
-) -> Vec<Option<ResolvedInjection>> {
+) -> Vec<Option<LiveRegion>> {
     let resolve = || {
         // Snapshot is owned, so the document handle (a store lock) is released
         // before `detect_document_language` reaches back into the store.
@@ -257,7 +264,7 @@ pub(super) fn resolve_regions_at(
         // Exact-ID resolution also validates the tracker incarnation and
         // rejects an edit race: if this snapshot no longer contains the
         // tracked layer, no candidate has the ID and callers fall back safely.
-        Some(InjectionResolver::resolve_by_region_ids(
+        let regions = InjectionResolver::resolve_by_region_ids(
             language,
             bridge.node_tracker(),
             host_url,
@@ -266,7 +273,12 @@ pub(super) fn resolve_regions_at(
             injection_query.as_ref(),
             region_ids,
             snapshot.incarnation(),
-        ))
+        );
+        let live = |resolved| LiveRegion {
+            resolved,
+            host_text: snapshot.text_arc(),
+        };
+        Some(regions.into_iter().map(|region| region.map(live)).collect())
     };
     resolve().unwrap_or_else(|| region_ids.iter().map(|_| None).collect())
 }
@@ -287,13 +299,22 @@ pub(super) fn resolve_region_offset_and_language(
 /// validation. The end is derived from the exact virtual content rather than
 /// the raw content-node range, whose trailing named children may be excluded.
 pub(super) fn resolved_region_geometry(
-    resolved: ResolvedInjection,
+    LiveRegion {
+        resolved,
+        host_text,
+    }: LiveRegion,
 ) -> (RegionOffset, Position, bool, String) {
-    let start_line = resolved.region.line_range.start;
-    let offset = RegionOffset::with_per_line_offsets(start_line, resolved.line_column_offsets);
+    let offset = RegionOffset::with_per_line_offsets(
+        resolved.region.line_range.start,
+        resolved.line_column_offsets,
+    );
     let region_end = region_host_end(&resolved.virtual_content, &offset);
     (
-        offset,
+        offset.with_host_text(
+            &host_text,
+            resolved.region.byte_range,
+            resolved.virtual_content,
+        ),
         region_end,
         resolved.contiguous,
         resolved.injection_language,
@@ -325,6 +346,10 @@ pub(super) mod test_support {
     impl HostWithBlock {
         /// The document is parsed; no connection has the block open yet.
         pub(in crate::lsp::lsp_impl) fn new() -> Self {
+            Self::with_text(TEXT)
+        }
+
+        pub(in crate::lsp::lsp_impl) fn with_text(text: &str) -> Self {
             let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
             let query = tree_sitter::Query::new(
                 &grammar,
@@ -343,10 +368,10 @@ pub(super) mod test_support {
             let documents = Arc::new(DocumentStore::new());
             let bridge = Arc::new(BridgeCoordinator::new());
             let url = Url::parse("file:///project/doc.md").unwrap();
-            let tree = parse(&grammar, TEXT);
+            let tree = parse(&grammar, text);
             let incarnation = documents.insert(
                 url.clone(),
-                TEXT.to_string(),
+                text.to_string(),
                 Some("markdown".to_string()),
                 Some(tree.clone()),
             );
@@ -356,7 +381,7 @@ pub(super) mod test_support {
                 bridge.node_tracker(),
                 &url,
                 &tree,
-                TEXT,
+                text,
                 &query,
                 incarnation,
             )
@@ -373,7 +398,7 @@ pub(super) mod test_support {
                 bridge,
                 virtual_uri,
                 url,
-                text: TEXT.to_string(),
+                text: text.to_string(),
                 grammar,
             }
         }
@@ -415,6 +440,7 @@ pub(super) mod test_support {
                 self.virtual_uri.region_id(),
             )
             .expect("the block resolves")
+            .resolved
             .virtual_content
         }
 
@@ -465,6 +491,7 @@ pub(super) mod test_support {
 mod tests {
     use super::*;
     use crate::language::injection::{CacheableInjectionRegion, ResolvedInjection};
+    use crate::lsp::bridge::VirtualDocumentUri;
 
     #[test]
     fn geometry_uses_virtual_content_end_not_raw_node_end() {
@@ -483,8 +510,266 @@ mod tests {
             contiguous: true,
         };
 
-        let (_, region_end, _, _) = resolved_region_geometry(resolved);
+        let (_, region_end, _, _) = resolved_region_geometry(LiveRegion {
+            resolved,
+            host_text: "".into(),
+        });
 
         assert_eq!(region_end, Position::new(2, 4));
+    }
+
+    const FENCE_QUERY: &str = "((fenced_code_block (info_string (language) @injection.language) \
+        (code_fence_content) @injection.content))";
+    const INLINE_QUERY: &str =
+        "((inline) @injection.content (#set! injection.language \"markdown_inline\"))";
+    const PYTHON_STRING_QUERY: &str =
+        "((string (string_content) @injection.content) (#set! injection.language \"sql\"))";
+    const JS_ARRAY_QUERY: &str = "((array) @injection.content (#set! injection.language \"json\"))";
+
+    /// The first region injection discovery finds in `host`.
+    fn discover(grammar: &tree_sitter::Language, host: &str, query: &str) -> ResolvedInjection {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(grammar).unwrap();
+        let tree = parser.parse(host, None).unwrap();
+        let query = tree_sitter::Query::new(grammar, query).unwrap();
+        InjectionResolver::resolve_all(
+            &LanguageCoordinator::new(),
+            &crate::language::NodeTracker::new(),
+            &Url::parse("file:///test.md").unwrap(),
+            &tree,
+            host,
+            &query,
+            0,
+        )
+        .swap_remove(0)
+    }
+
+    /// `host` after a downstream inserted `new_text` at `(line, 0)` of its
+    /// first region, brought back as every edit of a region is; `None` when
+    /// it is refused. What discovery then reads must be the region's text
+    /// with the insertion in it.
+    fn insert_at_line(
+        grammar: tree_sitter::Language,
+        query: &str,
+        host: &str,
+        line: u32,
+        new_text: &str,
+    ) -> Option<String> {
+        use tower_lsp_server::ls_types::{TextEdit, Uri, WorkspaceEdit};
+
+        let resolved = discover(&grammar, host, query);
+        let host_uri: Uri = "file:///test.md".parse().unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&host_uri, "lua", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+        let insertion = TextEdit {
+            range: tower_lsp_server::ls_types::Range::new(
+                Position::new(line, 0),
+                Position::new(line, 0),
+            ),
+            new_text: new_text.to_string(),
+        };
+        let expected = crate::text::edit::apply_text_edits(
+            &resolved.virtual_content,
+            std::slice::from_ref(&insertion),
+        );
+        let mut edit: WorkspaceEdit = serde_json::from_value(serde_json::json!({
+            "changes": { virtual_uri.to_uri_string(): [insertion] }
+        }))
+        .unwrap();
+        let (offset, region_end, _, _) = resolved_region_geometry(LiveRegion {
+            resolved,
+            host_text: host.into(),
+        });
+        crate::lsp::bridge::transform_workspace_edit_into_region(
+            &mut edit,
+            &virtual_uri.to_uri_string(),
+            &host_uri,
+            &offset,
+            region_end,
+        )
+        .ok()?;
+        let edited = crate::text::edit::apply_text_edits(host, &edit.changes.unwrap()[&host_uri]);
+        assert_eq!(
+            discover(&grammar, &edited, query).virtual_content,
+            expected,
+            "read back from {edited:?}"
+        );
+        Some(edited)
+    }
+
+    #[rstest::rstest]
+    #[case::list("- item\n\n  ```lua\n  a\n\n  b\n  ```\n", "  x")]
+    #[case::ordered_list("1. item\n\n   ```lua\n   a\n\n   b\n   ```\n", "   x")]
+    #[case::blockquote("> ```lua\n> a\n>\n> b\n> ```\n", "> x")]
+    #[case::short_whitespace("- item\n\n  ```lua\n  a\n \n  b\n  ```\n", "  x")]
+    #[case::short_whitespace_crlf(
+        "- item\r\n\r\n  ```lua\r\n  a\r\n \r\n  b\r\n  ```\r\n",
+        "  x\r"
+    )]
+    // A tab reaches past a two-space item's content but not a six-space
+    // one's; the line gets the item's own indentation in both.
+    #[case::tab("- item\n\n  ```lua\n  a\n\t\n  b\n  ```\n", "  x")]
+    #[case::tab_short_of_the_item(
+        "10.   item\n\n      ```lua\n      a\n\t\n      b\n      ```\n",
+        "      x"
+    )]
+    #[case::marker_indented_differently(
+        "> - item\n>\n>   ```lua\n>   a\n >\n>   b\n>   ```\n",
+        ">   x"
+    )]
+    // The line already has all of it.
+    #[case::full_whitespace("- item\n\n  ```lua\n  a\n  \n  b\n  ```\n", "  x")]
+    fn text_on_a_blank_line_of_a_nested_fence_is_given_the_lines_prefix(
+        #[case] host: &str,
+        #[case] expected_line: &str,
+    ) {
+        let blank_line = discover(&tree_sitter_md::LANGUAGE.into(), host, FENCE_QUERY)
+            .region
+            .line_range
+            .start
+            + 1;
+        let edited = insert_at_line(tree_sitter_md::LANGUAGE.into(), FENCE_QUERY, host, 1, "x")
+            .expect("the text is placed");
+        assert_eq!(
+            edited.split('\n').nth(blank_line as usize),
+            Some(expected_line)
+        );
+    }
+
+    /// Lines without a prefix that are no blank lines of a container: a lazy
+    /// continuation line, and lines of a string or an array whose excluded
+    /// children stand where a prefix would. Text put there is the server's,
+    /// character for character.
+    #[rstest::rstest]
+    #[case::lazy_line_in_a_blockquote(
+        tree_sitter_md::LANGUAGE.into(), INLINE_QUERY, "> a\nb\n> c\n", 1, "x", "> a\nxb\n> c\n"
+    )]
+    #[case::lazy_line_in_a_list_item(
+        tree_sitter_md::LANGUAGE.into(), INLINE_QUERY, "- a\nb\n  c\n", 1, "x", "- a\nxb\n  c\n"
+    )]
+    #[case::blank_line_in_a_string(
+        tree_sitter_python::LANGUAGE.into(),
+        PYTHON_STRING_QUERY,
+        "x = \"\"\"a\n\nb\\tc\n\nd\"\"\"\n",
+        1,
+        "z",
+        "x = \"\"\"a\nz\nb\\tc\n\nd\"\"\"\n"
+    )]
+    #[case::blank_line_between_lines_opening_with_a_child(
+        tree_sitter_javascript::LANGUAGE.into(),
+        JS_ARRAY_QUERY,
+        "const a = [\n123,\n\n456];\n",
+        2,
+        ",",
+        "const a = [\n123,\n,\n456];\n"
+    )]
+    fn text_on_a_line_that_lacks_no_prefix_is_left_as_written(
+        #[case] grammar: tree_sitter::Language,
+        #[case] query: &str,
+        #[case] host: &str,
+        #[case] line: u32,
+        #[case] new_text: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            insert_at_line(grammar, query, host, line, new_text).as_deref(),
+            Some(expected)
+        );
+    }
+
+    /// The escapes are excluded from the region and open every line of text,
+    /// as a container's prefix would. An added line must not get one.
+    #[test]
+    fn text_every_line_opens_with_is_not_repeated_on_added_lines() {
+        let host = "x = \"\"\"\n\\ta\n\\tb\n\"\"\"\n";
+        assert_eq!(
+            insert_at_line(
+                tree_sitter_python::LANGUAGE.into(),
+                PYTHON_STRING_QUERY,
+                host,
+                1,
+                "z\n"
+            ),
+            None
+        );
+    }
+
+    /// The added line stands as the host writes its own blank lines.
+    #[test]
+    fn an_empty_line_added_to_a_nested_fence_gets_no_trailing_space() {
+        let insert = |host: &str, line| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                line,
+                "\n",
+            )
+        };
+        assert_eq!(
+            insert("- item\n\n  ```lua\n  a\n  b\n  ```\n", 1).as_deref(),
+            Some("- item\n\n  ```lua\n  a\n\n  b\n  ```\n")
+        );
+        assert_eq!(
+            insert("> - ```lua\n>   a\n>   ```\n", 0).as_deref(),
+            Some("> - ```lua\n>\n>   a\n>   ```\n")
+        );
+    }
+
+    /// The item's only sign is the closing fence: text at column 0 would end
+    /// the item, and the fence with it.
+    #[test]
+    fn text_is_refused_in_a_nested_fence_of_blank_lines() {
+        let insert = |host, new_text| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                0,
+                new_text,
+            )
+        };
+        assert_eq!(
+            insert("- item\n\n  ```lua\n\n  ```\n\nafter\n", "x\n"),
+            None
+        );
+        assert_eq!(insert("> - item\n>\n>   ```lua\n>\n>   ```\n", "x"), None);
+        assert_eq!(
+            insert("```lua\n\n```\n", "x\n").as_deref(),
+            Some("```lua\nx\n\n```\n")
+        );
+    }
+
+    /// An LF put right behind a lone CR ends no further line.
+    #[test]
+    fn a_line_break_that_joins_a_lone_cr_is_refused_in_a_nested_fence() {
+        let insert = |host: &str| {
+            insert_at_line(tree_sitter_md::LANGUAGE.into(), FENCE_QUERY, host, 1, "\n")
+        };
+        assert_eq!(insert("> ```lua\r> a\r> b\r> ```\r"), None);
+        assert_eq!(
+            insert("> ```lua\n> a\n> b\n> ```\n").as_deref(),
+            Some("> ```lua\n> a\n>\n> b\n> ```\n")
+        );
+    }
+
+    /// The item's lines of text are indented by tabs here and by spaces
+    /// there: which of them a text on the blank line would need is not known.
+    #[test]
+    fn text_on_a_blank_line_is_refused_where_the_lines_of_text_disagree() {
+        let host = "- item\n\n  ```lua\n\ta\n\n\n  b\n  ```\n";
+        let insert = |new_text: &str| {
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                host,
+                1,
+                new_text,
+            )
+        };
+        assert_eq!(insert("x"), None);
+        assert_eq!(
+            insert("\n").as_deref(),
+            Some("- item\n\n  ```lua\n\ta\n\n\n\n  b\n  ```\n")
+        );
     }
 }

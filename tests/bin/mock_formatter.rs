@@ -13,6 +13,10 @@
 //! - `append` — advertises `documentFormattingProvider`; appends a
 //!   `-- mock-marker` line (lowercase, so a later `upper` step would be
 //!   detectable).
+//! - `fill-blank` — advertises `documentFormattingProvider`; answers one
+//!   insertion of `    pass` at the first blank line of the text, or no edit
+//!   when it has none. Used by `tests/e2e/e2e_prefixed_region_edits.rs` for
+//!   the blank lines of a nested fence, whose host prefix is a shorter one.
 //! - `range-upper` — advertises ONLY `documentRangeFormattingProvider`;
 //!   uppercases the text. Exercises the pipeline's capability-based
 //!   whole-region rangeFormatting fallback (concatenated-formatting-pipeline
@@ -450,6 +454,7 @@ fn main() {
                     | "inlay-hint-delayed-resolve"
                     | "inlay-hint-reopen-delayed-resolve"
                     | "inlay-hint-escaping-resolve"
+                    | "inlay-hint-echo-resolve"
                     | "inlay-hint-slow-resolve"
                     | "inlay-hint-progress" => json!({
                         "inlayHintProvider": { "resolveProvider": true },
@@ -465,7 +470,10 @@ fn main() {
                         "inlayHintProvider": { "resolveProvider": false },
                         "textDocumentSync": 1
                     }),
-                    "code-action" | "code-action-preferred" | "code-action-reopen-order" => json!({
+                    "code-action"
+                    | "code-action-preferred"
+                    | "code-action-reopen-order"
+                    | "code-action-add-line" => json!({
                         "codeActionProvider": true,
                         "executeCommandProvider": { "commands": ["mock.run"] },
                         "textDocumentSync": 1
@@ -494,6 +502,7 @@ fn main() {
                     | "code-action-lazy-multistep"
                     | "code-action-lazy-fileop"
                     | "code-action-lazy-oob"
+                    | "code-action-lazy-add-line"
                     | "code-action-lazy-delayed-resolve" => {
                         json!({
                             "codeActionProvider": { "resolveProvider": true },
@@ -541,11 +550,12 @@ fn main() {
                     | "completion-resolve-text"
                     | "completion-resolve-reopen-delayed"
                     | "completion-resolve-delayed"
-                    | "completion-resolve-additional-edit" => json!({
+                    | "completion-resolve-additional-edit"
+                    | "completion-resolve-additional-line" => json!({
                         "completionProvider": { "resolveProvider": true },
                         "textDocumentSync": 1
                     }),
-                    "completion-no-resolve" => json!({
+                    "completion-no-resolve" | "completion-additional-line" => json!({
                         "completionProvider": {},
                         "textDocumentSync": 1
                     }),
@@ -1156,6 +1166,23 @@ fn main() {
                         if stamp_resolve_process {
                             result["items"][0]["data"]["mockPid"] = json!(std::process::id());
                         }
+                        // `completion-additional-line`: the item brings a
+                        // whole new line at the top of the document with it
+                        // (the auto-import shape), so a test can see where a
+                        // line-prefixed region puts that line.
+                        // `completion-resolve-additional-line` brings the
+                        // same line and also resolves.
+                        if mode == "completion-additional-line"
+                            || mode == "completion-resolve-additional-line"
+                        {
+                            result["items"][0]["additionalTextEdits"] = json!([{
+                                "range": {
+                                    "start": { "line": 0, "character": 0 },
+                                    "end": { "line": 0, "character": 0 }
+                                },
+                                "newText": "-- import\n"
+                            }]);
+                        }
                         if mode == "completion-resolve-echo-edit" {
                             let position = &message["params"]["position"];
                             result["items"][0]["textEdit"] = json!({
@@ -1209,6 +1236,31 @@ fn main() {
                 } else {
                     json!(format!("mock-resolved:{path}"))
                 };
+                // `completion-resolve-additional-line`: `detail` quotes the
+                // edits received, so a test can see what the bridge sent back.
+                // The first resolve brings another line, the second leaves the
+                // edits out as unchanged, the later ones repeat them.
+                if mode == "completion-resolve-additional-line" {
+                    let received: String = item["additionalTextEdits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect();
+                    let resolves = item["data"]["resolves"].as_u64().unwrap_or(0);
+                    if resolves == 0 {
+                        item["additionalTextEdits"][0]["newText"] =
+                            json!(format!("{received}-- resolved\n"));
+                    } else if resolves == 1
+                        && let Some(fields) = item.as_object_mut()
+                    {
+                        fields.remove("additionalTextEdits");
+                    }
+                    item["detail"] = json!(received);
+                    item["data"]["resolves"] = json!(resolves + 1);
+                    respond(&mut writer, id, item);
+                    continue;
+                }
                 // `completion-resolve-plain`: fill only `detail`, so the reply
                 // survives the bridge's edit guard inside a one-line region and
                 // a test can tell a resolved item from an unresolved one.
@@ -1274,6 +1326,7 @@ fn main() {
                             || mode == "code-action-lazy-multistep"
                             || mode == "code-action-lazy-fileop"
                             || mode == "code-action-lazy-oob"
+                            || mode == "code-action-lazy-add-line"
                             || mode == "code-action-lazy-delayed-resolve"
                         {
                             // One LAZY action: data only, no edit. The payload is
@@ -1287,6 +1340,25 @@ fn main() {
                                 actions[0]["data"]["mockPid"] = json!(std::process::id());
                             }
                             actions
+                        } else if mode == "code-action-add-line" {
+                            // One quickfix that adds a whole line above the
+                            // document's first one, so a test can see where a
+                            // line-prefixed region puts that line.
+                            json!([{
+                                "title": "Add a line",
+                                "kind": "quickfix",
+                                "edit": {
+                                    "changes": {
+                                        _uri: [{
+                                            "range": {
+                                                "start": { "line": 0, "character": 0 },
+                                                "end": { "line": 0, "character": 0 }
+                                            },
+                                            "newText": "-- added\n"
+                                        }]
+                                    }
+                                }
+                            }])
                         } else if mode == "code-action-preferred" {
                             // One isPreferred quickfix — two of these servers let
                             // a test prove the cross-source isPreferred collapse
@@ -1433,6 +1505,33 @@ fn main() {
                                 "documentChanges": [
                                     { "kind": "create", "uri": target_uri }
                                 ]
+                            }
+                        }),
+                    );
+                    continue;
+                }
+                if mode == "code-action-lazy-add-line" {
+                    // Resolve to an edit that adds a whole line above the
+                    // document's first one, so a test can see where a
+                    // line-prefixed region puts that line when the edit
+                    // arrives through resolve.
+                    respond(
+                        &mut writer,
+                        id,
+                        json!({
+                            "title": title,
+                            "kind": "source.organizeImports",
+                            "data": data,
+                            "edit": {
+                                "changes": {
+                                    target_uri: [{
+                                        "range": {
+                                            "start": { "line": 0, "character": 0 },
+                                            "end": { "line": 0, "character": 0 }
+                                        },
+                                        "newText": "-- added\n"
+                                    }]
+                                }
                             }
                         }),
                     );
@@ -2269,7 +2368,14 @@ fn main() {
                                     "start": { "line": 0, "character": 0 },
                                     "end": { "line": 0, "character": 0 }
                                 },
-                                "newText": "existing "
+                                // `inlay-hint-echo-resolve`: accepting the
+                                // hint adds a whole line, so a test can see
+                                // where a line-prefixed region puts it.
+                                "newText": if mode == "inlay-hint-echo-resolve" {
+                                    "-- hint\n"
+                                } else {
+                                    "existing "
+                                }
                             }],
                             "data": data
                         }])
@@ -2597,6 +2703,35 @@ fn main() {
                 }
             }
             "inlayHint/resolve" => {
+                if mode == "inlay-hint-echo-resolve" {
+                    // Resolve by filling fields into the hint as it was sent,
+                    // as many servers do: another accept edit and a tooltip
+                    // that quotes the edits received, so a test can see what
+                    // the bridge sent back. A hint that already has a tooltip
+                    // is answered without its edits, as by a server that
+                    // leaves out what it did not change.
+                    let mut hint = message["params"].clone();
+                    let received: String = hint["textEdits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect();
+                    if hint.get("tooltip").is_some() {
+                        hint["textEdits"] = Value::Null;
+                    } else if let Some(edits) = hint["textEdits"].as_array_mut() {
+                        edits.push(json!({
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 0 }
+                            },
+                            "newText": "-- resolved\n"
+                        }));
+                    }
+                    hint["tooltip"] = json!(received);
+                    respond(&mut writer, id, hint);
+                    continue;
+                }
                 if mode == "inlay-hint-marker-resolve" {
                     record_mock_event(&mode, "request", &message);
                 }
@@ -2696,6 +2831,22 @@ fn main() {
                     // protocol-invalid formatter that must count as a request
                     // failure, not as "no edits".
                     respond(&mut writer, id, json!("not-a-textedit-array"));
+                    continue;
+                }
+                if mode == "fill-blank" {
+                    let blank_line = message
+                        .pointer("/params/textDocument/uri")
+                        .and_then(Value::as_str)
+                        .and_then(|uri| documents.get(uri))
+                        .and_then(|text| text.lines().position(str::is_empty));
+                    let edits = blank_line.map_or_else(
+                        || json!([]),
+                        |line| {
+                            let at = json!({ "line": line, "character": 0 });
+                            json!([{ "range": { "start": at, "end": at }, "newText": "    pass" }])
+                        },
+                    );
+                    respond(&mut writer, id, edits);
                     continue;
                 }
                 let options = message.pointer("/params/options").cloned();

@@ -5,8 +5,8 @@
 //! in virtual coordinates. Before the bridge forwards the request to the
 //! editor, [`ApplyEditTranslator`] rewrites those edits back to the host
 //! document via the shared
-//! [`transform_workspace_edit_to_host`] (the same transform rename responses
-//! use), so the editor applies the edit to the real file at the right spot.
+//! [`transform_workspace_edit_into_region`] (the same transform rename
+//! responses use), so the editor applies the edit to the real file at the right spot.
 //!
 //! The host/virt distinction is made from the edit itself, not the connection:
 //! an edit that touches **no** virtual URIs (every edit from a host-layer
@@ -81,7 +81,7 @@
 //! whole edit instead, so responses for edits that actually apply anything
 //! keep their index.
 //!
-//! [`transform_workspace_edit_to_host`]: crate::lsp::bridge::transform_workspace_edit_to_host
+//! [`transform_workspace_edit_into_region`]: crate::lsp::bridge::transform_workspace_edit_into_region
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,9 +94,8 @@ use tower_lsp_server::ls_types::{
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
-    BridgeCoordinator, ConnectionKey, RegionOffset, SentContent, VirtualDocumentUri,
-    strip_bridge_local_versions, transform_workspace_edit_to_host,
-    workspace_edit_preserves_line_prefixes, workspace_edit_within_region,
+    BridgeCoordinator, ConnectionKey, RegionEditRefusal, RegionOffset, SentContent,
+    VirtualDocumentUri, strip_bridge_local_versions, transform_workspace_edit_into_region,
 };
 
 use super::region_offset::{resolve_region, resolved_region_geometry};
@@ -198,7 +197,7 @@ impl ApplyEditTranslator {
             Some(sent) => *sent,
             None => self.last_sent(virtual_uri, connection, connection_generation)?,
         };
-        let Some(resolved) = resolve_region(
+        let Some(live) = resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
@@ -213,13 +212,13 @@ impl ApplyEditTranslator {
                     .to_string(),
             );
         };
-        if !sent.is_text(&resolved.virtual_content) {
+        if !sent.is_text(&live.resolved.virtual_content) {
             return Err(format!(
                 "kakehashi: the text of {virtual_uri} changed and the server has not been sent \
                  the current text yet; applying the edit could misplace it"
             ));
         }
-        let (offset, region_end, contiguous, _) = resolved_region_geometry(resolved);
+        let (offset, region_end, contiguous, _) = resolved_region_geometry(live);
         ensure_editable_region(contiguous)?;
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;
@@ -445,35 +444,40 @@ fn transform_params_to_host(
     offset: &RegionOffset,
     region_end: Position,
 ) -> Result<(), String> {
-    if !transform_workspace_edit_to_host(&mut params.edit, virtual_uri, host_uri, offset) {
-        return Err(
-            "kakehashi: the edit performs file operations on a virtual document".to_string(),
-        );
-    }
-    // Bound the edit to the region on both ends, per line, so a pass-through
-    // host-URI edit can't reach host text above/below the region or into a
-    // line's prefix (blockquote `> `).
-    if !workspace_edit_within_region(&params.edit, host_uri, offset, region_end) {
-        return Err(
-            "kakehashi: the edit extends outside the injected region; it cannot be applied to the \
-             host document without corrupting surrounding text"
-                .to_string(),
-        );
-    }
-    // The transform translates ranges but emits newText verbatim: an edit that
-    // spans or inserts lines in a line-prefixed (e.g. blockquote) region would
-    // strip the prefixes it overlaps and leave the inserted lines unprefixed;
-    // an edit reaching a character-0 region end without a trailing newline
-    // would merge content into the closing fence.
-    if !workspace_edit_preserves_line_prefixes(&params.edit, host_uri, offset, region_end) {
-        return Err(
-            "kakehashi: the edit would break the host document's structure around the \
-             injected region (its line prefixes, e.g. a blockquote's, or the closing \
-             fence); it cannot be applied without corrupting the host document"
-                .to_string(),
-        );
-    }
-    Ok(())
+    transform_workspace_edit_into_region(
+        &mut params.edit,
+        virtual_uri,
+        host_uri,
+        offset,
+        region_end,
+    )
+    .map_err(|refusal| {
+        match refusal {
+            RegionEditRefusal::VirtualFileOperation => {
+                "kakehashi: the edit performs file operations on a virtual document"
+            }
+            // Bound the edit to the region on both ends, per line, so a
+            // pass-through host-URI edit can't reach host text above/below
+            // the region or into a line's prefix (blockquote `> `).
+            RegionEditRefusal::OutsideRegion => {
+                "kakehashi: the edit extends outside the injected region; it cannot be \
+                     applied to the host document without corrupting surrounding text"
+            }
+            // An edit that spans or inserts lines in a line-prefixed
+            // (blockquote, list item) region is given the prefixes of
+            // the lines it leaves behind. This is one that could not be:
+            // the region has no single prefix to give, or the edit would
+            // write onto the closing fence's line — e.g. reach a
+            // character-0 region end without a trailing newline, merging
+            // content into the fence.
+            RegionEditRefusal::BreaksLinePrefixes => {
+                "kakehashi: the edit would break the host document's structure around the \
+                     injected region (its line prefixes, e.g. a blockquote's, or the closing \
+                     fence); it cannot be applied without corrupting the host document"
+            }
+        }
+        .to_string()
+    })
 }
 
 /// Collect the distinct virtual-document URIs an edit touches, across the
@@ -673,6 +677,38 @@ mod tests {
             .await
             .expect("the server was sent the current text");
         assert_eq!(host_start(&translated), (1, 5));
+    }
+
+    #[tokio::test]
+    async fn gives_a_line_added_to_a_nested_block_its_prefix() {
+        let connection = test_connection();
+        let host = HostWithBlock::with_text("> ```lua\n> local x = 1\n> ```\n");
+        host.open_on(&connection).await;
+        let adds_a_line = params_with_edit(json!({ "changes": {
+            host.virtual_uri.to_uri_string(): [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 0, "character": 0 }
+                },
+                "newText": "-- added\n"
+            }]
+        } }));
+
+        let translated = translator_for(&host)
+            .translate(adds_a_line, &connection, 0)
+            .await
+            .expect("the block shows its prefix");
+
+        assert_eq!(
+            serde_json::to_value(&translated.edit).unwrap()["changes"],
+            json!({ "file:///project/doc.md": [{
+                "range": {
+                    "start": { "line": 1, "character": 2 },
+                    "end": { "line": 1, "character": 2 }
+                },
+                "newText": "-- added\n> "
+            }] })
+        );
     }
 
     /// A host edit outside the block sends no `didChange`: the server's text
@@ -1276,9 +1312,9 @@ mod tests {
     fn transform_params_to_host_rejects_prefix_breaking_edit() {
         // A blockquote region (per-line `> ` prefixes, width 2): a downstream
         // multi-line replacement translates to a host range containing the
-        // interior lines' prefixes, but its newText carries none — applying it
-        // would strip the prefixes and break the blockquote. Reject with
-        // applied:false, never corrupt.
+        // interior lines' prefixes, but its newText carries none, and this
+        // offset does not tell what they say. Reject with applied:false,
+        // never corrupt.
         let uri = virtual_uri("01ARZ3NDEKTSV4RRFFQ69G5FAV");
         let mut params = params_with_edit(json!({
             "changes": { uri.clone(): [{

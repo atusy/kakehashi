@@ -980,11 +980,11 @@ fn code_action_over_fence(client: &mut LspClient) -> Vec<Value> {
 
 #[test]
 fn resolve_reports_failure_when_envelope_offset_diverges_from_live() {
-    // The resolve path translates using the envelope's SNAPSHOT offset. If the
-    // live region offset has diverged (e.g. an interior blockquote-prefix edit
-    // changed a per-line column offset while the start held), translating with
-    // the stale offset would bind the edit to wrong host columns. The freshness
-    // gate re-resolves the live offset and compares the WHOLE thing, so a
+    // The action was made under the envelope's SNAPSHOT offset. If the live
+    // region offset has diverged (e.g. an interior blockquote-prefix edit
+    // changed a per-line column offset while the start held), the resolved
+    // edit would bind to wrong host columns. The freshness gate re-resolves
+    // the live offset and compares the WHOLE thing, so a
     // divergence must reject resolve and let the client request fresh actions.
     //
     // Simulated by tampering the envelope's `line_column_offsets` to a vector

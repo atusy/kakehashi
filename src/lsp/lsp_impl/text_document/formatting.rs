@@ -40,7 +40,6 @@ use crate::config::settings::AggregationStrategy;
 use crate::config::settings::{LayerSource, PRIORITIES_WILDCARD};
 use crate::error::LockResultExt;
 use crate::language::InjectionResolver;
-#[cfg(test)]
 use crate::language::injection::ResolvedInjection;
 use crate::lsp::aggregation::region::collect_region_results_with_cancel;
 use crate::lsp::aggregation::server::FanInResult;
@@ -240,6 +239,43 @@ impl Kakehashi {
         Ok(result)
     }
 
+    /// The injection regions of `snapshot`: those the current parse resolved,
+    /// or else resolved here. `ContentModified` once the document has moved
+    /// past the snapshot: its text and the regions may then be of two
+    /// revisions, and an edit's line prefixes are read from both.
+    pub(super) fn regions_to_format(
+        &self,
+        uri: &url::Url,
+        snapshot: &crate::document::model::DocumentSnapshot,
+        injection_query: &tree_sitter::Query,
+    ) -> Result<Arc<Vec<ResolvedInjection>>> {
+        let regions = self
+            .documents
+            .current_resolved_regions(uri, self.cache.semantic_token_generation())
+            .unwrap_or_else(|| {
+                Arc::new(InjectionResolver::resolve_all(
+                    &self.language,
+                    self.bridge.node_tracker(),
+                    uri,
+                    snapshot.tree(),
+                    snapshot.text(),
+                    injection_query,
+                    snapshot.incarnation(),
+                ))
+            });
+        // Checked after the read: regions of a newer parse are only there once
+        // the document has moved past the snapshot.
+        //
+        // Not checked again when the formatter answers: an answer for one text
+        // is right for that text, and whether it is still of use is the
+        // client's to decide (LSP on `ContentModified`). One made of two texts
+        // is right for neither.
+        if snapshot.superseded().is_cancelled() {
+            return Err(crate::error::content_modified_error());
+        }
+        Ok(regions)
+    }
+
     /// Format every safe bridge virtual document (the **virt** layer): resolve
     /// from the parsed snapshot, skip non-contiguous groups, format each
     /// remaining document, and concatenate its disjoint edits.
@@ -258,21 +294,7 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        let all_regions = match self
-            .documents
-            .current_resolved_regions(uri, self.cache.semantic_token_generation())
-        {
-            Some(regions) => regions,
-            None => std::sync::Arc::new(InjectionResolver::resolve_all(
-                &self.language,
-                self.bridge.node_tracker(),
-                uri,
-                snapshot.tree(),
-                snapshot.text(),
-                injection_query.as_ref(),
-                snapshot.incarnation(),
-            )),
-        };
+        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref())?;
 
         if all_regions.is_empty() {
             return Ok(None);
@@ -363,6 +385,7 @@ impl Kakehashi {
             let region_ctx = DocumentRequestContext {
                 uri: uri.clone(),
                 resolved: resolved.clone(),
+                host_text: snapshot.text_arc(),
                 superseded: snapshot.superseded(),
                 region_end: None,
                 configs,
@@ -1698,7 +1721,7 @@ fn pipeline_region_text(
     let opens_after_a_delimiter = offset.opens_mid_line()
         && host_line_prefixes
             .first()
-            .is_some_and(|text| text.chars().any(|c| !(c == '>' || c.is_whitespace())));
+            .is_some_and(|text| !crate::lsp::bridge::is_container_prefix(text));
     // Each step keeps the edge layout of its own text, but formats with a zero
     // offset, which reads as a region opening at a line start: only the
     // region tells whether its leading line break is layout.
@@ -1753,7 +1776,7 @@ fn pipeline_region_text(
 ///   (`>` not `> `; a space-only prefix is left off entirely) so the pipeline
 ///   introduces no trailing-whitespace violations.
 fn reapply_host_line_prefixes(final_text: &str, host_line_prefixes: &[String]) -> String {
-    let lines = split_lsp_lines(final_text);
+    let lines: Vec<_> = crate::text::lsp_lines(final_text).collect();
     if lines.len() <= 1 {
         // Single-line output sits entirely after the first line's host prefix.
         return final_text.to_string();
@@ -1816,29 +1839,8 @@ fn reapply_host_line_prefixes(final_text: &str, host_line_prefixes: &[String]) -
     out
 }
 
-/// Split `text` into LSP lines, each paired with the line end that follows
-/// it: LF, CRLF, or a lone CR (empty for the last line). The host prefixes
-/// are indexed by LSP line, so the pipeline output is split the same way.
-fn split_lsp_lines(text: &str) -> Vec<(&str, &str)> {
-    let bytes = text.as_bytes();
-    let mut lines = Vec::new();
-    let mut line_start = 0;
-    while let Some(index) = text[line_start..].find(['\n', '\r']) {
-        let line_break = line_start + index;
-        let line_end = if bytes[line_break] == b'\r' && bytes.get(line_break + 1) == Some(&b'\n') {
-            line_break + 2
-        } else {
-            line_break + 1
-        };
-        lines.push((&text[line_start..line_break], &text[line_break..line_end]));
-        line_start = line_end;
-    }
-    lines.push((&text[line_start..], ""));
-    lines
-}
-
 /// The number of LSP lines in `text` (1 for empty text): one more than its
-/// line ends, as [`split_lsp_lines`] splits them, counted without collecting.
+/// line ends, as [`crate::text::lsp_lines`] splits them, counted without collecting.
 fn lsp_line_count(text: &str) -> usize {
     let bytes = text.as_bytes();
     1 + bytes
@@ -3121,5 +3123,39 @@ mod tests {
         // with the surrounding pre-existing tests, this guards the intent
         // of the fix.
         baseline_token.cancel();
+    }
+
+    /// The regions can already be those of a newer text, whose lines may stand
+    /// behind other prefixes than the ones the snapshot's text shows.
+    #[tokio::test]
+    async fn an_overtaken_snapshot_has_no_regions_to_format() {
+        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
+        let kakehashi = service.inner();
+        let uri = url::Url::parse("file:///overtaken.md").unwrap();
+        let markdown = tree_sitter::Language::from(tree_sitter_md::LANGUAGE);
+        let query = tree_sitter::Query::new(&markdown, "").unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&markdown).unwrap();
+        let mut parse = |text: &str| parser.parse(text, None);
+        let quoted = "> ```lua\n> a\n> b\n> ```\n";
+        kakehashi.documents.insert(
+            uri.clone(),
+            quoted.to_string(),
+            Some("markdown".to_string()),
+            parse(quoted),
+        );
+        let snapshot = kakehashi.documents.get(&uri).unwrap().snapshot().unwrap();
+        assert!(kakehashi.regions_to_format(&uri, &snapshot, &query).is_ok());
+
+        let listed = "- ```lua\n  a\n  b\n  ```\n";
+        kakehashi
+            .documents
+            .update_document(uri.clone(), listed.to_string(), parse(listed));
+
+        let error = kakehashi
+            .regions_to_format(&uri, &snapshot, &query)
+            .err()
+            .expect("the snapshot's text is not the regions' any more");
+        assert_eq!(error, crate::error::content_modified_error());
     }
 }

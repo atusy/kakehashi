@@ -35,11 +35,10 @@ use url::Url;
 
 use super::super::pool::{ConnectionHandle, ConnectionKey, LanguageServerPool, UpstreamId};
 use super::super::protocol::{
-    JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, encode_command,
+    JsonRpcRequest, RegionEditRefusal, RegionOffset, RequestId, VirtualDocumentUri, encode_command,
     host_position_within_region, response_has_jsonrpc_error, strip_bridge_local_versions,
-    transform_workspace_edit_to_host, translate_host_range_to_virtual,
+    transform_workspace_edit_into_region, translate_host_range_to_virtual,
     translate_virtual_range_to_host, virtual_uri_to_lsp_uri, workspace_edit_has_effect,
-    workspace_edit_preserves_line_prefixes, workspace_edit_within_region,
 };
 use super::completion::EnvelopeOffset;
 use super::host::{HostResolveContext, HostResolveReader};
@@ -357,8 +356,8 @@ fn workspace_edit_is_empty(edit: &WorkspaceEdit) -> bool {
 ///   not "cannot be represented in the host document".
 /// - [`REASON_PREFIXED_REGION`] — the translated edit would corrupt the host
 ///   structure around the region: it spans/inserts lines in a line-prefixed
-///   (e.g. blockquote) region whose prefixes the verbatim newText would strip,
-///   or it merges content into the closing fence.
+///   (e.g. blockquote) region and could not be given the prefixes its lines
+///   need, or it merges content into the closing fence.
 ///
 /// Used by BOTH the initial-response policy and the codeAction/resolve path so
 /// these are rejected uniformly, never partially applied.
@@ -372,21 +371,19 @@ fn translate_edit_host_ward_strict(
     if workspace_edit_touches_foreign_region(edit, request_virtual_uri) {
         return Err(REASON_CROSS_REGION);
     }
-    if !transform_workspace_edit_to_host(edit, request_virtual_uri, host_uri, offset) {
-        return Err(REASON_CROSS_REGION);
-    }
+    transform_workspace_edit_into_region(edit, request_virtual_uri, host_uri, offset, region_end)
+        .map_err(|refusal| match refusal {
+        RegionEditRefusal::VirtualFileOperation | RegionEditRefusal::OutsideRegion => {
+            REASON_CROSS_REGION
+        }
+        RegionEditRefusal::BreaksLinePrefixes => REASON_PREFIXED_REGION,
+    })?;
     // Reached directly by the client-driven resolve path (which bypasses
     // bridge_code_action's own strip): versions on OTHER real files are
     // bridge-local too and must not reach the editor.
     strip_bridge_local_versions(edit);
     if workspace_edit_is_empty(edit) {
         return Err(REASON_RESOLVE);
-    }
-    if !workspace_edit_within_region(edit, host_uri, offset, region_end) {
-        return Err(REASON_CROSS_REGION);
-    }
-    if !workspace_edit_preserves_line_prefixes(edit, host_uri, offset, region_end) {
-        return Err(REASON_PREFIXED_REGION);
     }
     Ok(())
 }
@@ -899,11 +896,10 @@ impl LanguageServerPool {
             return action;
         }
 
-        let Some((text, region_end)) = read_region() else {
+        let Some((text, offset, region_end)) = read_region() else {
             re_envelope_action(&mut action, &envelope);
             return action;
         };
-        let offset = RegionOffset::from(&envelope.offset);
         let host_uri_lsp = crate::lsp::lsp_impl::url_to_uri(&host_url).ok();
 
         // Forward with the ORIGINAL (unsuffixed) title restored and any
@@ -1085,10 +1081,14 @@ fn finalize_virt_resolved_action(
     resolved
 }
 
-/// Gives the text and the host end of the region a virtual action is resolved
-/// against (see [`LanguageServerPool::dispatch_code_action_resolve`]).
+/// Gives the text, the offset and the host end of the region a virtual action
+/// is resolved against (see
+/// [`LanguageServerPool::dispatch_code_action_resolve`]). The offset is the
+/// live parse's. It equals the one in the action's envelope but, unlike that,
+/// knows what the region's line prefixes say, so an edit that adds lines can
+/// be given them.
 pub(crate) type ResolveRegionReader<'a> =
-    &'a (dyn Fn() -> Option<(RequestText, Position)> + Send + Sync);
+    &'a (dyn Fn() -> Option<(RequestText, RegionOffset, Position)> + Send + Sync);
 
 /// The injection region a virtual `codeAction/resolve` is sent for.
 struct ResolveRegion<'a> {
@@ -1217,7 +1217,7 @@ impl LanguageServerPool {
 /// Translate an action's host-space ranges (diagnostics) back to virtual
 /// coordinates before forwarding a `codeAction/resolve`. A lazy action being
 /// resolved normally carries no `edit`, so only diagnostic ranges are handled;
-/// an inverse edit transform is not implemented (see `transform_workspace_edit_to_host`).
+/// an inverse edit transform is not implemented (see `transform_workspace_edit_into_region`).
 fn translate_action_ranges_host_to_virtual(action: &mut CodeAction, offset: &RegionOffset) {
     if let Some(diagnostics) = &mut action.diagnostics {
         for diagnostic in diagnostics {
@@ -2507,8 +2507,8 @@ mod tests {
     fn prefix_breaking_edit_disables_the_action() {
         // A blockquote region (`> ` prefix, width 2, on every line): a
         // multi-line replacement's host range contains the interior lines'
-        // prefixes, but its verbatim newText carries none — applying it would
-        // strip the prefixes and break the blockquote. The action must be
+        // prefixes, but its newText carries none, and this offset does not
+        // tell what they say. The action must be
         // disabled with the prefix-specific reason, not applied.
         let action = json!({
             "title": "Organize imports",

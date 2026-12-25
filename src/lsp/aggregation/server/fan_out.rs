@@ -145,6 +145,11 @@ where
             offset: RegionOffset::with_per_line_offsets(
                 ctx.resolved.region.line_range.start,
                 ctx.resolved.line_column_offsets.clone(),
+            )
+            .with_host_text(
+                &ctx.host_text,
+                ctx.resolved.region.byte_range.clone(),
+                virtual_content.text_arc(),
             ),
             virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
