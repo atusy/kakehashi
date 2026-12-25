@@ -116,8 +116,7 @@ fn e2e_apply_edit_computed_before_a_host_edit_is_not_placed_in_the_new_text() {
         "before the host edit, the server's edit is current and is forwarded"
     );
 
-    // Move the word by one column (not touching the block's first byte, which
-    // would end the region) and by one line.
+    // Move the word by one column and by one line.
     let insert = |line: u64, character: u64, text: &str| {
         let position = json!({ "line": line, "character": character });
         json!({ "range": { "start": position, "end": position }, "text": text })

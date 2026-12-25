@@ -104,9 +104,8 @@ impl Typing {
     /// Edit both blocks, send the request as soon as the edit is applied, and
     /// return its response. The `didChange`s are still on their way then.
     ///
-    /// The edits stay clear of the blocks' first bytes: an edit there gives
-    /// the region a new identity, and its new document is opened with the new
-    /// text on any version of kakehashi.
+    /// The edits append to each block's line, so both blocks keep their
+    /// documents. A new one would be opened with the new text anyway.
     fn press_key_and_request(&mut self, method: &str, params: Value) -> Value {
         let append = |line: u64, statement: &str| {
             let end = json!({ "line": line, "character": statement.len() });
