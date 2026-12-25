@@ -708,7 +708,7 @@ fn keep_line_prefixes(
 
     if after_region(start) {
         // Lines added between the region's last line and the host's own.
-        if lines.len() == 1 || !last_text.is_empty() {
+        if !last_text.is_empty() {
             return None;
         }
         for (text, line_break) in &lines[..lines.len() - 1] {

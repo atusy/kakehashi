@@ -219,7 +219,7 @@ pub(super) fn resolve_region_offset(
 /// A region as the live parse has it, and the host text it was read from.
 pub(super) struct LiveRegion {
     pub(super) resolved: ResolvedInjection,
-    pub(super) host_text: Arc<str>,
+    host_text: Arc<str>,
 }
 
 /// Resolve geometry and content from the same current snapshot.
