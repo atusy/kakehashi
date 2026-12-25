@@ -2370,13 +2370,13 @@ fn download_file(url: &str, http_policy: QueryHttpPolicy) -> Result<String, Quer
         ureq::Error::RequireHttpsOnly(_) => QueryInstallError::HttpsOnly {
             url: url.to_string(),
         },
-        e => QueryInstallError::HttpError(e.to_string()),
+        e => QueryInstallError::HttpError(format!("{e} for {url}")),
     })?;
 
     response
         .body_mut()
         .read_to_string()
-        .map_err(|e| QueryInstallError::HttpError(e.to_string()))
+        .map_err(|e| QueryInstallError::HttpError(format!("{e} for {url}")))
 }
 
 #[cfg(test)]
@@ -4729,8 +4729,12 @@ mod tests {
         );
 
         assert!(
-            matches!(&result, Err(QueryInstallError::HttpError(_))),
-            "a cut connection must fail the install, got {:?}",
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpError(message))
+                    if message.contains(&format!("{base_url}/cut_lang/injections.scm"))
+            ),
+            "a cut connection must fail the install and name the file, got {:?}",
             result.err()
         );
         assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
