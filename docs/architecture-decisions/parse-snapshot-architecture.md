@@ -67,12 +67,12 @@ gates:
 - **Edits of one document apply one after the other**, each to the text the
   previous one left. The ingress gate does this: it changes the text inside its
   synchronous `call`, in the order the messages arrive, without waiting for a
-  lock (`TextIngress`). A request can therefore never be answered for a text
+  lock. A request can therefore never be answered for a text
   without an edit that was sent before it. Before an edit, the gate runs the
   messages that arrived ahead of it up to their first wait, so a request takes its
   snapshot before an edit behind it is applied. A request that has to wait for a
-  snapshot, or that arrives while the transport is full, can still be answered for
-  a later text. The per-URI `edit_lock` no longer
+  snapshot, or that has a full transport ahead of it when the edit arrives, can
+  still be answered for a later text. The per-URI `edit_lock` no longer
   protects the text. It still serializes the work around it that awaits: opening
   and closing a lifetime, sending to language servers, and storing results that
   `didClose` clears.
@@ -369,8 +369,8 @@ index: it is adjusted synchronously on `didChange` to keep `kakehashi/node/*`
 references stable across edits, so it tracks `content_version`. A snapshot's tree
 tracks `parsed_version`. Minting region ids by mutating that shared tracker from a
 parse pass — at `parsed_version`, into an index the live document has already
-edit-shifted to `content_version` — cannot be made atomic without holding
-`edit_lock` across the whole parse, and even a version-gated mutation leaves the
+edit-shifted to `content_version` — cannot be made atomic without keeping
+edits out for the whole parse, and even a version-gated mutation leaves the
 "where do the ids come from when the gate fails?" question undefined. Mutating a
 shared, edit-shifted identity index off the derivation path is fundamentally at
 odds with the snapshot model.

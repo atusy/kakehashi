@@ -228,7 +228,8 @@ Partially implemented:
     text is parsed therefore costs the virtual `didSave`**; the server gets the
     next one. Measured with up to 1,501 blocks: always lost in the same write as
     the save, 0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
-    400 KB with 13,000 blocks, where the hold still lost 10 to 30%, all are lost
+    400 KB with 13,000 blocks, where holding back the next edit still lost 10 to
+    30%, all are lost
     after 20 ms, and with full-text sync after 50 ms, too; from 100 ms on it makes
     no difference. On a busy machine these times grow, for full-text sync to more
     than 200 ms.
@@ -237,10 +238,10 @@ Partially implemented:
     is ready; parse or parser-install latency therefore neither blocks the
     writer nor silently loses the save trigger. Snapshot preparation repeats
     that lineage check atomically with the snapshot read. A later `didChange`
-    aborts the saved pull before mutating the document, and the completed pull
-    revalidates and publishes under the same edit lock, so neither the
-    wait-to-snapshot window nor an in-flight downstream request can commit
-    diagnostics for an obsolete saved version. Background diagnostic ownership
+    aborts the saved pull before changing the text, and the completed pull checks
+    the saved version once more right before it publishes. An edit that arrives
+    after that check can still be preceded by the old result; the diagnostics of
+    the edited text replace it. Background diagnostic ownership
     is ordered by `(incarnation, content version, surface generation, trigger)`, with
     `didSave > didChange > didOpen` at an equal version and surface generation. The
     surface generation is the settings generation, then the generation of the
