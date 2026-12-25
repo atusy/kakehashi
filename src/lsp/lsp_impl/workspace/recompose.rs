@@ -1,16 +1,16 @@
 //! Rebuilding the effective settings from their retained layers.
 
 use crate::config::{RawWorkspaceSettings, WorkspaceSettings};
-use crate::error::LockResultExt;
 use crate::lsp::settings::SettingsLoadOutcome;
 use crate::lsp::{load_settings_over_base, load_settings_with_client_layers};
 
 use super::super::Kakehashi;
 
-/// Settings rebuilt from their layers, ready to publish.
+/// Settings rebuilt from their layers.
 pub(super) struct Recomposed {
     pub(super) raw: RawWorkspaceSettings,
-    pub(super) settings: WorkspaceSettings,
+    /// The result to publish, or why it is not valid.
+    pub(super) settings: Result<WorkspaceSettings, String>,
     /// The defaults-and-files prefix the rebuild folded the client layers
     /// over, to be retained alongside the published settings.
     pub(super) base: RawWorkspaceSettings,
@@ -31,7 +31,7 @@ impl Kakehashi {
         &self,
         root_path: Option<&std::path::Path>,
         layers: Vec<RawWorkspaceSettings>,
-    ) -> Result<Recomposed, String> {
+    ) -> Recomposed {
         let outcome = load_settings_with_client_layers(
             root_path,
             layers,
@@ -42,21 +42,17 @@ impl Kakehashi {
         self.finish_recomposition(outcome).await
     }
 
-    /// Fold the client's `layers` over the defaults-and-files prefix retained
-    /// from the last load, without reading any file — for when only a client
+    /// Fold the client's `layers` over `base`, the defaults-and-files prefix of
+    /// an earlier load, without reading any file — for when only a client
     /// layer changed. The files keep the reading they had when the root was
     /// selected, so a file saved half-edited since cannot drop out of effect
     /// because the editor's settings changed.
     pub(super) async fn recompose_client_layers(
         &self,
+        base: RawWorkspaceSettings,
         root_path: Option<&std::path::Path>,
         layers: Vec<RawWorkspaceSettings>,
-    ) -> Result<Recomposed, String> {
-        let base = self
-            .settings_base
-            .read()
-            .recover_poison("settings_base recompose")
-            .clone();
+    ) -> Recomposed {
         let outcome =
             load_settings_over_base(base, layers, root_path, self.home_dir.as_deref(), |var| {
                 std::env::var(var).ok()
@@ -64,12 +60,8 @@ impl Kakehashi {
         self.finish_recomposition(outcome).await
     }
 
-    /// Report a rebuild's events and notices, and return its result, or why it
-    /// is not valid.
-    async fn finish_recomposition(
-        &self,
-        outcome: SettingsLoadOutcome,
-    ) -> Result<Recomposed, String> {
+    /// Report a rebuild's events and notices, and return its result.
+    async fn finish_recomposition(&self, outcome: SettingsLoadOutcome) -> Recomposed {
         self.notifier().log_settings_events(&outcome.events).await;
         if outcome.deprecated_keys.capture_mappings
             && self
@@ -87,17 +79,16 @@ impl Kakehashi {
         {
             self.notifier().show_warning(notice).await;
         }
-        match outcome.settings {
-            Some(settings) => Ok(Recomposed {
-                raw: outcome
-                    .raw_settings
-                    .unwrap_or_else(crate::config::defaults::default_settings),
-                settings,
-                base: outcome
-                    .base
-                    .unwrap_or_else(crate::config::defaults::default_settings),
-            }),
-            None => Err(outcome.rejection.unwrap_or_default()),
+        Recomposed {
+            raw: outcome
+                .raw_settings
+                .unwrap_or_else(crate::config::defaults::default_settings),
+            settings: outcome
+                .settings
+                .ok_or_else(|| outcome.rejection.unwrap_or_default()),
+            base: outcome
+                .base
+                .unwrap_or_else(crate::config::defaults::default_settings),
         }
     }
 }
