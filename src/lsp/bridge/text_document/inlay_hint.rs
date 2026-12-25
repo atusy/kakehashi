@@ -642,7 +642,9 @@ fn reverse_hint_into_virtual(
     let offset = RegionOffset::from(&envelope.offset);
     translate_host_position_to_virtual(&mut outgoing.position, &offset);
     if let Some(edits) = &mut outgoing.text_edits {
-        if let Some(written) = &envelope.written_text_edits {
+        if let Some(written) = &envelope.written_text_edits
+            && !edits.is_empty()
+        {
             edits.clone_from(written);
         } else {
             for edit in edits {
