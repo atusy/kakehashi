@@ -595,7 +595,12 @@ impl BlockEditor {
     async fn open(blocks: &[&str]) -> Self {
         use crate::lsp::bridge::{ConnectionKey, ConnectionState, test_helpers};
 
-        let (service, mut socket) = LspService::new(Kakehashi::new);
+        let (service, mut socket) = LspService::new(|client| {
+            let mut server = Kakehashi::new(client);
+            // See `hold_parses`.
+            server.compute_pool = Arc::new(crate::compute_pool::ComputePool::with_test_threads(1));
+            server
+        });
         tokio::spawn(async move { while socket.next().await.is_some() {} });
         let server = service.inner();
         let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
@@ -709,6 +714,23 @@ impl BlockEditor {
         .await;
     }
 
+    /// Parses wait until the returned value is dropped: it occupies the only
+    /// thread they have.
+    async fn hold_parses(&self) -> impl Drop + use<> {
+        let (started, start) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let pool = Arc::clone(&self.server().compute_pool);
+        tokio::spawn(async move {
+            let occupy = move || {
+                let _ = started.send(());
+                let _ = released.blocking_recv();
+            };
+            pool.run(None, occupy).await
+        });
+        start.await.expect("the compute pool runs");
+        release
+    }
+
     /// Wait until the pass that forwards `blocks` holds the document while it
     /// waits for a connection. The caller has locked the connections.
     async fn until_forwarding(&self, blocks: &[&str]) {
@@ -727,7 +749,17 @@ impl BlockEditor {
                 })
         })
         .await;
-        until("the pass holds the document", || lock.try_lock().is_err()).await;
+        // Other work holds the document only for a moment.
+        let mut held = 0;
+        until("the pass holds the document", || {
+            held = if lock.try_lock().is_err() {
+                held + 1
+            } else {
+                0
+            };
+            held == 5
+        })
+        .await;
     }
 }
 
@@ -736,27 +768,34 @@ impl BlockEditor {
 #[rstest::rstest]
 #[case::changes_the_block("x = unsaved", ("didChange", "x = unsaved"))]
 #[case::replaces_the_block("unsaved", ("didClose", ""))]
-#[tokio::test(flavor = "multi_thread")]
+// On one thread, nothing else can use the connections while the save tries them.
+#[tokio::test]
 async fn a_save_behind_a_waiting_forwarding_is_not_lost_to_the_next_edit(
     #[case] unsaved: &str,
     #[case] forwarded: (&str, &str),
 ) {
     let mut blocks = BlockEditor::open(&["x = old", "x = other"]).await;
     let service = Arc::clone(&blocks.editor.service);
+    // The pass would keep the handler of its edit waiting.
+    let parses = blocks.hold_parses().await;
+    done(blocks.edit(&["x = saved", "x = other"])).await;
     let connections = service
         .inner()
         .bridge
         .pool()
         .lock_connections_for_test()
         .await;
-    done(blocks.edit(&["x = saved", "x = other"])).await;
+    drop(parses);
     blocks.until_forwarding(&["x = saved", "x = other"]).await;
+    // A save is dropped once the next edit is parsed.
+    let parses = blocks.hold_parses().await;
 
     let mut save = blocks.editor.save(MARKDOWN_URI);
     assert!(!poll(&mut save));
     let edit = blocks.edit(&[unsaved, "x = other"]);
     drop(connections);
     done(save).await;
+    drop(parses);
     done(edit).await;
     blocks.until_received(forwarded.0, forwarded.1).await;
 
