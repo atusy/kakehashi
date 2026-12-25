@@ -487,15 +487,9 @@ impl Kakehashi {
             crate::config::expand::with_kakehashi_defaults(|var| std::env::var(var).ok()),
         )
         .map_err(|errs| errs.to_string());
-        let mut layers = self
-            .client_layers
-            .read()
-            .recover_poison("client_layers push")
-            .clone();
-        layers.append_pushed(replay_layer);
         self.commit_client_layers(
             reload,
-            layers,
+            |layers| layers.append_pushed(replay_layer),
             merged_ts,
             settings,
             ConfigurationIngress::Push,
@@ -558,7 +552,7 @@ impl Kakehashi {
             .await;
         self.commit_client_layers(
             reload,
-            layers,
+            |current| *current = layers,
             raw_settings,
             settings,
             ConfigurationIngress::Pull { asked_at },
@@ -566,14 +560,14 @@ impl Kakehashi {
         .await;
     }
 
-    /// Put `layers` and the settings made from them in effect, both under the
-    /// one `reload` transaction, so the retained layers never describe a
-    /// snapshot other than the one in effect. Settings that are not valid
-    /// leave both as they were.
+    /// Update the retained layers with `retain` and put the settings made from
+    /// them in effect, both under the one `reload` transaction, so the layers
+    /// never describe a snapshot other than the one in effect. Settings that
+    /// are not valid leave both as they were.
     async fn commit_client_layers(
         &self,
         reload: tokio::sync::MutexGuard<'static, ()>,
-        layers: ClientLayers,
+        retain: impl FnOnce(&mut ClientLayers),
         raw_settings: RawWorkspaceSettings,
         settings: Result<WorkspaceSettings, String>,
         ingress: ConfigurationIngress,
@@ -593,10 +587,12 @@ impl Kakehashi {
                 return;
             }
         };
-        *self
-            .client_layers
-            .write()
-            .recover_poison("client_layers commit") = layers;
+        retain(
+            &mut self
+                .client_layers
+                .write()
+                .recover_poison("client_layers commit"),
+        );
         let warnings = Self::misconfigured_settings_warnings(&settings);
         let outcome = self
             .apply_raw_settings_locked(
