@@ -78,6 +78,16 @@ pub(crate) fn test_data_dir() -> PathBuf {
     .clone()
 }
 
+/// The parser library of a test language: from `TREE_SITTER_GRAMMARS` where a
+/// build without network provides them (Nix), else from [`test_data_dir`].
+#[cfg(test)]
+pub(crate) fn test_parser(language: &str) -> PathBuf {
+    std::env::var_os("TREE_SITTER_GRAMMARS")
+        .map_or_else(test_data_dir, PathBuf::from)
+        .join("parser")
+        .join(format!("{language}.{}", std::env::consts::DLL_EXTENSION))
+}
+
 /// Test-support helpers exposed to integration tests under `tests/`.
 ///
 /// Gated to test-only builds: lib unit tests reach it via `cfg(test)`, and

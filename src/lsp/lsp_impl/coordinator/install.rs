@@ -1779,7 +1779,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("parser")).unwrap();
         std::fs::copy(
-            crate::install::test_data_dir().join(&library),
+            crate::install::test_parser("lua"),
             dir.path().join(&library),
         )
         .unwrap();

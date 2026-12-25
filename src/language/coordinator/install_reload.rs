@@ -195,11 +195,7 @@ mod tests {
     fn add_parser(base: &Path, language: &str) {
         let file = format!("parser/{language}.{}", std::env::consts::DLL_EXTENSION);
         fs::create_dir_all(base.join("parser")).unwrap();
-        fs::copy(
-            crate::install::test_data_dir().join(&file),
-            base.join(&file),
-        )
-        .unwrap();
+        fs::copy(crate::install::test_parser(language), base.join(&file)).unwrap();
     }
 
     fn write_query(base: &Path, language: &str, kind: QueryKind, text: &str) {
