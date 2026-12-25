@@ -240,13 +240,13 @@ Clients that declare `workspace.configuration` support are also asked for the
 
 - once the handshake completes (`initialized`);
 - whenever `workspace/didChangeConfiguration` carries empty `settings` —
-  `null`, as vscode-languageclient sends, or `{}` — the notification is then a
-  trigger and the answer is the content;
+  `null`, as vscode-languageclient sends, `{}` or `[]` — the notification is
+  then a trigger and the answer is the content;
 - after `workspace/didChangeWorkspaceFolders` moves the workspace root (see
   below).
 
-The request's `scopeUri` is the workspace root (see below), exactly as the
-client named it, because kakehashi keeps one effective configuration for the
+The request's `scopeUri` is the workspace root (see below), as the client named
+it (`rootPath` is converted to a `file:` URI), because kakehashi keeps one effective configuration for the
 whole session and resolves it for that root. When that root is not a `file:`
 location the client named — kakehashi fell back to its launch directory, or a
 folder change left the session without a root — the request carries no
@@ -268,6 +268,9 @@ unless the new project's files are not valid together with it. Unlike a push,
 an answer containing keys kakehashi does not know (editors keep settings such
 as `trace.server` in the same section) is not rejected: those keys are ignored
 and the rest applies.
+
+An answer that does not make valid settings is reported and discarded, so the
+previous answer stays, also when that one was given for another project.
 
 A field answered with an empty container (`{}` or `[]`) means what the same
 spelling means in a config file — for most settings, it clears the value below

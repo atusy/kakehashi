@@ -234,9 +234,8 @@ The following are **deferred** and intentionally out of scope:
   settings in effect is published again, so the reload's reparse of open
   documents and semantic-token refresh happen a second time. Accepted, because
   a root change is rare next to an edit. An answer that rebuilds to the same
-  settings is treated as an identical push is: it reloads only when a parser
-  or query file changed on disk, or a failed load or query repair waits for a
-  retry.
+  settings is treated as an identical push is: it reloads only when parser or
+  query files changed or are broken, or a load or query repair is pending.
 
   Until that answer arrives, the previous answer stays in effect — it was read
   for the old root, and the reload replays it anchored to the new one. It is
@@ -250,6 +249,12 @@ The following are **deferred** and intentionally out of scope:
   errors or times out, the old root's answer therefore keeps applying. That
   differs from an answer that *arrives* for a root the session has left, which
   is discarded (see `scopeUri` below).
+
+  An answer that does not make valid settings is discarded like an invalid
+  push, and leaves the previous answer in effect. After a switch that is the old
+  project's: it can cover up what is wrong with the new project's file until the
+  answer that takes it out. The report names both places, since the state cannot
+  be repaired without dropping either the file or a push.
 
   The answer is ingested as a push of the same section is (unknown keys
   aside, see configuration-merging-strategy), but retained differently. A push

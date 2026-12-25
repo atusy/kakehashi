@@ -53,8 +53,8 @@ impl Kakehashi {
         // The change above recycles client-fallback connections, which is
         // exactly where a `forceStart` warm-up lives — it has no document, so
         // no marker root, so no other key. Re-assert it here rather than
-        // relying on the settings application below: two paths return before
-        // reaching it, and a warm-up that nothing re-acquires (a policy server
+        // relying on the settings application below: a rejected reload returns
+        // before reaching it, and a warm-up that nothing re-acquires (a policy server
         // with `languages = []` has no document to trigger one) would
         // otherwise stay dead for the session. Idempotent per key, so the
         // later application re-asserting it costs nothing.
@@ -131,17 +131,10 @@ impl Kakehashi {
                 .await;
                 drop(reload);
                 self.warn_on_misconfigured_settings(&warnings).await;
-                // The client's configuration was asked for the old root's
-                // scope, and does not describe the new one. The pull waits
-                // until the new root is in effect, so the answer names and
-                // anchors to it; a rejected reload keeps the old root, where an
-                // answer would anchor to a workspace the editor has left. Until
-                // it arrives, the old answer stays in effect: withdrawing it
-                // here would run this reload without the client's
-                // configuration, respawning every bridge server configured only
-                // through the editor. It is awaited under the same timeout and
-                // single-flight as the pull that a no-payload
-                // `didChangeConfiguration` triggers.
+                // Only now that the new root is in effect, so the request names
+                // it and the answer anchors to it. Until that arrives the old
+                // answer stays: without it, this reload would respawn every
+                // bridge server configured only through the editor.
                 if root_changed {
                     self.pull_client_configuration().await;
                 }

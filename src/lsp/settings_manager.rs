@@ -48,7 +48,7 @@ pub(crate) struct ConfigRoot {
     /// The directory client layers are anchored to and the project config is
     /// read from — `None` when the session has no root.
     pub(crate) path: Option<PathBuf>,
-    /// The client's own URI for `path`, as the `scopeUri` of a
+    /// `path` as a URI, spelled as the client did if it sent one: the `scopeUri` of a
     /// `workspace/configuration` pull — `None` when the root is not one the
     /// client named (the launch-directory fallback), or there is none.
     pub(crate) scope: Option<Uri>,
