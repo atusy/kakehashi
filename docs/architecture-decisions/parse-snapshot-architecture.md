@@ -115,14 +115,14 @@ remain until their callers migrate. The contracts are distinct:
   `parsed_version` and releases waiting readers (who then fall through to their
   empty / `null` / `ContentModified` paths), which the old boolean `has_tree`
   could not express.
-- A reload that invalidates the open documents (`Document::invalidate_parse`; the
-  reload after an install does not) takes two versions: it publishes a tree-less
+- A reload that invalidates the open documents (`Document::invalidate_parse`; a
+  finished install does not) takes two versions: it publishes a tree-less
   placeholder at the first and leaves the document at the second. The placeholder
   trails the document, so a reader needs no case of its own for it and treats it
   as it treats an edit whose reparse is pending. What a reader does have to know
-  is that such a reload retires languages loaded on demand: one that looks its language
-  up before it waits can find none, or another one that the path points to, until
-  the document's own language has been loaded again. No parse ever reads the
+  is that such a reload retires languages loaded on demand: one that looks its
+  language up before it waits can find none, or another one that the path points
+  to, until the document's own language has been loaded again. No parse ever reads the
   placeholder's version, so the equal-version arm below cannot attach a tree
   parsed before the reload, and the reparse replaces the placeholder whether or
   not it produces a tree. Stamping
@@ -212,8 +212,8 @@ as complete. A settled language without an injection query returns an empty
 region set. Pull diagnostics retains degraded-answer debt instead of
 marking the document covered. Its immediate recovery check requires settled
 queries as well as a current tree. An unsettled recovery check also starts one
-reload-completion waiter for the current document lifetime, because
-a finished install does not reparse other hosts. The initial read may have been
+reload-completion waiter for the current document lifetime, because a finished
+install does not reparse other hosts. The initial read may have been
 tree-less even though its parse finished before debt registration. The waiter
 reloads a missing host parser and requests recovery once geometry is readable;
 a still-pending parse retains the post-parse recovery path. The waiter survives
