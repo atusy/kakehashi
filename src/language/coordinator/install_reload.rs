@@ -118,6 +118,10 @@ impl LanguageCoordinator {
                 loaded,
             })
             .collect();
+        // Not of the unchanged languages, also where a query still cannot be
+        // loaded: it was reported before, every install would report it again,
+        // and a configuration push reloads and reports for as long as files
+        // have problems (`load_problems`).
         let mut events: Vec<_> = results
             .into_iter()
             .filter(|(language_id, _)| {
