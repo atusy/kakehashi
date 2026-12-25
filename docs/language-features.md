@@ -196,8 +196,8 @@ Returns a hierarchical or flat outline depending on what your editor supports.
 
 Collects clickable links from all embedded blocks. Lazy links are resolved by
 the same host or embedded-language server that produced them; links from an
-edited or invalidated embedded region are returned unresolved instead of being
-translated with stale coordinates.
+embedded region that moved, was invalidated or has other text by now are
+returned unresolved.
 
 ### Rename / Prepare rename
 

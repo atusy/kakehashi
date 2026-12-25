@@ -5,7 +5,8 @@
 //! `window/showDocument` ([`ShowDocumentTranslator`]) and `workspace/applyEdit`
 //! ([`ApplyEditTranslator`]) — and by the `*/resolve` staleness gates
 //! (completion, code action, code lens, document link, inlay hint), which
-//! compare the rebuilt offset against the snapshot their envelope carries,
+//! compare the rebuilt offset against the snapshot their envelope carries
+//! (code lens and document link compare the region's text as well),
 //! and by the cross-region navigation mapping, which translates goto and
 //! references hits in other regions through the rebuilt geometry.
 //! The offset is rebuilt exactly as the goto request path does (`region_id →
@@ -35,7 +36,9 @@ use super::Kakehashi;
 use crate::document::DocumentStore;
 use crate::language::injection::ResolvedInjection;
 use crate::language::{InjectionResolver, LanguageCoordinator};
-use crate::lsp::bridge::{BridgeCoordinator, EnvelopeOffset, RegionOffset, region_host_end};
+use crate::lsp::bridge::{
+    BridgeCoordinator, EnvelopeOffset, RegionOffset, block_text_stamp, region_host_end,
+};
 
 /// How long a resolve gate waits for the post-edit reparse before it reads the
 /// region as stale. Matches the request handlers' stale-snapshot deadline.
@@ -44,10 +47,10 @@ const RESOLVE_PARSE_WAIT: std::time::Duration = std::time::Duration::from_millis
 impl Kakehashi {
     /// Whether the host document is still at the text revision a resolve
     /// envelope was minted at. A same-shape edit inside a region keeps its
-    /// geometry, so the region gates admit it, yet the downstream's lazily
-    /// materialized fields were computed against the previous text; the
-    /// revision stamp is what refuses that. Envelopes without a stamp (a
-    /// mangled echo) fail closed.
+    /// geometry, so comparing the geometry alone admits it, yet the
+    /// downstream's lazily materialized fields were computed against the
+    /// previous text; the revision stamp is what refuses that. Envelopes
+    /// without a stamp (a mangled echo) fail closed.
     pub(super) fn document_revision_is_current(
         &self,
         host_url: &Url,
@@ -74,8 +77,24 @@ impl Kakehashi {
         })
     }
 
+    /// The parse wait a resolve gate pays before rebuilding its region: a hard
+    /// bound, unlike the request handlers' wait, whose first-parse backstop
+    /// (15s) is right for a request that needs an answer and wrong for a
+    /// gate that fails soft. A reparse still running when it expires reads as
+    /// a stale region; a close+reopen that lands between the lifetime check
+    /// and this wait would otherwise park the resolve on the reopened
+    /// lifetime's first parse.
+    pub(super) async fn wait_for_resolve_parse(&self, host_url: &Url) {
+        let _ = tokio::time::timeout(
+            RESOLVE_PARSE_WAIT,
+            self.wait_for_current_snapshot(host_url, RESOLVE_PARSE_WAIT),
+        )
+        .await;
+    }
+
     /// Whether the injection region a resolve envelope names still resolves
-    /// to the offset snapshot the envelope carries.
+    /// to the offset snapshot the envelope carries, and still has the text the
+    /// item was made for.
     ///
     /// Re-resolves the region from the live parse and compares the WHOLE
     /// effective offset (start line plus every per-line column offset), so a
@@ -85,6 +104,13 @@ impl Kakehashi {
     /// live offset is the same `#offset!`/`#trim!`-adjusted geometry the
     /// envelope was minted from, so regions under those directives (markdown
     /// frontmatter, blockquote prose) compare equal while unchanged.
+    ///
+    /// The offset alone admits every edit that leaves the region's start and
+    /// its line prefixes in place, such as a changed word or, without prefixes,
+    /// an added line, so the text is compared as well ([`block_text_stamp`]).
+    /// An edit outside the region that neither moves it nor changes its extent
+    /// changes neither. An envelope without a stamp (a mangled echo) fails
+    /// closed.
     ///
     /// The code-lens and document-link gates ask exactly this question and
     /// share this one answer, so they cannot drift. Completion, code action
@@ -103,28 +129,14 @@ impl Kakehashi {
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was
     /// deliberately produced would leave those items permanently unresolved.
-    /// The parse wait a resolve gate pays before rebuilding its region: a hard
-    /// bound, unlike the request handlers' wait, whose first-parse backstop
-    /// (15s) is right for a request that needs an answer and wrong for a
-    /// gate that fails soft. A reparse still running when it expires reads as
-    /// a stale region; a close+reopen that lands between the lifetime check
-    /// and this wait would otherwise park the resolve on the reopened
-    /// lifetime's first parse.
-    pub(super) async fn wait_for_resolve_parse(&self, host_url: &Url) {
-        let _ = tokio::time::timeout(
-            RESOLVE_PARSE_WAIT,
-            self.wait_for_current_snapshot(host_url, RESOLVE_PARSE_WAIT),
-        )
-        .await;
-    }
-
-    pub(super) async fn region_offset_is_fresh(
+    pub(super) async fn region_is_fresh(
         &self,
         host_uri: &str,
         region_id: &str,
         offset: &EnvelopeOffset,
         incarnation: Option<u64>,
         injection_language: &str,
+        text_stamp: Option<&str>,
     ) -> bool {
         let Ok(host_url) = Url::parse(host_uri) else {
             return false;
@@ -136,7 +148,7 @@ impl Kakehashi {
             return false;
         }
         self.wait_for_resolve_parse(&host_url).await;
-        resolve_region_offset(
+        resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
@@ -148,8 +160,12 @@ impl Kakehashi {
         // and an item produced for the old language must not resolve on the
         // server the region now routes to. An envelope with no language
         // (cleared by the client) names no region.
-        .is_some_and(|(live_offset, _, _, live_language)| {
-            live_offset == RegionOffset::from(offset) && live_language == injection_language
+        .is_some_and(|live| {
+            let same_text = text_stamp == Some(block_text_stamp(&live.virtual_content).as_str());
+            let (live_offset, _, _, live_language) = resolved_region_geometry(live);
+            same_text
+                && live_offset == RegionOffset::from(offset)
+                && live_language == injection_language
         })
     }
 }

@@ -622,6 +622,26 @@ impl LspClient {
         self.receive_response_for_id(expected_id)
     }
 
+    /// Receive a response that the test itself has just caused the downstream
+    /// server to send. kakehashi gives a silent server 30 s and then answers a
+    /// resolve with the unresolved item, just as it does for a refused reply, so
+    /// a late response would not show that a reply was there to refuse.
+    ///
+    /// `asked` must be taken before the request was sent: kakehashi's clock
+    /// starts after that, so whatever the test does in between cannot hide it.
+    pub(crate) fn receive_released_response_for_id(
+        &mut self,
+        expected_id: i64,
+        asked: Instant,
+    ) -> Value {
+        let response = self.receive_response_for_id(expected_id);
+        assert!(
+            asked.elapsed() < Duration::from_secs(20),
+            "the downstream server did not reply: {response}"
+        );
+        response
+    }
+
     /// Receive a client-request response while retaining selected notifications
     /// that arrived before it. Useful for initialization tests, where the normal
     /// synchronous response helper intentionally discards notifications.

@@ -21,6 +21,12 @@ fn mock_formatter_bin() -> &'static str {
 }
 
 fn document_links_with_retry(client: &mut LspClient, uri: &str) -> Vec<Value> {
+    document_links_until(client, uri, 1)
+}
+
+/// Each block is asked about on its own, so while the server starts a list can
+/// lack some of them.
+fn document_links_until(client: &mut LspClient, uri: &str, count: usize) -> Vec<Value> {
     for _ in 0..300 {
         let response = client.send_request(
             "textDocument/documentLink",
@@ -31,13 +37,13 @@ fn document_links_with_retry(client: &mut LspClient, uri: &str) -> Vec<Value> {
             "unexpected response: {response}"
         );
         if let Some(links) = response["result"].as_array()
-            && !links.is_empty()
+            && links.len() >= count
         {
             return links.clone();
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("timed out waiting for a document link");
+    panic!("timed out waiting for {count} document link(s)");
 }
 
 fn init_mock_document_link_client(
@@ -906,9 +912,8 @@ fn e2e_virtual_document_link_resolve_reply_after_a_reopen_is_discarded() {
 }
 
 /// A `didChange` can land while the downstream is still answering a resolve;
-/// the link envelope carries no revision stamp, so the region geometry is
-/// checked again after the reply, and a region the edit moved refuses the
-/// target.
+/// the region is checked again after the reply, and one the edit moved refuses
+/// the target.
 #[test]
 fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_is_discarded() {
     let (mut client, _config_dir) =
@@ -920,10 +925,243 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
             "uri": uri,
             "languageId": "markdown",
             "version": 1,
-            "text": "```lua\nlocal x = 1\n```\n"
+            "text": "```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
         }}),
     );
-    let link = document_links_with_retry(&mut client, uri).remove(0);
+    let link = document_links_until(&mut client, uri, 2).remove(0);
+    assert_eq!(link["range"]["start"]["line"], 1, "the first block's link");
+
+    let asked = std::time::Instant::now();
+    let request_id = client.send_request_async("documentLink/resolve", link.clone());
+    assert!(
+        client.wait_for_log_message(
+            "document-link-resolve-started",
+            std::time::Duration::from_secs(10)
+        ),
+        "resolve must reach the downstream before the edit"
+    );
+    // The line inserted above moves the first block without changing its text.
+    // The second block does change, so the downstream receives the virtual
+    // didChange that releases its parked reply.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [
+                {
+                    "range": {
+                        "start": { "line": 5, "character": 10 },
+                        "end": { "line": 5, "character": 11 }
+                    },
+                    "text": "2"
+                },
+                {
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "text": "moved\n"
+                }
+            ]
+        }),
+    );
+    let response = client.receive_released_response_for_id(request_id, asked);
+    assert_eq!(
+        response["result"], link,
+        "a reply that lands after the region moved must leave the link unresolved: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+const EDITED_LINK_URI: &str = "file:///test_document_link_equal_length_edit.md";
+
+/// Open a document with one lua block, whose content is host line 3, and
+/// return the block's unresolved link.
+fn open_block_with_link(
+    mode: &str,
+    event_dir: Option<&std::path::Path>,
+) -> (LspClient, tempfile::TempDir, Value) {
+    let text = "# Test\n\n```lua\nlocal x = 1\n```\n";
+    let (client, config_dir, mut links) = open_blocks_with_links(mode, event_dir, text, 1);
+    (client, config_dir, links.remove(0))
+}
+
+/// Open `text`, which has `blocks` lua blocks, and return their links.
+fn open_blocks_with_links(
+    mode: &str,
+    event_dir: Option<&std::path::Path>,
+    text: &str,
+    blocks: usize,
+) -> (LspClient, tempfile::TempDir, Vec<Value>) {
+    let (mut client, config_dir) = init_mock_document_link_client(mode, "lua", false, event_dir);
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": EDITED_LINK_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": text
+        }}),
+    );
+    let links = document_links_until(&mut client, EDITED_LINK_URI, blocks);
+    (client, config_dir, links)
+}
+
+/// Replace the character at `character` of host line `line` by `text`, which
+/// keeps every line and column of the document in place.
+fn replace_one_character(client: &mut LspClient, line: u32, character: u32, text: &str) {
+    assert_eq!(text.len(), 1, "the edit must keep the line's length");
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": EDITED_LINK_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": line, "character": character },
+                    "end": { "line": line, "character": character + 1 }
+                },
+                "text": text
+            }]
+        }),
+    );
+}
+
+/// An edit of equal length leaves the block where it was, but the link was
+/// made for the text before it: `local x = 1` becomes `local x = 2`. The
+/// server must not even see it: the check after the reply would refuse the
+/// result as well, but the server would have worked on an item for old text.
+#[test]
+fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_block() {
+    let event_dir = tempfile::TempDir::new().expect("event dir");
+    let (mut client, _config_dir, link) =
+        open_block_with_link("document-link-slow-resolve", Some(event_dir.path()));
+
+    // Not the block's first byte: an edit there gives the block a new id,
+    // which refuses the link by itself.
+    replace_one_character(&mut client, 3, 10, "2");
+    // Listing again waits for the reparse, so the old link is not refused
+    // merely because the parse is late, and shows that the block kept its id.
+    let relisted = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
+    assert_eq!(
+        relisted["data"]["kakehashi"]["region_id"],
+        link["data"]["kakehashi"]["region_id"]
+    );
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"], link["data"]["kakehashi"]["text_stamp"],
+        "a link listed after the edit must be stamped with the new text"
+    );
+    let response = client.send_request("documentLink/resolve", link.clone());
+    assert_eq!(
+        response["result"], link,
+        "a link made for the old text must come back unchanged: {response}"
+    );
+    // The mock records a resolve on receipt, before anything else.
+    assert!(
+        !event_dir
+            .path()
+            .join("document-link-slow-resolve.request.json")
+            .exists(),
+        "the server must not be asked about a link for old text"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// Links can stay on screen while the user types somewhere else, so an edit
+/// outside the block must not keep its link from being resolved.
+#[test]
+fn e2e_virtual_document_link_resolves_after_an_edit_outside_its_block() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
+
+    // `# Test` becomes `# Text`.
+    replace_one_character(&mut client, 0, 4, "x");
+    // Listing again waits for the reparse; a late one refuses the link too.
+    document_links_with_retry(&mut client, EDITED_LINK_URI);
+    // The second resolve sends back what the first one returned, without the
+    // tooltip, so that only an answer of the server can supply it again.
+    let mut item = link.clone();
+    for _ in 0..2 {
+        item.as_object_mut().expect("a link").remove("tooltip");
+        let response = client.send_request("documentLink/resolve", item);
+        item = response["result"].clone();
+        assert_eq!(
+            item["tooltip"], "mock resolved:link-1",
+            "the block's text is unchanged, so its link must resolve: {response}"
+        );
+        assert_eq!(item["range"], link["range"]);
+    }
+
+    shutdown_client(&mut client);
+}
+
+/// The equal-length edit can also land while the downstream is still
+/// answering; the target then belongs to the text before the edit.
+#[test]
+fn e2e_virtual_document_link_resolve_reply_after_an_equal_length_edit_is_discarded() {
+    let (mut client, _config_dir, link) =
+        open_block_with_link("document-link-delayed-resolve", None);
+
+    let asked = std::time::Instant::now();
+    let request_id = client.send_request_async("documentLink/resolve", link.clone());
+    assert!(
+        client.wait_for_log_message(
+            "document-link-resolve-started",
+            std::time::Duration::from_secs(10)
+        ),
+        "resolve must reach the downstream before the edit"
+    );
+    // The mock answers the parked resolve on the block's didChange.
+    replace_one_character(&mut client, 3, 10, "2");
+    let response = client.receive_released_response_for_id(request_id, asked);
+    assert_eq!(
+        response["result"], link,
+        "a reply that lands after the block's text changed must leave the link unresolved: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// An editor can hand back a link whose stamp is gone or has another type.
+/// Nothing then says which text it was made for, so it is not resolved.
+#[test]
+fn e2e_virtual_document_link_without_a_usable_stamp_stays_unresolved() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
+
+    let mut without = link.clone();
+    without["data"]["kakehashi"]
+        .as_object_mut()
+        .expect("envelope")
+        .remove("text_stamp")
+        .expect("the link must carry a stamp");
+    let mut number = link.clone();
+    number["data"]["kakehashi"]["text_stamp"] = json!(1);
+    for item in [without, number] {
+        let response = client.send_request("documentLink/resolve", item.clone());
+        assert_eq!(response["result"], item, "{response}");
+    }
+
+    let response = client.send_request("documentLink/resolve", link);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "the untouched link must still resolve: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// An edit of another block while the downstream is still answering says
+/// nothing about this link, so its answer must arrive.
+#[test]
+fn e2e_virtual_document_link_resolve_reply_after_an_edit_of_another_block_is_kept() {
+    let (mut client, _config_dir, mut links) = open_blocks_with_links(
+        "document-link-delayed-resolve",
+        None,
+        "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n",
+        2,
+    );
+    let link = links.remove(0);
+    assert_eq!(link["range"]["start"]["line"], 3, "the first block's link");
 
     let request_id = client.send_request_async("documentLink/resolve", link.clone());
     assert!(
@@ -933,20 +1171,63 @@ fn e2e_virtual_document_link_resolve_reply_after_an_edit_that_moved_the_region_i
         ),
         "resolve must reach the downstream before the edit"
     );
-    // A line inserted above the fence moves the region; the fence content
-    // changes too, so the downstream receives the virtual didChange that
-    // releases its parked reply.
-    client.send_notification(
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": uri, "version": 2 },
-            "contentChanges": [{ "text": "moved\n\n```lua\nlocal x = 12\n```\n" }]
-        }),
-    );
+    // The mock answers the parked resolve on the second block's didChange.
+    replace_one_character(&mut client, 7, 10, "2");
     let response = client.receive_response_for_id_public(request_id);
     assert_eq!(
-        response["result"], link,
-        "a reply that lands after the region moved must leave the link unresolved: {response}"
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "the link's own block is unchanged, so the answer must arrive: {response}"
+    );
+    assert_eq!(response["result"]["range"], link["range"]);
+
+    shutdown_client(&mut client);
+}
+
+/// A link listed after an edit carries the stamp of the new text, so it must
+/// resolve.
+#[test]
+fn e2e_virtual_document_link_listed_after_an_edit_of_its_block_resolves() {
+    let (mut client, _config_dir, link) = open_block_with_link("document-link-resolve", None);
+
+    replace_one_character(&mut client, 3, 10, "2");
+    let relisted = document_links_with_retry(&mut client, EDITED_LINK_URI).remove(0);
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"],
+        link["data"]["kakehashi"]["text_stamp"]
+    );
+    let response = client.send_request("documentLink/resolve", relisted);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "a link listed after the edit must resolve: {response}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+/// The stamp is of the block's own text, without the `> ` of its lines. If one
+/// side took the lines as they stand in the document, no such link would
+/// resolve.
+#[test]
+fn e2e_virtual_document_link_in_a_blockquote_resolves() {
+    let (mut client, _config_dir, mut links) = open_blocks_with_links(
+        "document-link-resolve",
+        None,
+        "> ```lua\n> local x = 1\n> local y = 2\n> ```\n",
+        1,
+    );
+    let link = links.remove(0);
+    assert_eq!(
+        link["range"]["start"],
+        json!({ "line": 1, "character": 2 }),
+        "the block starts behind the prefix"
+    );
+    // The FNV-1a hash of "local x = 1\nlocal y = 2\n".
+    assert_eq!(link["data"]["kakehashi"]["text_stamp"], "59de34901306e57f");
+
+    let response = client.send_request("documentLink/resolve", link);
+    assert_eq!(
+        response["result"]["tooltip"], "mock resolved:link-1",
+        "an unchanged block's link must resolve: {response}"
     );
 
     shutdown_client(&mut client);

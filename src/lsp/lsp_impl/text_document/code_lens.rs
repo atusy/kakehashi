@@ -65,17 +65,19 @@ impl Kakehashi {
             return Ok(lens);
         };
 
-        // Fail-soft staleness gate: resolving against a moved or invalidated
-        // region would translate coordinates with a stale offset and bind the
+        // Fail-soft staleness gate: resolving against a region that moved, was
+        // invalidated or has other text by now would translate coordinates
+        // with a stale offset, or bind the
         // lens to content the user has since edited.
         if !envelope.is_host_layer()
             && !self
-                .region_offset_is_fresh(
+                .region_is_fresh(
                     &envelope.host_uri,
                     &envelope.region_id,
                     &envelope.offset,
                     envelope.incarnation,
                     &envelope.injection_language,
+                    envelope.text_stamp.as_deref(),
                 )
                 .await
         {
@@ -103,10 +105,12 @@ impl Kakehashi {
         );
         // A didChange/didClose/didOpen is allowed to proceed once the resolve
         // was enqueued. Revalidate after the response: the lifetime for both
-        // layers, and for the virt layer the region geometry again (these
-        // envelopes carry no revision stamp), so a command or target resolved
-        // for a region that moved, or for the closed document, is not
-        // surfaced into the current one. The revalidation can wait for a
+        // layers, and for the virt layer the region again, so a command
+        // resolved for a region that moved or whose text changed, or for the
+        // closed document, is not surfaced into the current one. A host item
+        // is not refused for an edit: it has no block, and refusing it for
+        // every edit of the document would leave it unresolvable while the
+        // user types. The revalidation can wait for a
         // reparse, so it sits INSIDE the cancellable future: a cancel that
         // lands during that wait is honoured, not answered with a result.
         let resolve = async {
@@ -116,12 +120,13 @@ impl Kakehashi {
                     self.host_incarnation_is_current(&host_url, envelope.incarnation)
                 })
             } else {
-                self.region_offset_is_fresh(
+                self.region_is_fresh(
                     &envelope.host_uri,
                     &envelope.region_id,
                     &envelope.offset,
                     envelope.incarnation,
                     &envelope.injection_language,
+                    envelope.text_stamp.as_deref(),
                 )
                 .await
             };

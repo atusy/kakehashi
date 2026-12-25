@@ -32,15 +32,28 @@ fn init_client_with_mode_and_language(
     mode: &str,
     language: &str,
 ) -> (LspClient, tempfile::TempDir) {
+    init_client_with_event_dir(mode, language, None)
+}
+
+/// `event_dir` is where the mock records the requests it receives.
+fn init_client_with_event_dir(
+    mode: &str,
+    language: &str,
+    event_dir: Option<&std::path::Path>,
+) -> (LspClient, tempfile::TempDir) {
     let bin = mock_formatter_bin();
     let config_dir = tempfile::TempDir::new().expect("Failed to create config temp dir");
     let config_path = config_dir.path().join("code_lens_resolve.toml");
     std::fs::write(&config_path, "").expect("Failed to write config");
 
-    let mut client = LspClient::builder()
+    let builder = LspClient::builder()
         .arg("--config-file")
-        .arg(config_path.to_str().expect("temp path should be UTF-8"))
-        .build();
+        .arg(config_path.to_str().expect("temp path should be UTF-8"));
+    let builder = match event_dir {
+        Some(dir) => builder.env("MOCK_LSP_CANCEL_DIR", dir.to_string_lossy()),
+        None => builder,
+    };
+    let mut client = builder.build();
 
     let init_response = client.send_request(
         "initialize",
@@ -731,34 +744,325 @@ fn e2e_virtual_code_lens_resolve_reply_after_a_reopen_is_discarded() {
 }
 
 /// A `didChange` can land while the downstream is still answering a resolve;
-/// the lens envelope carries no revision stamp, so the region geometry is
-/// checked again after the reply, and a region the edit moved refuses the
-/// command.
+/// the region is checked again after the reply, and one the edit moved refuses
+/// the command.
 #[test]
 fn e2e_virtual_code_lens_resolve_reply_after_an_edit_that_moved_the_region_is_discarded() {
     let (mut client, _config_dir) = init_client_with_mode("code-lens-delayed-resolve");
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
+        }}),
+    );
+    let lens = code_lenses_until(
+        &mut client,
+        MARKDOWN_URI,
+        |lenses| lenses.len() == 2,
+        "a lens of each block",
+    )
+    .remove(0);
+    assert_eq!(lens["range"]["start"]["line"], 3, "the first block's lens");
+
+    let asked = std::time::Instant::now();
+    let request_id = client.send_request_async("codeLens/resolve", lens.clone());
+    assert!(
+        client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
+        "resolve must reach the downstream before the edit"
+    );
+    // The line inserted above moves the first block without changing its text.
+    // The second block does change, so the downstream receives the virtual
+    // didChange that releases its parked reply.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [
+                {
+                    "range": {
+                        "start": { "line": 7, "character": 10 },
+                        "end": { "line": 7, "character": 11 }
+                    },
+                    "text": "2"
+                },
+                {
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "text": "moved\n"
+                }
+            ]
+        }),
+    );
+    let response = client.receive_released_response_for_id(request_id, asked);
+    assert_eq!(
+        response["result"], lens,
+        "a reply that lands after the region moved must leave the lens unresolved: {response}"
+    );
+
+    shutdown(&mut client);
+}
+
+/// Replace the character at `character` of host line `line` by `text`, which
+/// keeps every line and column of the document in place.
+fn replace_one_character(client: &mut LspClient, line: u32, character: u32, text: &str) {
+    assert_eq!(text.len(), 1, "the edit must keep the line's length");
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": line, "character": character },
+                    "end": { "line": line, "character": character + 1 }
+                },
+                "text": text
+            }]
+        }),
+    );
+}
+
+/// An edit of equal length leaves the block where it was, but the lens was
+/// made for the text before it: `local x = 1` becomes `local x = 2`. The
+/// server must not even see it: the check after the reply would refuse the
+/// result as well, but the server would have worked on an item for old text.
+#[test]
+fn e2e_virtual_code_lens_stays_unresolved_after_an_equal_length_edit_of_its_block() {
+    let event_dir = tempfile::TempDir::new().expect("event dir");
+    let (mut client, _config_dir) =
+        init_client_with_event_dir("code-lens-slow-resolve", "lua", Some(event_dir.path()));
     open_markdown(&mut client);
     let lens = code_lens_with_retry(&mut client).remove(0);
+
+    // Not the block's first byte: an edit there gives the block a new id,
+    // which refuses the lens by itself.
+    replace_one_character(&mut client, 3, 10, "2");
+    // Listing again waits for the reparse, so the old lens is not refused
+    // merely because the parse is late, and shows that the block kept its id.
+    let relisted = code_lens_with_retry(&mut client).remove(0);
+    assert_eq!(
+        relisted["data"]["kakehashi"]["region_id"],
+        lens["data"]["kakehashi"]["region_id"]
+    );
+    assert_ne!(
+        relisted["data"]["kakehashi"]["text_stamp"], lens["data"]["kakehashi"]["text_stamp"],
+        "a lens listed after the edit must be stamped with the new text"
+    );
+    let response = client.send_request("codeLens/resolve", lens.clone());
+    assert_eq!(
+        response["result"], lens,
+        "a lens made for the old text must come back unchanged: {response}"
+    );
+    // The mock records a resolve on receipt, before anything else.
+    assert!(
+        !event_dir
+            .path()
+            .join("code-lens-slow-resolve.request.json")
+            .exists(),
+        "the server must not be asked about a lens for old text"
+    );
+
+    shutdown(&mut client);
+}
+
+/// Lenses can stay on screen while the user types somewhere else, so an edit
+/// outside the block must not keep its lens from being resolved.
+#[test]
+fn e2e_virtual_code_lens_resolves_after_an_edit_outside_its_block() {
+    let (mut client, _config_dir) = init_client();
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    // `# Test` becomes `# Text`.
+    replace_one_character(&mut client, 0, 4, "x");
+    // Listing again waits for the reparse; a late one refuses the lens too.
+    code_lens_with_retry(&mut client);
+    // The second resolve sends back what the first one returned, without the
+    // command, so that only an answer of the server can supply it again.
+    let mut item = lens.clone();
+    for _ in 0..2 {
+        item.as_object_mut().expect("a lens").remove("command");
+        let response = client.send_request("codeLens/resolve", item);
+        item = response["result"].clone();
+        assert_eq!(
+            item["command"]["title"], "mock resolved:lens-1",
+            "the block's text is unchanged, so its lens must resolve: {response}"
+        );
+        assert_eq!(item["range"], lens["range"]);
+    }
+
+    shutdown(&mut client);
+}
+
+/// The equal-length edit can also land while the downstream is still
+/// answering; the command then belongs to the text before the edit.
+#[test]
+fn e2e_virtual_code_lens_resolve_reply_after_an_equal_length_edit_is_discarded() {
+    let (mut client, _config_dir) = init_client_with_mode("code-lens-delayed-resolve");
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    let asked = std::time::Instant::now();
+    let request_id = client.send_request_async("codeLens/resolve", lens.clone());
+    assert!(
+        client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
+        "resolve must reach the downstream before the edit"
+    );
+    // The mock answers the parked resolve on the block's didChange.
+    replace_one_character(&mut client, 3, 10, "2");
+    let response = client.receive_released_response_for_id(request_id, asked);
+    assert_eq!(
+        response["result"], lens,
+        "a reply that lands after the block's text changed must leave the lens unresolved: {response}"
+    );
+
+    shutdown(&mut client);
+}
+
+/// An editor can hand back a lens whose stamp is gone or has another type.
+/// Nothing then says which text it was made for, so it is not resolved.
+#[test]
+fn e2e_virtual_code_lens_without_a_usable_stamp_stays_unresolved() {
+    let (mut client, _config_dir) = init_client();
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    let mut without = lens.clone();
+    without["data"]["kakehashi"]
+        .as_object_mut()
+        .expect("envelope")
+        .remove("text_stamp")
+        .expect("the lens must carry a stamp");
+    let mut number = lens.clone();
+    number["data"]["kakehashi"]["text_stamp"] = json!(1);
+    for item in [without, number] {
+        let response = client.send_request("codeLens/resolve", item.clone());
+        assert_eq!(response["result"], item, "{response}");
+    }
+
+    let response = client.send_request("codeLens/resolve", lens);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "the untouched lens must still resolve: {response}"
+    );
+
+    shutdown(&mut client);
+}
+
+/// A block without line prefixes keeps its position when a line is added to
+/// it, so only its text tells that the lens is old.
+#[test]
+fn e2e_virtual_code_lens_stays_unresolved_after_a_line_is_added_to_its_block() {
+    let (mut client, _config_dir) = init_client();
+    open_markdown(&mut client);
+    let lens = code_lens_with_retry(&mut client).remove(0);
+
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
+            "contentChanges": [{
+                "range": {
+                    "start": { "line": 3, "character": 11 },
+                    "end": { "line": 3, "character": 11 }
+                },
+                "text": "\nlocal y = 2"
+            }]
+        }),
+    );
+    // Listing again waits for the reparse and shows that the block kept its
+    // id, which it does not when text is added at its very end.
+    let relisted = code_lens_with_retry(&mut client).remove(0);
+    assert_eq!(
+        relisted["data"]["kakehashi"]["region_id"],
+        lens["data"]["kakehashi"]["region_id"]
+    );
+    let response = client.send_request("codeLens/resolve", lens.clone());
+    assert_eq!(
+        response["result"], lens,
+        "a lens made for the shorter block must come back unchanged: {response}"
+    );
+    let response = client.send_request("codeLens/resolve", relisted);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "a lens listed after the edit must resolve: {response}"
+    );
+
+    shutdown(&mut client);
+}
+
+/// An edit of another block while the downstream is still answering says
+/// nothing about this lens, so its answer must arrive.
+#[test]
+fn e2e_virtual_code_lens_resolve_reply_after_an_edit_of_another_block_is_kept() {
+    let (mut client, _config_dir) = init_client_with_mode("code-lens-delayed-resolve");
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "# Test\n\n```lua\nlocal x = 1\n```\n\n```lua\nlocal y = 1\n```\n"
+        }}),
+    );
+    let lens = code_lenses_until(
+        &mut client,
+        MARKDOWN_URI,
+        |lenses| lenses.len() == 2,
+        "a lens of each block",
+    )
+    .remove(0);
+    assert_eq!(lens["range"]["start"]["line"], 3, "the first block's lens");
 
     let request_id = client.send_request_async("codeLens/resolve", lens.clone());
     assert!(
         client.wait_for_log_message("code-lens-resolve-started", Duration::from_secs(10)),
         "resolve must reach the downstream before the edit"
     );
-    // A line inserted above the fence moves the region; the fence content
-    // changes too, so the downstream receives the virtual didChange that
-    // releases its parked reply.
-    client.send_notification(
-        "textDocument/didChange",
-        json!({
-            "textDocument": { "uri": MARKDOWN_URI, "version": 2 },
-            "contentChanges": [{ "text": "# Test\n\nmoved\n\n```lua\nlocal x = 12\n```\n" }]
-        }),
-    );
+    // The mock answers the parked resolve on the second block's didChange.
+    replace_one_character(&mut client, 7, 10, "2");
     let response = client.receive_response_for_id_public(request_id);
     assert_eq!(
-        response["result"], lens,
-        "a reply that lands after the region moved must leave the lens unresolved: {response}"
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "the lens's own block is unchanged, so the answer must arrive: {response}"
+    );
+    assert_eq!(response["result"]["range"], lens["range"]);
+
+    shutdown(&mut client);
+}
+
+/// The stamp is of the block's own text, without the `> ` of its lines. If one
+/// side took the lines as they stand in the document, no such lens would
+/// resolve.
+#[test]
+fn e2e_virtual_code_lens_in_a_blockquote_resolves() {
+    let (mut client, _config_dir) = init_client();
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": MARKDOWN_URI,
+            "languageId": "markdown",
+            "version": 1,
+            "text": "> ```lua\n> local x = 1\n> local y = 2\n> ```\n"
+        }}),
+    );
+    let lens = code_lens_with_retry(&mut client).remove(0);
+    assert_eq!(
+        lens["range"]["start"],
+        json!({ "line": 1, "character": 2 }),
+        "the block starts behind the prefix"
+    );
+    // The FNV-1a hash of "local x = 1\nlocal y = 2\n".
+    assert_eq!(lens["data"]["kakehashi"]["text_stamp"], "59de34901306e57f");
+
+    let response = client.send_request("codeLens/resolve", lens);
+    assert_eq!(
+        response["result"]["command"]["title"], "mock resolved:lens-1",
+        "an unchanged block's lens must resolve: {response}"
     );
 
     shutdown(&mut client);

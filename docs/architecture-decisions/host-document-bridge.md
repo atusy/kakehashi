@@ -78,8 +78,10 @@ Partially implemented:
   `documentLink/resolve` uses the same origin, incarnation, connection-key,
   generation, reserved-key collision, and cancellation rules. It preserves the
   already-translated range while allowing the producer to materialize `target`,
-  `tooltip`, and updated opaque `data`; a moved or invalidated virtual region
-  returns the original unresolved link. Both layers bind opaque link data to
+  `tooltip`, and updated opaque `data`; a virtual region that moved, was
+  invalidated or has other text than when the link was listed returns the
+  original unresolved link, as it does for a lens.
+  Both layers bind opaque link data to
   the exact producing process: resolve never respawns or selects a replacement
   connection after a restart, configuration reroute, or pool-key change.
   `inlayHint/resolve` follows the same exact-producer and cancellation contract.
@@ -132,9 +134,17 @@ Partially implemented:
   reparse is judged by its stamps; a reparse that outlasts that budget
   is treated as a stale region: owned code actions report `RequestFailed`,
   while the other resolve methods retain their unresolved fallback.
-  Code lens and document link, whose envelopes
-  carry no revision, rebuild the region again after the reply for a virtual
-  item (a host item re-checks the lifetime). Completion carries no revision
+  Code lens and document link carry a stamp of their block's text instead of
+  the document revision, and only on the virtual layer. The revision would
+  refuse them after every edit anywhere in the document, although lenses and
+  links can stay on screen while the user types outside their block. The text
+  stamp refuses them while the block's text differs from the one they were
+  listed for; the geometry alone admits an edit that leaves the block's start
+  and line prefixes in place. For a virtual item the region is rebuilt
+  and compared again after the reply. A host item has no block: its only text
+  is the whole document, so it carries no stamp, re-checks the lifetime, and is
+  resolved against the current text, to which the server is brought first.
+  Completion carries no revision
   either — a completion list outlives edits — but rebuilds the region before
   dispatch (identity, start, contiguity, language; the end and per-line
   offsets are read live for translation) and refuses a reply the document

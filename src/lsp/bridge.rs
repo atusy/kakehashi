@@ -61,7 +61,7 @@ pub(crate) use client_progress::{
 };
 pub(crate) use coordinator::BridgeCoordinator;
 pub(crate) use coordinator::ResolvedServerConfig;
-pub(crate) use envelope::HostRevision;
+pub(crate) use envelope::{HostRevision, block_text_stamp};
 pub(crate) use inbound_request_registry::InboundRequestRegistry;
 pub(crate) use pool::ConnectionState;
 pub use pool::LanguageServerPool;

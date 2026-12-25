@@ -13,14 +13,34 @@ pub(crate) const ENVELOPE_KEY: &str = "kakehashi";
 /// under, read with the text it was computed from. Code action and inlay
 /// hint envelopes carry both so a resolve can refuse an item the document has
 /// moved past; completion, code lens and document link envelopes carry the
-/// lifetime but no revision (a completion list outlives edits; code lens and
-/// document link rebuild the region instead). The transport binds every stamped host
+/// lifetime but no revision (a completion list outlives edits, and so do the
+/// host layer's code lenses and document links; on the virtual layer those two
+/// compare the block's text instead, see [`block_text_stamp`]). The transport binds every stamped host
 /// sync to the lifetime and refuses text older than the revision already
 /// synced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostRevision {
     pub(crate) incarnation: u64,
     pub(crate) content_version: u64,
+}
+
+/// Identifies the text of the block a virtual-layer code lens or document link
+/// was made for, so that a resolve can refuse the item once that text changed.
+///
+/// Not the document revision, which code action and inlay hint carry: it moves
+/// with every edit anywhere in the document, and these items can stay on screen
+/// while the user types outside their block.
+///
+/// Not a number: the envelope travels through the editor as JSON, and an editor
+/// that reads numbers as doubles would return a 64-bit hash rounded.
+///
+/// Not the fingerprint that the request's text already has: the resolve has
+/// only the block's text, so both sides call this one function instead. It
+/// costs one pass over the block per server reply when items are listed, and
+/// one per check when an item is resolved, where rebuilding the block already
+/// queries the whole document and hashes the block.
+pub(crate) fn block_text_stamp(virtual_content: &str) -> String {
+    format!("{:016x}", crate::text::fnv1a_hash(virtual_content))
 }
 
 /// Serialize an envelope into `{"kakehashi": {…}}`, MOVING the item's own
@@ -76,6 +96,14 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use serde_json::json;
+
+    #[test]
+    fn block_text_stamp_is_a_string_that_differs_between_texts() {
+        let stamp = block_text_stamp("hello");
+        assert_eq!(stamp, "a430d84680aabd0b");
+        assert_ne!(stamp, block_text_stamp("jello"));
+        assert!(serde_json::to_value(&stamp).unwrap().is_string());
+    }
 
     #[rstest]
     #[case::resolving_bare(true, Some(json!({"token": 1})), true)]
