@@ -33,7 +33,7 @@ use crate::lsp::bridge::{
     extract_inlay_hint_envelope,
 };
 use crate::lsp::current_upstream_id;
-use crate::lsp::lsp_impl::bridge_context::{RangeRequestContext, parse_host_verbatim};
+use crate::lsp::lsp_impl::bridge_context::{RangeRequestContext, Sourced, parse_host_verbatim};
 
 const METHOD: &str = "textDocument/inlayHint";
 
@@ -48,17 +48,25 @@ impl Kakehashi {
         let lsp_uri = params.text_document.uri;
         let range = params.range;
         let virt = self.inlay_hint_virt_layer(&lsp_uri, range, work_done_token);
-        let host = self.inlay_hint_host_layer(&lsp_uri, raw_params);
-        self.walk_layer_futures(
-            &lsp_uri,
-            METHOD,
-            METHOD,
-            virt,
-            host,
-            std::future::ready(Ok(None)),
-            |hints: &Vec<InlayHint>| !hints.is_empty(),
-        )
-        .await
+        let host = async {
+            let hints = self.inlay_hint_host_layer(&lsp_uri, raw_params).await?;
+            Ok(hints.map(SourcedHints::unprepared))
+        };
+        let hints = self
+            .walk_layer_futures(
+                &lsp_uri,
+                METHOD,
+                METHOD,
+                virt,
+                host,
+                std::future::ready(Ok(None)),
+                |hints: &SourcedHints| !hints.hints.is_empty(),
+            )
+            .await?;
+        // The final answer chosen: its edits checked once more against the
+        // host text, which may have moved while it was held.
+        Ok(hints
+            .map(|hints| hints.into_current(|source| self.sourced_still_current(source, &lsp_uri))))
     }
 
     async fn inlay_hint_host_layer(
@@ -149,7 +157,7 @@ impl Kakehashi {
         lsp_uri: &Uri,
         range: Range,
         client_progress_token: Option<NumberOrString>,
-    ) -> Result<Option<Vec<InlayHint>>> {
+    ) -> Result<Option<SourcedHints>> {
         // Read before the region scan snapshots the document, so the stamp can
         // only be older than the content the hints were computed on, never
         // newer: an edit landing in between makes every hint of this
@@ -235,24 +243,49 @@ impl Kakehashi {
                 (ctx, tokens)
             })
             .collect();
+        let sources = regions
+            .iter()
+            .map(|(ctx, _)| {
+                Sourced::from_region(
+                    &ctx.document,
+                    (),
+                    self.bridge.node_tracker(),
+                    Some(revision),
+                )
+            })
+            .collect();
         let progress_guard = shared_progress.map(|(aggregator, registry)| {
             ClientProgressDeregisterGuard::new(registry, minted, aggregator, pool.upstream_tx())
         });
 
         // The regions are independent documents, so they are asked at once;
-        // `join_all` keeps region order for the merge.
-        let walk = futures::future::join_all(
-            regions
-                .into_iter()
-                .map(|(ctx, tokens)| self.dispatch_virt_region_inlay_hint(ctx, tokens, revision)),
-        );
+        // `join_all` keeps region order for the merge. Each hint keeps the
+        // index of its region, whose map its edits are checked by.
+        let walk = futures::future::join_all(regions.into_iter().enumerate().map(
+            |(region, (ctx, tokens))| async move {
+                match self
+                    .dispatch_virt_region_inlay_hint(ctx, tokens, revision)
+                    .await
+                {
+                    FanInResult::Done(hints) => FanInResult::Done(hints.map(|hints| {
+                        hints
+                            .into_iter()
+                            .map(|hint| (region, hint))
+                            .collect::<Vec<_>>()
+                    })),
+                    FanInResult::NoResult { errors } => FanInResult::NoResult { errors },
+                    FanInResult::Cancelled => FanInResult::Cancelled,
+                }
+            },
+        ));
+        let position = |(_, hint): &(usize, InlayHint)| hint.position;
         let result = match cancel_rx {
             Some(rx) => tokio::select! {
                 biased;
                 _ = rx => FanInResult::Cancelled,
-                results = walk => merge_region_results(results, |hint: &InlayHint| hint.position),
+                results = walk => merge_region_results(results, position),
             },
-            None => merge_region_results(walk.await, |hint: &InlayHint| hint.position),
+            None => merge_region_results(walk.await, position),
         };
         // Every region settled: end the editor's progress now, before the
         // no-result log, in the order a single dispatch tears its own guard
@@ -260,9 +293,10 @@ impl Kakehashi {
         // drop ends the progress.
         drop(progress_guard);
 
-        result
+        let hints = result
             .handle(&self.notifier(), "inlay hint", None, Ok)
-            .await
+            .await?;
+        Ok(hints.map(|hints| SourcedHints { hints, sources }))
     }
 
     /// Fan `textDocument/inlayHint` out across the servers bridging ONE
@@ -602,9 +636,73 @@ impl HostInlayHints {
     }
 }
 
+/// One layer's hints in the order they are shown, each with the index of its
+/// source in `sources`: the virt layer's hints of several regions interleave,
+/// and each prepared region has its own map.
+struct SourcedHints {
+    hints: Vec<(usize, InlayHint)>,
+    sources: Vec<Sourced<()>>,
+}
+
+impl SourcedHints {
+    /// Hints read through no prepared map: the host layer's.
+    fn unprepared(hints: Vec<InlayHint>) -> Self {
+        Self {
+            hints: hints.into_iter().map(|hint| (0, hint)).collect(),
+            sources: vec![Sourced::unprepared(())],
+        }
+    }
+
+    /// The chosen hints once their edits were checked against the host text
+    /// (`current` for each source): as they are, or, their own region's
+    /// edits stale, shown without them, as a position still is.
+    fn into_current(self, current: impl Fn(&Sourced<()>) -> bool) -> Vec<InlayHint> {
+        let current: Vec<bool> = self.sources.iter().map(current).collect();
+        self.hints
+            .into_iter()
+            .map(|(source, mut hint)| {
+                if !current[source] {
+                    hint.text_edits = None;
+                }
+                hint
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_hints_stay_shown_without_their_edits() {
+        let hint: InlayHint = serde_json::from_value(serde_json::json!({
+            "position": {"line": 0, "character": 1},
+            "label": ": x",
+            "textEdits": [{
+                "range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 1}},
+                "newText": ": x"
+            }]
+        }))
+        .unwrap();
+        let kept = SourcedHints::unprepared(vec![hint.clone()]).into_current(|_| true);
+        assert!(kept[0].text_edits.is_some());
+        let stale = SourcedHints::unprepared(vec![hint.clone()]).into_current(|_| false);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].text_edits, None);
+        assert_eq!(stale[0].position, hint.position);
+
+        // Hints of two regions, interleaved: only the stale region's lose
+        // their edits.
+        let answered = std::cell::Cell::new(false);
+        let hints = SourcedHints {
+            hints: [0, 1, 0].map(|region| (region, hint.clone())).to_vec(),
+            sources: vec![Sourced::unprepared(()), Sourced::unprepared(())],
+        }
+        .into_current(|_| !answered.replace(true));
+        let edits: Vec<_> = hints.iter().map(|hint| hint.text_edits.is_some()).collect();
+        assert_eq!(edits, [true, false, true]);
+    }
 
     fn envelope() -> InlayHintEnvelope {
         serde_json::from_value(serde_json::json!({
