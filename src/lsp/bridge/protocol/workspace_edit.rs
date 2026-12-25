@@ -724,6 +724,15 @@ fn keep_line_prefixes(
     if lines[0] == ("", "\n") && prefixes.has_lone_cr() && at_line_start(start, start_line) {
         return None;
     }
+    if !uniform.ends_with(char::is_whitespace)
+        && opens_a_line_with_whitespace(
+            &lines,
+            at_line_start(start, start_line),
+            at_line_start(end, end_line),
+        )
+    {
+        return None;
+    }
     let mut new_text = String::with_capacity(e.new_text.len() + lines.len() * uniform.len());
 
     if after_region(start) {
@@ -818,6 +827,30 @@ fn keep_line_prefixes(
     e.new_text = new_text;
     e.range.start.character = start_character;
     Some(kept)
+}
+
+/// Whether an edit with these [`split_lines`] leaves a line of the region
+/// that opens with whitespace, or may leave one. Behind a prefix that is a
+/// bare marker (`>` with the code right after it) the container takes the
+/// first of that whitespace for its own.
+fn opens_a_line_with_whitespace(
+    lines: &[(&str, &str)],
+    starts_at_line_start: bool,
+    ends_at_line_start: bool,
+) -> bool {
+    let last = lines.len() - 1;
+    lines.iter().enumerate().any(|(index, (text, _))| {
+        // Text of the first line goes behind what the line already has there.
+        if index == 0 && !starts_at_line_start {
+            return false;
+        }
+        match text.chars().next() {
+            Some(first) => first.is_whitespace(),
+            // What stands behind the range now opens the line. It is known
+            // only where it already did.
+            None => index == last && !ends_at_line_start,
+        }
+    })
 }
 
 /// `text` as its lines, each with the line break that ends it: LF, CRLF, or
@@ -2251,6 +2284,34 @@ mod tests {
             ])
             .as_deref(),
             Some("> ```lua\n> a\n> x\n> \n> b\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn placing_refuses_whitespace_behind_a_bare_marker() {
+        // The code stands right behind the marker. A space there would be
+        // the marker's, not the code's.
+        let after = |edit: TextEdit| {
+            let region = prefixed_region(">", &[(">", "a b"), (">", "c")], true);
+            host_after(&region, &[edit])
+        };
+        for edit in [
+            text_edit((0, 3), (0, 3), "\n  x"),
+            text_edit((1, 0), (1, 0), " x\n"),
+            text_edit((2, 0), (2, 0), "\tx\n"),
+            // The rest of `a b` opens the new line.
+            text_edit((0, 1), (0, 1), "\n"),
+            text_edit((0, 0), (1, 0), " "),
+        ] {
+            assert_eq!(after(edit.clone()), None, "{edit:?}");
+        }
+        assert_eq!(
+            after(text_edit((1, 0), (1, 0), "x\n\n")).as_deref(),
+            Some(">```lua\n>a b\n>x\n>\n>c\n>```\n")
+        );
+        assert_eq!(
+            after(text_edit((0, 0), (1, 0), "")).as_deref(),
+            Some(">```lua\n>c\n>```\n")
         );
     }
 
