@@ -20,8 +20,11 @@ use url::Url;
 /// What a region batch does with the regions it does not name.
 #[derive(Clone, Copy)]
 pub(crate) enum OtherNamedLayers<'a> {
+    /// Leave them alone, and find the named ones by exact key only.
     Keep,
-    /// Drop them and their ids: the batch names every region of the current tree. Only for the parse pass, which derives the regions
+    /// The batch names every region of the current tree. One that no key predicted
+    /// takes the id of the region it must be, and all others are dropped with
+    /// their ids. Only for the parse pass, which derives the regions
     /// anew for each tree. Anyone else can hold regions of an older query: a
     /// reload after an installation changes the queries, but not the text, so the
     /// latch does not refuse them.
@@ -29,9 +32,7 @@ pub(crate) enum OtherNamedLayers<'a> {
     /// `is_live` says whether the query the pass read is still the current one; if
     /// not, the batch is refused. It is asked under the entry lock, so it must not
     /// touch the tracker.
-    Retire {
-        is_live: &'a dyn Fn() -> bool,
-    },
+    Retire { is_live: &'a dyn Fn() -> bool },
 }
 
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
@@ -224,19 +225,43 @@ impl UriEntries {
         Some(ulid)
     }
 
-    /// Drop every region key outside `batch`, which names all regions of the
-    /// current tree. Nothing else would name them again: an edit moves a key, but
+    /// Give the regions of `batch` that no tracked key predicted the ids of the
+    /// regions they must be, and drop every region key outside `batch`, which
+    /// names all regions of the current tree.
+    ///
+    /// Nothing else would name the dropped keys again: an edit moves a key, but
     /// the tree can have the region somewhere else, and a request can add a key
     /// at coordinates an edit has already shifted.
-    fn reconcile_regions(&mut self, batch: &[PositionKey]) {
-        let batch: HashSet<&PositionKey> = batch.iter().collect();
+    ///
+    /// Regions pair within one kind and layer if they alone share a start.
+    /// Anything less certain gets a new id.
+    fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
+        let batch: HashSet<PositionKey> = batch.iter().copied().collect();
+        let mut old: HashMap<PositionKey, TrackedUlid> = HashMap::new();
         self.forward.retain(|key, tracked| {
-            let keep = !key.is_region() || batch.contains(key);
+            let is_current = tracked.incarnation == incarnation;
+            let keep = !key.is_region() || (batch.contains(key) && is_current);
             if !keep {
                 self.reverse.remove(&tracked.ulid);
+                if is_current {
+                    old.insert(*key, *tracked);
+                }
             }
             keep
         });
+        if old.is_empty() {
+            return;
+        }
+        let new: Vec<_> = batch
+            .into_iter()
+            .filter(|key| !self.forward.contains_key(key))
+            .collect();
+        for (old_key, new_key) in only_shared_starts(old.keys(), &new) {
+            if let Some(tracked) = old.remove(&old_key) {
+                // `new` holds only keys that nothing is tracked at.
+                let _ = self.insert(new_key, tracked);
+            }
+        }
     }
 
     /// Returns the number of (key, ulid) pairs currently tracked.
@@ -348,6 +373,31 @@ impl PositionKey {
     }
 }
 
+/// The pairs of an `old` and a `new` region that are the only ones of their kind
+/// and layer at a start.
+fn only_shared_starts<'a>(
+    old: impl IntoIterator<Item = &'a PositionKey>,
+    new: impl IntoIterator<Item = &'a PositionKey>,
+) -> Vec<(PositionKey, PositionKey)> {
+    fn by_start<'a>(
+        keys: impl IntoIterator<Item = &'a PositionKey>,
+    ) -> HashMap<(usize, &'static str, usize), Option<PositionKey>> {
+        let mut only = HashMap::new();
+        for key in keys {
+            only.entry((key.start_byte, key.kind, key.layer))
+                // A second region starts there.
+                .and_modify(|only| *only = None)
+                .or_insert(Some(*key));
+        }
+        only
+    }
+    let new = by_start(new);
+    by_start(old)
+        .into_iter()
+        .filter_map(|(start, old)| Some((old?, (*new.get(&start)?)?)))
+        .collect()
+}
+
 /// Edit position information for node tracking.
 ///
 /// Represents byte positions of a text edit. Used to decouple
@@ -457,6 +507,33 @@ fn adjust_position_for_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Op
         // Node F: BEFORE edit → unchanged
         Some(key)
     }
+}
+
+/// The widest place a bridge region can have after an edit, or `None` if the
+/// edit covered all of it: what is there now is another text, not that region.
+///
+/// An edit does not say whether text put at an edge belongs to the region, or
+/// where a region whose start was replaced begins. The tree does, and
+/// [`UriEntries::reconcile_regions`] looks there for it.
+fn widest_region_after_edit(key: PositionKey, edit: &EditInfo, delta: i64) -> Option<PositionKey> {
+    if edit.start_byte <= key.start_byte && key.end_byte <= edit.old_end_byte {
+        return None;
+    }
+    let is_before = edit.old_end_byte < key.start_byte
+        || (edit.old_end_byte == key.start_byte && !edit.is_insertion_only());
+    let start = if is_before {
+        apply_delta(key.start_byte, delta)
+    } else {
+        key.start_byte.min(edit.start_byte)
+    };
+    let end = if key.end_byte < edit.start_byte {
+        key.end_byte
+    } else if key.end_byte <= edit.old_end_byte {
+        edit.new_end_byte
+    } else {
+        apply_delta(key.end_byte, delta)
+    };
+    Some(key.with_positions(start, end))
 }
 
 impl NodeTracker {
@@ -956,7 +1033,8 @@ impl NodeTracker {
         all_invalidated
     }
 
-    /// START-priority invalidation (lazy-node-identity-tracking): invalidate when the node's START
+    /// START-priority invalidation (lazy-node-identity-tracking) of a node id (bridge regions
+    /// follow [`widest_region_after_edit`]): invalidate when the node's START
     /// lies in the half-open `[edit.start, edit.old_end)`.
     ///
     /// For zero-length inserts the ADR compares old- vs new-tree START, but we
@@ -973,7 +1051,8 @@ impl NodeTracker {
         }
     }
 
-    /// Apply a single edit operation with START-priority invalidation (lazy-node-identity-tracking).
+    /// Apply a single edit operation with START-priority invalidation (lazy-node-identity-tracking)
+    /// for node ids and [`widest_region_after_edit`] for bridge regions.
     ///
     /// Returns ULIDs that were invalidated by this edit (for Phase 3 cleanup).
     /// Both the forward and reverse indices for the URI are rebuilt in place,
@@ -1009,7 +1088,19 @@ impl NodeTracker {
 
         new_entries.tree_scopes.shift(edit);
 
+        let mut contested_places = Vec::new();
         for (key, tracked) in entries.drain() {
+            if key.is_region() {
+                let Some(new_key) = widest_region_after_edit(key, edit, delta) else {
+                    invalidated.push(tracked.ulid);
+                    continue;
+                };
+                if new_entries.insert(new_key, tracked).is_err() {
+                    invalidated.push(tracked.ulid);
+                    contested_places.push(new_key);
+                }
+                continue;
+            }
             if Self::should_invalidate_node(&key, edit)
                 || ((TREE_SCOPE_BASE..REGION_IDENTITY_LAYER_BASE).contains(&key.layer)
                     && !new_entries.tree_scopes.contains(key.layer))
@@ -1044,6 +1135,14 @@ impl NodeTracker {
                     tracked.ulid, new_key.start_byte, new_key.end_byte, new_key.kind, new_key.layer
                 );
                 // Note: Collided ULID is also invalidated (both nodes can't coexist)
+                invalidated.push(tracked.ulid);
+            }
+        }
+
+        // Nothing says which of several regions the tree has there.
+        for key in contested_places {
+            if let Some(tracked) = new_entries.forward.remove(&key) {
+                new_entries.reverse.remove(&tracked.ulid);
                 invalidated.push(tracked.ulid);
             }
         }
@@ -1340,7 +1439,7 @@ impl NodeTracker {
             })
             .collect::<Option<_>>()?;
         if names_all {
-            entry.reconcile_regions(&keys);
+            entry.reconcile_regions(&keys, incarnation);
         }
         keys.into_iter()
             .map(|key| entry.get_or_insert(key, incarnation))
@@ -1812,6 +1911,179 @@ mod tests {
 
         mint_regions(&tracker, &uri, 1, &[(30, 40, "code")]);
         assert_eq!(tracker.lookup_node(&uri, &gone), None);
+    }
+
+    /// The edit alone does not place the region; the tree of the parse does.
+    #[rstest::rstest]
+    #[case::text_added_at_the_end(&[(20, 20, 25)], (10, 25))]
+    #[case::text_added_behind_the_end(&[(20, 20, 25)], (10, 20))]
+    #[case::text_added_at_the_start(&[(10, 10, 13)], (10, 23))]
+    #[case::first_byte_deleted(&[(10, 11, 10)], (10, 19))]
+    #[case::first_word_replaced(&[(10, 15, 11)], (10, 16))]
+    #[case::text_replaced_across_the_start(&[(8, 12, 9)], (8, 17))]
+    #[case::text_replaced_across_the_end(&[(18, 25, 19)], (10, 19))]
+    #[case::ended_by_text_inside_it(&[(15, 15, 18)], (10, 16))]
+    #[case::text_added_at_both_edges(&[(20, 20, 25), (10, 10, 13)], (10, 28))]
+    #[case::text_added_at_the_start_and_removed(&[(10, 10, 13), (10, 13, 10)], (10, 20))]
+    fn a_region_keeps_its_id(
+        #[case] edits: &[(usize, usize, usize)],
+        #[case] in_tree: (usize, usize),
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_keeps_id");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        let edits: Vec<_> = edits
+            .iter()
+            .map(|&(start, old_end, new_end)| EditInfo::new(start, old_end, new_end))
+            .collect();
+        assert_eq!(tracker.apply_input_edits(&uri, &edits), []);
+        let after = mint_regions(&tracker, &uri, 1, &[(in_tree.0, in_tree.1, "code")]);
+
+        assert_eq!(after, [region]);
+        assert_eq!(
+            tracker.lookup_position(&uri, &region),
+            Some((in_tree.0, in_tree.1, "code", 1))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::exactly(EditInfo::new(10, 20, 15))]
+    #[case::with_text_around_it(EditInfo::new(8, 25, 30))]
+    #[case::deleted(EditInfo::new(10, 20, 10))]
+    fn a_region_an_edit_replaced_as_a_whole_ends(#[case] edit: EditInfo) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_replaced");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        assert_eq!(tracker.apply_input_edits(&uri, &[edit]), [region]);
+    }
+
+    /// A batch can name a region twice, for two captures of one node.
+    #[test]
+    fn a_region_named_twice_is_one_region() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_named_twice");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        let after = mint_regions(&tracker, &uri, 1, &[(10, 25, "code"), (10, 25, "code")]);
+
+        assert_eq!(after, [region, region]);
+    }
+
+    #[test]
+    fn a_region_the_tree_has_where_predicted_is_not_passed_on() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_exact_first");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        let after = mint_regions(&tracker, &uri, 1, &[(10, 30, "code"), (10, 20, "code")]);
+
+        assert_eq!(after[1], region);
+        assert_ne!(after[0], region);
+    }
+
+    #[rstest::rstest]
+    #[case::several_regions_it_can_be(&[(10, 20)], &[(10, 25), (10, 30)])]
+    #[case::several_regions_that_can_be_it(&[(10, 20), (10, 22)], &[(10, 30)])]
+    fn an_ambiguous_region_gets_a_new_id(
+        #[case] before: &[(usize, usize)],
+        #[case] in_tree: &[(usize, usize)],
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_ambiguous");
+        let code = |keys: &[(usize, usize)]| -> Vec<_> {
+            keys.iter()
+                .map(|&(start, end)| (start, end, "code"))
+                .collect()
+        };
+        let before = mint_regions(&tracker, &uri, 1, &code(before));
+
+        let after = mint_regions(&tracker, &uri, 1, &code(in_tree));
+
+        assert!(after.iter().all(|id| !before.contains(id)));
+    }
+
+    /// Which of them the hash order visits first must not decide.
+    #[test]
+    fn regions_an_edit_puts_at_one_place_all_end() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("regions_at_one_place");
+        let mut regions = mint_regions(
+            &tracker,
+            &uri,
+            1,
+            &[(10, 20, "code"), (10, 22, "code"), (10, 24, "code")],
+        );
+
+        let mut ended = tracker.apply_input_edits(&uri, &[EditInfo::new(18, 26, 19)]);
+
+        regions.sort_unstable();
+        ended.sort_unstable();
+        assert_eq!(ended, regions);
+        assert_eq!(tracker.entries.get(&uri).unwrap().len(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::another_kind("other", "lua")]
+    #[case::another_language("code", "python")]
+    fn a_region_of_another_kind_or_layer_gets_a_new_id(
+        #[case] kind: &'static str,
+        #[case] language: &str,
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_kind_layer");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire { is_live: &|| true },
+                // The other block keeps the layer of the region in use.
+                [(10, 25, kind, 0, language), (40, 50, "code", 0, "lua")],
+            )
+            .unwrap();
+
+        assert!(!after.contains(&region));
+    }
+
+    /// An older lifetime's region neither passes its id on nor makes the
+    /// region of this lifetime ambiguous.
+    #[test]
+    fn a_region_of_an_older_lifetime_does_not_count() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("region_older_lifetime");
+        let older = mint_regions(&tracker, &uri, 1, &[(10, 20, "code"), (10, 25, "code")]);
+        // A request resolves the region before the first pass of its lifetime.
+        let region = resolve_regions(&tracker, &uri, 2, &[(10, 22, "code")])[0];
+
+        let after = mint_regions(&tracker, &uri, 2, &[(10, 25, "code")]);
+
+        assert_eq!(after, [region]);
+        for id in &older {
+            assert_eq!(tracker.lookup_node(&uri, id), None);
+        }
+        assert_eq!(tracker.entries.get(&uri).unwrap().len(), 1);
+    }
+
+    /// A request cannot tell whether the region that was at a start is gone.
+    #[test]
+    fn a_request_does_not_pass_an_id_on() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("resolution_moved_region");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
+
+        let resolved = resolve_regions(&tracker, &uri, 1, &[(10, 25, "code")]);
+
+        assert_ne!(resolved, [region]);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
+        assert_eq!(
+            mint_regions(&tracker, &uri, 1, &[(10, 25, "code")]),
+            resolved
+        );
+        assert_eq!(tracker.lookup_node(&uri, &region), None);
     }
 
     /// The pass knows all regions, but not which nodes a client has ids of.
