@@ -1165,6 +1165,41 @@ mod tests {
         );
     }
 
+    /// The document is not open on the server, as on a new process.
+    #[rstest::rstest]
+    #[case::bound_to_its_process(true)]
+    #[case::for_any_process(false)]
+    #[tokio::test]
+    async fn only_a_resolve_that_any_process_may_answer_opens_the_document(#[case] bound: bool) {
+        use super::super::super::pool::test_helpers::create_handle_with_key;
+        use super::super::test_helpers::resolve_host_snapshot;
+        let pool = LanguageServerPool::new();
+        let key = ConnectionKey::for_server("test");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(Arc::clone(&handle)).await;
+        let uri = Url::parse("file:///test.lua").unwrap();
+        pool.open_host_incarnation(&uri, 1).await;
+        let (request_id, _response) = handle.register_request_with_upstream(None).unwrap();
+
+        let sent = pool
+            .enqueue_host_resolve(
+                &handle,
+                HostResolveContext {
+                    uri: &uri,
+                    incarnation: Some(1),
+                    content_version: None,
+                    connection_generation: bound.then(|| pool.document_connection_generation(&key)),
+                    read: &resolve_host_snapshot,
+                },
+                JsonRpcRequest::new(request_id.as_i64(), "test/resolve", ()),
+                request_id,
+            )
+            .await;
+
+        assert_eq!(sent.is_ok(), !bound, "{sent:?}");
+        assert_eq!(pool.is_host_document_opened(&uri, "test").await, !bound);
+    }
+
     #[test]
     fn raw_response_strips_envelope_and_passes_result_verbatim() {
         let response = serde_json::json!({
