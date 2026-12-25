@@ -33,6 +33,7 @@ impl Kakehashi {
                 applied_here = self.text_ingress().apply_change(
                     &uri,
                     params.content_changes,
+                    params.text_document.version,
                     crate::lsp::current_writer_ticket(),
                 );
                 applied_here.as_ref()

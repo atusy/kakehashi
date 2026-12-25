@@ -317,7 +317,7 @@ pub(super) mod test_support {
         pub(in crate::lsp::lsp_impl) language: Arc<LanguageCoordinator>,
         pub(in crate::lsp::lsp_impl) bridge: Arc<BridgeCoordinator>,
         pub(in crate::lsp::lsp_impl) virtual_uri: VirtualDocumentUri,
-        url: Url,
+        pub(in crate::lsp::lsp_impl) url: Url,
         text: String,
         grammar: tree_sitter::Language,
     }

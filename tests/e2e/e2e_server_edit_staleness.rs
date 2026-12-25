@@ -34,6 +34,10 @@ fn markdown() -> (String, u64) {
 
 /// The config directory it returns also has the server's `wire.log`.
 fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
+    init_client_declaring(text, true)
+}
+
+fn init_client_declaring(text: &str, document_changes: bool) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("server_edit.toml");
     std::fs::write(&config_path, "").expect("write config");
@@ -52,7 +56,7 @@ fn init_client(text: &str) -> (LspClient, tempfile::TempDir) {
             "rootUri": null,
             "capabilities": { "workspace": {
                 "applyEdit": true,
-                "workspaceEdit": { "documentChanges": true }
+                "workspaceEdit": { "documentChanges": document_changes }
             } },
             "workspaceFolders": null,
             "initializationOptions": { "languageServers": {
@@ -256,6 +260,111 @@ fn e2e_apply_edit_computed_before_a_reopening_is_not_placed_in_the_reopened_text
     );
     let answer = client.receive_response_for_id_public(sending);
     assert_eq!(answer["result"]["applied"], json!(true), "{answer}");
+
+    shutdown_client(&mut client);
+}
+
+/// Have the server send the edit it computed, until one reaches the editor: a
+/// host edit takes a moment to be parsed, and the edit is refused meanwhile.
+/// Returns the ids of the command and of the edit, and the edit.
+fn computed_edit_at_the_editor(client: &mut LspClient) -> (i64, Value, Value) {
+    let deadline = Instant::now() + EDIT_TIMEOUT;
+    loop {
+        let sending =
+            client.send_request_async("workspace/executeCommand", execute("mock.send-computed"));
+        loop {
+            let message = client
+                .receive_any_message(deadline.saturating_duration_since(Instant::now()))
+                .expect("the server's edit reaches the editor");
+            if message["method"] == "workspace/applyEdit" {
+                let edit = message["params"]["edit"].clone();
+                return (sending, message["id"].clone(), edit);
+            }
+            if message["id"] == json!(sending) && message.get("method").is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// The user can type while the edit is on its way to the editor. Only the
+/// editor can notice that, by the version it gave the text the edit is for, and
+/// the server has to learn that its edit was not applied.
+#[test]
+fn e2e_apply_edit_names_the_editors_version_and_relays_its_refusal() {
+    let (mut client, _config_dir) = init_client("```lua\nlocal target = victim\n```\n");
+    poll_until(300, 100, || {
+        let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+        (held["result"] == json!(true)).then_some(())
+    })
+    .expect("the block is open downstream");
+    client.send_request(
+        "workspace/executeCommand",
+        json!({ "command": "mock.compute", "arguments": ["unversioned"] }),
+    );
+    // Outside the block, so the server's version of it stays 1.
+    let top = json!({ "line": 0, "character": 0 });
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": MARKDOWN_URI, "version": 41 },
+            "contentChanges": [{ "range": { "start": top, "end": top }, "text": "\n" }]
+        }),
+    );
+
+    let (sending, id, edit) = computed_edit_at_the_editor(&mut client);
+    assert_eq!(
+        edit,
+        json!({ "documentChanges": [{
+            "textDocument": { "uri": MARKDOWN_URI, "version": 41 },
+            "edits": [{
+                "range": {
+                    "start": { "line": 2, "character": 15 },
+                    "end": { "line": 2, "character": 21 }
+                },
+                "newText": "computed earlier"
+            }]
+        }] })
+    );
+
+    // The editor is at version 42 by now.
+    client.send_response(
+        id,
+        json!({ "applied": false, "failureReason": "document has changed", "failedChange": 0 }),
+    );
+    let answer = client.receive_response_for_id_public(sending);
+    assert_eq!(
+        answer["result"],
+        // The server sent a map, in which the editor's index means nothing.
+        json!({ "applied": false, "failureReason": "document has changed" }),
+        "{answer}"
+    );
+
+    shutdown_client(&mut client);
+}
+
+#[test]
+fn e2e_apply_edit_keeps_its_shape_for_an_editor_without_document_changes() {
+    let (mut client, _config_dir) =
+        init_client_declaring("```lua\nlocal target = victim\n```\n", false);
+    poll_until(300, 100, || {
+        let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+        (held["result"] == json!(true)).then_some(())
+    })
+    .expect("the block is open downstream");
+    client.send_request(
+        "workspace/executeCommand",
+        json!({ "command": "mock.compute", "arguments": ["unversioned"] }),
+    );
+
+    let (sending, id, edit) = computed_edit_at_the_editor(&mut client);
+    assert_eq!(edit["documentChanges"], json!(null), "{edit}");
+    assert_eq!(
+        edit["changes"][MARKDOWN_URI][0]["range"]["start"],
+        json!({ "line": 1, "character": 15 })
+    );
+    client.send_response(id, json!({ "applied": true }));
+    client.receive_response_for_id_public(sending);
 
     shutdown_client(&mut client);
 }

@@ -53,10 +53,12 @@
 //! through that tracker is follow-up hardening.
 //!
 //! The checks are a point-in-time read, not a lock: the user can still edit
-//! the document between them and the editor applying the edit. CLOSING that
-//! window needs a bridge→editor version mapping so the editor can do the
-//! atomic check itself — follow-up hardening (see
-//! `strip_bridge_local_versions`).
+//! the document between them and the editor applying the edit. Only the editor
+//! can close that window, so the translated edit names the editor's own version
+//! of the host text it was placed in ([`pin_to_host_version`]), if the editor
+//! declared `workspace.workspaceEdit.documentChanges`. That version is read
+//! together with the text. An edit of real files only was not checked against
+//! any text, so it goes out without one.
 //!
 //! Unlike `window/showDocument` — which degrades by dropping the selection —
 //! an applyEdit whose coordinates can't be trusted must **not** be forwarded:
@@ -87,9 +89,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{
-    ApplyWorkspaceEditParams, DocumentChangeOperation, DocumentChanges, Position, ResourceOp,
-    TextDocumentEdit, Uri, WorkspaceEdit,
+    ApplyWorkspaceEditParams, DocumentChangeOperation, DocumentChanges, OneOf,
+    OptionalVersionedTextDocumentIdentifier, Position, ResourceOp, TextDocumentEdit, Uri,
+    WorkspaceEdit,
 };
+use url::Url;
 
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
@@ -111,6 +115,16 @@ pub(super) struct ApplyEditTranslator {
     documents: Arc<DocumentStore>,
     language: Arc<LanguageCoordinator>,
     bridge: Arc<BridgeCoordinator>,
+    /// The editor declared `workspace.workspaceEdit.documentChanges`, the only
+    /// shape that can carry a version.
+    editor_takes_versions: bool,
+}
+
+/// See [`ApplyEditTranslator::host_text`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HostText {
+    revision: (u64, u64),
+    version: i32,
 }
 
 impl ApplyEditTranslator {
@@ -118,11 +132,13 @@ impl ApplyEditTranslator {
         documents: Arc<DocumentStore>,
         language: Arc<LanguageCoordinator>,
         bridge: Arc<BridgeCoordinator>,
+        editor_takes_versions: bool,
     ) -> Self {
         Self {
             documents,
             language,
             bridge,
+            editor_takes_versions,
         }
     }
 
@@ -188,6 +204,9 @@ impl ApplyEditTranslator {
                 "kakehashi: the virtual document's host URI is unmappable: {host_url}"
             ));
         };
+        // Read ahead of everything that depends on the text, and compared at the
+        // end: if it is still the same, the edit was placed in this one.
+        let host_text = self.host_text(&host_url);
         // The record the version was checked against, if there was one: a second
         // read could pair the old version with newer text. It is read before the
         // geometry and not checked again afterwards: the edit had already
@@ -223,7 +242,27 @@ impl ApplyEditTranslator {
         ensure_editable_region(contiguous)?;
 
         transform_params_to_host(&mut params, virtual_uri, &host_uri, &offset, region_end)?;
+        if self.editor_takes_versions {
+            let Some(host_text) = host_text.filter(|text| self.host_text(&host_url) == Some(*text))
+            else {
+                return Err(
+                    "kakehashi: the document changed while the edit was being placed in it"
+                        .to_string(),
+                );
+            };
+            pin_to_host_version(&mut params.edit, &host_uri, host_text.version);
+        }
         Ok(params)
+    }
+
+    /// The host document's text, by its lifetime and revision, and the version
+    /// the editor gave that very text.
+    fn host_text(&self, host_url: &Url) -> Option<HostText> {
+        let document = self.documents.get(host_url)?;
+        Some(HostText {
+            revision: (document.incarnation(), document.content_version()),
+            version: document.client_version(),
+        })
     }
 
     /// What `connection` was last sent for `virtual_uri`, or the reason to
@@ -476,6 +515,47 @@ fn transform_params_to_host(
     Ok(())
 }
 
+/// Name `version`, the editor's own, as the version of the host document that
+/// the translated `edit` was made for, so that the editor refuses the edit once
+/// it has moved on. The `changes` map has no place for a version and is turned
+/// into `documentChanges`; if both are there, such an editor reads only the
+/// latter.
+///
+/// Only the first entry for the host names it. Entries apply one after another,
+/// and Helix, Eglot and coc.nvim compare the version at each of them, so a
+/// second one would be refused for the change the first has just made.
+fn pin_to_host_version(edit: &mut WorkspaceEdit, host_uri: &Uri, version: i32) {
+    if edit.document_changes.is_none()
+        && let Some(changes) = edit.changes.take()
+    {
+        let mut entries: Vec<_> = changes
+            .into_iter()
+            .map(|(uri, edits)| TextDocumentEdit {
+                text_document: OptionalVersionedTextDocumentIdentifier { uri, version: None },
+                edits: edits.into_iter().map(OneOf::Left).collect(),
+            })
+            .collect();
+        // Neovim checks the version of the first entry only.
+        entries.sort_by_key(|entry| entry.text_document.uri != *host_uri);
+        edit.document_changes = Some(DocumentChanges::Edits(entries));
+    }
+    let of_host = |entry: &&mut TextDocumentEdit| entry.text_document.uri == *host_uri;
+    let first = match &mut edit.document_changes {
+        None => None,
+        Some(DocumentChanges::Edits(edits)) => edits.iter_mut().find(of_host),
+        Some(DocumentChanges::Operations(ops)) => ops
+            .iter_mut()
+            .filter_map(|op| match op {
+                DocumentChangeOperation::Edit(entry) => Some(entry),
+                DocumentChangeOperation::Op(_) => None,
+            })
+            .find(of_host),
+    };
+    if let Some(entry) = first {
+        entry.text_document.version = Some(version);
+    }
+}
+
 /// Collect the distinct virtual-document URIs an edit touches, across the
 /// `changes` map, `documentChanges` text edits, and file-operation URIs.
 /// Deduplicated (a URI appearing in both shapes counts once); order follows
@@ -560,6 +640,7 @@ mod tests {
             Arc::new(DocumentStore::new()),
             Arc::new(LanguageCoordinator::new()),
             bridge,
+            false,
         )
     }
 
@@ -576,10 +657,15 @@ mod tests {
     }
 
     fn translator_for(host: &HostWithBlock) -> ApplyEditTranslator {
+        translator_for_editor(host, false)
+    }
+
+    fn translator_for_editor(host: &HostWithBlock, takes_versions: bool) -> ApplyEditTranslator {
         ApplyEditTranslator::new(
             Arc::clone(&host.documents),
             Arc::clone(&host.language),
             Arc::clone(&host.bridge),
+            takes_versions,
         )
     }
 
@@ -742,6 +828,93 @@ mod tests {
             reason.contains("not open on this connection"),
             "reason should name the failure: {reason}"
         );
+    }
+
+    /// The user can still type while the edit is on its way, so it names the
+    /// version of the text it was placed in, and the editor can refuse it. That
+    /// is the editor's version, not the server's: an edit outside the block
+    /// advances only the former.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn names_the_editors_version_of_the_text_it_was_placed_in(
+        #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
+    ) {
+        let connection = test_connection();
+        let mut host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        host.edit(0..0, "# title\n\n");
+        host.documents.set_client_version(&host.url, 41);
+
+        let translated = translator_for_editor(&host, true)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect("the block's text did not change");
+        assert_eq!(host_start(&translated), (3, 6));
+        let edit = serde_json::to_value(&translated.edit).unwrap();
+        assert_eq!(edit["changes"], json!(null), "{edit}");
+        assert_eq!(
+            edit["documentChanges"][0]["textDocument"],
+            json!({ "uri": "file:///project/doc.md", "version": 41 })
+        );
+
+        // An editor that did not declare the shape gets the edit as before.
+        let translated = translator_for_editor(&host, false)
+            .translate(replace_char(&host, shape, 1, 6), &connection, 0)
+            .await
+            .expect("the block's text did not change");
+        let edit = serde_json::to_value(&translated.edit).unwrap();
+        match shape {
+            Shape::ChangesMap => assert_eq!(edit["documentChanges"], json!(null), "{edit}"),
+            _ => assert_eq!(
+                edit["documentChanges"][0]["textDocument"]["version"],
+                json!(null)
+            ),
+        }
+    }
+
+    /// Editors apply the entries one after another. A version on the second one
+    /// would have them stop halfway, and one on another file would be made up.
+    #[test]
+    fn only_the_first_host_entry_names_a_version() {
+        let entry = |uri: &str| json!({ "textDocument": { "uri": uri, "version": null }, "edits": [text_edit(0)] });
+        let (host, other) = ("file:///project/doc.md", "file:///project/main.rs");
+        let versions = |edit: &WorkspaceEdit| -> Vec<serde_json::Value> {
+            let edit = serde_json::to_value(edit).unwrap();
+            let entries = edit["documentChanges"].as_array().unwrap();
+            entries
+                .iter()
+                .map(|entry| entry["textDocument"]["version"].clone())
+                .collect()
+        };
+
+        let mut edits: WorkspaceEdit = serde_json::from_value(
+            json!({ "documentChanges": [entry(other), entry(host), entry(host)] }),
+        )
+        .unwrap();
+        pin_to_host_version(&mut edits, &host_uri(), 7);
+        assert_eq!(versions(&edits), [json!(null), json!(7), json!(null)]);
+
+        let mut with_operation: WorkspaceEdit = serde_json::from_value(json!({
+            "documentChanges": [
+                { "kind": "create", "uri": "file:///project/new.rs" },
+                entry(host)
+            ]
+        }))
+        .unwrap();
+        pin_to_host_version(&mut with_operation, &host_uri(), 7);
+        assert_eq!(versions(&with_operation), [json!(null), json!(7)]);
+
+        // Neovim checks the first entry only, so the host's comes first.
+        let mut map: WorkspaceEdit = serde_json::from_value(json!({
+            "changes": {
+                "file:///project/a.rs": [text_edit(0)],
+                host: [text_edit(0)],
+                other: [text_edit(0)]
+            }
+        }))
+        .unwrap();
+        pin_to_host_version(&mut map, &host_uri(), 7);
+        assert_eq!(versions(&map), [json!(7), json!(null), json!(null)]);
     }
 
     fn params_with_edit(edit: serde_json::Value) -> ApplyWorkspaceEditParams {

@@ -738,6 +738,13 @@ impl Kakehashi {
                     Arc::clone(&self.documents),
                     Arc::clone(&self.language),
                     Arc::clone(&self.bridge),
+                    self.settings_manager
+                        .client_capabilities_lock()
+                        .get()
+                        .and_then(|caps| caps.workspace.as_ref())
+                        .and_then(|w| w.workspace_edit.as_ref())
+                        .and_then(|edit| edit.document_changes)
+                        .unwrap_or(false),
                 ),
             }));
             let inbound_request_registry = self.bridge.pool().inbound_request_registry();
@@ -4934,6 +4941,7 @@ mod tests {
                 Arc::new(crate::document::DocumentStore::new()),
                 Arc::new(crate::language::LanguageCoordinator::new()),
                 Arc::new(BridgeCoordinator::new()),
+                false,
             ),
         }));
         let loop_handle = tokio::spawn(upstream_forwarding_loop(
@@ -5062,6 +5070,7 @@ mod tests {
                 Arc::new(crate::document::DocumentStore::new()),
                 Arc::new(crate::language::LanguageCoordinator::new()),
                 Arc::new(BridgeCoordinator::new()),
+                false,
             ),
         }));
         let loop_handle = tokio::spawn(upstream_forwarding_loop(
