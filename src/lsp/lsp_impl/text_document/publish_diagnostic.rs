@@ -257,6 +257,7 @@ mod tests {
         DocumentRequestContext {
             superseded: crate::cancel::CancelToken::default(),
             prepared: None,
+            host_revision: None,
             uri: Url::parse("file:///t.md").unwrap(),
             resolved: ResolvedInjection {
                 region: CacheableInjectionRegion {

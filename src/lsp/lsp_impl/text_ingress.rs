@@ -414,7 +414,11 @@ mod tests {
 
     impl Session {
         async fn start() -> Self {
-            let (service, mut socket) = LspService::new(Kakehashi::new);
+            Self::start_with(Kakehashi::new).await
+        }
+
+        async fn start_with(server: impl FnOnce(tower_lsp_server::Client) -> Kakehashi) -> Self {
+            let (service, mut socket) = LspService::new(server);
             // The handlers log to the client, which has to take the messages.
             tokio::spawn(async move { while socket.next().await.is_some() {} });
             let settings = std::sync::Arc::clone(&service.inner().settings_manager);
@@ -575,6 +579,37 @@ mod tests {
         within_seconds(request).await.unwrap();
         edit.await.unwrap();
         assert_eq!(session.text().as_deref(), Some("second"), "applied once");
+    }
+
+    /// The edit takes effect together with the open, before the bridge knows the
+    /// new lifetime. An answer prepared for the opened text must not pass for
+    /// one of the edited text all the same.
+    #[tokio::test]
+    async fn the_bridge_learns_of_an_edit_that_waited_for_its_open() {
+        let pool = Arc::new(crate::lsp::LanguageServerPool::preparing());
+        let mut session = Session::start_with(|client| {
+            let cancel = crate::lsp::CancelForwarder::new(Arc::clone(&pool));
+            Kakehashi::with_cancel_forwarder(client, Arc::clone(&pool), cancel)
+        })
+        .await;
+
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
+        let holder = lock.lock().await;
+        let open = session.open("first");
+        let edit = session.edit(5, "second");
+        assert_eq!(session.text(), None, "the edit waits for the open");
+        drop(holder);
+        open.await.unwrap();
+        edit.await.unwrap();
+
+        let now = session.ingress.current_text(&session.uri).unwrap();
+        assert_eq!(&*now.text, "second");
+        let at = |content_version| crate::lsp::bridge::HostRevision {
+            incarnation: now.incarnation,
+            content_version,
+        };
+        assert!(pool.host_moved_past(&session.uri, at(now.content_version - 1)));
+        assert!(!pool.host_moved_past(&session.uri, at(now.content_version)));
     }
 
     #[tokio::test]
