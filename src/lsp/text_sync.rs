@@ -140,8 +140,8 @@ mod tests {
     // Tests for apply_content_changes_with_edits branch decision
     // ============================================================
     // These tests verify that the function returns empty vs non-empty edits
-    // correctly, which controls the branch in did_change between
-    // apply_text_change (full sync) and apply_edits (incremental sync).
+    // correctly, which decides whether node positions move by a comparison of the
+    // two texts (full sync) or by the client's own edits (incremental sync).
 
     #[test]
     fn test_apply_content_changes_incremental_produces_edits() {

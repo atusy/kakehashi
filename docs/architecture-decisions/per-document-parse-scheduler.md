@@ -446,13 +446,9 @@ scheduler keeps the text in the store in the first place.
 - `IngressOrderGate` still issues per-URI tickets, but the writer ticket now
   completes at **enqueue** rather than after the parse; its old
   reader-observes-preceding-writes guarantee is carried by the epoch watermark
-  instead. The writer stamps its effect from within the gated critical section, so
-  the watermark order still equals wire order.
-- Requests that name a document but do not wait for all earlier writes, such as
-  hover and completion, wait at the gate until the `didChange` before them is
-  applied to the text, for at most 200 ms. This wait does not cover the parse. An
-  edit takes its turn behind an earlier save, open or close, so a request can wait
-  for those too.
+  instead. An edit's reparse gets its ticket as the message arrives, an open's
+  parse within the gated handler. Both tickets are issued in wire order, so the
+  watermark order still equals wire order.
 - Host-tier work is out of scope here — it neither needs the tree nor waits on the
   parse; see parse-decoupled-document-lifecycle.
 

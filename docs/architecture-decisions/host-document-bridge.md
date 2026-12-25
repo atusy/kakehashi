@@ -123,12 +123,12 @@ Partially implemented:
   suppresses the resolve. When the lifecycle lock is contended, the document is
   being opened, closed, or reopened on a server, typically because that server
   was just replaced. The resolve must not wait for that while it holds the edit
-  lock, which would park edits behind reconciliation. It releases the edit
-  lock, waits for the lifecycle change, and starts over: it acquires the
-  connection again and captures the text, revision, and region anew. These
-  waits share the budget that requests already have for a re-open after a
-  respawn (`REOPEN_WAIT`, 2 seconds); once it is used up, the item is returned
-  unresolved. Successful virtual replies
+  lock, which would park the document's other work, such as saves and closes,
+  behind reconciliation. It releases the edit lock, waits for the lifecycle
+  change, and starts over: it acquires the connection again and captures the
+  text, revision, and region anew. These waits share the budget that requests
+  already have for a re-open after a respawn (`REOPEN_WAIT`, 2 seconds); once it
+  is used up, the item is returned unresolved. Successful virtual replies
   carry the geometry used to translate their edits, so a repeated resolve can
   reverse that translation correctly. Every host-layer producer (completion,
   codeAction, codeLens, documentLink, inlayHint) stamps its items with the
@@ -214,7 +214,8 @@ Partially implemented:
     and to every open virtual document (URI rewritten for the latter). Before
     an eligible host server receives the notification, kakehashi queues any
     pending full-text `didChange` and `didSave` under the same
-    connection/document lock, so save hooks observe the editor's latest text.
+    connection/document lock, so save hooks observe the saved text, or a later
+    one that the server already has.
     Virtual forwarding binds the parse snapshot and projected content to the
     exact incarnation/content version observed at save time, revalidates that
     version under the edit lock, and queues a required injection `didChange`

@@ -28,8 +28,8 @@
 //!   every URI it holds open (`{"text": .., "open": [..]}`). Used by
 //!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region an edit mints
 //!   anew does not leave its old virtual document open beside the new one, and
-//!   by `tests/e2e/e2e_request_text.rs` to prove which text a hover was
-//!   answered for.
+//!   by `tests/e2e/e2e_request_text.rs` and `tests/e2e/e2e_text_order.rs` to
+//!   prove which text a hover was answered for.
 //! - `options-echo` — advertises `documentFormattingProvider`; replaces the
 //!   text with a line echoing the received `FormattingOptions` (`tabSize`,
 //!   `insertSpaces`), so tests can assert the options a client sent actually

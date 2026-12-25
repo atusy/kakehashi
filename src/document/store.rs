@@ -288,9 +288,9 @@ impl DocumentStore {
     /// still holds the exact `Arc` the caller acquired AND nobody else
     /// holds a clone — for miss paths that probe liveness some time after
     /// their `edit_lock()` call. A close+reopen in that gap can hand the
-    /// SAME entry to the new lifetime's first edit (`edit_lock`
-    /// get-or-inserts), and removing it from under that queued edit would
-    /// let the lifetime's next edit mint a fresh mutex and run
+    /// SAME entry to the new lifetime's first handler (`edit_lock`
+    /// get-or-inserts), and removing it from under that queued handler would
+    /// let the lifetime's next handler mint a fresh mutex and run
     /// concurrently. The strong count identifies the safe case: exactly 2
     /// means the caller's clone plus the map's copy and no queued waiter
     /// (every waiter cloned via `edit_lock`, whose or-insert serializes
@@ -309,7 +309,7 @@ impl DocumentStore {
     /// while the document is open and is dropped when the document closes.
     ///
     /// Idempotent **within a lifetime**: an existing channel whose incarnation
-    /// already matches is left untouched, so an edit never resets the ticket. But a
+    /// already matches is left untouched, so registering the document again never resets the ticket. But a
     /// channel left over from a *prior* lifetime (a different incarnation) is
     /// **replaced** with a fresh one — this is what guarantees the channel's
     /// incarnation always equals the document's, so a reopen starts at ticket 0 for
@@ -317,8 +317,8 @@ impl DocumentStore {
     /// Replacing drops the old sender, waking any reader still parked on the prior
     /// lifetime's channel (it falls back, exactly as on a close).
     fn ensure_watermark_entry(&self, uri: &Url, incarnation: u64) {
-        // Fast path: a borrowed `get` (no `Url` clone) covers the common case — an
-        // edit whose channel is already at this incarnation needs nothing. The
+        // Fast path: a borrowed `get` (no `Url` clone) covers a channel that is
+        // already at this incarnation and needs nothing. The
         // `Ref` is dropped at the end of this `if` before any write on the map.
         if self
             .watermarks

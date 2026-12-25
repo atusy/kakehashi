@@ -328,7 +328,7 @@ impl DocumentSequencer {
 }
 
 /// A writer's place in its document's queue: await [`WriterGate::wait_turn`]
-/// before mutating, then drop the gate (or the whole future) to mark the
+/// before running the handler, then drop the gate (or the whole future) to mark the
 /// ticket done — completion-on-drop keeps successors from wedging even if
 /// the handler future is cancelled at shutdown.
 pub(crate) struct WriterGate {
