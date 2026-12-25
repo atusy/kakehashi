@@ -3235,11 +3235,30 @@ mod tests {
 
     /// Serve canned query files over HTTP from an OS-assigned local port.
     fn spawn_query_file_server(routes: Vec<(&str, &str)>) -> String {
+        spawn_http_response_server(
+            routes
+                .into_iter()
+                .map(|(path, body)| (path, ok_response(body)))
+                .collect(),
+        )
+    }
+
+    fn ok_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// Serve complete HTTP responses, status line included, so a test can also
+    /// make a download fail. A path without a route gets a 404.
+    fn spawn_http_response_server(routes: Vec<(&str, String)>) -> String {
         use std::io::{BufRead, BufReader, Write};
 
         let routes: Vec<(String, String)> = routes
             .into_iter()
-            .map(|(p, b)| (p.to_string(), b.to_string()))
+            .map(|(path, response)| (path.to_string(), response))
             .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local server");
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -3266,11 +3285,7 @@ mod tests {
                 }
                 let path = request_line.split_whitespace().nth(1).unwrap_or("");
                 let response = match routes.iter().find(|(p, _)| p == path) {
-                    Some((_, body)) => format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    ),
+                    Some((_, response)) => response.clone(),
                     None => {
                         "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                             .to_string()
