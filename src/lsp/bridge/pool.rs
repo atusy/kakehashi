@@ -1232,6 +1232,13 @@ impl LanguageServerPool {
         self.connections.lock().await
     }
 
+    /// [`Self::connections`] without waiting; `None` while someone else has them.
+    pub(super) fn try_connections(
+        &self,
+    ) -> Option<tokio::sync::MutexGuard<'_, HashMap<ConnectionKey, Arc<ConnectionHandle>>>> {
+        self.connections.try_lock().ok()
+    }
+
     #[cfg(test)]
     pub(crate) async fn lock_connections_for_test(
         &self,
