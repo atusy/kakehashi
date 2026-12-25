@@ -1647,8 +1647,12 @@ fn main() {
                     continue;
                 }
                 if command == "mock.send-computed" {
-                    let edit = std::mem::take(&mut computed_edit);
-                    request_with_params(&mut writer, json!(6000), "workspace/applyEdit", edit);
+                    request_with_params(
+                        &mut writer,
+                        json!(6000),
+                        "workspace/applyEdit",
+                        computed_edit.clone(),
+                    );
                     let answer = read_response(&mut reader, &mut writer, 6000);
                     respond(&mut writer, id, answer["result"].clone());
                     continue;
