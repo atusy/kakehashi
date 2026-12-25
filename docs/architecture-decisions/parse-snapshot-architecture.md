@@ -80,8 +80,8 @@ gates:
   edit sent at once behind it, they are therefore answered for the text with that
   edit. The per-URI `edit_lock` no longer
   protects the text. It still serializes the work around it that awaits: opening
-  and closing a lifetime, sending to language servers, and storing results that
-  `didClose` clears.
+  and closing a lifetime, sending to language servers, and publishing
+  diagnostics.
 - **Language detection is split by layer.** The input `language_id` starts as the
   client-declared LSP `languageId` that `didOpen` records. In the current
   store-backed path, an open parse can still write the detected language back to
@@ -540,8 +540,8 @@ Any reader that must resolve against **live** positions is position-critical
     settle then walks once per kind with lineage installing. `null` remains for
     what the protocol means by it: no snapshot yet (pre-first-parse), the settle
     backstop, and a delta with no lineage. When a served `full` installs
-    lineage, it carries the computed `parsed_version` and — under `edit_lock` —
-    stores it **only if `incarnation` and the current `content_version` still
+    lineage, it carries the computed `parsed_version` and — under the guard of
+    the document's store entry — stores it **only if `incarnation` and the current `content_version` still
     match**, else stores nothing and returns `null`, so the lineage never
     records matches for a text the client no longer has (under serve-current
     this guards the resolve→delivery window).

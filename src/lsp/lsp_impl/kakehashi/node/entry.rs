@@ -405,23 +405,13 @@ impl Kakehashi {
             return Ok(Value::Null);
         };
         if let Some((scopes, unresolved)) = scopes {
-            // Match captures' retirement discipline: the parser pool's lock keeps
-            // query publication out before pruning. An edit changes the mint
-            // epoch, and the pruning is then refused.
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let current = self.documents.latest_snapshot(&uri).is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == snapshot.parsed_version
-            });
+            // As for captures: the parser pool's lock keeps query publication out.
+            // An edit or a close makes the tracker refuse the pruning.
             let pool = self
                 .parser_pool
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if current
-                && !pool.reload_in_progress()
-                && self.cache.semantic_token_generation() == generation
-            {
+            if !pool.reload_in_progress() && self.cache.semantic_token_generation() == generation {
                 self.bridge.node_tracker().retain_tree_scopes(
                     &uri,
                     mint_epoch,
@@ -430,10 +420,6 @@ impl Kakehashi {
                     &unresolved,
                     generation,
                 );
-            }
-            if self.documents.get(&uri).is_none() {
-                self.documents
-                    .remove_edit_lock_if_unshared(&uri, &edit_lock);
             }
         }
         Ok(result)

@@ -426,8 +426,8 @@ scheduler keeps the text in the store in the first place.
   site rather than being a single-consumer invariant — the accepted cost of decomposing instead of
   funneling all writes through one actor.
 - **Carefully tuned races must be preserved**: the captures-lineage close ordering
-  still rides the retained `edit_lock` (the scheduler keeps it, so no replacement
-  is needed); the geometry re-merge / no-op suppression on `didChange`
+  (first rode the retained `edit_lock`; now a lineage is checked and stored under
+  the guard of the document's store entry); the geometry re-merge / no-op suppression on `didChange`
   (push-propagation-diagnostic-forwarding); and the diagnostic teardown ordering
   in `didClose`.
 - **A new read-path coupling**: virt/native readers wait on the epoch instead of

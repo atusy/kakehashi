@@ -1039,8 +1039,9 @@ impl NodeTracker {
 
     /// Retire scopes proven absent from a current full injection-tree walk,
     /// preserving only scopes that unavailable branches could still contain.
-    /// The caller also serializes document/query currency with reconciliation;
-    /// this latch keeps edits and close/reopen from pruning a newer index.
+    /// The caller keeps query publication out meanwhile. Edits, a close and a
+    /// reopen are kept from pruning a newer index only by the checks here, on
+    /// `expected` and `incarnation`.
     pub(crate) fn retain_tree_scopes(
         &self,
         uri: &Url,

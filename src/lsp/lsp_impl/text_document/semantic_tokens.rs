@@ -105,24 +105,26 @@ impl CurrentTokens {
 }
 
 impl Kakehashi {
-    fn semantic_snapshot_is_current(
+    /// End the request `request_id`. Returns whether it may answer with tokens for
+    /// `snapshot`; only then `store` runs.
+    fn finish_token_request(
         &self,
         uri: &Url,
-        incarnation: u64,
-        parsed_version: u64,
-        generation: u64,
-        edit_lock: &std::sync::Arc<tokio::sync::Mutex<()>>,
+        snapshot: SemanticSnapshotIdentity,
+        request_id: crate::lsp::cache::RequestId,
+        store: impl FnOnce(),
     ) -> bool {
-        let latest = self.documents.latest_snapshot(uri);
-        let current = self.cache.semantic_token_generation() == generation
-            && latest.as_ref().is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == parsed_version
-            });
-        if latest.is_none() {
-            self.documents.remove_edit_lock_if_unshared(uri, edit_lock);
-        }
-        current
+        let served = self.if_snapshot_is_current(uri, snapshot, || {
+            let active = self.cache.is_request_active(uri, request_id);
+            if active {
+                store();
+                self.cache
+                    .record_served_semantic_version(uri, snapshot.parsed_version);
+            }
+            active
+        });
+        self.cache.finish_request(uri, request_id);
+        served.unwrap_or(false)
     }
 
     /// Latest-completed snapshot resolution (parse-snapshot ADR §3): returns
@@ -419,22 +421,9 @@ impl Kakehashi {
                 .get_current_tokens_for_snapshot(&uri, &language_name, snapshot_identity)
         {
             let cached = (*cached).clone();
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let still_current = self.semantic_snapshot_is_current(
-                &uri,
-                snapshot.incarnation,
-                snapshot.parsed_version,
-                token_generation,
-                &edit_lock,
-            );
-            if !still_current || !self.cache.is_request_active(&uri, request_id) {
-                self.cache.finish_request(&uri, request_id);
+            if !self.finish_token_request(&uri, snapshot_identity, request_id, || ()) {
                 return Ok(None);
             }
-            self.cache
-                .record_served_semantic_version(&uri, snapshot.parsed_version);
-            self.cache.finish_request(&uri, request_id);
             return Ok(Some(SemanticTokensResult::Tokens(cached)));
         }
 
@@ -459,22 +448,9 @@ impl Kakehashi {
                 .get_current_tokens(&uri, &language_name, cache_key)
             {
                 let cached = (*cached).clone();
-                let edit_lock = self.documents.edit_lock(&uri);
-                let _edit_guard = edit_lock.lock().await;
-                let still_current = self.semantic_snapshot_is_current(
-                    &uri,
-                    snapshot.incarnation,
-                    snapshot.parsed_version,
-                    token_generation,
-                    &edit_lock,
-                );
-                if !still_current || !self.cache.is_request_active(&uri, request_id) {
-                    self.cache.finish_request(&uri, request_id);
+                if !self.finish_token_request(&uri, snapshot_identity, request_id, || ()) {
                     return Ok(None);
                 }
-                self.cache
-                    .record_served_semantic_version(&uri, snapshot.parsed_version);
-                self.cache.finish_request(&uri, request_id);
                 // The wire type owns its data (`ls_types::SemanticTokensResult`
                 // has no borrowing variant), so this is the one legitimate
                 // materialization point — everything upstream (the cache hit
@@ -595,34 +571,21 @@ impl Kakehashi {
         tokens_with_id.result_id = Some(next_result_id());
         let stored_tokens = tokens_with_id.clone();
         let lsp_tokens = tokens_with_id;
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _edit_guard = edit_lock.lock().await;
-        let still_current = self.semantic_snapshot_is_current(
-            &uri,
-            snapshot.incarnation,
-            snapshot.parsed_version,
-            token_generation,
-            &edit_lock,
-        );
-        if !still_current || !self.cache.is_request_active(&uri, request_id) {
-            self.cache.finish_request(&uri, request_id);
+        let served = self.finish_token_request(&uri, snapshot_identity, request_id, || {
+            // Store keyed by result_id (delta baseline) AND cache_key (so an
+            // unchanged-document repeat request short-circuits the re-tokenization
+            // above). `language_name` is unused after this, so move it in.
+            self.cache.store_tokens(
+                uri.clone(),
+                stored_tokens,
+                language_name,
+                cache_key,
+                snapshot_identity,
+            );
+        });
+        if !served {
             return Ok(None);
         }
-        // Store keyed by result_id (delta baseline) AND cache_key (so an
-        // unchanged-document repeat request short-circuits the re-tokenization
-        // above). `language_name` is unused after this, so move it in.
-        self.cache.store_tokens(
-            uri.clone(),
-            stored_tokens,
-            language_name,
-            cache_key,
-            snapshot_identity,
-        );
-
-        // Finish tracking this request
-        self.cache
-            .record_served_semantic_version(&uri, snapshot.parsed_version);
-        self.cache.finish_request(&uri, request_id);
 
         log::debug!(
             target: "kakehashi::semantic",
@@ -806,22 +769,9 @@ impl Kakehashi {
                 .get_current_tokens_for_snapshot(&uri, &language_name, snapshot_identity)
             && cached.result_id.as_deref() == Some(previous_result_id.as_str())
         {
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let still_current = self.semantic_snapshot_is_current(
-                &uri,
-                snapshot.incarnation,
-                snapshot.parsed_version,
-                token_generation,
-                &edit_lock,
-            );
-            if !still_current || !self.cache.is_request_active(&uri, request_id) {
-                self.cache.finish_request(&uri, request_id);
+            if !self.finish_token_request(&uri, snapshot_identity, request_id, || ()) {
                 return Ok(None);
             }
-            self.cache
-                .record_served_semantic_version(&uri, snapshot.parsed_version);
-            self.cache.finish_request(&uri, request_id);
             return Ok(Some(SemanticTokensFullDeltaResult::TokensDelta(
                 tower_lsp_server::ls_types::SemanticTokensDelta {
                     result_id: Some(previous_result_id),
@@ -848,22 +798,9 @@ impl Kakehashi {
                 // so the delta is necessarily empty — return it directly and skip
                 // the `previous_tokens` clone + O(N) `calculate_delta` below.
                 if cached.result_id.as_deref() == Some(previous_result_id.as_str()) {
-                    let edit_lock = self.documents.edit_lock(&uri);
-                    let _edit_guard = edit_lock.lock().await;
-                    let still_current = self.semantic_snapshot_is_current(
-                        &uri,
-                        snapshot.incarnation,
-                        snapshot.parsed_version,
-                        token_generation,
-                        &edit_lock,
-                    );
-                    if !still_current || !self.cache.is_request_active(&uri, request_id) {
-                        self.cache.finish_request(&uri, request_id);
+                    if !self.finish_token_request(&uri, snapshot_identity, request_id, || ()) {
                         return Ok(None);
                     }
-                    self.cache
-                        .record_served_semantic_version(&uri, snapshot.parsed_version);
-                    self.cache.finish_request(&uri, request_id);
                     return Ok(Some(SemanticTokensFullDeltaResult::TokensDelta(
                         tower_lsp_server::ls_types::SemanticTokensDelta {
                             result_id: Some(previous_result_id),
@@ -1033,33 +970,20 @@ impl Kakehashi {
             (SemanticTokensFullDeltaResult::Tokens(tokens), Some(stored))
         };
 
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _edit_guard = edit_lock.lock().await;
-        let still_current = self.semantic_snapshot_is_current(
-            &uri,
-            snapshot.incarnation,
-            snapshot.parsed_version,
-            token_generation,
-            &edit_lock,
-        );
-        if !still_current || !self.cache.is_request_active(&uri, request_id) {
-            self.cache.finish_request(&uri, request_id);
+        let served = self.finish_token_request(&uri, snapshot_identity, request_id, || {
+            if let Some(tokens) = tokens_to_store {
+                self.cache.store_tokens(
+                    uri.clone(),
+                    tokens,
+                    language_name,
+                    cache_key,
+                    snapshot_identity,
+                );
+            }
+        });
+        if !served {
             return Ok(None);
         }
-        if let Some(tokens) = tokens_to_store {
-            self.cache.store_tokens(
-                uri.clone(),
-                tokens,
-                language_name,
-                cache_key,
-                snapshot_identity,
-            );
-        }
-
-        // Finish tracking this request
-        self.cache
-            .record_served_semantic_version(&uri, snapshot.parsed_version);
-        self.cache.finish_request(&uri, request_id);
 
         log::debug!(
             target: "kakehashi::semantic",
@@ -1157,34 +1081,24 @@ impl Kakehashi {
             .ensure_language_loaded_async(&language_name)
             .await
             .success;
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _edit_guard = edit_lock.lock().await;
-        if !self.semantic_snapshot_is_current(
-            &uri,
-            snapshot.incarnation,
-            snapshot.parsed_version,
-            generation,
-            &edit_lock,
-        ) {
+        let query = language_loaded
+            .then(|| self.language.highlight_query(&language_name))
+            .flatten();
+        let current = self.if_snapshot_is_current(&uri, snapshot_identity, || {
+            if query.is_none() {
+                self.cache
+                    .record_served_semantic_version(&uri, snapshot.parsed_version);
+            }
+        });
+        if current.is_none() {
             return Err(crate::error::content_modified_error());
         }
-        if !language_loaded {
-            self.cache
-                .record_served_semantic_version(&uri, snapshot.parsed_version);
-            return Ok(Some(SemanticTokensRangeResult::Tokens(SemanticTokens {
-                result_id: None,
-                data: vec![],
-            })));
-        }
-        let Some(query) = self.language.highlight_query(&language_name) else {
-            self.cache
-                .record_served_semantic_version(&uri, snapshot.parsed_version);
+        let Some(query) = query else {
             return Ok(Some(SemanticTokensRangeResult::Tokens(SemanticTokens {
                 result_id: None,
                 data: vec![],
             })));
         };
-        drop(_edit_guard);
 
         // Short-circuit an identical-viewport re-request of an unchanged document
         // (#535). `cache_key` folds the document text with the token generation,
@@ -1197,16 +1111,10 @@ impl Kakehashi {
                 .get_current_range_tokens(&uri, &domain_range, &language_name, cache_key)
         {
             let tokens = (*tokens).clone();
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let current = self.semantic_snapshot_is_current(
-                &uri,
-                snapshot.incarnation,
-                snapshot.parsed_version,
-                generation,
-                &edit_lock,
-            );
-            if !current {
+            if self
+                .if_snapshot_is_current(&uri, snapshot_identity, || ())
+                .is_none()
+            {
                 return Err(crate::error::content_modified_error());
             }
             return Ok(Some(SemanticTokensRangeResult::Tokens(tokens)));
@@ -1222,25 +1130,18 @@ impl Kakehashi {
         {
             let range_tokens = filter_semantic_tokens_by_range(&full_tokens, &domain_range);
             let response_tokens = range_tokens.clone();
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let current = self.semantic_snapshot_is_current(
-                &uri,
-                snapshot.incarnation,
-                snapshot.parsed_version,
-                generation,
-                &edit_lock,
-            );
-            if !current {
+            let current = self.if_snapshot_is_current(&uri, snapshot_identity, || {
+                self.cache.store_range_tokens(
+                    uri.clone(),
+                    domain_range,
+                    language_name,
+                    range_tokens,
+                    cache_key,
+                );
+            });
+            if current.is_none() {
                 return Err(crate::error::content_modified_error());
             }
-            self.cache.store_range_tokens(
-                uri,
-                domain_range,
-                language_name,
-                range_tokens,
-                cache_key,
-            );
             return Ok(Some(SemanticTokensRangeResult::Tokens(response_tokens)));
         }
 
@@ -1265,8 +1166,8 @@ impl Kakehashi {
         )
         .await;
 
-        // Shape immutable payloads before taking the edit lock. Only the final
-        // live-snapshot validation and cache commits need to exclude a close.
+        // Shape immutable payloads before taking the document's guard. Only the final
+        // live-snapshot validation and cache commits need to exclude edits.
         let (domain_range_result, tokens_to_store) = match result {
             Some(tower_lsp_server::ls_types::SemanticTokensResult::Tokens(mut full_tokens)) => {
                 full_tokens.result_id = Some(next_result_id());
@@ -1294,36 +1195,28 @@ impl Kakehashi {
         // A range is authored against one live document lifetime. A close,
         // reopen, or edit during the uncancellable full-document compute makes
         // both its response coordinates and any cache store obsolete.
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _edit_guard = edit_lock.lock().await;
-        let still_current = self.semantic_snapshot_is_current(
-            &uri,
-            snapshot.incarnation,
-            snapshot.parsed_version,
-            generation,
-            &edit_lock,
-        );
-        if !still_current {
+        let current = self.if_snapshot_is_current(&uri, snapshot_identity, || {
+            // Cache ONLY a clean `Tokens` result (#535). Partial/None responses are
+            // degraded or transient and must not become reusable cache entries.
+            if let Some((full_tokens, range_tokens)) = tokens_to_store {
+                self.cache.store_tokens(
+                    uri.clone(),
+                    full_tokens,
+                    language_name.clone(),
+                    cache_key,
+                    snapshot_identity,
+                );
+                self.cache.store_range_tokens(
+                    uri.clone(),
+                    domain_range,
+                    language_name,
+                    range_tokens,
+                    cache_key,
+                );
+            }
+        });
+        if current.is_none() {
             return Err(crate::error::content_modified_error());
-        }
-
-        // Cache ONLY a clean `Tokens` result (#535). Partial/None responses are
-        // degraded or transient and must not become reusable cache entries.
-        if let Some((full_tokens, range_tokens)) = tokens_to_store {
-            self.cache.store_tokens(
-                uri.clone(),
-                full_tokens,
-                language_name.clone(),
-                cache_key,
-                snapshot_identity,
-            );
-            self.cache.store_range_tokens(
-                uri,
-                domain_range,
-                language_name,
-                range_tokens,
-                cache_key,
-            );
         }
 
         Ok(Some(domain_range_result))
@@ -1387,6 +1280,71 @@ mod tests {
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
         }
+    }
+
+    /// A pass that sends to language servers, or a close, can hold the lock for long.
+    #[tokio::test]
+    async fn semantic_tokens_do_not_wait_for_the_side_effects_of_the_document() {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///semantic_beside_side_effects.rs").unwrap();
+        let text = "fn main() {}\n";
+        server.documents.insert(
+            uri.clone(),
+            text.to_string(),
+            Some("rust".to_string()),
+            None,
+        );
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".to_string(), tree_sitter_rust::LANGUAGE.into());
+        server.language.query_store().insert_highlight_query(
+            "rust".to_string(),
+            std::sync::Arc::new(
+                tree_sitter::Query::new(
+                    &tree_sitter_rust::LANGUAGE.into(),
+                    "(identifier) @function",
+                )
+                .unwrap(),
+            ),
+        );
+        server
+            .parse_coordinator()
+            .parse_document(uri.clone(), Some("rust"), None, None)
+            .await;
+        let edit_lock = server.documents.edit_lock(&uri);
+        let _side_effect = edit_lock.lock().await;
+        let whole = Range {
+            start: Position::new(0, 0),
+            end: Position::new(1, 0),
+        };
+
+        let asked = async {
+            // Twice each: computed, then from the cache.
+            for _ in 0..2 {
+                let range = server.semantic_tokens_range_impl(range_params(&uri, whole));
+                let Some(SemanticTokensRangeResult::Tokens(range)) = range.await.unwrap() else {
+                    panic!("no tokens for the range");
+                };
+                assert!(!range.data.is_empty());
+                let full = server.semantic_tokens_full_impl(full_params(&uri));
+                let Some(SemanticTokensResult::Tokens(full)) = full.await.unwrap() else {
+                    panic!("no tokens for the document");
+                };
+                assert!(!full.data.is_empty());
+                let delta = server.semantic_tokens_full_delta_impl(SemanticTokensDeltaParams {
+                    text_document: full_params(&uri).text_document,
+                    previous_result_id: full.result_id.unwrap(),
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                });
+                assert!(delta.await.unwrap().is_some());
+            }
+        };
+        timeout(Duration::from_secs(5), asked)
+            .await
+            .expect("tokens only depend on the text");
     }
 
     #[tokio::test(start_paused = true)]
