@@ -2505,9 +2505,9 @@ mod tests {
 
     /// The tree says which regions exist. An edit can leave the identity
     /// tracker predicting a region where the reparsed tree has none (it is
-    /// gone, or cannot be told from others), so the region
-    /// is minted under a new id and the document opened under the old id has
-    /// nothing left to close it but this pass.
+    /// gone, or cannot be told from others). A region minted under a new id
+    /// then leaves the document of the old id with nothing to close it but
+    /// this pass.
     #[tokio::test]
     async fn injection_pass_closes_documents_of_regions_the_tree_no_longer_has() {
         use crate::lsp::bridge::{
