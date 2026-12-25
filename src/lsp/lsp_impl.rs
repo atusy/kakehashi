@@ -134,11 +134,8 @@ pub(super) struct ReloadLanguageState<'a> {
     reload_required: bool,
 }
 
-/// What caused a settings application. Each trigger has its own answer to
-/// the two expensive follow-ups of a language reload: invalidating every
-/// open document's parse (whose reparse loop also re-drives injection
-/// processing, eager bridge opens and diagnostics) and asking the client to
-/// refresh semantic tokens.
+/// What caused a settings application. It decides whether a language reload
+/// is followed by its two expensive steps, see [`Self::reaches_documents`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReloadTrigger {
     /// `initialize`: no document is open and no client has consumed tokens,
@@ -156,14 +153,11 @@ pub(super) enum ReloadTrigger {
 }
 
 impl ReloadTrigger {
-    fn invalidates_documents(self) -> bool {
-        match self {
-            Self::Initialize => false,
-            Self::WorkspaceFolders | Self::Configuration => true,
-        }
-    }
-
-    fn requests_semantic_refresh(self) -> bool {
+    /// Whether a language reload has to invalidate every open document's
+    /// parse (whose reparse loop also re-drives injection processing, eager
+    /// bridge opens and diagnostics) and to ask the client to refresh semantic
+    /// tokens.
+    fn reaches_documents(self) -> bool {
         match self {
             Self::Initialize => false,
             Self::WorkspaceFolders | Self::Configuration => true,
@@ -311,7 +305,7 @@ fn reload_languages_locked(
 ) -> (crate::language::events::LanguageLoadSummary, Vec<Url>) {
     swap_languages(language_state.parser_pool, cache, || {
         let summary = language_state.language.load_settings(settings);
-        let reparse_uris = if language_state.trigger.invalidates_documents() {
+        let reparse_uris = if language_state.trigger.reaches_documents() {
             language_state.documents.invalidate_all_parses()
         } else {
             Vec::new()
@@ -518,8 +512,7 @@ pub(super) async fn apply_shared_settings_locked(
     // workspace refresh for every language reload; ClientNotifier
     // capability-gates and coalesces it with any language-specific refresh
     // events in this batch.
-    let semantic_refresh_requested =
-        reload_languages && language_state.trigger.requests_semantic_refresh();
+    let semantic_refresh_requested = reload_languages && language_state.trigger.reaches_documents();
     if semantic_refresh_requested {
         summary
             .events
