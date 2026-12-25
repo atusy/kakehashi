@@ -192,6 +192,7 @@ impl InstallCompletion {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct InstallCoordinator {
     client: Client,
     language: std::sync::Arc<LanguageCoordinator>,
@@ -684,8 +685,56 @@ impl InstallCoordinator {
         uri: Url,
         is_injection: bool,
         expected_incarnation: Option<u64>,
-        claim: Option<&mut InstallResult>,
+        mut claim: Option<&mut InstallResult>,
     ) -> Option<super::parse::ParseLineage> {
+        // Once it is on disk, the install has to reach the languages, the
+        // waiters and the client even if the request that owns it is cancelled.
+        let task = {
+            let this = self.clone();
+            let language = language.to_string();
+            let data_dir = data_dir.to_path_buf();
+            let uri = uri.clone();
+            let claim = claim.as_deref_mut().map(InstallResult::hand_over_claim);
+            tokio::spawn(async move {
+                this.apply_finished_install(&language, &data_dir, &uri, expected_incarnation, claim)
+                    .await
+            })
+        };
+        let global_loaded = task.await.unwrap_or_else(|error| {
+            log::error!(
+                target: "kakehashi::install",
+                "Applying the install of {language:?} did not finish: {error}"
+            );
+            false
+        });
+        if !global_loaded && let Some(claim) = claim {
+            claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
+        }
+
+        if global_loaded && !is_injection {
+            // Resurrection-safe, off-ingress reparse: re-detects the language from
+            // the current document lifetime and persists through a non-inserting
+            // `install_parse`, so a didClose/reopen during the install can't receive a tree for
+            // the old language. A host waiter whose install claim was won by an
+            // injection reaches this same per-URI path after the claim completes.
+            self.parse_coordinator()
+                .reparse_installed_document(uri, language, expected_incarnation)
+                .await
+        } else {
+            None
+        }
+    }
+
+    /// Load what an install put on disk, settle its claim, and tell the client.
+    /// Returns whether the language can be used now.
+    async fn apply_finished_install(
+        &self,
+        language: &str,
+        data_dir: &std::path::Path,
+        uri: &Url,
+        expected_incarnation: Option<u64>,
+        claim: Option<InstallResult>,
+    ) -> bool {
         let reload = lock_settings_reload().await;
         let settings_snapshot = self.settings_manager.load_settings_pair();
         let (updated_raw_settings, updated_settings) = updated_settings_after_install(
@@ -697,46 +746,38 @@ impl InstallCoordinator {
             != settings_snapshot.settings.search_paths)
             .then_some(updated_raw_settings);
 
-        // One closure that owns the lock: a caller cancelled at the await
-        // leaves the languages swapped completely, and no other reload can get
-        // in between.
-        let (applied, reload) = {
-            let coordinator = std::sync::Arc::clone(&self.language);
-            let parser_pool = std::sync::Arc::clone(&self.parser_pool);
-            let cache = std::sync::Arc::clone(&self.cache);
-            let settings_manager = std::sync::Arc::clone(&self.settings_manager);
-            let installed = language.to_string();
-            tokio::task::spawn_blocking(move || {
-                let applied = apply_install(
-                    &coordinator,
-                    &parser_pool,
-                    &cache,
-                    &settings_manager,
-                    &updated_settings,
-                    added_search_path,
-                    &installed,
-                );
-                (applied, reload)
-            })
-            .await
-            .map_or_else(
-                |error| {
-                    log::error!(
-                        target: "kakehashi::install",
-                        "Loading {language:?} after its install did not finish: {error}"
-                    );
-                    (InstallApplied::default(), None)
-                },
-                |(applied, reload)| (applied, Some(reload)),
+        let coordinator = std::sync::Arc::clone(&self.language);
+        let parser_pool = std::sync::Arc::clone(&self.parser_pool);
+        let cache = std::sync::Arc::clone(&self.cache);
+        let settings_manager = std::sync::Arc::clone(&self.settings_manager);
+        let installed = language.to_string();
+        let applied = tokio::task::spawn_blocking(move || {
+            apply_install(
+                &coordinator,
+                &parser_pool,
+                &cache,
+                &settings_manager,
+                &updated_settings,
+                added_search_path,
+                &installed,
             )
-        };
-        let global_loaded = applied.loaded;
-        if !global_loaded && let Some(expected_incarnation) = expected_incarnation {
+        })
+        .await
+        .unwrap_or_else(|error| {
+            log::error!(
+                target: "kakehashi::install",
+                "Loading {language:?} after its install did not finish: {error}"
+            );
+            InstallApplied::default()
+        });
+        if !applied.loaded
+            && let Some(expected_incarnation) = expected_incarnation
+        {
             self.documents
-                .publish_giveup_snapshot(&uri, expected_incarnation);
+                .publish_giveup_snapshot(uri, expected_incarnation);
         }
-        if let Some(claim) = claim {
-            if !global_loaded {
+        if let Some(mut claim) = claim {
+            if !applied.loaded {
                 claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
                 // An owned install that cannot be loaded failed like any
                 // other: it waits for a retry.
@@ -754,19 +795,7 @@ impl InstallCoordinator {
             language,
         ));
         self.notifier().log_language_events(&events).await;
-
-        if global_loaded && !is_injection {
-            // Resurrection-safe, off-ingress reparse: re-detects the language from
-            // the current document lifetime and persists through a non-inserting
-            // `install_parse`, so a didClose/reopen during the install can't receive a tree for
-            // the old language. A host waiter whose install claim was won by an
-            // injection reaches this same per-URI path after the claim completes.
-            self.parse_coordinator()
-                .reparse_installed_document(uri, language, expected_incarnation)
-                .await
-        } else {
-            None
-        }
+        applied.loaded
     }
 
     fn notifier(&self) -> ClientNotifier<'_> {
@@ -1675,6 +1704,68 @@ mod tests {
         assert!(
             server.documents.get(&first).unwrap().tree().is_some(),
             "the document that won the install should be reparsed"
+        );
+    }
+
+    /// A client can cancel the request whose install is loading. The language
+    /// must become usable all the same, and those who wait must hear of it.
+    #[tokio::test]
+    async fn an_install_is_applied_although_its_request_is_cancelled() {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let language = "missing";
+        let install = server.install_coordinator();
+        let mut result = server.auto_install.begin_test_result(
+            language,
+            crate::lsp::auto_install::InstallOutcome::Success {
+                data_dir: std::path::PathBuf::from("/installed"),
+            },
+        );
+        let waiter = server
+            .auto_install
+            .try_install(language, Vec::new())
+            .await
+            .completion
+            .clone()
+            .expect("the install is still claimed");
+        let load_generation = server.language.load_generation();
+        let token_generation = server.cache.semantic_token_generation();
+
+        let busy = lock_settings_reload().await;
+        let mut request = Box::pin(install.reload_language_after_install(
+            language,
+            Path::new("/installed"),
+            Url::parse("file:///workspace/missing.txt").unwrap(),
+            true,
+            None,
+            Some(&mut result),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        drop(result);
+        drop(busy);
+
+        let mut receiver = waiter.receiver.clone();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            receiver.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the claim must be settled")
+        .unwrap()
+        .clone();
+        assert!(waiter.owner_settled());
+        assert_eq!(
+            outcome,
+            Some(crate::lsp::auto_install::InstallOutcome::Failed),
+            "nothing is there to load"
+        );
+        assert!(server.language.load_generation() > load_generation);
+        assert!(server.cache.semantic_token_generation() > token_generation);
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(language, server.cache.semantic_token_generation())
         );
     }
 

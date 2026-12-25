@@ -104,6 +104,17 @@ impl InstallResult {
         }
     }
 
+    /// Move the claim to a result of its own, for a task that outlives the
+    /// caller to complete.
+    pub(crate) fn hand_over_claim(&mut self) -> Self {
+        Self {
+            outcome: self.outcome.clone(),
+            events: Vec::new(),
+            completion: None,
+            claim: self.claim.take(),
+        }
+    }
+
     pub(crate) fn complete_claim(&mut self) {
         if let Some(claim) = self.claim.take() {
             claim.complete(self.outcome.clone());
