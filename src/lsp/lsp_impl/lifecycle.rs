@@ -25,7 +25,9 @@ use url::Url;
 
 use crate::analysis::{LEGEND_MODIFIERS, LEGEND_TYPES};
 use crate::config::WorkspaceSettings;
+use crate::error::LockResultExt;
 use crate::lsp::client::check_semantic_tokens_refresh_support;
+use crate::lsp::settings_manager::ConfigRoot;
 use crate::lsp::{SettingsSource, load_settings};
 
 use super::apply_edit_translation::ApplyEditTranslator;
@@ -110,7 +112,11 @@ impl ClientRoot<'_> {
     fn to_file_path(&self) -> Option<std::path::PathBuf> {
         match self {
             Self::WorkspaceFolder(uri) | Self::RootUri(uri) => {
-                uri_to_url(uri).ok().and_then(|url| url.to_file_path().ok())
+                let url = uri_to_url(uri).ok()?;
+                // `to_file_path` does not look at the scheme.
+                (url.scheme() == "file")
+                    .then(|| url.to_file_path().ok())
+                    .flatten()
             }
             // Only an absolute `rootPath` can anchor relative config paths; a
             // relative one would resolve against the launch directory, which is
@@ -120,6 +126,25 @@ impl ClientRoot<'_> {
                 path.is_absolute().then(|| path.to_path_buf())
             }
         }
+    }
+
+    /// The root as a directory plus the client's URI for it. `None` when the
+    /// root has no usable file path, since a scope must name the root settings
+    /// resolve against. A folder or `rootUri` is named exactly as the client spelled
+    /// it, so the client can match it; the deprecated `rootPath` has no URI
+    /// spelling of its own and is converted.
+    fn to_config_root(&self) -> Option<ConfigRoot> {
+        let path = self.to_file_path()?;
+        let scope = match self {
+            Self::WorkspaceFolder(uri) | Self::RootUri(uri) => Some((*uri).clone()),
+            Self::LegacyPath(_) => Url::from_directory_path(&path)
+                .ok()
+                .and_then(|url| url.as_str().parse().ok()),
+        };
+        Some(ConfigRoot {
+            path: Some(path),
+            scope,
+        })
     }
 }
 
@@ -167,21 +192,27 @@ fn client_root_without_folders(params: &InitializeParams) -> Option<ClientRoot<'
 /// relative config paths and `kakehashi.toml` discovery and never reaches a
 /// downstream server, so a no-workspace session forwards nothing while still
 /// resolving Kakehashi's own configuration.
-fn config_root_path(root: Option<ClientRoot<'_>>) -> (Option<std::path::PathBuf>, &'static str) {
-    match root.and_then(|root| root.to_file_path().map(|path| (path, root.source()))) {
-        Some((path, source)) => (Some(path), source),
-        None => (
-            std::env::current_dir().ok(),
-            "current working directory (fallback)",
-        ),
-    }
+///
+/// The scope is the client's URI for the root, and `None` for the CWD: that
+/// root is kakehashi's own choice, not a workspace the client could answer for.
+fn initial_config_root(root: Option<ClientRoot<'_>>) -> (ConfigRoot, &'static str) {
+    root.and_then(|root| Some((root.to_config_root()?, root.source())))
+        .unwrap_or_else(|| {
+            (
+                ConfigRoot {
+                    path: std::env::current_dir().ok(),
+                    scope: None,
+                },
+                "current working directory (fallback)",
+            )
+        })
 }
 
 /// Kakehashi's root once the client's folder list has changed: the current first
 /// folder, else `folderless` — the rungs `initialize` resolved below
 /// `workspaceFolders`.
 ///
-/// Deliberately **not** [`config_root_path`]: this ladder stops at roots the
+/// Deliberately **not** [`initial_config_root`]: this ladder stops at roots the
 /// client named and never reaches the process CWD. That last rung exists so a
 /// session opened with no workspace at all can still find a configuration; it is
 /// a property of how the server was launched, not of the workspace. Migrating an
@@ -191,10 +222,12 @@ fn config_root_path(root: Option<ClientRoot<'_>>) -> (Option<std::path::PathBuf>
 /// which is what it had before it opened the folder.
 pub(super) fn config_root_after_folder_change(
     folder: Option<&Uri>,
-    folderless: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
+    folderless: ConfigRoot,
+) -> ConfigRoot {
     match folder {
-        Some(uri) => ClientRoot::WorkspaceFolder(uri).to_file_path(),
+        Some(uri) => ClientRoot::WorkspaceFolder(uri)
+            .to_config_root()
+            .unwrap_or_default(),
         None => folderless,
     }
 }
@@ -280,7 +313,7 @@ impl Kakehashi {
         //
         // A rejection happens before anything from `params` is latched.
         // Several of the stores below are first-write-wins
-        // (`set_capabilities`, `set_folderless_root_path`), and a rejected
+        // (`set_capabilities`, `set_folderless_root`), and a rejected
         // handshake must not leave them holding the failed attempt's values.
         //
         // Reported only through this response — the settings events carrying
@@ -295,7 +328,7 @@ impl Kakehashi {
         } else {
             crate::lsp::settings::StartupFilePolicy::Tolerant
         };
-        let (root_path, source) = config_root_path(client_root(&params));
+        let (config_root, source) = initial_config_root(client_root(&params));
         let explicit_config =
             crate::lsp::settings::load_explicit_config(policy, self.home_dir.as_deref(), |var| {
                 std::env::var(var).ok()
@@ -303,7 +336,7 @@ impl Kakehashi {
         let explicit_selected = explicit_config.is_some();
         let startup_config = explicit_config.unwrap_or_else(|| {
             crate::lsp::settings::load_discovered_startup_config(
-                root_path.as_deref(),
+                config_root.path.as_deref(),
                 policy,
                 self.home_dir.as_deref(),
                 |var| std::env::var(var).ok(),
@@ -346,12 +379,14 @@ impl Kakehashi {
 
         // The root a later `didChangeWorkspaceFolders` falls back to once it
         // empties the folder list. Resolved here because `params` does not
-        // outlive this request, and deliberately without `config_root_path`'s
+        // outlive this request, and deliberately without `initial_config_root`'s
         // process-CWD rung: a session that started folderless may load the
         // launch directory's config, while one that lost its last folder gets
         // no project layer — see `config_root_after_folder_change`.
-        self.settings_manager.set_folderless_root_path(
-            client_root_without_folders(&params).and_then(|root| root.to_file_path()),
+        self.settings_manager.set_folderless_root(
+            client_root_without_folders(&params)
+                .and_then(|root| root.to_config_root())
+                .unwrap_or_default(),
         );
 
         // Forward root_uri and workspace_folders to bridge pool for downstream server initialization
@@ -378,12 +413,12 @@ impl Kakehashi {
             .set_client_capabilities(params.capabilities);
 
         // Store root path for later use and log the source
-        if let Some(ref path) = root_path {
+        if let Some(ref path) = config_root.path {
             startup_logs.push((
                 tower_lsp_server::ls_types::MessageType::INFO,
                 format!("Using workspace root from {}: {}", source, path.display()),
             ));
-            self.settings_manager.set_root_path(Some(path.clone()));
+            self.settings_manager.set_config_root(config_root.clone());
         } else {
             startup_logs.push((
                 tower_lsp_server::ls_types::MessageType::WARNING,
@@ -391,7 +426,7 @@ impl Kakehashi {
             ));
         }
 
-        let root_path = self.settings_manager.root_path().as_ref().clone();
+        let root_path = config_root.path;
         let initialization_options = params.initialization_options;
         let settings_outcome = load_settings(
             root_path.as_deref(),
@@ -456,14 +491,22 @@ impl Kakehashi {
         // for zero-config experience. Use default_settings() instead of RawWorkspaceSettings::default()
         // because the derived Default creates empty capture_mappings while default_settings() includes
         // the full default capture_mappings (markup.strong → "", etc.)
-        let initialization_merge_was_accepted = settings_outcome.settings.is_some();
-        let (raw_settings, settings) = if let Some(s) = settings_outcome.settings {
-            (
-                settings_outcome
-                    .raw_settings
-                    .unwrap_or_else(|| crate::config::RawWorkspaceSettings::from(&s)),
-                s,
-            )
+        let (raw_settings, settings) = if let Ok(settings) = settings_outcome.settings {
+            // What a client-layer rebuild resumes from. A rejected merge keeps
+            // the initial values, the programmed defaults and no layers: they
+            // are what is in effect then.
+            *self
+                .settings_base
+                .write()
+                .recover_poison("settings_base initialize") = settings_outcome.base;
+            *self
+                .client_layers
+                .write()
+                .recover_poison("client_layers initialize") =
+                super::client_layers::ClientLayers::from_initialization_options(
+                    initialization_options.and_then(|value| serde_json::from_value(value).ok()),
+                );
+            (settings_outcome.raw_settings, settings)
         } else {
             let raw_settings = crate::config::defaults::default_settings();
             let settings = match WorkspaceSettings::try_from_settings(
@@ -484,15 +527,6 @@ impl Kakehashi {
             };
             (raw_settings, settings)
         };
-        *self
-            .client_settings_overrides
-            .write()
-            .expect("client settings overrides lock poisoned") = initialization_merge_was_accepted
-            .then_some(initialization_options)
-            .flatten()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .into_iter()
-            .collect();
         // Derive the onTypeFormatting trigger union before settings move into
         // apply_raw_settings: kakehashi cannot know downstream trigger
         // characters at initialize time (servers spawn lazily), so the
@@ -3031,11 +3065,20 @@ mod tests {
         serde_json::from_value(value).expect("valid initialize params")
     }
 
+    /// A root the client named at `initialize` below `workspaceFolders`.
+    fn folderless_root() -> ConfigRoot {
+        ConfigRoot {
+            path: Some(std::path::PathBuf::from("/folderless")),
+            scope: Some(
+                <Uri as std::str::FromStr>::from_str("file:///folderless").expect("a file URI"),
+            ),
+        }
+    }
+
     /// The folder-change ladder resolves the current first folder, exactly as
     /// the handshake resolves `workspaceFolders[0]`.
     #[test]
     fn config_root_after_folder_change_uses_the_current_first_folder() {
-        use std::path::PathBuf;
         use std::str::FromStr as _;
         // Platform-absolute: `file:///current` names no path on Windows.
         let current = std::env::temp_dir().join("current");
@@ -3043,9 +3086,12 @@ mod tests {
             Uri::from_str(Url::from_file_path(&current).unwrap().as_str()).expect("a file URI");
 
         assert_eq!(
-            config_root_after_folder_change(Some(&uri), Some(PathBuf::from("/folderless"))),
-            Some(current),
-            "a folder outranks the folderless fallback",
+            config_root_after_folder_change(Some(&uri), folderless_root()),
+            ConfigRoot {
+                path: Some(current),
+                scope: Some(uri.clone()),
+            },
+            "a folder outranks the folderless fallback, and is its own scope",
         );
     }
 
@@ -3053,15 +3099,13 @@ mod tests {
     /// below `workspaceFolders`, and to nothing when the client named none.
     #[test]
     fn config_root_after_folder_change_falls_back_when_no_folder_remains() {
-        use std::path::PathBuf;
-
         assert_eq!(
-            config_root_after_folder_change(None, Some(PathBuf::from("/folderless"))),
-            Some(PathBuf::from("/folderless")),
+            config_root_after_folder_change(None, folderless_root()),
+            folderless_root(),
         );
         assert_eq!(
-            config_root_after_folder_change(None, None),
-            None,
+            config_root_after_folder_change(None, ConfigRoot::default()),
+            ConfigRoot::default(),
             "a client that named no other root gets no project layer",
         );
     }
@@ -3069,17 +3113,21 @@ mod tests {
     /// The launch directory is a handshake-time last resort, not somewhere a
     /// folder change may migrate an established session: a folder URI naming no
     /// file path leaves the session rootless rather than reaching the CWD rung
-    /// that `config_root_path` ends with.
+    /// that `initial_config_root` ends with.
     #[test]
     fn config_root_after_folder_change_never_reaches_the_process_cwd() {
-        use std::path::PathBuf;
         use std::str::FromStr as _;
-        let uri = Uri::from_str("untitled:Untitled-1").expect("a non-file URI");
+        // `Url::to_file_path` converts any URI that has a path and no host, but
+        // `/project` on this machine is not the folder the client opened.
+        let uri = Uri::from_str("memfs:/project").expect("a non-file URI");
 
-        assert_eq!(config_root_after_folder_change(Some(&uri), None), None);
         assert_eq!(
-            config_root_after_folder_change(Some(&uri), Some(PathBuf::from("/folderless"))),
-            None,
+            config_root_after_folder_change(Some(&uri), ConfigRoot::default()),
+            ConfigRoot::default(),
+        );
+        assert_eq!(
+            config_root_after_folder_change(Some(&uri), folderless_root()),
+            ConfigRoot::default(),
             "an unresolvable folder does not fall through to the folderless rungs \
              either — the handshake ladder stops at its top rung too",
         );
@@ -3119,8 +3167,12 @@ mod tests {
 
         assert_eq!(bridge_root_uri(&params), None, "nothing is forwarded");
 
-        let (root_path, source) = config_root_path(client_root(&params));
-        assert_eq!(root_path, std::env::current_dir().ok());
+        let (root, source) = initial_config_root(client_root(&params));
+        assert_eq!(
+            root.scope, None,
+            "the launch directory is not the client's to scope by"
+        );
+        assert_eq!(root.path, std::env::current_dir().ok());
         assert_eq!(source, "current working directory (fallback)");
     }
 
@@ -3135,8 +3187,15 @@ mod tests {
             "workspaceFolders": null
         }));
 
-        let (resolved, source) = config_root_path(client_root(&params));
-        assert_eq!(resolved, Some(root_path));
+        let (root, source) = initial_config_root(client_root(&params));
+        assert_eq!(
+            root.scope.map(|uri| uri.as_str().to_owned()),
+            Url::from_directory_path(&root_path)
+                .ok()
+                .map(|url| url.as_str().to_owned()),
+            "a legacy root is still the client's, and scopes the pull as a file URI"
+        );
+        assert_eq!(root.path, Some(root_path));
         assert_eq!(
             source, "root_path (deprecated)",
             "the log must not call a client-named root a CWD fallback"
@@ -3151,8 +3210,12 @@ mod tests {
             "workspaceFolders": null
         }));
 
-        let (root_path, source) = config_root_path(client_root(&params));
-        assert_eq!(root_path, std::env::current_dir().ok());
+        let (root, source) = initial_config_root(client_root(&params));
+        assert_eq!(
+            root.scope, None,
+            "the launch directory is not the client's to scope by"
+        );
+        assert_eq!(root.path, std::env::current_dir().ok());
         assert_eq!(
             source, "current working directory (fallback)",
             "a dropped root must be reported as the fallback it became"
