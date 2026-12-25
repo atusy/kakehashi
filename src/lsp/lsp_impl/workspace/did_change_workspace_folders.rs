@@ -3,6 +3,7 @@
 use tower_lsp_server::ls_types::DidChangeWorkspaceFoldersParams;
 
 use crate::error::LockResultExt;
+use crate::lsp::settings::SettingsLoadOutcome;
 
 use super::super::{
     Kakehashi, ReloadTrigger, lifecycle::config_root_after_folder_change, lock_settings_reload,
@@ -101,10 +102,11 @@ impl Kakehashi {
                 )
                 .await;
         }
-        let super::recompose::Recomposed {
-            raw,
+        let SettingsLoadOutcome {
+            raw_settings,
             settings,
             base,
+            ..
         } = recomposed;
         match settings {
             Ok(settings) => {
@@ -123,7 +125,7 @@ impl Kakehashi {
                 self.apply_raw_settings_locked(
                     &reload,
                     ReloadTrigger::WorkspaceFolders,
-                    raw,
+                    raw_settings,
                     settings,
                 )
                 .await;

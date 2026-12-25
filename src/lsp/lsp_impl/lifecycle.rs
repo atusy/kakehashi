@@ -491,14 +491,22 @@ impl Kakehashi {
         // for zero-config experience. Use default_settings() instead of RawWorkspaceSettings::default()
         // because the derived Default creates empty capture_mappings while default_settings() includes
         // the full default capture_mappings (markup.strong → "", etc.)
-        let initialization_merge_was_accepted = settings_outcome.settings.is_some();
-        let (raw_settings, settings) = if let Some(s) = settings_outcome.settings {
-            (
-                settings_outcome
-                    .raw_settings
-                    .unwrap_or_else(|| crate::config::RawWorkspaceSettings::from(&s)),
-                s,
-            )
+        let (raw_settings, settings) = if let Ok(settings) = settings_outcome.settings {
+            // What a client-layer rebuild resumes from. A rejected merge keeps
+            // the initial values, the programmed defaults and no layers: they
+            // are what is in effect then.
+            *self
+                .settings_base
+                .write()
+                .recover_poison("settings_base initialize") = settings_outcome.base;
+            *self
+                .client_layers
+                .write()
+                .recover_poison("client_layers initialize") =
+                super::client_layers::ClientLayers::from_initialization_options(
+                    initialization_options.and_then(|value| serde_json::from_value(value).ok()),
+                );
+            (settings_outcome.raw_settings, settings)
         } else {
             let raw_settings = crate::config::defaults::default_settings();
             let settings = match WorkspaceSettings::try_from_settings(
@@ -519,27 +527,6 @@ impl Kakehashi {
             };
             (raw_settings, settings)
         };
-        // The prefix a client-layer rebuild resumes from. A rejected merge put
-        // the programmed defaults in effect, files included, so they are the
-        // prefix too — resuming from the rejected files would fail every
-        // rebuild the same way.
-        *self
-            .settings_base
-            .write()
-            .recover_poison("settings_base initialize") = settings_outcome
-            .base
-            .filter(|_| initialization_merge_was_accepted)
-            .unwrap_or_else(crate::config::defaults::default_settings);
-        *self
-            .client_layers
-            .write()
-            .recover_poison("client_layers initialize") =
-            super::client_layers::ClientLayers::from_initialization_options(
-                initialization_merge_was_accepted
-                    .then_some(initialization_options)
-                    .flatten()
-                    .and_then(|value| serde_json::from_value(value).ok()),
-            );
         // Derive the onTypeFormatting trigger union before settings move into
         // apply_raw_settings: kakehashi cannot know downstream trigger
         // characters at initialize time (servers spawn lazily), so the
