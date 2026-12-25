@@ -152,7 +152,9 @@ impl LanguageCoordinator {
                 .flatten();
             match &live {
                 Some(live) if !loaded.improves(live) => continue,
-                Some(_) => {}
+                Some(_) => self
+                    .queries_replaced_by_install
+                    .store(true, std::sync::atomic::Ordering::Release),
                 // Not in use, but a retired registration may have left some.
                 None => self.query_store.remove_queries(&language_id),
             }
@@ -313,6 +315,29 @@ mod tests {
             ["new"]
         );
         assert!(same(&coordinator.highlight_query(MARKDOWN), &unrelated));
+    }
+
+    /// An install does not parse the open documents again, so the reload that
+    /// does must not be skipped because the disk has nothing new.
+    #[test]
+    fn replaced_queries_are_left_for_the_next_configuration_reload() {
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
+        let injections = QueryKind::Injections;
+        write_query(base.path(), LUA, injections, "(comment) @injection.content");
+        let settings = settings(&[&base]);
+        let coordinator = started(&settings, &[LUA]);
+        reload(&coordinator, &settings, MARKDOWN);
+        assert!(!coordinator.reload_would_change_languages(&settings));
+
+        write_query(base.path(), LUA, injections, "(string) @injection.content");
+        reload(&coordinator, &settings, MARKDOWN);
+        assert!(coordinator.reload_would_change_languages(&settings));
+
+        coordinator.load_settings(&settings);
+        assert!(coordinator.ensure_language_loaded(LUA).success);
+        assert!(!coordinator.reload_would_change_languages(&settings));
     }
 
     /// A parent that was missing made the whole query fail; its install

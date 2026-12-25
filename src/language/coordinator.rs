@@ -115,6 +115,11 @@ pub(crate) struct LanguageCoordinator {
     /// answers whether a running load may publish and whether a recorded
     /// failure still counts; this answers whether what is registered is valid.
     registrations_valid_from: std::sync::atomic::AtomicU64,
+    /// An install replaced queries of a language in use. It leaves the open
+    /// documents alone, so what depends on their regions (documents opened on
+    /// language servers, diagnostics) waits for the next edit or reload, and
+    /// the comparison with the disk no longer shows it.
+    queries_replaced_by_install: std::sync::atomic::AtomicBool,
     /// Single-flight marker for [`ensure_language_loaded_async`](Self::ensure_language_loaded_async):
     /// a language with an in-flight first load has an entry here, so a
     /// concurrent request for the same language parks on the winner's
@@ -253,6 +258,7 @@ impl LanguageCoordinator {
             settings_reload_lock: Mutex::new(()),
             load_generation: std::sync::atomic::AtomicU64::new(0),
             registrations_valid_from: std::sync::atomic::AtomicU64::new(0),
+            queries_replaced_by_install: std::sync::atomic::AtomicBool::new(false),
             config_warnings: RwLock::new(Vec::new()),
             load_inflight: dashmap::DashMap::new(),
             compiled_queries: Arc::new(Mutex::new(HashMap::new())),
@@ -593,6 +599,8 @@ impl LanguageCoordinator {
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             self.registrations_valid_from
                 .store(generation, std::sync::atomic::Ordering::Release);
+            self.queries_replaced_by_install
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         self.configured_load_failures.clear();
 
@@ -759,6 +767,9 @@ impl LanguageCoordinator {
         // every configuration push did before the skip existed: that is the
         // only way their warnings reach the user.
         let changed = current != trial
+            || self
+                .queries_replaced_by_install
+                .load(std::sync::atomic::Ordering::Acquire)
             || scratch
                 .load_problems
                 .load(std::sync::atomic::Ordering::Relaxed)
