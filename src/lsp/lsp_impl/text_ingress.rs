@@ -549,7 +549,7 @@ mod tests {
         let reopened = session.ingress.current_text(&session.uri).unwrap();
         assert_eq!(&*reopened.text, "second", "stored together with the open");
         assert_ne!(reopened.incarnation, old.incarnation);
-        request.await.unwrap();
+        within_seconds(request).await.unwrap();
         edit.await.unwrap();
         assert_eq!(session.text().as_deref(), Some("second"), "applied once");
     }
@@ -675,7 +675,7 @@ mod tests {
 
         drop(open);
         drop(holder);
-        request.await.unwrap();
+        within_seconds(request).await.unwrap();
         edit.await.unwrap();
         assert_eq!(session.text(), None);
         assert!(session.ingress.pending.0.lock().unwrap().is_empty());

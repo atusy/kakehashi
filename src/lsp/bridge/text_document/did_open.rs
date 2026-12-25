@@ -1112,9 +1112,13 @@ mod tests {
             }
         });
         // A second reader is refused once the repair queues for the write side.
-        while lifecycle.try_read().is_ok() {
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lifecycle.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the repair waits for the lifecycle lock");
 
         drop(
             tokio::time::timeout(std::time::Duration::from_secs(1), edit_lock.lock())
