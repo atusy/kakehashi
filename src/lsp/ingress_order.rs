@@ -1866,6 +1866,32 @@ mod tests {
         assert_eq!(started.load(Ordering::Relaxed), 4, "the slot is free again");
     }
 
+    #[tokio::test]
+    async fn a_message_that_the_transport_runs_keeps_its_slot() {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut gate = IngressOrderGate::build(
+            Answering({
+                let started = Arc::clone(&started);
+                move || {
+                    let started = Arc::clone(&started);
+                    async move {
+                        started.fetch_add(1, Ordering::Relaxed);
+                        std::future::pending().await
+                    }
+                }
+            }),
+            None,
+            1,
+        );
+        let mut running = gate.call(request("textDocument/hover", 1));
+        assert!(futures::poll!(running.as_mut()).is_pending());
+
+        let _waiting = gate.call(request("textDocument/hover", 2));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        assert_eq!(started.load(Ordering::Relaxed), 1);
+    }
+
     /// A message that arrived without a slot can have one by the time of the edit.
     /// Starting only those behind it would swap two changes of the settings.
     #[tokio::test]
