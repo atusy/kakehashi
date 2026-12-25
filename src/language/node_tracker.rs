@@ -1952,6 +1952,7 @@ mod tests {
     fn a_region_batch_from_before_a_close_is_refused() {
         let tracker = NodeTracker::new();
         let uri = test_uri("batch_before_close");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")])[0];
         let latch = tracker.mint_epoch(&uri);
         tracker.cleanup(&test_uri("another_document"), 1);
 
@@ -1963,10 +1964,11 @@ mod tests {
                 is_live: &|| true,
                 text: BLANK,
             },
-            [(10, 20, "code", 0, "lua")],
+            [(30, 40, "code", 0, "lua")],
         );
 
         assert_eq!(refused, None);
+        assert!(tracker.lookup_node(&uri, &region).is_some());
     }
 
     /// Mint `keys` as a request does, which need not name every region.
