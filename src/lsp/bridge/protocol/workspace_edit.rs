@@ -608,8 +608,10 @@ pub(crate) fn text_edits_as_written(
     edits: Option<&Vec<TextEdit>>,
     offset: &RegionOffset,
 ) -> Option<Vec<TextEdit>> {
+    // The edits first: without any, the prefixes need not be read.
+    let edits = edits?;
     offset.line_prefixes()?;
-    edits.cloned()
+    Some(edits.clone())
 }
 
 /// `written` if placing the edits rewrote them rather than only translating
