@@ -711,15 +711,18 @@ fn keep_line_prefixes(
 
     let mut kept = Kept::Alone;
     let (first_text, first_break) = lines[0];
-    let own_if_short = prefixes.of_short_line(start_line);
-    let own = own_if_short.unwrap_or(uniform);
+    let other = prefixes
+        .of_other_line(start_line)
+        .filter(|_| at_line_start(start, start_line));
+    let own_if_not_uniform = prefixes.of_short_line(start_line).or(other);
+    let own = own_if_not_uniform.unwrap_or(uniform);
     let mut start_character = start.character;
-    // A short prefix, with text about to stand behind it? When the edit joins
+    // Another prefix, with text about to stand behind it? When the edit joins
     // lines, the text may be what the range's last line keeps: a short
     // line's is none, any other line's is not known here and counts.
     let joins_text =
         lines.len() == 1 && end_line != start_line && prefixes.of_short_line(end_line).is_none();
-    if own_if_short.is_some() && (!first_text.is_empty() || joins_text) {
+    if own_if_not_uniform.is_some() && (!first_text.is_empty() || joins_text) {
         if !at_line_start(start, start_line) {
             return None;
         }
@@ -2085,6 +2088,25 @@ mod tests {
         assert_eq!(
             host_after(&two_blanks, &[text_edit((1, 0), (2, 0), "")]).as_deref(),
             Some("> ```lua\n> a\n>\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn placing_leaves_a_complete_blank_line_its_own_indentation() {
+        // The first tab is the item's indentation, the second the region's.
+        let region = prefixed_region("  ", &[("  ", "a"), ("\t", "\t")], true);
+        assert_eq!(
+            host_after(&region, &[text_edit((1, 0), (1, 0), "x\n")]).as_deref(),
+            Some("  ```lua\n  a\n  x\n\t\t\n  ```\n")
+        );
+        assert_eq!(
+            host_after(&region, &[text_edit((1, 0), (1, 1), "x\ny")]).as_deref(),
+            Some("  ```lua\n  a\n  x\n  y\n  ```\n")
+        );
+        // Behind its whitespace, the line stays as it is.
+        assert_eq!(
+            host_after(&region, &[text_edit((1, 1), (1, 1), "x\ny")]).as_deref(),
+            Some("  ```lua\n  a\n\t\tx\n  y\n  ```\n")
         );
     }
 
