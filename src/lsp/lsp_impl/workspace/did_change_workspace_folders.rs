@@ -868,14 +868,11 @@ mod tests {
         )
         .await;
         let server = service.inner();
-        let before = server.settings_manager.load_settings_pair();
+        let before = generations(server);
 
         pull_now(server).await;
 
-        assert!(
-            Arc::ptr_eq(&before, &server.settings_manager.load_settings_pair()),
-            "an answer that changes no layer must not republish the settings"
-        );
+        assert_eq!(generations(server), before);
     }
 
     /// An answer asked for one root and arriving after the session moved to
@@ -959,18 +956,26 @@ mod tests {
     /// anything, which would reparse every open document. It is still the
     /// moment kakehashi looks at its parser and query files again, as an
     /// identical push is: a parser that appeared since is loaded, or its
-    /// problem reported.
+    /// problem reported. So is an answer of editor keys only, which is what an
+    /// editor repeats for a user who configures kakehashi elsewhere.
+    #[rstest::rstest]
+    #[case::same_settings(language_server("same-server"))]
+    #[case::editor_keys_only(serde_json::json!({ "trace": { "server": "off" } }))]
     #[tokio::test]
     #[serial(xdg_env)]
-    async fn an_unchanged_answer_reloads_only_once_a_parser_file_changed() {
+    async fn an_unchanged_answer_reloads_only_once_a_parser_file_changed(
+        #[case] answer: serde_json::Value,
+    ) {
         let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
         let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
         let first = tempfile::tempdir().expect("failed to create workspace dir");
         let parser = first.path().join("zz.so");
 
-        let (service, _pulls) = initialized_server_answering(
+        let (service, _pulls) = initialized_server_holding_answers(
             serde_json::json!([folder(first.path(), "first")]),
-            vec![serde_json::json!({ "languages": { "zz": { "parser": parser } } })],
+            Some(serde_json::json!({ "languages": { "zz": { "parser": parser } } })),
+            vec![section(answer)],
+            None,
         )
         .await;
         let server = service.inner();
