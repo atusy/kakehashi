@@ -467,7 +467,7 @@ pub(crate) struct KakehashiEnvelope {
     /// cannot be told apart from text that starts its lines with whitespace
     /// of its own, so it cannot be undone or skipped by looking at the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub written_additional_text_edits: Option<Vec<TextEdit>>,
+    pub(super) written_additional_text_edits: Option<Vec<TextEdit>>,
     /// Host-layer item (`bridge._self`, #958): it is already in host
     /// coordinates, so `completionItem/resolve` routes to the host server
     /// VERBATIM — no virtual URI, region, or offset translation.

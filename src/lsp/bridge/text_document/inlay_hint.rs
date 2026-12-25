@@ -92,7 +92,7 @@ pub(crate) struct InlayHintEnvelope {
     /// answer with text it never wrote, which would then be given the
     /// prefixes a second time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) written_text_edits: Option<Vec<TextEdit>>,
+    written_text_edits: Option<Vec<TextEdit>>,
 }
 
 fn is_false(value: &bool) -> bool {
