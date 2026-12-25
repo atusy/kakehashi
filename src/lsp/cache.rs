@@ -376,6 +376,8 @@ impl CacheCoordinator {
                 // epoch-gated like the commit below, and aborting (`None`)
                 // on refusal like it too: ran-and-empty must only be
                 // reported after the clear actually landed.
+                #[cfg(test)]
+                self.run_before_region_batch();
                 tracker.mint_named_batch_if_unshifted_for_incarnation(
                     uri,
                     entry_mint_epoch,
@@ -1210,6 +1212,18 @@ mod tests {
         assert_eq!(document.populate(text), None);
 
         assert_eq!(document.populate(text), Some(regions));
+    }
+
+    /// "No regions" would close every document of the host.
+    #[test]
+    fn a_reload_during_a_pass_without_regions_refuses_it() {
+        let document = FencedDocument::new();
+        let cache = std::sync::Arc::clone(&document.cache);
+        *document.cache.before_region_batch.lock().unwrap() =
+            Some(Box::new(move || cache.bump_semantic_token_generation()));
+
+        assert_eq!(document.populate("no fences\n"), None);
+        assert_eq!(document.populate("no fences\n"), Some(Vec::new()));
     }
 
     #[test]
