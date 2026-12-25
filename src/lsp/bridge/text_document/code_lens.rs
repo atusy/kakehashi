@@ -888,6 +888,71 @@ mod tests {
         );
     }
 
+    /// A lens listed from a prepared text is stamped with the block's own
+    /// text, as one listed from the text as is: a resolve compares the block
+    /// it rebuilds from the host, which knows nothing of the prepared text.
+    #[tokio::test]
+    async fn a_lens_listed_from_a_prepared_text_is_stamped_with_the_blocks_own_text() {
+        use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
+        let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+        ]}]}))
+        .unwrap();
+        let dedented =
+            apply_prepare_result("  a", &VirtualLayout::single("  a"), Some(answer)).unwrap();
+        assert_eq!(dedented.text, "a");
+        let offset = RegionOffset::new(0, 0);
+        for (text, offset) in [
+            ("  a", offset.clone()),
+            (&*dedented.text, offset.with_prepared(dedented.map)),
+        ] {
+            let prepared = offset.prepared().is_some();
+            let pool = Arc::new(LanguageServerPool::preparing());
+            let key = ConnectionKey::for_server("lua-ls");
+            let handle = create_handle_advertising_resolve_methods(key.clone()).await;
+            pool.insert_connection(Arc::clone(&handle)).await;
+            let host_uri = Url::parse("file:///test.md").unwrap();
+            pool.open_host_incarnation(&host_uri, 1).await;
+            let upstream_id = UpstreamId::Number(80);
+            let request = {
+                let pool = Arc::clone(&pool);
+                let upstream_id = upstream_id.clone();
+                let text = RequestText::detached(text);
+                tokio::spawn(async move {
+                    pool.send_code_lens_request(
+                        "lua-ls",
+                        &crate::lsp::bridge::test_helpers::devnull_config_for_language("lua"),
+                        &host_uri,
+                        "lua",
+                        "01JPMQ8ZYYQA1W3AVPW4JDRZFR",
+                        offset,
+                        &text,
+                        Some(upstream_id),
+                        None,
+                    )
+                    .await
+                })
+            };
+            let downstream_id = wait_for_sent_request(&handle, &upstream_id).await;
+            let _ = handle.router().route(json!({
+                "jsonrpc": "2.0",
+                "id": downstream_id.as_i64(),
+                "result": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                    "data": { "token": 1 }
+                }]
+            }));
+            let listed = request.await.unwrap().unwrap().unwrap();
+            let envelope = extract_code_lens_envelope(&listed[0]).unwrap();
+            assert_eq!(envelope.offset.prepared, prepared);
+            assert_eq!(
+                envelope.text_stamp,
+                Some(crate::lsp::bridge::block_text_stamp("  a")),
+                "prepared: {prepared}"
+            );
+        }
+    }
+
     /// A resolve has no text check of its own: one whose reply was computed
     /// on a prepared text (sent before the resolve was queued, or after,
     /// once its region gained a peer) is dropped, its command computed on
