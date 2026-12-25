@@ -166,6 +166,12 @@ const OPEN_FENCE: Host = (
     1,
     "local x = 1\n``\n\nsome text\n",
 );
+const LIST_FENCE: (&str, u32, &str) = (
+    "- item\n\n  ```lua\n  local x = 1\n  print(x)\n  ```\n",
+    3,
+    "local x = 1\nprint(x)\n",
+);
+
 #[rstest::rstest]
 #[case::line_above_the_closing_fence(FENCE, &[((5, 0), (5, 0), "print(2)\n")], (3, "local x = 1\nprint(x)\nprint(2)\n"))]
 #[case::text_at_the_start(FENCE, &[((3, 0), (3, 0), "-- ")], (3, "-- local x = 1\nprint(x)\n"))]
@@ -173,6 +179,10 @@ const OPEN_FENCE: Host = (
 #[case::first_character_deleted(FENCE, &[((3, 0), (3, 1), "")], (3, "ocal x = 1\nprint(x)\n"))]
 #[case::first_word_replaced(FENCE, &[((3, 0), (3, 5), "global")], (3, "global x = 1\nprint(x)\n"))]
 #[case::first_line_deleted(FENCE, &[((3, 0), (4, 0), "")], (3, "print(x)\n"))]
+// Neovim's `O`: the replaced line break is that of the fence.
+#[case::line_above_the_first(FENCE, &[((2, 6), (3, 0), "\n\n")], (4, "\nlocal x = 1\nprint(x)\n"))]
+#[case::line_break_after_the_opener(FENCE, &[((2, 6), (2, 6), "\n")], (4, "\nlocal x = 1\nprint(x)\n"))]
+#[case::first_line_deleted_in_a_list(LIST_FENCE, &[((3, 0), (4, 0), "")], (3, "print(x)\n"))]
 #[case::fence_closed(OPEN_FENCE, &[((2, 2), (2, 2), "`")], (1, "local x = 1\n"))]
 fn e2e_an_edited_block_keeps_its_virtual_document(
     #[case] before: Host,

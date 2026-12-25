@@ -233,8 +233,9 @@ impl UriEntries {
     /// the tree can have the region somewhere else, and a request can add a key
     /// at coordinates an edit has already shifted.
     ///
-    /// Regions pair within one kind and layer if they alone share a start.
-    /// Anything less certain gets a new id.
+    /// Regions pair within one kind and layer: first those that alone share a
+    /// start, then those that overlap each other and no other. Anything less
+    /// certain gets a new id.
     fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
         let batch: HashSet<PositionKey> = batch.iter().copied().collect();
         let mut old: HashMap<PositionKey, TrackedUlid> = HashMap::new();
@@ -252,14 +253,15 @@ impl UriEntries {
         if old.is_empty() {
             return;
         }
-        let new: Vec<_> = batch
-            .into_iter()
-            .filter(|key| !self.forward.contains_key(key))
-            .collect();
-        for (old_key, new_key) in only_shared_starts(old.keys(), &new) {
-            if let Some(tracked) = old.remove(&old_key) {
-                // `new` holds only keys that nothing is tracked at.
-                let _ = self.insert(new_key, tracked);
+        let mut new: Vec<_> = batch.into_iter().collect();
+        for only_partners in [only_shared_starts, only_overlaps] {
+            new.retain(|key| !self.forward.contains_key(key));
+            let left: Vec<_> = old.keys().copied().collect();
+            for (old_key, new_key) in only_partners(&left, &new) {
+                if let Some(tracked) = old.remove(&old_key) {
+                    // `new` holds only keys that nothing is tracked at.
+                    let _ = self.insert(new_key, tracked);
+                }
             }
         }
     }
@@ -375,12 +377,9 @@ impl PositionKey {
 
 /// The pairs of an `old` and a `new` region that are the only ones of their kind
 /// and layer at a start.
-fn only_shared_starts<'a>(
-    old: impl IntoIterator<Item = &'a PositionKey>,
-    new: impl IntoIterator<Item = &'a PositionKey>,
-) -> Vec<(PositionKey, PositionKey)> {
-    fn by_start<'a>(
-        keys: impl IntoIterator<Item = &'a PositionKey>,
+fn only_shared_starts(old: &[PositionKey], new: &[PositionKey]) -> Vec<(PositionKey, PositionKey)> {
+    fn by_start(
+        keys: &[PositionKey],
     ) -> HashMap<(usize, &'static str, usize), Option<PositionKey>> {
         let mut only = HashMap::new();
         for key in keys {
@@ -395,6 +394,37 @@ fn only_shared_starts<'a>(
     by_start(old)
         .into_iter()
         .filter_map(|(start, old)| Some((old?, (*new.get(&start)?)?)))
+        .collect()
+}
+
+/// The pairs of an `old` and a `new` region of one kind and layer that overlap
+/// each other and no other region of either side.
+fn only_overlaps(old: &[PositionKey], new: &[PositionKey]) -> Vec<(PositionKey, PositionKey)> {
+    let mut regions: Vec<(PositionKey, bool)> = old.iter().map(|key| (*key, true)).collect();
+    regions.extend(new.iter().map(|key| (*key, false)));
+    regions.sort_unstable_by_key(|(key, _)| (key.kind, key.layer, key.start_byte, key.end_byte));
+
+    // Regions that overlap directly or through others, with where the last ends.
+    let mut groups: Vec<(usize, Vec<(PositionKey, bool)>)> = Vec::new();
+    for region in regions {
+        let key = region.0;
+        match groups.last_mut() {
+            Some((end_byte, group))
+                if (group[0].0.kind, group[0].0.layer) == (key.kind, key.layer)
+                    && key.start_byte < *end_byte =>
+            {
+                *end_byte = key.end_byte.max(*end_byte);
+                group.push(region);
+            }
+            _ => groups.push((key.end_byte, vec![region])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|(_, group)| match group[..] {
+            [(old, true), (new, false)] | [(new, false), (old, true)] => Some((old, new)),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1923,6 +1953,10 @@ mod tests {
     #[case::text_replaced_across_the_start(&[(8, 12, 9)], (8, 17))]
     #[case::text_replaced_across_the_end(&[(18, 25, 19)], (10, 19))]
     #[case::ended_by_text_inside_it(&[(15, 15, 18)], (10, 16))]
+    #[case::text_replaced_up_to_the_start(&[(9, 10, 11)], (10, 21))]
+    #[case::text_added_before_the_start(&[(9, 9, 10)], (10, 21))]
+    #[case::first_line_deleted_behind_a_prefix(&[(10, 15, 10)], (12, 15))]
+    #[case::moved_by_text_added_at_the_start(&[(10, 10, 13)], (13, 23))]
     #[case::text_added_at_both_edges(&[(20, 20, 25), (10, 10, 13)], (10, 28))]
     #[case::text_added_at_the_start_and_removed(&[(10, 10, 13), (10, 13, 10)], (10, 20))]
     fn a_region_keeps_its_id(
@@ -1986,6 +2020,9 @@ mod tests {
     #[rstest::rstest]
     #[case::several_regions_it_can_be(&[(10, 20)], &[(10, 25), (10, 30)])]
     #[case::several_regions_that_can_be_it(&[(10, 20), (10, 22)], &[(10, 30)])]
+    #[case::it_overlaps_several(&[(10, 30)], &[(12, 18), (20, 28)])]
+    #[case::several_overlap_it(&[(10, 14), (16, 20)], &[(8, 30)])]
+    #[case::it_only_touches_it(&[(10, 14)], &[(14, 20)])]
     fn an_ambiguous_region_gets_a_new_id(
         #[case] before: &[(usize, usize)],
         #[case] in_tree: &[(usize, usize)],

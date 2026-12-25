@@ -83,7 +83,8 @@ An edit alone does not say whether text put at an edge belongs to the region. Fo
 The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
 
 1. by exact key;
-2. among the rest, a region and a key that alone share a START.
+2. among the rest, a region and a key that alone share a START;
+3. among the rest, a region and a key that overlap each other and no other one. The START of a block can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment.
 
 Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload replaced the query it read.
 
