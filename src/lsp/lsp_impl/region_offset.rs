@@ -681,6 +681,23 @@ mod tests {
         );
     }
 
+    /// The escapes are excluded from the region and open every line of text,
+    /// as a container's prefix would. An added line must not get one.
+    #[test]
+    fn text_every_line_opens_with_is_not_repeated_on_added_lines() {
+        let host = "x = \"\"\"\n\\ta\n\\tb\n\"\"\"\n";
+        assert_eq!(
+            insert_at_line(
+                tree_sitter_python::LANGUAGE.into(),
+                PYTHON_STRING_QUERY,
+                host,
+                1,
+                "z\n"
+            ),
+            None
+        );
+    }
+
     /// The added line stands as the host writes its own blank lines.
     #[test]
     fn an_empty_line_added_to_a_nested_fence_gets_no_trailing_space() {
