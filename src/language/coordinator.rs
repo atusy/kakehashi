@@ -134,9 +134,10 @@ pub(crate) struct LanguageCoordinator {
     /// alive; dead entries are pruned on each settings load. Shared with
     /// [`Self::scratch_sharing_caches`] copies.
     compiled_queries: Arc<Mutex<CompiledQueries>>,
-    /// Set on a [`Self::scratch_sharing_caches`] copy: its load is a trial
-    /// whose events are discarded. It keeps the one warning a settings load
-    /// logs directly (deprecated `aliases`) out of the log; the query
+    /// Set on a [`Self::scratch_sharing_caches`] copy, whose load is not the
+    /// live one: a reload trial discards its events, and an install reports
+    /// those of the languages it changes. It keeps the one warning a settings
+    /// load logs directly (deprecated `aliases`) out of the log; the query
     /// loader's rare pattern-split and combination warnings still fire.
     is_trial: bool,
     /// The queries the latest [`Self::reload_would_change_languages`] trial
