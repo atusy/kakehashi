@@ -211,8 +211,8 @@ and [`textDocument/prepareRename`](https://microsoft.github.io/language-server-p
 
 Renames a symbol within its embedded block. An edit that adds or joins lines
 in a block nested in a blockquote or a list item keeps the block's line prefix
-on them, as in formatting, when the block's edits come in one array with
-nothing beside them that touches the host document or any file. Spread over
+on them, as in formatting, when the block's edits come in one array, with no
+edit addressed to the host document and no file operation beside them. Spread over
 several `TextDocumentEdit`s, or beside host-addressed edits or a file
 operation, they must keep the prefixes as they come, or the whole rename is
 refused. Edits that the server addresses
@@ -241,15 +241,17 @@ front of it that the formatter never sees: `> `, or the item's indentation.
 An edit that adds, joins or removes lines there is rewritten to keep it. Each
 line it adds starts with that prefix; a line added empty usually gets it
 without its trailing whitespace (`>`, or nothing in a list item). Text put on
-one of the block's blank lines, which have only that shorter prefix, gets the
-rest of it.
+one of the block's blank lines that has only that shorter prefix gets the rest
+of it.
 
 A response whose edits would still corrupt the host document around the
 embedded block (escape the region, write onto the closing fence's line, or
-break line prefixes that cannot be restored — the block's lines do not all
-share one prefix made of `>` markers and indentation, or are all blank) is dropped **whole** — a
-formatter answer is one atomic diff, so applying only its safe edits could
-duplicate or lose content. The same rules cover range and on-type formatting.
+break line prefixes that cannot be restored) is dropped **whole** — a formatter
+answer is one atomic diff, so applying only its safe edits could duplicate or
+lose content. Prefixes can be restored when the block's lines of text share one
+made of `>` markers and indentation. They cannot when all lines are blank, when
+the text stands right behind the marker (`>a`), or when a line ends in a lone
+CR. The same rules cover range and on-type formatting.
 
 #### Host text on lines a formatter adds
 
@@ -302,8 +304,9 @@ on-type formatting, as long as the answer passes the other checks above.
 
 This differs from a fenced code block inside a Markdown blockquote. There the
 text before each line holds only `>` markers and indentation, so it is read as
-a line prefix and put back on the lines a formatter adds, under either server
-strategy and in range and on-type formatting.
+a line prefix and, where the rules above allow, put back on the lines a
+formatter adds, under either server strategy and in range and on-type
+formatting.
 
 ### Range formatting
 
@@ -409,9 +412,8 @@ Edit safety differs by layer and direction. An INJECTION-layer action edit
 that adds or joins lines in a block nested in a blockquote or a list item keeps
 the block's line prefix on them, as in formatting — in the initial response,
 after `codeAction/resolve`, and in a relayed `workspace/applyEdit` alike —
-under the same conditions as for a rename; otherwise they must keep the prefixes
-as they come. One
-that cannot be represented in the host document (touching another injection
+under the same conditions as for a rename; otherwise it must keep the prefixes
+as it comes. One that cannot be represented in the host document (touching another injection
 region, virtual-document file operations, escaping the block, or breaking line
 prefixes that cannot be restored) is
 rejected: in the initial response it surfaces as a disabled action where the

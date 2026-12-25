@@ -660,8 +660,9 @@ enum Kept {
 ///   blockquote, nothing in a list item).
 /// - **the line the range ends on** takes the region's prefix like an added
 ///   line — unless the new text ends with a line break right at that line's
-///   start. The line is then left exactly as it was: the range is drawn back
-///   to the line's first column, ahead of the prefix it has.
+///   start. The line is then left exactly as it was: a range from an earlier
+///   line is drawn back to its first column, ahead of the prefix it has, and
+///   an empty one repeats that prefix behind the new text.
 /// - **the line the range starts on** keeps its prefix in the host. If that
 ///   is a blank line's own prefix and the edit puts text there, the edit must
 ///   start at the line's start, and brings what is missing of the region's
