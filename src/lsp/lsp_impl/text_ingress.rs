@@ -168,8 +168,12 @@ impl TextIngress {
 
     /// Let a document notification take effect. `ticket` is its place among
     /// the notifications of the document. `None` for a message that does not
-    /// concern the text, or one the server is going to reject.
+    /// concern the text, or one that is malformed and never gets to a handler.
     pub(crate) fn arrive(&self, request: &Request, ticket: u64) -> Option<Arrival> {
+        if request.id().is_some() {
+            // Sent as a request, which these methods are not.
+            return None;
+        }
         match request.method() {
             "textDocument/didOpen" => {
                 // The server rejects an open that it cannot decode. If the
@@ -481,6 +485,29 @@ mod tests {
         edited.unwrap();
         synced.unwrap();
         assert_eq!(session.text().as_deref(), Some("third"), "applied once");
+    }
+
+    /// Its handler does not run, so nothing would close the documents of regions
+    /// that it removes.
+    #[tokio::test]
+    async fn a_change_sent_as_a_request_leaves_the_text_alone() {
+        let mut session = Session::start().await;
+        session.open("text").await.unwrap();
+
+        let params = json!({
+            "textDocument": { "uri": session.uri.as_str(), "version": 2 },
+            "contentChanges": [{ "text": "changed" }]
+        });
+        let rejected = session.gate.call(
+            Request::build("textDocument/didChange")
+                .params(params)
+                .id(2)
+                .finish(),
+        );
+
+        assert_eq!(session.text().as_deref(), Some("text"));
+        let response = rejected.await.unwrap().expect("a request is answered");
+        assert!(response.is_error());
     }
 
     #[tokio::test]
