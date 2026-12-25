@@ -79,28 +79,46 @@ impl Kakehashi {
         // in effect. Publishing it earlier would leave a rejected reload with
         // the new root over the old snapshot, so the next pushed layer would
         // anchor to a workspace the settings in effect know nothing about.
-        let client_layers = self
+        let root_changed = *self.settings_manager.config_root() != config_root;
+        let mut layers = self
             .client_layers
             .read()
             .recover_poison("client_layers replay")
-            .to_fold_order();
-        match self
-            .recompose_settings(config_root.path.as_deref(), client_layers)
-            .await
-        {
-            Ok(super::recompose::Recomposed {
-                raw,
-                settings,
-                base,
-            }) => {
+            .clone();
+        let mut recomposed = self
+            .recompose_settings(config_root.path.as_deref(), layers.to_fold_order())
+            .await;
+        // The previous root's answer is only a stand-in until the new root's
+        // arrives (see below). When the new root's files are not valid under
+        // it, it goes now: rejecting the switch instead would also skip the
+        // pull that replaces it, and keep the session in the project it left.
+        if root_changed && recomposed.settings.is_err() && layers.replace_pulled(None) {
+            recomposed = self
+                .recompose_client_layers(
+                    recomposed.base,
+                    config_root.path.as_deref(),
+                    layers.to_fold_order(),
+                )
+                .await;
+        }
+        let super::recompose::Recomposed {
+            raw,
+            settings,
+            base,
+        } = recomposed;
+        match settings {
+            Ok(settings) => {
                 // The files were read for the new root: the prefix a later
                 // client-layer rebuild resumes from is theirs now.
                 *self
                     .settings_base
                     .write()
                     .recover_poison("settings_base root change") = base;
+                *self
+                    .client_layers
+                    .write()
+                    .recover_poison("client_layers root change") = layers;
                 let warnings = Self::misconfigured_settings_warnings(&settings);
-                let root_changed = *self.settings_manager.config_root() != config_root;
                 self.settings_manager.set_config_root(config_root);
                 self.apply_raw_settings_locked(
                     &reload,

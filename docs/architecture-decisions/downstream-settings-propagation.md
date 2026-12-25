@@ -238,12 +238,15 @@ The following are **deferred** and intentionally out of scope:
   or query file changed on disk, or a failed load or query repair waits for a
   retry.
 
-  Until that answer arrives, the previous answer stays in effect — it was
-  read for the old root, and the reload replays it anchored to the new one.
-  It is kept as the last known answer rather than withdrawn at the reload:
-  withdrawing would run one reload without the client's configuration,
-  tearing down and respawning every bridge server configured only through
-  the editor on each folder switch, to cover a re-pull failing. If the re-pull
+  Until that answer arrives, the previous answer stays in effect — it was read
+  for the old root, and the reload replays it anchored to the new one. It is
+  kept as the last known answer rather than withdrawn at the reload:
+  withdrawing would run one reload without the client's configuration, tearing
+  down and respawning every bridge server configured only through the editor on
+  each folder switch, to cover a re-pull failing. The one exception is a
+  project whose files are not valid under the old answer: the answer is
+  withdrawn at the reload then, because rejecting the reload would also skip
+  the re-pull and keep the session in the project it left. If the re-pull
   answers `null`, errors, or times out, the old root's answer therefore keeps
   applying. That differs from an answer that *arrives* for a root the session
   has left, which is discarded (see `scopeUri` below).

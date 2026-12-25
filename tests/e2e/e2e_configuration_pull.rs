@@ -244,3 +244,44 @@ fn switching_to_a_project_with_an_invalid_file_is_reported() {
         "shown: {shown}"
     );
 }
+
+/// Each project is fine on its own; only the previous project's answer over
+/// the new project's file is not. That answer is about to be replaced anyway,
+/// so it must not keep the session in the project it left.
+#[test]
+fn the_previous_projects_answer_does_not_prevent_the_switch() {
+    let quick = TempDir::new().unwrap();
+    let slow = TempDir::new().unwrap();
+    std::fs::write(
+        slow.path().join("kakehashi.toml"),
+        "[features.\"textDocument/publishDiagnostics\"]\ndebounceMs = 400\n",
+    )
+    .unwrap();
+    let mut client = start(
+        &quick,
+        Value::Null,
+        publish_diagnostics(json!({ "maxWaitMs": 200 })),
+    );
+    let timing = |settings: &Value, key: &str| {
+        settings["features"]["textDocument/publishDiagnostics"][key].clone()
+    };
+    poll_settings(&mut client, "the answer should apply", |settings| {
+        timing(settings, "maxWaitMs") == 200
+    });
+
+    switch_project(&mut client, &quick, &slow);
+    let (id, params, shown) = client
+        .wait_for_server_request_watching(
+            "workspace/configuration",
+            Duration::from_secs(10),
+            &["window/showMessage"],
+        )
+        .expect("kakehashi should ask for the new project");
+    client.send_response(id, json!([null]));
+
+    assert_eq!(params["items"][0]["scopeUri"], folder(&slow)["uri"]);
+    assert!(shown.is_empty(), "nothing is wrong: {shown:?}");
+    poll_settings(&mut client, "the new project should apply", |settings| {
+        timing(settings, "debounceMs") == 400
+    });
+}

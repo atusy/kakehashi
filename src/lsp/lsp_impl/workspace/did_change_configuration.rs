@@ -585,11 +585,16 @@ impl Kakehashi {
         if !layers.replace_pulled(parsed) {
             return;
         }
-        match self
-            .recompose_client_layers(asked_at.path.as_deref(), layers.to_fold_order())
-            .await
-        {
-            Ok(super::recompose::Recomposed { raw, settings, .. }) => {
+        let base = self
+            .settings_base
+            .read()
+            .recover_poison("settings_base pull")
+            .clone();
+        let super::recompose::Recomposed { raw, settings, .. } = self
+            .recompose_client_layers(base, asked_at.path.as_deref(), layers.to_fold_order())
+            .await;
+        match settings {
+            Ok(settings) => {
                 // Committed under the same transaction that publishes the
                 // rebuilt settings, so the retained layers never describe a
                 // snapshot other than the one in effect.
