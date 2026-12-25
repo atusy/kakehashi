@@ -15,7 +15,8 @@
 //!   exception, because the previous lifetime may still be closing. Edits and
 //!   saves behind it are queued, and requests that are not gated below wait
 //!   until it is stored.
-//! - **Tickets are assigned there**, for the work that has to wait:
+//! - **Tickets are assigned there**, for the work that has to wait. Messages take
+//!   part in one of two roles:
 //!
 //! - **Writers** (`didOpen` / `didChange` / `didSave` / `didClose`) take the next ticket
 //!   and run only after the previous writer for the same document finished,
@@ -51,8 +52,8 @@
 //!
 //! Everything else passes through, apart from the wait for a pending open.
 //!
-//! **An edit first starts what arrived before it.** The transport reads all
-//! messages there are before it polls their futures, so a request can still be
+//! **An edit first starts what arrived before it.** The transport can read
+//! many messages before it polls their futures, so a request can still be
 //! untouched when the `didChange` behind it arrives. The gate then runs every such
 //! message, in order, up to its first wait, and only afterwards changes the text.
 //! In that first step a request takes the text it answers for and its parse
@@ -93,8 +94,9 @@ const EDIT_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 tokio::task_local! {
     /// The current writer's ingress ticket, scoped around the gated handler
-    /// future so the `didOpen` / `didChange` handler can stamp the parse it
-    /// schedules with the wire-order ticket. Read via [`current_writer_ticket`].
+    /// future so the `didOpen` handler can stamp the parse it schedules with the
+    /// wire-order ticket. (The gate itself hands on the ticket of a `didChange`,
+    /// when it applies the edit.) Read via [`current_writer_ticket`].
     ///
     /// Deliberately bridges gate→handler only: the handler reads it and threads
     /// the ticket down to `parse_document` as an explicit value, so the parse can
@@ -418,9 +420,9 @@ fn behind_open<R: 'static, E: 'static>(
 /// document snapshot (#568), and so is `textDocument/inlayHint`, whose
 /// accept-time edits and resolve stamp are computed against it, and
 /// `textDocument/codeLens` and `textDocument/documentLink`, whose items are
-/// stamped with their block's text: overtaking an edit, they would be stamped
-/// with the text before it, and the resolve would refuse them although nothing
-/// was edited since. `codeLens/resolve`, `codeAction/resolve`,
+/// stamped with their block's text. They always read the text with the edits
+/// before them; the barrier adds what the handlers of those edits do.
+/// `codeLens/resolve`, `codeAction/resolve`,
 /// `documentLink/resolve`, `inlayHint/resolve` and `completionItem/resolve` are readers too (#355, #568):
 /// their freshness gates read tracker/document
 /// document snapshot (#568). `codeLens/resolve`, `codeAction/resolve`, and
@@ -436,7 +438,7 @@ fn behind_open<R: 'static, E: 'static>(
 /// full `kakehashi/node` family is gated too (#698). Its tracker and
 /// incarnation checks catch staleness only after a lifecycle writer has run;
 /// without this barrier a following node request can overtake a wire-order
-/// `didChange`/`didClose` and observe the pre-writer document.
+/// `didClose` and observe the document before it.
 ///
 /// Every other *request* with a `textDocument.uri` is [`Role::BehindEdit`].
 /// There is no list of these methods, because each of them is about the text the
@@ -1075,7 +1077,7 @@ mod tests {
         assert!(matches!(close, Some(Role::Writer { close: true, .. })));
 
         // didOpen is a non-close writer (#374): it must serialize ahead of a
-        // following didChange (so the change sees the inserted+parsed document)
+        // following didChange (so the change's side effects follow the open's)
         // and behind a preceding didClose (so a reopen lands after the close).
         let open = classify(&notification("textDocument/didOpen", URI));
         assert!(
@@ -1525,10 +1527,9 @@ mod tests {
 
     #[tokio::test]
     async fn gate_runs_change_only_after_preceding_open() {
-        // open→change race (#374): a didChange first-polled before didOpen
-        // misses the document and discards the edit. With didOpen gated as a
-        // writer, the change waits for the open's ticket, so it sees the
-        // inserted + parsed document.
+        // open→change race (#374): the handler of a didChange first-polled
+        // before didOpen misses the document. With didOpen gated as a writer, it
+        // waits for the open's ticket, so its side effects follow the open's.
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let mut gate = IngressOrderGate::ordering_only(MockInner {

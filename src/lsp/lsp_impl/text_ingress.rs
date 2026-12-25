@@ -1,8 +1,8 @@
 //! Changing the stored text in the order the client's messages arrive.
 //!
-//! The ingress gate calls this synchronously for every message, before any
-//! handler runs, so a request can never see a document without an edit that
-//! was sent before it. Handlers keep the work that has to wait for something.
+//! The ingress gate calls this synchronously for every document notification,
+//! before the message's handler and any later message, so a request can never see
+//! an open document without an edit that was sent before it. Handlers keep the work that has to wait for something.
 //! A handler that runs without the gate (one-shot CLI, unit tests) finds that
 //! nothing was done on arrival and does the same step itself.
 
@@ -43,7 +43,7 @@ pub(crate) struct SavedText {
 }
 
 /// Filled once the message took effect; stays empty when the document was not
-/// open. The handler starts after that point, so it never has to wait for it.
+/// open, or when the open before it ended without storing its text. The handler starts after that point, so it never has to wait for it.
 type Slot<T> = Arc<OnceLock<T>>;
 
 /// What the gate hands from a message's arrival to its handler.
@@ -208,8 +208,8 @@ impl TextIngress {
         }
     }
 
-    /// Wait until the text of a `didOpen` that arrived before `request` is
-    /// stored. `None` when there is none.
+    /// A receiver that closes once the text of a `didOpen` that arrived before
+    /// `request` is stored, or that open failed. `None` when there is none.
     pub(crate) fn pending_open(&self, request: &Request) -> Option<watch::Receiver<()>> {
         let pending = self
             .pending
