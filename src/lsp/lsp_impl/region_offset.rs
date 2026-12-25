@@ -365,6 +365,22 @@ pub(super) mod test_support {
     impl HostWithBlock {
         /// The document is parsed; no connection has the block open yet.
         pub(in crate::lsp::lsp_impl) fn new() -> Self {
+            Self::with_bridge(BridgeCoordinator::new(), TEXT)
+        }
+
+        /// Like [`Self::new`], where a peer can prepare the block, whose first
+        /// line is indented by two columns: `x` is its virtual `(0, 8)-(0, 9)`,
+        /// and `(0, 6)-(0, 7)` in the text [`Self::send_prepared`] sends.
+        pub(in crate::lsp::lsp_impl) fn preparing() -> Self {
+            let pool = Arc::new(crate::lsp::bridge::LanguageServerPool::preparing());
+            let cancel = crate::lsp::CancelForwarder::new(Arc::clone(&pool));
+            Self::with_bridge(
+                BridgeCoordinator::with_cancel_forwarder(pool, cancel),
+                &TEXT.replacen("local x", "  local x", 1),
+            )
+        }
+
+        fn with_bridge(bridge: BridgeCoordinator, text: &str) -> Self {
             let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
             let query = tree_sitter::Query::new(
                 &grammar,
@@ -381,12 +397,12 @@ pub(super) mod test_support {
                 .insert_injection_query("markdown".to_string(), Arc::new(query));
 
             let documents = Arc::new(DocumentStore::new());
-            let bridge = Arc::new(BridgeCoordinator::new());
+            let bridge = Arc::new(bridge);
             let url = Url::parse("file:///project/doc.md").unwrap();
-            let tree = parse(&grammar, TEXT);
+            let tree = parse(&grammar, text);
             let incarnation = documents.insert(
                 url.clone(),
-                TEXT.to_string(),
+                text.to_string(),
                 Some("markdown".to_string()),
                 Some(tree.clone()),
             );
@@ -396,7 +412,7 @@ pub(super) mod test_support {
                 bridge.node_tracker(),
                 &url,
                 &tree,
-                TEXT,
+                text,
                 &query,
                 incarnation,
             )
@@ -413,7 +429,7 @@ pub(super) mod test_support {
                 bridge,
                 virtual_uri,
                 url,
-                text: TEXT.to_string(),
+                text: text.to_string(),
                 grammar,
             }
         }
@@ -469,6 +485,52 @@ pub(super) mod test_support {
                     &self.content(),
                 )
                 .await;
+        }
+
+        /// Send `connection`, which has the block open, its current text
+        /// prepared by removing the first line's indent. Returns the stamp of
+        /// a request this process sends from now on.
+        pub(in crate::lsp::lsp_impl) fn send_prepared(
+            &self,
+            connection: &ConnectionKey,
+            connection_generation: u64,
+        ) -> crate::lsp::diagnostic_cache::HeldStamp {
+            use crate::lsp::bridge::{Observed, VirtualLayout, apply_prepare_result};
+            let content = self.content();
+            let answer = serde_json::from_value(serde_json::json!({ "segments": [{
+                "type": "content",
+                "changes": [{
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 2 }
+                    },
+                    "newText": ""
+                }]
+            }] }))
+            .expect("valid answer");
+            let prepared =
+                apply_prepare_result(&content, &VirtualLayout::single(&content), Some(answer))
+                    .expect("the indent can be removed");
+            assert_ne!(prepared.text, content);
+            self.bridge.record_sent_prepared_for_test(
+                &self.virtual_uri,
+                connection,
+                &prepared.text,
+                &prepared.map,
+            );
+            let held = self
+                .bridge
+                .pool()
+                .held_text(&self.virtual_uri.to_uri_string(), connection)
+                .expect("recorded");
+            crate::lsp::diagnostic_cache::HeldStamp {
+                connection: connection.clone(),
+                observed: Observed::Through {
+                    generation: held.generation,
+                    incarnation: connection_generation,
+                },
+                origin: None,
+            }
         }
 
         /// Replace the process of `connection` by one that has the block open
