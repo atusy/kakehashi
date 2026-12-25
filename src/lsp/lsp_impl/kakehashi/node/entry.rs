@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::language::loader::static_node_kind;
 use crate::lsp::lsp_impl::kakehashi::node::injection_stack::injection_stack_at;
+use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
 use crate::lsp::lsp_impl::{Kakehashi, uri_to_url};
 use crate::text::PositionMapper;
 
@@ -282,10 +283,13 @@ impl Kakehashi {
         let generation = self.cache.semantic_token_generation();
         let snapshot_for_layers = std::sync::Arc::clone(&snapshot);
         let uri_for_walk = uri.clone();
-        let Some(mint_epoch) = self
-            .node_mint_epoch(&uri, incarnation, snapshot.parsed_version)
-            .await
-        else {
+        let Some(mint_epoch) = mint_epoch_at_revision(
+            &self.documents,
+            self.bridge.node_tracker(),
+            &uri,
+            incarnation,
+            snapshot.parsed_version,
+        ) else {
             return Ok(Value::Null);
         };
         let result = self
@@ -401,8 +405,9 @@ impl Kakehashi {
             return Ok(Value::Null);
         };
         if let Some((scopes, unresolved)) = scopes {
-            // Match captures' retirement discipline: neither an edit nor query
-            // publication may supersede the complete geometry before pruning.
+            // Match captures' retirement discipline: the parser pool's lock keeps
+            // query publication out before pruning. An edit changes the mint
+            // epoch, and the pruning is then refused.
             let edit_lock = self.documents.edit_lock(&uri);
             let _edit_guard = edit_lock.lock().await;
             let current = self.documents.latest_snapshot(&uri).is_some_and(|view| {
@@ -432,27 +437,6 @@ impl Kakehashi {
             }
         }
         Ok(result)
-    }
-
-    /// Read the tracker epoch and document revision under the edit lock so
-    /// tracker shifting cannot admit coordinates from the pre-edit snapshot.
-    async fn node_mint_epoch(
-        &self,
-        uri: &Url,
-        incarnation: u64,
-        parsed_version: u64,
-    ) -> Option<(u64, u64)> {
-        let edit_lock = self.documents.edit_lock(uri);
-        let _edit_guard = edit_lock.lock().await;
-        let latch = self.bridge.node_tracker().mint_epoch(uri);
-        let latest = self.documents.latest_snapshot(uri);
-        let current = latest.as_ref().is_some_and(|view| {
-            view.slot.current_incarnation == incarnation && view.content_version == parsed_version
-        });
-        if latest.is_none() {
-            self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
-        }
-        current.then_some(latch)
     }
 
     /// Host-layer lookup, factored out so the no-injection request keeps
@@ -873,37 +857,6 @@ mod tests {
                 .documents
                 .update_document(uri.clone(), text.clone(), None);
         }
-    }
-
-    #[tokio::test]
-    async fn node_mint_epoch_waits_for_the_complete_document_edit() {
-        let (service, _socket) = LspService::new(Kakehashi::new);
-        let server = service.inner();
-        let uri = Url::parse("file:///mint-gate.rs").unwrap();
-        let incarnation =
-            server
-                .documents
-                .insert(uri.clone(), "old".into(), Some("rust".into()), None);
-        let initial = server.node_mint_epoch(&uri, incarnation, 0).await;
-        assert!(initial.is_some());
-        let lock = server.documents.edit_lock(&uri);
-        let guard = lock.lock().await;
-        server.bridge.node_tracker().apply_input_edits(
-            &uri,
-            &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
-        );
-        // didChange has shifted the tracker but has not published its content
-        // version yet. A node request must not accept this intermediate pair.
-        let mut gate = Box::pin(server.node_mint_epoch(&uri, incarnation, 0));
-        assert!(futures::poll!(gate.as_mut()).is_pending());
-        server
-            .documents
-            .update_document(uri.clone(), "new".into(), None);
-        drop(guard);
-        assert!(
-            gate.await.is_none(),
-            "the completed edit supersedes the old snapshot"
-        );
     }
 
     #[tokio::test]

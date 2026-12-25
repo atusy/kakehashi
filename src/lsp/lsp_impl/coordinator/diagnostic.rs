@@ -1,6 +1,5 @@
 use crate::config::settings::ResolvedAggregationConfig;
 use crate::document::DocumentStore;
-use crate::language::InjectionResolver;
 use crate::language::LanguageCoordinator;
 use crate::lsp::aggregation::server::{expand_priorities, truncate_entries};
 use crate::lsp::bridge::{BridgeCoordinator, ResolvedServerConfig};
@@ -11,6 +10,7 @@ use crate::text::terminal::escape_terminal_controls;
 use url::Url;
 
 use crate::lsp::lsp_impl::Kakehashi;
+use crate::lsp::lsp_impl::snapshot_read::resolve_regions_at_revision;
 use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshot, DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics,
 };
@@ -120,9 +120,10 @@ async fn commit_synthetic_diagnostics_when_current(
     outcome: PullLayerOutcome,
 ) {
     // Keep the saved-lineage check and cache/wire commit in the same edit-lock
-    // critical section. A didChange therefore either aborts this task before
-    // mutating the document, or runs strictly after the saved diagnostics have
-    // been published; it cannot let an older pull overwrite a newer edit.
+    // critical section, so that a close clears what is committed here. An edit
+    // does not wait for the lock: it can abort this task even while it sends.
+    // The wire gate then still counts the send as owed, and the next publish
+    // makes up for it.
     let edit_lock = documents.edit_lock(uri);
     let edit_guard = edit_lock.lock().await;
     let is_current = documents.get(uri).is_some_and(|document| {
@@ -449,7 +450,7 @@ impl DiagnosticSnapshotPreparer {
         // Virt layer: `None` = the document can never have virt diagnostics
         // (no injection query), distinct from `Some(vec![])` = gated off or
         // currently no regions (publish-empty-to-clear).
-        let virt_contexts: Option<Vec<DocumentRequestContext>> = if !layer_cfg
+        let virt_layer: Option<Option<Vec<DocumentRequestContext>>> = if !layer_cfg
             .allows(crate::config::settings::LayerSource::Virt)
         {
             log::debug!(
@@ -457,7 +458,7 @@ impl DiagnosticSnapshotPreparer {
                 "virt layer disabled for {} via layers.aggregation priorities",
                 escape_terminal_controls(&language_name)
             );
-            Some(Vec::new())
+            Some(Some(Vec::new()))
         } else {
             self.language
                 .injection_query(&language_name)
@@ -470,7 +471,9 @@ impl DiagnosticSnapshotPreparer {
                         .current_resolved_regions(uri, self.cache.semantic_token_generation())
                     {
                         Some(regions) => regions,
-                        None => std::sync::Arc::new(InjectionResolver::resolve_all(
+                        // Overtaken by an edit: its parse schedules a new pull.
+                        None => std::sync::Arc::new(resolve_regions_at_revision(
+                            &self.documents,
                             &self.language,
                             self.bridge.node_tracker(),
                             uri,
@@ -478,7 +481,8 @@ impl DiagnosticSnapshotPreparer {
                             snapshot.text(),
                             injection_query.as_ref(),
                             snapshot.incarnation(),
-                        )),
+                            content_version,
+                        )?),
                     };
 
                     let mut contexts = Vec::new();
@@ -587,8 +591,12 @@ impl DiagnosticSnapshotPreparer {
                             client_progress_token: None,
                         });
                     }
-                    contexts
+                    Some(contexts)
                 })
+        };
+        let virt_contexts = match virt_layer {
+            Some(contexts) => Some(contexts?),
+            None => None,
         };
 
         // Host layer (host-document-bridge): participates when listed in the
@@ -803,7 +811,7 @@ mod tests {
         );
         server
             .documents
-            .apply_edit(&uri, "# edited\n".to_string(), &[]);
+            .apply_edit(&uri, "# edited\n".to_string(), &[], || ());
         assert!(!document_matches_lineage(
             &server.documents.get(&uri).unwrap(),
             incarnation,

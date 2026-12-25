@@ -2,9 +2,8 @@
 
 use tower_lsp_server::ls_types::DidChangeTextDocumentParams;
 
+use super::super::text_ingress::change_on_arrival;
 use super::super::{Kakehashi, uri_to_url};
-use crate::language::node_tracker::EditInfo;
-use crate::lsp::text_sync::apply_content_changes_with_edits;
 
 impl Kakehashi {
     pub(crate) async fn did_change_impl(&self, params: DidChangeTextDocumentParams) {
@@ -16,101 +15,43 @@ impl Kakehashi {
             return;
         };
 
-        // Serialize edits to this document, acquired as the FIRST `.await` of
-        // the handler. `didChange` handlers are dispatched concurrently and the
-        // read-of-old-text → reparse → persist cycle below is not atomic, so
-        // without this a later edit can read the same stale base text as an
-        // earlier one and apply its range to the wrong state (corrupting the
-        // text, and — before clamping — panicking in `replace_range`). Taking
-        // the lock before any other `.await` removes the known pre-lock yield,
-        // so handlers acquire it in first-poll order. That is a strong practical
-        // mitigation, not a hard guarantee of JSON-RPC wire order (tower-lsp
-        // first-polls buffered futures); hard ingress-level ordering is tracked
-        // in https://github.com/atusy/kakehashi/issues/342. Other documents are
-        // unaffected.
+        // The text changed when this message arrived. What is left waits for
+        // the edit lock, behind a pass that may be sending to the virtual
+        // documents closed below.
         let edit_lock = self.documents.edit_lock(&uri);
         let _edit_guard = edit_lock.lock().await;
-
-        // Stop both the timer body and any already-registered collection from
-        // the previous edit before advancing the document version.
-        self.debounced_diagnostics.cancel(&uri);
-        // A save-triggered pull owns the exact saved incarnation/version. Abort
-        // it before changing the document so it cannot publish that old result
-        // after this edit. The later post-parse debounce installs the replacement.
-        self.synthetic_diagnostics.remove_document(&uri);
 
         self.notifier()
             .log_trace(format!("[DID_CHANGE] START uri={}", uri))
             .await;
 
-        // Retrieve the stored document's current text (the base for the diff). The
-        // language is re-detected by the off-ingress reparse from the stored
-        // `language_id`, so it is not needed here.
-        let old_text = {
-            let doc = self.documents.get(&uri);
-            match doc {
-                // `text_arc()` is a refcount bump, not a full copy of the pre-edit
-                // text — cheap on every keystroke (#498).
-                Some(d) => d.text_arc(),
-                None => {
-                    self.notifier()
-                        .log_warning("Document not found for change event")
-                        .await;
-                    // We created an edit-lock entry above for a document that
-                    // doesn't exist (a stray/reordered notification). Drop it so
-                    // the map can't grow unboundedly from such notifications.
-                    self.documents
-                        .remove_edit_lock_if_unshared(&uri, &edit_lock);
-                    return;
-                }
+        let on_arrival = change_on_arrival();
+        let applied_here;
+        let applied = match &on_arrival {
+            Some(slot) => slot.get(),
+            None => {
+                applied_here = self.text_ingress().apply_change(
+                    &uri,
+                    params.content_changes,
+                    crate::lsp::current_writer_ticket(),
+                );
+                applied_here.as_ref()
             }
         };
-
-        // Apply content changes and build tree-sitter edits
-        let (text, edits) = apply_content_changes_with_edits(&old_text, params.content_changes);
-
-        // lazy-node-identity-tracking: Apply START-priority invalidation to node tracker.
-        // Use InputEdits directly for precise invalidation when available,
-        // fall back to diff-based approach for full document sync.
-        //
-        // This must be called AFTER content changes are applied (so we have new
-        // text) but BEFORE the version bump stales the tree and the off-ingress
-        // reparse is scheduled (so node-position sync happens against the
-        // pre-edit state).
-        let invalidated_ulids = if edits.is_empty() {
-            // Full document sync: no InputEdits available, reconstruct from diff
-            self.bridge.apply_text_diff(&uri, &old_text, &text)
-        } else {
-            // Incremental sync: use InputEdits directly (precise, no over-invalidation)
-            let edit_infos: Vec<EditInfo> = edits.iter().map(EditInfo::from).collect();
-            self.bridge.apply_input_edits(&uri, &edit_infos)
+        // The document is also gone if the edit arrived while the close before it
+        // was still waiting.
+        let is_open = self.documents.get(&uri).is_some();
+        let Some(applied) = applied.filter(|_| is_open) else {
+            self.notifier()
+                .log_warning("Document not found for change event")
+                .await;
+            // We created an edit-lock entry above for a document that
+            // doesn't exist (a stray/reordered notification). Drop it so
+            // the map can't grow unboundedly from such notifications.
+            self.documents
+                .remove_edit_lock_if_unshared(&uri, &edit_lock);
+            return;
         };
-
-        // No pre-edit injection-token-cache invalidation: the cache is
-        // content-addressed, so an edited region simply misses under its new
-        // content hash and the old entry is swept by the reparse's populate.
-
-        // Apply the edit to the store synchronously, here under the edit lock
-        // (per-document-parse-scheduler ADR). The content-version bump makes the
-        // published snapshot non-current, so `Document::tree` / `snapshot()` read
-        // as absent until the reparse lands: a virt/native reader sees *no* tree
-        // (empty fallback) rather than a stale one that predates this edit —
-        // turning the #342/#374 stale-tree race into benign emptiness — while
-        // `latest_snapshot` readers keep serving the stale-but-consistent
-        // snapshot. The document exists (checked above) and the edit lock
-        // serializes didClose, so this update is in-place, not a resurrection.
-        //
-        // The pre-edit tree is NOT discarded: `edits` are logged so the off-ingress
-        // reparse's incremental seed (`Document::incremental_seed`, read only by
-        // `reparse_latest`, never by readers) can replay them onto the published
-        // tree, so a single edit reparses incrementally rather than from scratch.
-        // A full-text sync (`edits` empty) forbids seeding and parses from
-        // scratch (#348).
-        let ticket = crate::lsp::current_writer_ticket();
-        self.documents.apply_edit(&uri, text, &edits);
-        // The requests behind this edit can read the document now; the rest of
-        // this handler does not change its text.
-        crate::lsp::mark_current_edit_applied();
 
         // NOTE: We intentionally do NOT invalidate the semantic token cache here.
         // The cached tokens (with their result_id) are needed for delta calculations.
@@ -122,11 +63,6 @@ impl Kakehashi {
         // tokens won't be returned for mismatched result_ids.
 
         // lazy-node-identity-tracking: Close invalidated virtual documents.
-        // Stop the previous parse's eager-open batch first. A task still waiting
-        // for downstream readiness has not registered host_to_virtual state yet;
-        // without cancellation it could resume after this close and open an old
-        // ULID that the new parse will never own or invalidate.
-        self.bridge.cancel_eager_open(&uri);
         // Send didClose notifications to downstream LSs for orphaned docs. Stays in
         // the handler (text-derived). It closes the **invalidated** (old) region
         // ulids, whereas the scheduler loop's forward targets the **current** region
@@ -134,22 +70,14 @@ impl Kakehashi {
         // can forward a later edit's content before an earlier edit's close
         // completes, the two never act on the same downstream document.
         self.injection_coordinator()
-            .close_invalidated_virtual_docs(&uri, &invalidated_ulids)
+            .close_invalidated_virtual_docs(&uri, &applied.invalidated)
             .await;
 
-        // Schedule the OFF-INGRESS reparse: this replaces the inline parse_document,
-        // the post-parse process_injections (didChange forwarding + injected-language
-        // processing + eager bridge spawn), the geometry re-merge republish, AND the
-        // debounced diagnostic — all of which need the fresh tree and so run in the
-        // spawned, coalescing parse loop instead of holding the writer ticket.
-        //
-        // The debounced diagnostic in particular MUST run post-parse, not here: this
-        // handler just made the tree stale, and `prepare_diagnostic_snapshot` returns
-        // `None` without one (`Document::snapshot()` requires a tree). A `None`
-        // snapshot makes the debounce a no-op, skipping the on-edit host re-sync
-        // (#431) that keeps a push-only `_self` host server's diagnostics following
-        // edits. The handler returns without waiting on the parse.
-        self.schedule_reparse(uri, ticket);
+        // The reparse was scheduled together with the text. Everything that
+        // needs the fresh tree runs in its loop: forwarding to the virtual
+        // documents, injected-language processing, the geometry re-merge and the
+        // debounced diagnostic. Without a current tree that diagnostic would be a
+        // no-op and skip the on-edit host re-sync (#431).
 
         // NOTE: We intentionally do NOT call semantic_tokens_refresh() here.
         // LSP clients already request new tokens after didChange (via semanticTokens/full/delta).

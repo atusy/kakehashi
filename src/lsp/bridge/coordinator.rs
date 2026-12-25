@@ -658,6 +658,19 @@ impl BridgeCoordinator {
                 hover_provider: Some(tower_lsp_server::ls_types::HoverProviderCapability::Simple(
                     true,
                 )),
+                text_document_sync: Some(
+                    tower_lsp_server::ls_types::TextDocumentSyncCapability::Options(
+                        tower_lsp_server::ls_types::TextDocumentSyncOptions {
+                            save: Some(
+                                tower_lsp_server::ls_types::SaveOptions {
+                                    include_text: Some(true),
+                                }
+                                .into(),
+                            ),
+                            ..Default::default()
+                        },
+                    ),
+                ),
                 ..Default::default()
             }),
         )
@@ -1281,14 +1294,6 @@ impl BridgeCoordinator {
     /// Returns ULIDs that were invalidated by this edit (for cleanup).
     pub(crate) fn apply_input_edits(&self, uri: &Url, edits: &[EditInfo]) -> Vec<Ulid> {
         self.node_tracker.apply_input_edits(uri, edits)
-    }
-
-    /// Apply text diff to update region positions.
-    ///
-    /// Used when InputEdits are not available (full document sync).
-    /// Returns ULIDs that were invalidated.
-    pub(crate) fn apply_text_diff(&self, uri: &Url, old_text: &str, new_text: &str) -> Vec<Ulid> {
-        self.node_tracker.apply_text_diff(uri, old_text, new_text)
     }
 
     /// Remove all tracked regions for a document.

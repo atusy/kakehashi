@@ -16,6 +16,17 @@ use std::collections::hash_map::Entry;
 use ulid::Ulid;
 use url::Url;
 
+/// What a named batch does with the layers of the languages it does not name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OtherNamedLayers {
+    Keep,
+    /// Drop them and their ids. Only for the parse pass, which derives the regions
+    /// anew for each tree. Anyone else can hold regions of an older query: a
+    /// reload after an installation changes the queries, but not the text, so the
+    /// latch does not refuse them.
+    Retire,
+}
+
 /// Tracks stable ULID-based identifiers for tree-sitter nodes.
 ///
 /// Uses position-based composite keys (start_byte, end_byte, kind, layer) per lazy-node-identity-tracking
@@ -773,21 +784,22 @@ impl NodeTracker {
         self.lookup_in_layer(uri, start, end, kind, 0)
     }
 
-    /// Reconstruct character-level edits between `old_text` and `new_text` and
-    /// apply them right-to-left, returning every invalidated ULID so callers
-    /// can send `didClose` for orphaned virtual documents. Identical texts
-    /// fast-path to an empty result.
+    /// The edits that turn `old_text` into `new_text`, for a full document sync,
+    /// in the order [`apply_input_edits`](Self::apply_input_edits) must apply
+    /// them. Compares the texts character by character, so it is the expensive
+    /// half of a full sync and takes no lock.
     ///
-    /// Reverse order is used here (unlike `apply_input_edits`) because the
-    /// diff-reconstructed edits all reference *original* coordinates; applying
-    /// from highest position first keeps each subsequent edit's coordinates valid.
-    pub(crate) fn apply_text_diff(&self, uri: &Url, old_text: &str, new_text: &str) -> Vec<Ulid> {
+    /// The edits all reference *original* coordinates, so they are listed from
+    /// the highest position down: applying one then leaves the coordinates of
+    /// the rest valid. LSP edits instead reference *running* coordinates and
+    /// apply in the order received. See lazy-node-identity-tracking.
+    pub(crate) fn edits_between(old_text: &str, new_text: &str) -> Vec<EditInfo> {
         // Fast path: identical texts need no processing
         if old_text == new_text {
             return Vec::new();
         }
 
-        let edits = Self::reconstruct_individual_edits(old_text, new_text);
+        let mut edits = Self::reconstruct_individual_edits(old_text, new_text);
 
         if edits.is_empty() {
             // Defensive: similar crate should always produce edits for different texts.
@@ -797,9 +809,8 @@ impl NodeTracker {
             debug_assert!(false, "No edits from diff despite old_text != new_text");
             warn!(
                 target: "kakehashi::node_tracker",
-                "No edits from diff despite old_text != new_text (uri={}). \
-                 This may indicate a similar crate bug.",
-                uri
+                "No edits from diff despite old_text != new_text. \
+                 This may indicate a similar crate bug."
             );
             return Vec::new();
         }
@@ -812,38 +823,23 @@ impl NodeTracker {
             // Use error! level - this path should be unreachable if similar crate behaves correctly
             error!(
                 target: "kakehashi::node_tracker",
-                "Overlapping edits from diff (uri={}, edit_count={}). \
+                "Overlapping edits from diff (edit_count={}). \
                  Falling back to whole-document invalidation. \
                  This may indicate a similar crate bug or version incompatibility.",
-                uri,
                 edits.len()
             );
             // Conservative fallback: treat entire document as single edit
-            let fallback = EditInfo::new(0, old_text.len(), new_text.len());
-            return self.apply_single_edit(uri, &fallback);
+            return vec![EditInfo::new(0, old_text.len(), new_text.len())];
         }
 
-        // IMPORTANT: Process in REVERSE order because diff edits use ORIGINAL coordinates.
-        // This differs from apply_input_edits() which uses FORWARD order because
-        // LSP incremental edits use RUNNING coordinates (each edit's position is
-        // relative to the document state AFTER all previous edits).
-        // See lazy-node-identity-tracking for invalidation rules and docs/architecture-decisions/lazy-node-identity-tracking.md.
-        //
-        // KNOWN RACE CONDITION (documented, accepted):
-        // A concurrent get_or_create() between edit applications may create nodes
-        // in intermediate coordinate space. These nodes may be incorrectly processed
-        // by subsequent edits (which use original coordinates).
-        //
-        // Why this is acceptable:
-        // 1. Consequence is benign: misplaced nodes are at stale positions anyway
-        // 2. Next get_or_create() will recreate at correct position
-        // 3. Atomic locking adds complexity without proportional benefit
-        // 4. If bugs emerge, refactor to atomic locking (hold lock for entire loop)
-        let mut all_invalidated = Vec::with_capacity(edits.len() * 2); // Heuristic: ~2 invalidations per edit
-        for edit in edits.iter().rev() {
-            all_invalidated.extend(self.apply_single_edit(uri, edit));
-        }
-        all_invalidated
+        edits.reverse();
+        edits
+    }
+
+    /// [`edits_between`](Self::edits_between) two texts, applied.
+    #[cfg(test)]
+    pub(crate) fn apply_text_diff(&self, uri: &Url, old_text: &str, new_text: &str) -> Vec<Ulid> {
+        self.apply_input_edits(uri, &Self::edits_between(old_text, new_text))
     }
 
     /// Reconstruct individual edits from character-level diff.
@@ -890,7 +886,7 @@ impl NodeTracker {
         // Sort for guaranteed invariant (similar crate empirically sorted, but undocumented)
         edits.sort_unstable_by_key(|e| e.start_byte);
 
-        // NOTE: Non-overlapping invariant is validated at runtime in apply_text_diff()
+        // NOTE: Non-overlapping invariant is validated at runtime in edits_between()
         // with proper fallback handling. No duplicate check needed here.
 
         edits
@@ -1255,6 +1251,7 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         layer_base: usize,
+        other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         if !self.admits_incarnation(uri, incarnation) {
@@ -1271,6 +1268,7 @@ impl NodeTracker {
                 expected,
                 incarnation,
                 layer_base,
+                other_layers,
                 keys,
             );
         }
@@ -1280,7 +1278,14 @@ impl NodeTracker {
             self.remove_pristine_entry(uri);
             return None;
         }
-        self.mint_named_batch_in_entry(&mut entry, expected, incarnation, layer_base, keys)
+        self.mint_named_batch_in_entry(
+            &mut entry,
+            expected,
+            incarnation,
+            layer_base,
+            other_layers,
+            keys,
+        )
     }
 
     fn mint_named_batch_in_entry<'a>(
@@ -1289,6 +1294,7 @@ impl NodeTracker {
         expected: (u64, u64),
         incarnation: u64,
         layer_base: usize,
+        other_layers: OtherNamedLayers,
         keys: impl IntoIterator<Item = (usize, usize, &'static str, usize, &'a str)>,
     ) -> Option<Vec<Ulid>> {
         let epoch = self
@@ -1298,11 +1304,13 @@ impl NodeTracker {
             return None;
         }
         let keys: Vec<_> = keys.into_iter().collect();
-        let active = keys
-            .iter()
-            .map(|(_, _, _, pattern, language)| (*pattern, *language))
-            .collect();
-        entry.reconcile_named_layers(&active, layer_base);
+        if other_layers == OtherNamedLayers::Retire {
+            let active = keys
+                .iter()
+                .map(|(_, _, _, pattern, language)| (*pattern, *language))
+                .collect();
+            entry.reconcile_named_layers(&active, layer_base);
+        }
         keys.into_iter()
             .map(|(start, end, kind, pattern_index, language)| {
                 let slot = entry.named_layer(pattern_index, language, incarnation)?;
@@ -1349,7 +1357,9 @@ impl NodeTracker {
     /// Callers therefore must latch FIRST and validate the pass's
     /// liveness/currency (incarnation, snapshot version) AFTER — only a
     /// post-latch check is guaranteed to observe the lifetime change that
-    /// produced the mixed latch and bail before minting under it.
+    /// produced the mixed latch and bail before minting under it. Doing both
+    /// under the document's guard is as good, because the lifetime cannot change
+    /// there.
     pub(crate) fn mint_epoch(&self, uri: &Url) -> (u64, u64) {
         (
             self.shift_generation(uri),
@@ -1687,6 +1697,7 @@ mod tests {
                     stale_epoch,
                     1,
                     usize::MAX / 2 + 1,
+                    OtherNamedLayers::Retire,
                     [(0, 4, "word", 0, "javascript")],
                 )
                 .is_none()
@@ -1711,6 +1722,7 @@ mod tests {
                 epoch,
                 1,
                 usize::MAX / 2 + 1,
+                OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "old-language")],
             )
             .unwrap()[0];
@@ -1721,6 +1733,7 @@ mod tests {
                 epoch,
                 1,
                 usize::MAX / 2 + 1,
+                OtherNamedLayers::Retire,
                 [(0, 4, "word", 0, "new-language")],
             )
             .unwrap();

@@ -472,7 +472,7 @@ impl LanguageServerPool {
         .await;
     }
 
-    /// Re-sync the current host text and then forward `textDocument/didSave` to
+    /// Re-sync the saved host text and then forward `textDocument/didSave` to
     /// every eligible, already-open host server, attaching that saved text when
     /// the server's static capability requests it.
     /// Both notifications are queued while the connection and host-document

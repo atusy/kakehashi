@@ -92,13 +92,10 @@ impl Kakehashi {
         // Remove the document from the store when it's closed.
         // This ensures that reopening the file will properly reinitialize everything.
         //
-        // Serialize the removal behind any in-flight edit by acquiring this
-        // document's edit lock first (the same lock `did_change` holds across its
-        // reparse). Without it, `remove` could drop the lock entry while an edit
-        // still holds the old `Arc`, so a later edit would create a *fresh* lock
-        // and stop serializing with the in-flight one. The retained lock stays
-        // held through every URI-scoped teardown below; didOpen takes the same
-        // lock before inserting the next lifetime.
+        // The document's lock is held from the removal through every URI-scoped
+        // teardown below, and its entry is kept meanwhile: didOpen takes the same
+        // lock before inserting the next lifetime, and a pass that is still
+        // sending for this one finishes first.
         self.close_document_lifecycle(&uri, std::future::ready(()))
             .await;
 

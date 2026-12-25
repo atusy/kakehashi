@@ -50,9 +50,9 @@ pub(crate) fn apply_content_changes_with_edits(
             // `line_start + character` without bounding it to the line/document,
             // so a range end past the current text yields an offset > text.len().
             // That overflows `replace_range` below ("range end index N out of
-            // range for slice of length M"). This is reachable when a stale,
-            // shorter base text is edited with a range authored against a later
-            // document state (concurrent `didChange` processing). Clamping keeps
+            // range for slice of length M"). This is reachable when a
+            // client sends a range that does not fit the text it sent before.
+            // Clamping keeps
             // the splice in bounds; `start <= end` is enforced so the range never
             // inverts. Clamping to line content also keeps an overlong column
             // from consuming that line's terminator (#707).
@@ -140,8 +140,8 @@ mod tests {
     // Tests for apply_content_changes_with_edits branch decision
     // ============================================================
     // These tests verify that the function returns empty vs non-empty edits
-    // correctly, which controls the branch in did_change between
-    // apply_text_change (full sync) and apply_edits (incremental sync).
+    // correctly, which decides whether node positions move by a comparison of the
+    // two texts (full sync) or by the client's own edits (incremental sync).
 
     #[test]
     fn test_apply_content_changes_incremental_produces_edits() {
@@ -199,9 +199,8 @@ mod tests {
     #[test]
     fn test_apply_content_changes_out_of_range_does_not_panic() {
         // Regression: a change whose range extends past the current text must not
-        // panic in `replace_range`. This happens under concurrent `didChange`
-        // processing, where a handler reads a stale (shorter) base text but the
-        // client-authored range targets a later, longer document state. Here the
+        // panic in `replace_range`. This happens when a client sends a range that
+        // does not fit the text it sent before. Here the
         // base text is "local x = {\n}\n" (14 bytes); the range end maps to byte
         // 15 (line 1, col 3 = line_start 12 + 3), one past the text — the exact
         // shape of the observed `range end index 15 out of range for slice of

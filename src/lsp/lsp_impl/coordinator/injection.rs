@@ -17,6 +17,7 @@ use crate::lsp::lsp_impl::Kakehashi;
 use crate::lsp::settings_manager::SettingsManager;
 use tower_lsp_server::Client;
 
+use crate::lsp::lsp_impl::snapshot_read::mint_at_revision;
 use crate::lsp::lsp_impl::{build_notifier, detect_document_language};
 
 use super::InstallCoordinator;
@@ -356,7 +357,6 @@ impl InjectionCoordinator {
         };
         let text = std::sync::Arc::clone(&snapshot.text);
         let incarnation = snapshot.incarnation;
-
         let Some(regions) =
             collect_all_injections(&tree.root_node(), &text, Some(injection_query.as_ref()))
         else {
@@ -367,14 +367,26 @@ impl InjectionCoordinator {
             return settled().then(Vec::new);
         }
 
-        let resolved = InjectionResolver::resolve_from_regions(
-            &self.language,
+        // An edit can have landed since the snapshot was read. The coordinates
+        // are then those of a text the tracker has moved on from.
+        let resolved = mint_at_revision(
+            &self.documents,
             self.bridge.node_tracker(),
             uri,
-            &regions,
-            &text,
             incarnation,
-        )
+            snapshot.parsed_version,
+            |mint_epoch| {
+                InjectionResolver::resolve_from_regions_at_epoch(
+                    &self.language,
+                    self.bridge.node_tracker(),
+                    uri,
+                    &regions,
+                    &text,
+                    incarnation,
+                    mint_epoch,
+                )
+            },
+        )?
         .into_iter()
         .map(|region| BridgeInjection {
             language: region.injection_language,
@@ -459,6 +471,7 @@ impl InjectionCoordinator {
             return false;
         }
         let incarnation = document.incarnation();
+        let content_version = document.content_version();
         drop(document);
 
         // Stored language first (see `document_language`): parser-aware
@@ -480,7 +493,7 @@ impl InjectionCoordinator {
             // injected language does not reparse hosts), so
             // arrange the retry here. Every cause but one is transient (a
             // language still publishing, a reload, a generation bump between
-            // the reads), and the cause is not re-sampled — it may already
+            // the reads, an edit that overtook the ids), and the cause is not re-sampled — it may already
             // have settled — so the retry is admitted whenever the document
             // could be looked at once things settle: it has a tree, or its
             // language is what is unsettled. The one non-transient cause, a
@@ -585,7 +598,23 @@ impl InjectionCoordinator {
                     .await;
             },
         );
+        self.drop_eager_opens_of_an_edited_document(uri, content_version);
         synchronized
+    }
+
+    /// An edit cancels the eager opens it finds. It does not wait for a running
+    /// pass, so it can come and go before that pass registers its own. Those
+    /// could open the document of a region the edit removed. The caller holds
+    /// the edit lock, so the opens found here are its own; the pass for the
+    /// edited text registers new ones.
+    fn drop_eager_opens_of_an_edited_document(&self, uri: &Url, content_version: u64) {
+        if self
+            .documents
+            .get(uri)
+            .is_none_or(|document| document.content_version() != content_version)
+        {
+            self.bridge.cancel_eager_open(uri);
+        }
     }
 
     /// Check injected languages and handle missing parsers: auto-install when enabled,
@@ -1254,7 +1283,8 @@ impl InjectionCoordinator {
         // this connection without reaching the open's edit guard. An edit
         // during that decision may introduce an applicable region, so confirm
         // the original revision before accepting a no-target result. Also
-        // recheck successful opens: query reloads are not held by edit locks.
+        // recheck successful opens: the edit lock holds back neither edits nor
+        // query reloads.
         if matches!(
             outcome,
             crate::lsp::bridge::OpenOutcome::NotApplicable
@@ -1845,6 +1875,25 @@ mod tests {
             !token.is_cancelled(),
             "a stale pass must not cancel the reopened lifetime's eager batch"
         );
+    }
+
+    #[tokio::test]
+    async fn eager_opens_registered_after_an_edit_are_dropped() {
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let uri = Url::parse("file:///edited-during-pass.rs").unwrap();
+        server
+            .documents
+            .insert(uri.clone(), "old".into(), None, None);
+        let injection = server.injection_coordinator();
+
+        let token = server.bridge.begin_test_eager_open_batch(&uri);
+        injection.drop_eager_opens_of_an_edited_document(&uri, 0);
+        assert!(!token.is_cancelled(), "the pass's text is still current");
+
+        server.documents.apply_edit(&uri, "new".into(), &[], || ());
+        injection.drop_eager_opens_of_an_edited_document(&uri, 0);
+        assert!(token.is_cancelled());
     }
 
     #[tokio::test]

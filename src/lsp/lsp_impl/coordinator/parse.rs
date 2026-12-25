@@ -8,6 +8,7 @@ use crate::text::terminal::escape_terminal_controls;
 use tower_lsp_server::Client;
 use url::Url;
 
+use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
 use crate::lsp::lsp_impl::{Kakehashi, build_notifier, load_document_language};
 use crate::lsp::settings_manager::SettingsManager;
 
@@ -557,35 +558,33 @@ impl ParseCoordinator {
         // this parse installed (once, without regions) — as it always did.
         let inputs = std::sync::Arc::new(inputs);
         let check = std::sync::Arc::new(check);
+        // The lock is not what makes the epoch match the revision. It holds
+        // this parse back while an injection pass for the previous version is
+        // still sending, so that pass cannot send its text after a request
+        // that already resolved against this parse.
         let entry_mint_epoch = {
             let edit_lock = self.documents.edit_lock(uri);
             let _edit_guard = edit_lock.lock().await;
-            let latch = tracker.mint_epoch(uri);
-            let latest = self.documents.latest_snapshot(uri);
-            let valid = latest.as_ref().is_some_and(|view| {
-                view.slot.current_incarnation == inputs.incarnation
-                    && view.content_version == inputs.parsed_version
-            });
-            if !valid {
-                // The edit_lock() accessor above materializes a lock entry
-                // even for a document a didClose already removed — drop it
-                // so raced closes can't grow the map (the did_change stray
-                // rule). Identity- AND share-checked: a reopen racing this
-                // probe may already be reusing this very entry (or have
-                // installed a new one) for the new lifetime's edits, and
-                // removing it from under a queued edit would let the next
-                // edit mint a fresh mutex and run concurrently.
-                if latest.is_none() {
-                    self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
-                }
-                None
-            } else {
-                Some(latch)
+            let epoch = mint_epoch_at_revision(
+                &self.documents,
+                &tracker,
+                uri,
+                inputs.incarnation,
+                inputs.parsed_version,
+            );
+            // The edit_lock() accessor above materializes a lock entry even
+            // for a document a didClose already removed — drop it so raced
+            // closes can't grow the map. Identity- AND share-checked: a reopen
+            // racing this probe may already be using this very entry.
+            if epoch.is_none() && self.documents.get(uri).is_none() {
+                self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
             }
+            epoch
         };
         // Refused at the latch (the inputs moved on): one install, without
-        // regions — after the edit lock is released, so a queued edit never
-        // waits behind a stale publish and the evicted tree's teardown.
+        // regions — after the edit lock is released, so the handlers of edits,
+        // saves and closes do not wait behind a stale publish and the evicted
+        // tree's teardown.
         let Some(entry_mint_epoch) = entry_mint_epoch else {
             return self
                 .install_and_reconcile(
@@ -1120,9 +1119,9 @@ impl ParseCoordinator {
     }
 
     /// Re-parse `uri`'s **latest** store text off the ingress path, for the
-    /// per-document parse scheduler (`Kakehashi::schedule_reparse`).
+    /// per-document parse scheduler (`ReparseLoop::schedule`).
     ///
-    /// `did_change` bumps the content version synchronously (which makes the
+    /// `TextIngress` bumps the content version as an edit arrives (which makes the
     /// published tree stale for readers) and schedules this; it runs in a spawned
     /// loop, *not* on the writer ticket. When the document can derive an
     /// `incremental_seed` (the published tree with the edits since replayed) the
@@ -1146,7 +1145,10 @@ impl ParseCoordinator {
         };
         // As `didOpen` does before its parse. Without this, the reparse that
         // follows a settings reload finds no language and leaves the document
-        // without a tree until it is parsed again with the language loaded.
+        // without a tree until it is parsed again with the language loaded. An
+        // edit right behind an open gets here while that load still runs.
+        // Detection would then fall back to the grammar of the path, and that tree
+        // would keep the open's parse of the same version out.
         let mut events = load_document_language(&self.language, &self.documents, uri)
             .await
             .events;
@@ -1548,7 +1550,7 @@ mod tests {
         // An edit lands between the two installs.
         server
             .documents
-            .apply_edit(&uri, "```lua\nprint(2)\n```\n".to_string(), &[]);
+            .apply_edit(&uri, "```lua\nprint(2)\n```\n".to_string(), &[], || ());
         drop(hold);
         let installed = install.await.expect("the install task completes");
         assert!(

@@ -69,10 +69,13 @@ impl Kakehashi {
         // Insert document immediately (without tree) so concurrent requests can find it.
         // This handles race conditions where semanticTokens/full arrives before
         // parse_document completes. The tree will be updated by parse_document.
-        let incarnation =
-            self.documents
-                .insert(uri.clone(), text.clone(), language_name.clone(), None);
-        self.bridge.open_tracker_incarnation(&uri, incarnation);
+        let ingress = self.text_ingress();
+        let incarnation = ingress.open(
+            &uri,
+            text,
+            language_name.clone(),
+            crate::lsp::current_writer_ticket(),
+        );
         self.bridge.open_host_incarnation(&uri, incarnation).await;
 
         // Host-tier hoist (parse-decoupled-document-lifecycle ADR): attach the real
@@ -88,7 +91,12 @@ impl Kakehashi {
         // per-(uri, connection) state machine still emits didOpen before any
         // didChange regardless of task-schedule order (see
         // ls-bridge-message-ordering).
-        if let Some(ref lang) = language_name {
+        //
+        // Text and version are read together from the store: an edit can already
+        // have followed the opened text.
+        if let Some(ref lang) = language_name
+            && let Some(opened) = ingress.current_text(&uri)
+        {
             let settings = self.settings_manager.load_settings();
             // Read under the bridge's `host_documents` lock at send time (see
             // the debounced re-sync for the lock-ordering argument); the
@@ -104,17 +112,13 @@ impl Kakehashi {
                 });
             let revision = crate::lsp::bridge::HostRevision {
                 incarnation,
-                content_version: self
-                    .documents
-                    .get(&uri)
-                    .map(|doc| doc.content_version())
-                    .unwrap_or_default(),
+                content_version: opened.content_version,
             };
             self.bridge.eager_open_host_document_on_servers(
                 &settings,
                 lang,
                 &uri,
-                &text,
+                &opened.text,
                 revision,
                 live_text_reader,
             );
@@ -2632,7 +2636,7 @@ print("hello")
         };
         server
             .documents
-            .apply_edit(&uri, after.to_string(), &[edit]);
+            .apply_edit(&uri, after.to_string(), &[edit], || ());
         assert!(server.documents.get(&uri).unwrap().tree().is_none());
 
         server
@@ -2929,5 +2933,61 @@ print("hello")
             server.synthetic_diagnostics.has_active_task(&uri),
             "LSP-mode didOpen schedules the synthetic diagnostic task"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_overtaken_by_an_edit_sends_the_saved_text() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        tokio::spawn(async move { while futures::StreamExt::next(&mut socket).await.is_some() {} });
+        let server = service.inner();
+        configure_rust_self_host(server);
+        let recording = tempfile::NamedTempFile::new().unwrap();
+        server
+            .bridge
+            .insert_recording_test_connection("rust_ls", recording.path())
+            .await;
+        let uri = Url::parse("file:///test/overtaken-save.rs").unwrap();
+        let ingress = server.text_ingress();
+        let saved = "fn saved() {}";
+        let incarnation = ingress.open(&uri, saved.to_string(), Some("rust".to_string()), None);
+        server.bridge.open_host_incarnation(&uri, incarnation).await;
+        server.bridge.eager_open_host_document_on_servers(
+            &server.settings_manager.load_settings(),
+            "rust",
+            &uri,
+            saved,
+            crate::lsp::bridge::HostRevision {
+                incarnation,
+                content_version: 0,
+            },
+            std::sync::Arc::new(|| None),
+        );
+        recorded_host_messages(recording.path(), 1).await;
+
+        let message = |method: &'static str, params: &serde_json::Value| {
+            tower_lsp_server::jsonrpc::Request::build(method)
+                .params(params.clone())
+                .finish()
+        };
+        let save = serde_json::json!({ "textDocument": { "uri": uri.as_str() } });
+        let edit = serde_json::json!({
+            "textDocument": { "uri": uri.as_str(), "version": 2 },
+            "contentChanges": [{ "text": "fn later() {}" }]
+        });
+        let arrival = ingress
+            .arrive(&message("textDocument/didSave", &save), 1)
+            .unwrap();
+        ingress.arrive(&message("textDocument/didChange", &edit), 2);
+        arrival
+            .scope(server.did_save_impl(serde_json::from_value(save).unwrap()))
+            .await;
+
+        let messages = recorded_host_messages(recording.path(), 2).await;
+        let sent = messages
+            .iter()
+            .find(|message| message["method"] == "textDocument/didSave")
+            .expect("the server hears of the save");
+        assert_eq!(sent["params"]["text"], saved);
     }
 }

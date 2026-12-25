@@ -20,7 +20,7 @@ use url::Url;
 use crate::config::WorkspaceSettings;
 use crate::document::DocumentStore;
 use crate::error::LockResultExt;
-use crate::language::{InjectionResolver, LanguageCoordinator};
+use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
     BridgeCoordinator, ProgressConnectionId, RegionOffset, VirtualDocumentUri,
 };
@@ -29,6 +29,7 @@ use crate::lsp::diagnostic_cache::{
 };
 use crate::lsp::lsp_impl::Kakehashi;
 use crate::lsp::lsp_impl::coordinator::diagnostic::DiagnosticSnapshotPreparer;
+use crate::lsp::lsp_impl::snapshot_read::resolve_regions_at_revision;
 use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics_with_error_sink,
 };
@@ -466,7 +467,12 @@ impl DiagnosticPublisher {
     async fn prefetch_open_pull_fallback_diagnostics(&self) -> Option<ForwardedPrefetchSummary> {
         let mut tasks = tokio::task::JoinSet::new();
         let mut summary = ForwardedPrefetchSummary::default();
+        let revision_of = |uri: &Url| {
+            let document = self.documents.get(uri)?;
+            Some((document.incarnation(), document.content_version()))
+        };
         for uri in self.documents.open_uris() {
+            let revision = revision_of(&uri);
             let Some(snapshot) = self.snapshot_preparer.prepare_diagnostic_snapshot(&uri) else {
                 // No snapshot conflates two very different states. A document
                 // that is gone or has no detectable language is covered: the
@@ -475,11 +481,14 @@ impl DiagnosticPublisher {
                 // (didChange cleared the tree, parse pending or given up,
                 // settings-reload invalidate) IS answerable by the editor's
                 // re-pull (bounded tree wait + tree-less host layer), so this
-                // prefetch cannot vouch for it — safe direction: nudge.
+                // prefetch cannot vouch for it — safe direction: nudge. The same
+                // goes for a document that was edited meanwhile, whose parse can
+                // be complete again by now.
                 if self
                     .documents
                     .get(&uri)
                     .is_some_and(|doc| !doc.has_current_tree())
+                    || revision_of(&uri).is_some_and(|now| Some(now) != revision)
                 {
                     summary.coverage_incomplete = true;
                 }
@@ -554,8 +563,10 @@ impl DiagnosticPublisher {
     /// reporting what the commit means for the forwarded-refresh editor nudge.
     ///
     /// The lineage check and synchronous cache mutation share the document's
-    /// edit lock with didChange/didClose/didOpen. This closes the check→commit
-    /// race without holding the lock across the editor-facing republish await.
+    /// edit lock with didClose/didOpen. This closes the check→commit race without
+    /// holding the lock across the editor-facing republish await. An edit can
+    /// still land right behind the check, which is no different from one right
+    /// behind the commit: its own pull replaces the result.
     async fn commit_refresh_prefetch(
         &self,
         uri: &Url,
@@ -2009,7 +2020,9 @@ impl DiagnosticPublisher {
             .current_resolved_regions(host, self.cache.semantic_token_generation())
         {
             Some(regions) => regions,
-            None => std::sync::Arc::new(InjectionResolver::resolve_all(
+            // Overtaken by an edit: its parse republishes with its own geometry.
+            None => std::sync::Arc::new(resolve_regions_at_revision(
+                &self.documents,
                 &self.language,
                 self.bridge.node_tracker(),
                 host,
@@ -2017,7 +2030,8 @@ impl DiagnosticPublisher {
                 &current.text,
                 injection_query.as_ref(),
                 current.incarnation,
-            )),
+                current.parsed_version,
+            )?),
         };
         for resolved in resolved_regions.iter() {
             geometry.offsets.insert(

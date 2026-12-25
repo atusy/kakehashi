@@ -8,6 +8,7 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::document::snapshot::ParseSnapshot;
+use crate::language::injection::{InjectionResolver, ResolvedInjection, collect_all_injections};
 
 use super::Kakehashi;
 
@@ -146,6 +147,90 @@ impl Kakehashi {
     }
 }
 
+/// The tracker's mint epoch, if `uri` is still at this revision.
+///
+/// The document's guard covers both reads, and an edit shifts the nodes and
+/// bumps the version under that same guard. Coordinates of the revision can
+/// therefore be minted under the returned epoch; a later edit changes it and
+/// the mint is refused. Reading the two apart could pair the version from
+/// before an edit with the epoch from after it.
+pub(crate) fn mint_epoch_at_revision(
+    documents: &crate::document::DocumentStore,
+    tracker: &crate::language::NodeTracker,
+    uri: &Url,
+    incarnation: u64,
+    content_version: u64,
+) -> Option<(u64, u64)> {
+    let document = documents.get(uri)?;
+    (document.incarnation() == incarnation && document.content_version() == content_version)
+        .then(|| tracker.mint_epoch(uri))
+}
+
+/// Run `mint` with the epoch of this revision. `None` once `uri` has moved on.
+///
+/// The epoch also changes when any other document closes. `mint` then refuses
+/// although this text is still current, and no parse of it would follow that
+/// could try again, so it is tried again here.
+pub(crate) fn mint_at_revision<T>(
+    documents: &crate::document::DocumentStore,
+    tracker: &crate::language::NodeTracker,
+    uri: &Url,
+    incarnation: u64,
+    content_version: u64,
+    mut mint: impl FnMut((u64, u64)) -> Option<T>,
+) -> Option<T> {
+    let epoch_now =
+        || mint_epoch_at_revision(documents, tracker, uri, incarnation, content_version);
+    let mut epoch = epoch_now()?;
+    loop {
+        if let Some(minted) = mint(epoch) {
+            return Some(minted);
+        }
+        let refused = std::mem::replace(&mut epoch, epoch_now()?);
+        if refused == epoch {
+            return None;
+        }
+    }
+}
+
+/// All injection regions of `uri`'s text at this revision. `None` once `uri` has
+/// moved on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_regions_at_revision(
+    documents: &crate::document::DocumentStore,
+    language: &crate::language::LanguageCoordinator,
+    tracker: &crate::language::NodeTracker,
+    uri: &Url,
+    tree: &tree_sitter::Tree,
+    text: &str,
+    injection_query: &tree_sitter::Query,
+    incarnation: u64,
+    content_version: u64,
+) -> Option<Vec<ResolvedInjection>> {
+    let Some(regions) = collect_all_injections(&tree.root_node(), text, Some(injection_query))
+    else {
+        return Some(Vec::new());
+    };
+    mint_at_revision(
+        documents,
+        tracker,
+        uri,
+        incarnation,
+        content_version,
+        |mint_epoch| {
+            InjectionResolver::resolve_from_regions_at_epoch(
+                language,
+                tracker,
+                uri,
+                &regions,
+                text,
+                incarnation,
+                mint_epoch,
+            )
+        },
+    )
+}
+
 /// The body of [`Kakehashi::wait_for_current_snapshot`], over a bare
 /// [`DocumentStore`].
 ///
@@ -207,6 +292,69 @@ pub(crate) async fn wait_for_current_snapshot_in(
 mod tests {
     use super::*;
     use tower_lsp_server::LspService;
+
+    #[test]
+    fn mint_epoch_is_not_paired_with_a_half_applied_edit() {
+        let documents = Arc::new(crate::document::DocumentStore::new());
+        let tracker = Arc::new(crate::language::NodeTracker::new());
+        let uri = Url::parse("file:///mint-epoch.rs").unwrap();
+        let incarnation = documents.insert(uri.clone(), "old".into(), None, None);
+        let at_revision =
+            |version| mint_epoch_at_revision(&documents, &tracker, &uri, incarnation, version);
+        assert!(at_revision(0).is_some());
+
+        // Read from another thread right after the nodes moved, when the
+        // version is still the old one.
+        let (shifted_tx, shifted_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn({
+            let (documents, tracker, uri) = (documents.clone(), tracker.clone(), uri.clone());
+            move || {
+                shifted_rx.recv().unwrap();
+                mint_epoch_at_revision(&documents, &tracker, &uri, incarnation, 0)
+            }
+        });
+        documents
+            .apply_edit(&uri, "xold".into(), &[], || {
+                tracker.apply_input_edits(
+                    &uri,
+                    &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
+                );
+                shifted_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            })
+            .expect("the document is open");
+
+        assert_eq!(reader.join().unwrap(), None);
+        assert!(at_revision(1).is_some());
+        assert!(
+            mint_epoch_at_revision(&documents, &tracker, &uri, incarnation + 1, 1).is_none(),
+            "another lifetime of the document"
+        );
+    }
+
+    #[test]
+    fn closing_another_document_does_not_refuse_a_mint() {
+        let documents = crate::document::DocumentStore::new();
+        let tracker = crate::language::NodeTracker::new();
+        let uri = Url::parse("file:///mint.rs").unwrap();
+        let other = Url::parse("file:///other.rs").unwrap();
+        let incarnation = documents.insert(uri.clone(), "text".into(), None, None);
+        let mut attempts = 0;
+        let minted = mint_at_revision(&documents, &tracker, &uri, incarnation, 0, |epoch| {
+            attempts += 1;
+            if attempts == 1 {
+                tracker.cleanup(&other, 7);
+            }
+            (tracker.mint_epoch(&uri) == epoch).then_some(())
+        });
+        assert_eq!((minted, attempts), (Some(()), 2));
+
+        let refused = mint_at_revision(&documents, &tracker, &uri, incarnation, 0, |_| {
+            documents.apply_edit(&uri, "edited".into(), &[], || ());
+            None::<()>
+        });
+        assert_eq!(refused, None, "the text is no longer current");
+    }
 
     fn server_with_doc(uri: &Url, text: &str) -> (LspService<Kakehashi>, u64) {
         let (service, _socket) = LspService::new(Kakehashi::new);

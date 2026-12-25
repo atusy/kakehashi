@@ -16,7 +16,7 @@ use super::ranges::{
     has_include_children_for_pattern,
 };
 use crate::language::LanguageCoordinator;
-use crate::language::node_tracker::NodeTracker;
+use crate::language::node_tracker::{NodeTracker, OtherNamedLayers};
 use crate::language::query_predicates::check_match_predicates;
 use crate::text::{LoneCarriageReturns, clamped_slice, fnv1a_hash};
 
@@ -1326,7 +1326,16 @@ impl InjectionResolver {
             return Vec::new();
         };
 
-        Self::resolve_from_regions(coordinator, tracker, uri, &injections, text, incarnation)
+        let lone_crs = LoneCarriageReturns::new(text);
+        Self::resolve_grouped(
+            coordinator,
+            Some((tracker, uri, incarnation, &lone_crs)),
+            &injections,
+            None,
+            text,
+            None,
+        )
+        .expect("resolution without cancellation cannot be cancelled")
     }
 
     /// Resolve the exact bridge layers identified by opaque region IDs of one
@@ -1463,30 +1472,46 @@ impl InjectionResolver {
         }
     }
 
-    /// [`resolve_all`](Self::resolve_all) minus the injection-query run, for a
-    /// caller that already collected the regions (the populate pass — never
-    /// discover twice, parse-snapshot ADR §3).
-    pub(crate) fn resolve_from_regions(
+    /// [`resolve_all`](Self::resolve_all) for a caller that already collected the
+    /// regions and that an edit can overtake. `None`, with nothing minted, when the
+    /// tracker is no longer at `mint_epoch`.
+    pub(crate) fn resolve_from_regions_at_epoch(
         coordinator: &LanguageCoordinator,
         tracker: &NodeTracker,
         uri: &Url,
         regions: &[InjectionRegionInfo<'_>],
         text: &str,
         incarnation: u64,
-    ) -> Vec<ResolvedInjection> {
+        mint_epoch: (u64, u64),
+    ) -> Option<Vec<ResolvedInjection>> {
+        let region_ids = tracker.mint_named_batch_if_unshifted_for_incarnation(
+            uri,
+            mint_epoch,
+            incarnation,
+            REGION_IDENTITY_LAYER_BASE,
+            OtherNamedLayers::Keep,
+            regions.iter().map(|region| {
+                (
+                    region.content_node.start_byte(),
+                    region.content_node.end_byte(),
+                    crate::language::loader::static_node_kind(&region.content_node),
+                    region.pattern_index,
+                    region.language.as_str(),
+                )
+            }),
+        )?;
         let lone_crs = LoneCarriageReturns::new(text);
-        Self::resolve_grouped(
-            coordinator,
-            Some((tracker, uri, incarnation, &lone_crs)),
-            regions,
-            None,
-            text,
-            None,
-        )
-        .expect("resolution without cancellation cannot be cancelled")
+        let cacheable: Vec<_> = regions
+            .iter()
+            .zip(&region_ids)
+            .map(|(region, id)| {
+                CacheableInjectionRegion::from_region_info(region, &id.to_string(), text, &lone_crs)
+            })
+            .collect();
+        Self::resolve_from_prebuilt_cancellable(coordinator, regions, &cacheable, text, None)
     }
 
-    /// [`resolve_from_regions`](Self::resolve_from_regions) fed with the
+    /// [`resolve_from_regions_at_epoch`](Self::resolve_from_regions_at_epoch) fed with the
     /// `CacheableInjectionRegion`s the caller already built from the SAME
     /// `regions` (populate's path): skips the duplicate per-region id mint
     /// and content hash — populate runs on the pre-publish critical path,
@@ -2712,6 +2737,86 @@ mod tests {
         );
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].virtual_content, "    original\n");
+    }
+
+    #[test]
+    fn regions_of_a_superseded_text_get_no_ids() {
+        let mut parser = create_rust_parser();
+        let text = r#"fn main() { let page = "<div>"; }"#;
+        let tree = parse_rust_code(&mut parser, text);
+        let query = Query::new(
+            &tree_sitter_rust::LANGUAGE.into(),
+            r#"((string_literal (string_content) @injection.content)
+                (#set! injection.language "html"))"#,
+        )
+        .unwrap();
+        let regions = collect_all_injections(&tree.root_node(), text, Some(&query)).unwrap();
+        let tracker = NodeTracker::new();
+        let uri = test_uri("superseded_text");
+        let coordinator = test_coordinator();
+        let resolve = |epoch| {
+            InjectionResolver::resolve_from_regions_at_epoch(
+                &coordinator,
+                &tracker,
+                &uri,
+                &regions,
+                text,
+                0,
+                epoch,
+            )
+        };
+
+        let epoch = tracker.mint_epoch(&uri);
+        let before = resolve(epoch).expect("the text is current");
+        assert_eq!(before[0].virtual_content, "<div>");
+
+        tracker.apply_input_edits(
+            &uri,
+            &[crate::language::node_tracker::EditInfo::new(0, 0, 1)],
+        );
+        assert!(resolve(epoch).is_none());
+    }
+
+    #[test]
+    fn a_resolution_with_an_old_query_keeps_the_ids_of_other_regions() {
+        let mut parser = create_rust_parser();
+        let text = r#"fn main() { let page = "<div>"; } // note"#;
+        let tree = parse_rust_code(&mut parser, text);
+        let query = |source: &str| Query::new(&tree_sitter_rust::LANGUAGE.into(), source).unwrap();
+        let strings = r#"((string_literal (string_content) @injection.content)
+            (#set! injection.language "html"))"#;
+        let old_query = query(strings);
+        let new_query = query(&format!(
+            r#"{strings} ((line_comment) @injection.content (#set! injection.language "comment"))"#
+        ));
+        let tracker = NodeTracker::new();
+        let uri = test_uri("old_query");
+        let coordinator = test_coordinator();
+        let epoch = tracker.mint_epoch(&uri);
+        let resolve = |query| {
+            let regions = collect_all_injections(&tree.root_node(), text, Some(query)).unwrap();
+            InjectionResolver::resolve_from_regions_at_epoch(
+                &coordinator,
+                &tracker,
+                &uri,
+                &regions,
+                text,
+                0,
+                epoch,
+            )
+            .expect("the text is current")
+        };
+        let ids = |resolved: Vec<ResolvedInjection>| -> Vec<String> {
+            resolved.into_iter().map(|r| r.region.region_id).collect()
+        };
+
+        // A language that was installed meanwhile changed the query, but not the
+        // text. The new parse is done before the resolution that began earlier.
+        let current = ids(resolve(&new_query));
+        assert_eq!(current.len(), 2);
+        resolve(&old_query);
+
+        assert_eq!(ids(resolve(&new_query)), current);
     }
 
     #[test]

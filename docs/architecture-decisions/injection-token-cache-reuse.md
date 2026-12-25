@@ -190,8 +190,8 @@ Two implementation obligations follow, neither inferable from
   and the `NodeTracker` (owned by the bridge coordinator and passed *into* cache
   methods like `populate_injections`, not held by the `LanguageCoordinator` these
   functions receive). This is safe
-  because `apply_input_edits` updates the `NodeTracker` synchronously under the
-  edit lock the moment an edit lands — *before* the off-ingress reparse — so the
+  because `apply_input_edits` updates the `NodeTracker` in one step with the text
+  the moment an edit arrives — *before* the off-ingress reparse — so the
   ULIDs are consistent even while the cached `InjectionMap` is still pre-edit
   (see [lazy-node-identity-tracking](lazy-node-identity-tracking.md)). Reading
   the `NodeTracker` rather than the cached `InjectionMap` is what closes the

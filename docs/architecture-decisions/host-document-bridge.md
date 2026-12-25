@@ -123,12 +123,12 @@ Partially implemented:
   suppresses the resolve. When the lifecycle lock is contended, the document is
   being opened, closed, or reopened on a server, typically because that server
   was just replaced. The resolve must not wait for that while it holds the edit
-  lock, which would park edits behind reconciliation. It releases the edit
-  lock, waits for the lifecycle change, and starts over: it acquires the
-  connection again and captures the text, revision, and region anew. These
-  waits share the budget that requests already have for a re-open after a
-  respawn (`REOPEN_WAIT`, 2 seconds); once it is used up, the item is returned
-  unresolved. Successful virtual replies
+  lock, which would park the document's other work, such as saves and closes,
+  behind reconciliation. It releases the edit lock, waits for the lifecycle
+  change, and starts over: it acquires the connection again and captures the
+  text, revision, and region anew. These waits share the budget that requests
+  already have for a re-open after a respawn (`REOPEN_WAIT`, 2 seconds); once it
+  is used up, the item is returned unresolved. Successful virtual replies
   carry the geometry used to translate their edits, so a repeated resolve can
   reverse that translation correctly. Every host-layer producer (completion,
   codeAction, codeLens, documentLink, inlayHint) stamps its items with the
@@ -214,24 +214,41 @@ Partially implemented:
     and to every open virtual document (URI rewritten for the latter). Before
     an eligible host server receives the notification, kakehashi queues any
     pending full-text `didChange` and `didSave` under the same
-    connection/document lock, so save hooks observe the editor's latest text.
+    connection/document lock, so save hooks observe the saved text, or a later
+    one that the server already has.
     Virtual forwarding binds the parse snapshot and projected content to the
     exact incarnation/content version observed at save time, revalidates that
     version under the edit lock, and queues a required injection `didChange`
     before `didSave` under the virtual document's transition lock. If the 200ms
     settle expires, the document advances, or the `didChange` enqueue fails, it
     drops the virtual `didSave` instead of running a save hook on stale or later
-    unsaved fragment text. At ingress, `didSave` is a per-document writer fence,
-    so a later wire-order `didChange` cannot overtake save-time version capture.
+    unsaved fragment text. The saved text and version are captured as the
+    message arrives, before a later `didChange` is looked at, or, behind a `didOpen`
+    that has not stored its text, as soon as it has. A save does not
+    hold back the text of that `didChange`: a request behind it would then be
+    answered for the text without it. **A `didChange` that arrives before the saved
+    text is parsed, or while the pass over its regions right after the parse still
+    keeps the save waiting, therefore costs the virtual `didSave`**; the server
+    gets the next one. In a document at rest, nothing normally keeps the save
+    waiting, and it arrives even with an edit right behind it. This is not
+    guaranteed: **a save that has to wait for the document's lock or for the
+    connections to the servers, because other work holds them, can be overtaken by
+    an edit there as well, and is then lost too**. Measured with
+    up to 1,501 blocks and an edit right before the save: always lost with the next edit in the same write,
+    0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
+    400 KB with 13,000 blocks, where holding back the next edit still lost 10 to
+    30%, all are lost after 20 ms, and with full-text sync after 50 ms, too; from
+    100 ms on it makes no difference. On a busy machine these times grow, for full-text sync to more
+    than 200 ms.
     Synthetic diagnostic collection registers an abortable background waiter
     for that exact saved incarnation/version and snapshots only after its tree
     is ready; parse or parser-install latency therefore neither blocks the
     writer nor silently loses the save trigger. Snapshot preparation repeats
     that lineage check atomically with the snapshot read. A later `didChange`
-    aborts the saved pull before mutating the document, and the completed pull
-    revalidates and publishes under the same edit lock, so neither the
-    wait-to-snapshot window nor an in-flight downstream request can commit
-    diagnostics for an obsolete saved version. Background diagnostic ownership
+    aborts the saved pull before changing the text, and the completed pull checks
+    the saved version once more right before it publishes. An edit that arrives
+    after that check can still be preceded by the old result; the diagnostics of
+    the edited text replace it. Background diagnostic ownership
     is ordered by `(incarnation, content version, surface generation, trigger)`, with
     `didSave > didChange > didOpen` at an equal version and surface generation. The
     surface generation is the settings generation, then the generation of the

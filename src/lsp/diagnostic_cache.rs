@@ -397,7 +397,8 @@ pub(crate) struct DiagnosticAggregator {
     /// The last set that actually completed a client-facing wire send. This is
     /// distinct from `last_published`, which advances when a set is recorded
     /// even if debounce withholds it. Keeping both lets an A -> pending B -> A
-    /// reversion cancel the wire debt instead of sending duplicate A.
+    /// reversion cancel the wire debt instead of sending duplicate A. Absent from
+    /// the admission of a send until its commit.
     last_wire_published: Mutex<HashMap<Url, Arc<[Diagnostic]>>>,
     /// Single-flight guard for the **workspace-wide** `workspace/diagnostic/refresh`
     /// nudge (#497). `workspace/diagnostic/refresh` is param-less and workspace-wide,
@@ -1879,6 +1880,7 @@ impl DiagnosticAggregator {
                     dirty: true,
                 },
             );
+            self.forget_wire_snapshot(host);
             return WireAdmit::SendNow;
         };
         let discovered_cache_activity = gate.last_cache_revision != cache_revision;
@@ -1906,6 +1908,7 @@ impl DiagnosticAggregator {
                 gate.max_wait = max_wait;
             }
             gate.dirty = true;
+            self.forget_wire_snapshot(host);
             WireAdmit::SendNow
         } else {
             let deadline = quiet_deadline.min(max_deadline);
@@ -2007,6 +2010,16 @@ impl DiagnosticAggregator {
                 },
             );
         }
+    }
+
+    /// From the admission of a send to its commit it is unknown which set the
+    /// editor has: an edit can abort the task after the message was queued.
+    /// Until a send commits, no merge may count as a reversion to the old set.
+    fn forget_wire_snapshot(&self, host: &Url) {
+        self.last_wire_published
+            .lock()
+            .recover_poison("DiagnosticAggregator::last_wire_published")
+            .remove(host);
     }
 
     fn record_committed_wire_snapshot(&self, host: &Url) {
@@ -3157,6 +3170,27 @@ mod tests {
             !agg.wire_gate_is_dirty(&host()),
             "the completed send settles the debt"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reversion_is_sent_after_a_send_that_never_committed() {
+        // The abort can hit after the message was queued, so the editor may
+        // show B although only A was committed.
+        let agg = DiagnosticAggregator::new();
+        let host = host();
+        let window = std::time::Duration::from_millis(100);
+        assert!(agg.published_set_changed(&host, &[diag("A")]));
+        assert_eq!(agg.wire_gate_admit(&host, window), WireAdmit::SendNow);
+        agg.wire_gate_commit_send(&host);
+
+        tokio::time::advance(window).await;
+        assert!(agg.published_set_changed(&host, &[diag("B")]));
+        assert_eq!(agg.wire_gate_admit(&host, window), WireAdmit::SendNow);
+        // (no commit: the send was aborted)
+
+        assert!(agg.published_set_changed(&host, &[diag("A")]));
+        assert!(!agg.settle_wire_reversion(&host, &[diag("A")]));
+        assert!(agg.wire_gate_is_dirty(&host), "A still has to be sent");
     }
 
     #[tokio::test]

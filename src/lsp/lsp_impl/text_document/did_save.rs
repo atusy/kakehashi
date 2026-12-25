@@ -4,6 +4,7 @@ use tower_lsp_server::ls_types::DidSaveTextDocumentParams;
 
 use super::super::{Kakehashi, uri_to_url};
 use crate::lsp::lsp_impl::snapshot_read::SnapshotWait;
+use crate::lsp::lsp_impl::text_ingress::save_on_arrival;
 
 const VIRTUAL_SAVE_SETTLE_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -13,23 +14,40 @@ async fn saved_parse_is_current(
     incarnation: u64,
     content_version: u64,
 ) -> bool {
-    let settle = tokio::time::timeout(
-        VIRTUAL_SAVE_SETTLE_BUDGET,
-        server.wait_for_current_snapshot(uri, VIRTUAL_SAVE_SETTLE_BUDGET),
-    )
-    .await;
+    // The next edit does not wait for this handler, and may be stored already.
+    // No parse of the saved version will be current then, nor after a settings
+    // reload, and the handlers and readers that take their turn behind the save wait
+    // for this answer.
+    let overtaken = server
+        .documents
+        .get(uri)
+        .filter(|document| {
+            document.incarnation() == incarnation && document.content_version() == content_version
+        })
+        .map_or_else(crate::cancel::CancelToken::already_cancelled, |document| {
+            document.version_cancel_token()
+        });
+    let settle = tokio::select! {
+        biased;
+        () = overtaken.cancelled() => None,
+        settle = tokio::time::timeout(
+            VIRTUAL_SAVE_SETTLE_BUDGET,
+            server.wait_for_current_snapshot(uri, VIRTUAL_SAVE_SETTLE_BUDGET),
+        ) => Some(settle),
+    };
     let outcome = match settle {
-        Ok(SnapshotWait::Current(snapshot))
+        Some(Ok(SnapshotWait::Current(snapshot)))
             if snapshot.incarnation == incarnation
                 && snapshot.parsed_version == content_version =>
         {
             return true;
         }
-        Ok(SnapshotWait::Current(_)) => "saved-lineage-mismatch",
-        Ok(SnapshotWait::Stale) => "stale",
-        Ok(SnapshotWait::Unparsed) => "unparsed",
-        Ok(SnapshotWait::Gone) => "gone",
-        Err(_) => "timeout",
+        Some(Ok(SnapshotWait::Current(_))) => "saved-lineage-mismatch",
+        Some(Ok(SnapshotWait::Stale)) => "stale",
+        Some(Ok(SnapshotWait::Unparsed)) => "unparsed",
+        Some(Ok(SnapshotWait::Gone)) => "gone",
+        Some(Err(_)) => "timeout",
+        None => "overtaken",
     };
     log::debug!(
         target: "kakehashi::synthetic_diag",
@@ -61,30 +79,30 @@ impl Kakehashi {
             uri
         );
 
-        // Serialize the host save with document edits and snapshot the latest
-        // text. Every recipient must first receive any pending full-text
-        // didChange on the same downstream queue.
+        // The saved text is the one that was current when the save arrived; a
+        // later edit may be stored already. Every recipient must first receive
+        // any pending full-text didChange on the same downstream queue.
         let edit_lock = self.documents.edit_lock(&uri);
         let edit_guard = edit_lock.lock().await;
-        let saved_document = self.documents.get(&uri).map(|document| {
-            (
-                document.text_arc(),
-                document.incarnation(),
-                document.content_version(),
-            )
-        });
+        let ingress = self.text_ingress();
+        let saved_document = match save_on_arrival() {
+            Some(slot) => slot
+                .get()
+                .and_then(|saved| ingress.saved_revision(&uri, saved)),
+            None => ingress.current_text(&uri),
+        };
 
         // Forward didSave to both bridge layers, in host-before-virt order.
         // Each path only touches an already-open document. The downstream
         // notification includes this tracked saved text when requested (#357).
         let pool = self.bridge.pool_arc();
-        if let Some((host_text, incarnation, content_version)) = &saved_document {
+        if let Some(saved) = &saved_document {
             pool.sync_and_notify_host_did_save(
                 &uri,
-                host_text,
+                &saved.text,
                 crate::lsp::bridge::HostRevision {
-                    incarnation: *incarnation,
-                    content_version: *content_version,
+                    incarnation: saved.incarnation,
+                    content_version: saved.content_version,
                 },
             )
             .await;
@@ -101,14 +119,14 @@ impl Kakehashi {
         // otherwise an immediate save can overtake its projected didChange and
         // run the downstream save hook against stale fragment text. If the
         // bounded settle fails, omit didSave rather than violate that contract.
-        if let Some((_, saved_incarnation, saved_content_version)) = &saved_document
-            && saved_parse_is_current(self, &uri, *saved_incarnation, *saved_content_version).await
+        if let Some(saved) = &saved_document
+            && saved_parse_is_current(self, &uri, saved.incarnation, saved.content_version).await
         {
             self.forward_virtual_did_save_for_saved_version(
                 &pool,
                 &uri,
-                *saved_incarnation,
-                *saved_content_version,
+                saved.incarnation,
+                saved.content_version,
             )
             .await;
         }
@@ -117,12 +135,12 @@ impl Kakehashi {
         // off-ingress. This preserves the saved-version trigger even when
         // parsing exceeds the virtual forwarding budget, while a later save,
         // edit, close, or shutdown can still supersede the background task.
-        if let Some((_, saved_incarnation, saved_content_version)) = saved_document {
+        if let Some(saved) = saved_document {
             self.diagnostic_scheduler()
                 .spawn_synthetic_diagnostic_task_when_current(
                     uri,
-                    saved_incarnation,
-                    saved_content_version,
+                    saved.incarnation,
+                    saved.content_version,
                 );
         }
 
@@ -130,9 +148,9 @@ impl Kakehashi {
     }
 
     /// Forward the save to `uri`'s virtual documents, but only while the
-    /// document still carries the saved lineage. The edit lock is held across
-    /// the check and the downstream enqueue so a concurrent edit cannot slip
-    /// between them and turn the projected content stale.
+    /// document still carries the saved lineage. The regions are read for a
+    /// current parse only, and the edit lock keeps a pass for a later edit from
+    /// sending before the save is queued, so the save never follows later text.
     async fn forward_virtual_did_save_for_saved_version(
         &self,
         pool: &std::sync::Arc<crate::lsp::LanguageServerPool>,
@@ -188,6 +206,40 @@ mod tests {
             "an unparsed document cannot vouch for virtual save content"
         );
         assert_eq!(started.elapsed(), VIRTUAL_SAVE_SETTLE_BUDGET);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn virtual_save_settle_ends_with_the_next_edit() {
+        let (service, _socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let uri = url::Url::parse("file:///test/overtaken-save.md").unwrap();
+        let incarnation = server.documents.insert(
+            uri.clone(),
+            "# saved".to_string(),
+            Some("markdown".to_string()),
+            None,
+        );
+        let edit = || {
+            server
+                .documents
+                .apply_edit(&uri, "# edited".to_string(), &[], || ())
+        };
+        let delay = std::time::Duration::from_millis(10);
+
+        let started = tokio::time::Instant::now();
+        let (is_current, ()) = tokio::join!(
+            saved_parse_is_current(server, &uri, incarnation, 0),
+            async {
+                tokio::time::sleep(delay).await;
+                edit();
+            }
+        );
+        assert!(!is_current);
+        assert_eq!(started.elapsed(), delay);
+
+        // The edit was there first.
+        assert!(!saved_parse_is_current(server, &uri, incarnation, 0).await);
+        assert_eq!(started.elapsed(), delay);
     }
 
     #[tokio::test(start_paused = true)]

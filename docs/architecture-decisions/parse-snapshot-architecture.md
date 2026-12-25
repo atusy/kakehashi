@@ -64,11 +64,24 @@ inputs and returns, never awaiting or gating on a parse. `content_version` is a
 Two input-side concerns are explicitly **retained**, because they are not parse
 gates:
 
-- The per-URI **`edit_lock`** still serializes the non-atomic
-  read-old-text → apply-range → persist cycle within `didChange` (and against
-  `didClose`). Removing it reopens the stale-base race that pre-clamping panicked
-  on in `replace_range`; "mutates inputs and returns" must not be read as
-  dropping it.
+- **Edits of one document apply one after the other**, each to the text the
+  previous one left. The ingress gate does this: it changes the text inside its
+  synchronous `call`, in the order the messages arrive, without waiting for a
+  lock. A request can therefore not be answered for a text
+  without an edit that was sent before it. There is one exception: an edit behind
+  a `didOpen` that cannot store its text yet, because some requests wait for that
+  open only for a limited time (see per-document-parse-scheduler). Before an edit, the gate runs the
+  messages that arrived ahead of it up to their first wait, so a request takes its
+  snapshot before an edit behind it is applied. A request can still be answered
+  for a later text if it has to wait for a snapshot or for the handler of an
+  earlier message, or if it has a full transport ahead of it when the edit
+  arrives. Formatting, rename, `prepareRename` and the other requests that wait for
+  all earlier writes also wait for the handler of a save. Between a save and an
+  edit sent at once behind it, they are therefore answered for the text with that
+  edit. The per-URI `edit_lock` no longer
+  protects the text. It still serializes the work around it that awaits: opening
+  and closing a lifetime, sending to language servers, and storing results that
+  `didClose` clears.
 - **Language detection is split by layer.** The input `language_id` starts as the
   client-declared LSP `languageId` that `didOpen` records. In the current
   store-backed path, an open parse can still write the detected language back to
@@ -362,8 +375,8 @@ index: it is adjusted synchronously on `didChange` to keep `kakehashi/node/*`
 references stable across edits, so it tracks `content_version`. A snapshot's tree
 tracks `parsed_version`. Minting region ids by mutating that shared tracker from a
 parse pass — at `parsed_version`, into an index the live document has already
-edit-shifted to `content_version` — cannot be made atomic without holding
-`edit_lock` across the whole parse, and even a version-gated mutation leaves the
+edit-shifted to `content_version` — cannot be made atomic without keeping
+edits out for the whole parse, and even a version-gated mutation leaves the
 "where do the ids come from when the gate fails?" question undefined. Mutating a
 shared, edit-shifted identity index off the derivation path is fundamentally at
 odds with the snapshot model.
@@ -410,12 +423,13 @@ The decision therefore **separates three concerns that today all ride the tracke
   batch — reusing an existing id by position, minting a fresh one for a
   genuinely new region — with the latch re-checked under the tracker entry's
   exclusive lock, the same lock the `didChange` edit-shift takes. The latch is
-  necessary but not sufficient on its own: `didChange` shifts the tracker
-  BEFORE it bumps `content_version`, so the pass captures the latch **and**
-  validates liveness + lifetime + currency (incarnation and
-  `parsed_version == content_version`) in one critical section under
-  `edit_lock` (`populate_injections_on_pool`) — atomic against the shift/bump
-  pair — and everything landing after that section is what the latch re-check
+  necessary but not sufficient on its own: it must belong to the version the
+  pass works on. `didChange` shifts the tracker and bumps `content_version`
+  under one guard of the document (`DocumentStore::apply_edit`), and the pass
+  captures the latch **and** validates liveness + lifetime + currency
+  (incarnation and `parsed_version == content_version`) under one guard too
+  (`mint_epoch_at_revision`). It therefore never sees half an edit, and
+  everything landing after that read is what the latch re-check
   inside the batch mint/commit catches. A batch that passes is *correct-at-birth* — a later edit
   shifts its ids like any live entry — so there is no purge machinery; a batch
   the latch refuses minted **nothing**: the stale pass withholds every
@@ -542,9 +556,9 @@ the **explicit-action wait** above (`formatting`/`rename`), and the
 polling; bounded by parse completion and released early by supersede/cancel).
 No other *per-keystroke* read ever waits.
 These are waits for a parse. Before they run at all, requests can also wait at the
-ingress gate: the ones above for all earlier writes, others such as hover and
-completion only until the edit before them is applied, for at most 200 ms (see
-per-document-parse-scheduler).
+ingress gate: tokens, captures, formatting and rename, for example, for the handlers
+of all earlier writes; others, such as hover and completion, only for a `didOpen`
+that an edit follows, for at most 200 ms (see per-document-parse-scheduler).
 
 *(`kakehashi/node/*` stays staleness-reject: a node request resolves to a
 specific live-position node, so a stale-position answer is wrong, not merely

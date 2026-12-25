@@ -53,6 +53,7 @@ use crate::language::query_exec::execute_query;
 use crate::language::query_loader::{QueryLoadError, QueryLoader};
 use crate::language::registry::LanguageRegistry;
 use crate::lsp::lsp_impl::kakehashi::node::injection_stack::walk_document_layers;
+use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
 use crate::lsp::lsp_impl::{Kakehashi, uri_to_url};
 use crate::text::PositionMapper;
 
@@ -829,9 +830,9 @@ impl Kakehashi {
     /// (or closed-and-reopened) or its text moved past the computed snapshot
     /// while the request was in flight. Returns whether the lineage landed.
     ///
-    /// Four guards, with document lifetime/version checks under the same
-    /// per-URI edit lock `didClose` and
-    /// `didChange` hold around their mutations:
+    /// Four guards, with document lifetime/version checks under the per-URI
+    /// edit lock that `didClose` holds while it removes the document and clears
+    /// the lineages. An edit does not take it; the version check covers edits:
     /// - liveness: a close that won the lock first leaves the document gone,
     ///   so the check skips the insert; an insert that won first is cleared by
     ///   the close's cache cleanup, which runs after the removal;
@@ -1215,11 +1216,12 @@ impl Kakehashi {
                 parsed_version: snapshot.parsed_version,
             };
             loop {
-                // Memo lookup and flight election share didChange/didClose's
+                // Memo lookup and flight election share didClose's
                 // per-document edit lock. Without this gate, a delayed loser
                 // could wake after its fresher successor removed the marker,
                 // reclaim the vacant flight with an old tag, and resurrect an
-                // obsolete memo after close or edit.
+                // obsolete memo after a close. The currency check refuses a tag
+                // that an edit made old.
                 let edit_lock = self.documents.edit_lock(&uri);
                 let edit_guard = edit_lock.lock().await;
                 let current = self.captures_snapshot_is_current(
@@ -1356,39 +1358,16 @@ impl Kakehashi {
         let snapshot_for_layers = std::sync::Arc::clone(&snapshot);
         let walk_cancel = cancel_token.clone();
         let inner_cancel = cancel_token.clone();
-        // Mint latch + currency gate, taken atomically UNDER the document's
-        // edit lock (populate's discipline, see
-        // `populate_injections_on_pool`): `did_change` shifts the tracker
-        // BEFORE it bumps `content_version` under this same lock, so a
-        // lock-free latch + version check could observe the intermediate
-        // state — latch matching the already-shifted tracker, version not
-        // yet bumped — and let the walk's per-layer batches mint
-        // old-snapshot coordinates as correct-at-birth. Under the lock the
-        // pair is atomic; an edit (or close) landing after the lock drops
-        // fails the per-layer batch latch instead, degrading that layer to
-        // the read-only fallback. Taken before the pool dispatch: an edit
-        // during the queue wait now refuses the batches rather than
-        // flipping the gate, the same read-only outcome; the sweep it
-        // permits stays bounded by the single-flight winner guard (see the
-        // sweep note in `execute_captures_walk`).
-        let (entry_mint_epoch, mint_into_tracker) = {
-            let edit_lock = self.documents.edit_lock(&uri);
-            let _edit_guard = edit_lock.lock().await;
-            let latch = tracker.mint_epoch(&uri);
-            let latest = self.documents.latest_snapshot(&uri);
-            let current = latest.as_ref().is_some_and(|view| {
-                view.slot.current_incarnation == incarnation
-                    && view.content_version == parsed_version
-            });
-            if latest.is_none() {
-                // Reclaim the lock entry edit_lock() materialized for a
-                // closed document (identity+share-checked — see
-                // `remove_edit_lock_if_unshared`).
-                self.documents
-                    .remove_edit_lock_if_unshared(&uri, &edit_lock);
-            }
-            (latch, current)
-        };
+        // An edit (or close) landing after this read fails the per-layer batch
+        // latch, degrading that layer to the read-only fallback. Taken before
+        // the pool dispatch: an edit during the queue wait then refuses the
+        // batches, the same read-only outcome; the sweep it permits stays
+        // bounded by the single-flight winner guard (see the sweep note in
+        // `execute_captures_walk`).
+        let epoch_at_revision =
+            mint_epoch_at_revision(&self.documents, &tracker, &uri, incarnation, parsed_version);
+        let mint_into_tracker = epoch_at_revision.is_some();
+        let entry_mint_epoch = epoch_at_revision.unwrap_or_else(|| tracker.mint_epoch(&uri));
         let walk_future = self
             .compute_pool
             .run(Some(cancel_token.clone()), move || {
@@ -1516,7 +1495,7 @@ impl Kakehashi {
             .map(|(matches, skipped)| (std::sync::Arc::new(matches), std::sync::Arc::new(skipped)));
         if let Some(key) = walk_key {
             // Serialize the final currency check and memo installation with
-            // didChange/didClose. This prevents a close from clearing the memo
+            // didClose. This prevents a close from clearing the memo
             // between our check and insert, then having this old winner recreate
             // state for the dead document lifetime.
             let edit_lock = self.documents.edit_lock(&uri);
@@ -1533,7 +1512,8 @@ impl Kakehashi {
             }
             if let Some((scopes, unresolved)) = scopes {
                 // Keep reload publication out of the final generation check
-                // and retirement, just as the edit guard excludes didChange.
+                // and retirement. An edit is not kept out: it changes the mint
+                // epoch, and the retirement is then refused.
                 let pool = self
                     .parser_pool
                     .lock()
@@ -1607,12 +1587,8 @@ fn execute_captures_walk(
     // snapshot's byte offsets must never be written into it — they would be
     // wrong-space entries that later edits keep shifting as if they were live
     // (the "a stale read never mints" invariant, see snapshot_read.rs).
-    // `entry_mint_epoch` + `mint_into_tracker` are captured by the CALLER,
-    // atomically under the document's edit lock (see `compute_captures`) —
-    // `did_change` shifts the tracker BEFORE it bumps `content_version`
-    // under that lock, so computing the pair lock-free here could observe
-    // the intermediate state and mint old-snapshot coordinates as
-    // correct-at-birth. A stale-at-entry serve (`mint_into_tracker` false)
+    // `entry_mint_epoch` + `mint_into_tracker` are captured by the CALLER as
+    // one consistent pair (see `mint_epoch_at_revision`). A stale-at-entry serve (`mint_into_tracker` false)
     // goes READ-ONLY on the tracker: a position the intervening edits did
     // not shift reuses its live id (so the delta lineage stays a minimal
     // diff), and an unknown position gets an unregistered id — resolving
@@ -3467,8 +3443,7 @@ mod tests {
                 .unwrap()
                 .slot
                 .current_incarnation;
-            // Latch-then-validate, mirroring the production caller
-            // (`compute_captures` takes both under the edit lock).
+            // Latch-then-validate; nothing edits concurrently here.
             let entry_mint_epoch = self.tracker.mint_epoch(&self.uri);
             let mint_into_tracker = self.store.latest_snapshot(&self.uri).is_some_and(|view| {
                 view.slot.current_incarnation == incarnation

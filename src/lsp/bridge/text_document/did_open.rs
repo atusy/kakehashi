@@ -370,27 +370,51 @@ impl LanguageServerPool {
             host_uri,
             lifecycle: &lifecycle,
         };
-        for injection in injections {
-            let _edit_guard = match revision.as_ref() {
-                Some(revision) => Some(revision.edit_lock.lock().await),
-                None => None,
-            };
-            if let Some(revision) = &revision
-                && (revision.read)()
+        let is_superseded = || {
+            revision.as_ref().is_some_and(|revision| {
+                (revision.read)()
                     != Some(super::super::HostRevision {
                         incarnation: expected_incarnation,
                         content_version: revision.content_version,
                     })
-            {
-                return OpenOutcome::NotOpened;
-            }
+            })
+        };
+        for injection in injections {
             // Hold the host cache guard through didOpen. didClose/reopen replaces
             // this entry, so it either linearizes after this open (and closes the
             // tracked virtual document) or wins first and makes this stale batch
             // stop without opening old content.
             // EXCLUSIVE: this opens virtual documents, so it must linearize
             // against close/reopen the same way the transitions do.
-            let lifecycle_guard = lifecycle.write().await;
+            //
+            // A host request or another server's handshake can hold it for as
+            // long as `INIT_TIMEOUT_SECS`. A repair must not wait for it while it
+            // holds the edit lock: the document's parses, saves and diagnostics
+            // would wait as long. It therefore waits for each lock without
+            // holding the other. Once it has waited for the lifecycle lock it
+            // keeps it, or overlapping host requests could keep it out for good,
+            // and only tries the edit lock, because open and close take the two in
+            // the other order. If the edit lock is busy just then, it starts over.
+            let (_edit_guard, lifecycle_guard) = match revision.as_ref() {
+                Some(revision) => loop {
+                    let edit_guard = revision.edit_lock.lock().await;
+                    if is_superseded() {
+                        return OpenOutcome::NotOpened;
+                    }
+                    if let Ok(lifecycle_guard) = lifecycle.try_write() {
+                        break (Some(edit_guard), lifecycle_guard);
+                    }
+                    drop(edit_guard);
+                    let lifecycle_guard = lifecycle.write().await;
+                    if is_superseded() {
+                        return OpenOutcome::NotOpened;
+                    }
+                    if let Ok(edit_guard) = revision.edit_lock.try_lock() {
+                        break (Some(edit_guard), lifecycle_guard);
+                    }
+                },
+                None => (None, lifecycle.write().await),
+            };
             let current_incarnation = self.current_host_incarnation(host_uri);
             if current_incarnation != Some(expected_incarnation) {
                 drop(lifecycle_guard);
@@ -460,15 +484,9 @@ impl LanguageServerPool {
                 return OpenOutcome::NotOpened;
             }
 
-            // Reloads do not take the edit lock. Recheck after the awaited
+            // Neither edits nor reloads wait for the edit lock. Recheck after the awaited
             // locks, before this connection can receive old snapshot content.
-            if let Some(revision) = &revision
-                && (revision.read)()
-                    != Some(super::super::HostRevision {
-                        incarnation: expected_incarnation,
-                        content_version: revision.content_version,
-                    })
-            {
+            if is_superseded() {
                 return OpenOutcome::NotOpened;
             }
 
@@ -493,13 +511,7 @@ impl LanguageServerPool {
             };
             // The query set can also change while opening. The connection
             // guard orders sends, but a changed query set is not caught up.
-            if let Some(revision) = &revision
-                && (revision.read)()
-                    != Some(super::super::HostRevision {
-                        incarnation: expected_incarnation,
-                        content_version: revision.content_version,
-                    })
-            {
+            if is_superseded() {
                 return OpenOutcome::NotOpened;
             }
 
@@ -1051,6 +1063,125 @@ mod tests {
             edit_lock.try_lock().is_ok(),
             "repair must release the edit lock"
         );
+    }
+
+    /// In line for the lifecycle lock, it would hold up every later request.
+    #[tokio::test]
+    async fn repair_of_a_superseded_text_does_not_wait_for_a_host_request() {
+        let pool = LanguageServerPool::new();
+        let key = crate::lsp::bridge::ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(handle).await;
+        let host_uri = test_host_uri("superseded_behind_request");
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let edit_lock = tokio::sync::Mutex::new(());
+        let read = || {
+            Some(crate::lsp::bridge::HostRevision {
+                incarnation: 1,
+                content_version: 2,
+            })
+        };
+
+        let lifecycle = pool.host_lifecycle_lock(&host_uri);
+        let _host_request = lifecycle.read().await;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pool.eager_open_virtual_documents(
+                "test-server",
+                &devnull_config(),
+                &host_uri,
+                &url_to_uri(&host_uri),
+                OpenExpectation {
+                    incarnation: 1,
+                    connection: Some(&key),
+                    expected_connection: None,
+                    revision: Some(super::OpenRevision {
+                        content_version: 1,
+                        edit_lock: &edit_lock,
+                        read: &read,
+                    }),
+                },
+                vec![super::super::super::coordinator::BridgeInjection {
+                    language: "lua".into(),
+                    region_id: TEST_ULID_LUA_0.into(),
+                    content: "print('old')".into(),
+                }],
+            ),
+        )
+        .await
+        .expect("the repair must not wait for the request");
+        assert_eq!(outcome, OpenOutcome::NotOpened);
+    }
+
+    #[tokio::test]
+    async fn repair_does_not_hold_the_edit_lock_while_a_host_request_runs() {
+        let pool = std::sync::Arc::new(LanguageServerPool::new());
+        let key = crate::lsp::bridge::ConnectionKey::for_server("test-server");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(handle).await;
+        let host_uri = test_host_uri("repair_behind_request");
+        let uri = url_to_uri(&host_uri);
+        pool.open_host_incarnation(&host_uri, 1).await;
+        let edit_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
+        let lifecycle = pool.host_lifecycle_lock(&host_uri);
+        let host_request = lifecycle.read().await;
+        let repair = tokio::spawn({
+            let (pool, edit_lock) = (pool.clone(), edit_lock.clone());
+            async move {
+                let read = || {
+                    Some(crate::lsp::bridge::HostRevision {
+                        incarnation: 1,
+                        content_version: 1,
+                    })
+                };
+                pool.eager_open_virtual_documents(
+                    "test-server",
+                    &devnull_config(),
+                    &host_uri,
+                    &uri,
+                    OpenExpectation {
+                        incarnation: 1,
+                        connection: Some(&key),
+                        expected_connection: None,
+                        revision: Some(super::OpenRevision {
+                            content_version: 1,
+                            edit_lock: &edit_lock,
+                            read: &read,
+                        }),
+                    },
+                    vec![super::super::super::coordinator::BridgeInjection {
+                        language: "lua".into(),
+                        region_id: TEST_ULID_LUA_0.into(),
+                        content: "print('repaired')".into(),
+                    }],
+                )
+                .await
+            }
+        });
+        // A second reader is refused once the repair queues for the write side.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while lifecycle.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the repair waits for the lifecycle lock");
+
+        drop(
+            tokio::time::timeout(std::time::Duration::from_secs(1), edit_lock.lock())
+                .await
+                .expect("the edit lock must stay free while the repair waits for the request"),
+        );
+
+        // The next host request is in line already, and is as slow as this one.
+        let mut next_request = std::pin::pin!(lifecycle.read());
+        assert!(futures::poll!(next_request.as_mut()).is_pending());
+        drop(host_request);
+        let repaired = tokio::time::timeout(std::time::Duration::from_secs(5), repair)
+            .await
+            .expect("the repair must not go to the end of the line again");
+        assert_eq!(repaired.unwrap(), OpenOutcome::Opened);
     }
 
     /// Test that eager_open_virtual_documents marks virtual documents as opened.

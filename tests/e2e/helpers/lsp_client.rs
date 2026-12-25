@@ -617,6 +617,33 @@ impl LspClient {
         request_id
     }
 
+    /// Send a request and a notification in one write, so that the server finds
+    /// the notification when it has read the request. Returns the request ID.
+    pub(crate) fn send_request_then_notification(
+        &mut self,
+        (method, params): (&str, Value),
+        (notification, notification_params): (&str, Value),
+    ) -> i64 {
+        self.request_id += 1;
+        let messages = [
+            json!({ "jsonrpc": "2.0", "id": self.request_id, "method": method, "params": params }),
+            json!({ "jsonrpc": "2.0", "method": notification, "params": notification_params }),
+        ];
+        let framed: String = messages
+            .iter()
+            .map(|message| {
+                let body = message.to_string();
+                format!("Content-Length: {}\r\n\r\n{body}", body.len())
+            })
+            .collect();
+        let stdin = self.stdin.as_mut().expect("stdin already closed");
+        stdin
+            .write_all(framed.as_bytes())
+            .expect("Failed to write messages");
+        stdin.flush().expect("Failed to flush stdin");
+        self.request_id
+    }
+
     /// Receive response for a specific request ID (public version).
     pub(crate) fn receive_response_for_id_public(&mut self, expected_id: i64) -> Value {
         self.receive_response_for_id(expected_id)

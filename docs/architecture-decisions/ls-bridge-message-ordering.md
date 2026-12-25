@@ -373,6 +373,14 @@ closed since the request read it.
 - The first row holds however old the request is. If the server already has the
   request's text, an edit in another block, or one that was undone, does not cost
   the request its answer.
+- **Fast typing in a very large document therefore leaves some requests without an
+  answer.** The host document counts as edited as soon as the next `didChange`
+  arrives. If the parse and the regions take about as long as the pause between two
+  keys, that edit can come before the request is queued, while the server still
+  holds older text. Measured with 13,000 blocks (400 KB) and a key every 50 ms: 13
+  of 120 hovers came back empty, each for this reason. With 2,001 blocks and a key
+  every 20 ms it was 2 of 300. Sending them anyway would take the server back to
+  older text or get an answer for the wrong one.
 - A request also fails if the `didChange` or `didOpen` ahead of it cannot be
   queued.
 - A request that fails here counts as a failure of that one server. Another
@@ -390,16 +398,13 @@ Requests for the host document itself follow host-document-bridge.
 
 The rule compares texts inside the bridge. It does not cover:
 
-- **An edit that is applied too late.** A request about a document waits at the
-  ingress gate for the edit in front of it. Hover, completion, signature help,
-  on-type formatting and the other requests that wait for that edit only do so for
-  at most 200 ms after they arrive (see per-document-parse-scheduler). After that
-  they take the document as it is. Usually that is the previous text, which is
-  still current, so they are answered for it. An edit can be that late while
-  something else holds the document's edit lock, such as the re-opening of a
-  respawned server's documents, or while it is queued behind a slow save, open or
-  close. Range formatting and diagnostic pulls, for example, wait for all earlier
-  edits without this limit.
+- **An edit right behind a reopening.** The new `didOpen` cannot store its text
+  while the close before it still waits, for example for a language server, and
+  an edit behind it has nothing to change until then. Hover, completion, signature
+  help, on-type formatting and the other requests that do not wait for all earlier
+  writes wait for that open for at most 200 ms after they arrive (see
+  per-document-parse-scheduler). After that they take the document as it is, which
+  can be the text from before the close.
 - **A client that moves on** after sending the request. Only the client can tell.
 - **A configuration reload during an edit's forwarding.** The forwarding can
   finish after a newer request and put the older block text back until the

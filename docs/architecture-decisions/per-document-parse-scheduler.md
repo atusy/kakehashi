@@ -61,7 +61,9 @@ couples concerns that are hard to reason about independently:
   re-parses *after* the parser file is written — a second entry point into the
   parse path.
 - `did_change_impl` serializes the non-atomic read-old-text → reparse → persist
-  cycle with a per-URI `edit_lock` (`src/document/store.rs`).
+  cycle with a per-URI `edit_lock` (`src/document/store.rs`). (Since then the
+  parse moved out of the handler, and the text changes without that lock as the
+  message arrives; see parse-snapshot-architecture.)
 - `reload_language_after_install` can re-insert and re-parse a document after a
   network/compile delay; if the document was closed meanwhile, that late
   re-parse resurrects a closed document.
@@ -370,9 +372,9 @@ enforcing the incarnation axis on store writes — still has to guard the reader
 fallbacks, which bypass the actor, so the actor would relocate that work rather
 than remove it. Owning the text was expected to make incremental parsing cleaner;
 in practice incremental parsing was achieved without it. The `edit_lock`-shedding
-and `skip_parse` state-machine simplifications are real, but they are the *only*
-gains unique to the actor — internal-structure simplifications, not user-visible —
-and do not justify the extra structure. Recorded here as the considered
+and `skip_parse` state-machine simplifications are real, but they are internal
+structure and do not justify the extra one. For the text, the first was later reached without
+an actor, by applying the text at ingress in message order. Recorded here as the considered
 alternative, not as planned work; the one motivation that might have outweighed
 its cost (a cleaner incremental parse under single text ownership) did not
 materialize.
@@ -444,13 +446,17 @@ scheduler keeps the text in the store in the first place.
 - `IngressOrderGate` still issues per-URI tickets, but the writer ticket now
   completes at **enqueue** rather than after the parse; its old
   reader-observes-preceding-writes guarantee is carried by the epoch watermark
-  instead. The writer stamps its effect from within the gated critical section, so
-  the watermark order still equals wire order.
+  instead. An edit's reparse gets its ticket as the message arrives, an open's
+  parse within the gated handler. Both tickets are issued in wire order, so the
+  watermark order still equals wire order.
 - Requests that name a document but do not wait for all earlier writes, such as
-  hover and completion, wait at the gate until the `didChange` before them is
-  applied to the text, for at most 200 ms. This wait does not cover the parse. An
-  edit takes its turn behind an earlier save, open or close, so a request can wait
-  for those too.
+  hover and completion, normally do not wait at the gate, because the text already
+  has every edit before them. The exception is a request behind an edit that
+  follows a `didOpen` whose handler is not done. That open may not have stored its
+  text, so the edit is queued, or not have loaded the language, so there would be no
+  answer. The request then waits for the open, for at most 200 ms. The wait is
+  limited because the open itself waits for the previous lifetime's teardown,
+  which can take much longer. This wait does not cover the parse.
 - Host-tier work is out of scope here — it neither needs the tree nor waits on the
   parse; see parse-decoupled-document-lifecycle.
 
