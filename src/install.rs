@@ -114,6 +114,7 @@ pub(crate) fn test_parser(language: &str) -> Option<PathBuf> {
 pub mod test_support {
     use super::parser;
     use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
 
     /// Languages whose parsers and queries every kakehashi test relies on.
     ///
@@ -136,11 +137,32 @@ pub mod test_support {
     /// `/deps` is already gitignored, so this dir doesn't pollute git.
     /// Leaf is `kakehashi` so search-path defaulting (which asserts the
     /// dir name) still matches production semantics.
-    pub fn test_data_dir_path() -> PathBuf {
+    pub(super) fn test_data_dir_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("deps")
             .join("test")
             .join("kakehashi")
+    }
+
+    /// The shared test data directory with every test language installed, which
+    /// happens once per process.
+    ///
+    /// # Panics
+    ///
+    /// Every call panics when the setup failed. The outcome is kept because
+    /// `OnceLock` runs a closure again that panicked, and each test would then
+    /// repeat the installs.
+    pub fn installed_test_data_dir() -> &'static Path {
+        static DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = test_data_dir_path();
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| ensure_test_languages_installed(&dir))
+                .map(|()| dir)
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .unwrap_or_else(|error| panic!("test setup failed: {error}"))
     }
 
     /// Install every language in [`TEST_LANGUAGES`] into `data_dir` if
@@ -159,7 +181,7 @@ pub mod test_support {
     /// would make every later test process skip setup, turning a one-off
     /// failure into a persistent one until the marker is deleted by hand.
     /// So the marker is written only after all installs succeed.
-    pub fn ensure_test_languages_installed(data_dir: &Path) -> std::io::Result<()> {
+    pub(super) fn ensure_test_languages_installed(data_dir: &Path) -> std::io::Result<()> {
         let marker = data_dir.join(".installed");
         let languages = TEST_LANGUAGES.join("\n");
         if std::fs::read_to_string(&marker).is_ok_and(|installed| installed == languages) {

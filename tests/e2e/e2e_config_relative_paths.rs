@@ -19,8 +19,7 @@
 
 use crate::helpers::lsp_client::LspClient;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
 use tempfile::TempDir;
 
 /// Initialize against `root` and return the effective raw settings.
@@ -232,15 +231,7 @@ fn expansion_syntax_is_left_for_the_expansion_pass() {
 /// The shared data dir the rest of the e2e suite uses, with the test parsers
 /// already installed. Read-only once built, so parallel test processes share it.
 fn installed_data_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = kakehashi::install::test_support::test_data_dir_path();
-        std::fs::create_dir_all(&dir).expect("create shared test data dir");
-        kakehashi::install::test_support::ensure_test_languages_installed(&dir)
-            .expect("install test parsers into the shared data dir");
-        dir
-    })
-    .as_path()
+    kakehashi::install::test_support::installed_test_data_dir()
 }
 
 /// The installed Lua parser's filename, which is platform-specific.

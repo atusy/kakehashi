@@ -122,13 +122,10 @@ $CARGO test --features e2e --no-run || exit 1
 # Fresh checkout: the shared parser/query install (deps/test/kakehashi) does not
 # exist yet; the tests populate it lazily on first server spawn. The install
 # itself is safe under concurrency (per-language flock + unique staging paths),
-# but four modules own separate OnceLock initializers for that one dir
-# (helpers::lsp_client, e2e_cli_diagnose, e2e_cli_format,
-# e2e_config_relative_paths), so a cold parallel run has several threads
-# redundantly compiling the same parsers before any of them wins. Seed it ONCE,
-# serially, and the marker short-circuits every later run. Adding a test language
-# does not seed again: the tests notice that the marker does not list it and
-# install it during the parallel run.
+# but it would use up the time cap of the run. Seed it first, and the marker
+# short-circuits every later run. Adding a test language does not seed again: the
+# tests notice that the marker does not list it and install it during the
+# parallel run.
 #
 # The filter names a specific module, so it is a real coupling: rename or delete
 # e2e_lsp_protocol and seeding silently becomes a no-op (the marker check below

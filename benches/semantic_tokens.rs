@@ -39,7 +39,6 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -592,11 +591,9 @@ fn result_id_of(result: &Value) -> Option<String> {
 
 fn main() {
     // Ensure parsers/queries exist, and reuse the test data dir both binaries read.
-    let data_dir: PathBuf = kakehashi::install::test_support::test_data_dir_path();
-    std::fs::create_dir_all(&data_dir).expect("create data dir");
-    kakehashi::install::test_support::ensure_test_languages_installed(&data_dir)
-        .expect("install test languages");
-    let data_dir = data_dir.to_string_lossy().to_string();
+    let data_dir = kakehashi::install::test_support::installed_test_data_dir()
+        .to_string_lossy()
+        .to_string();
 
     let iters = env_usize("KAKEHASHI_BENCH_ITERS", 80);
     let warmup = env_usize("KAKEHASHI_BENCH_WARMUP", 10);
