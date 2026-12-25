@@ -36,10 +36,10 @@ impl ReparseLoop {
         }
     }
 
-    /// Schedule the **off-ingress** (re)parse of `uri` after a `did_change` applied
-    /// the edit and made the current tree stale (per-document-parse-scheduler ADR). The parse runs
-    /// in a spawned loop off the writer ticket, so `did_change` returns without
-    /// waiting on it; the [`ParseScheduler`](parse_scheduler::ParseScheduler)
+    /// Schedule the **off-ingress** (re)parse of `uri` after an edit made the
+    /// current tree stale (per-document-parse-scheduler ADR). The parse runs in a
+    /// spawned loop off the writer ticket, so nothing on the ingress path waits
+    /// for it; the [`ParseScheduler`](parse_scheduler::ParseScheduler)
     /// coalesces a burst of edits into a single follow-up reparse over the latest
     /// text. The loop reparses, then runs the tree-dependent downstream work
     /// (injected-language processing + bridge `didChange` forwarding, then the

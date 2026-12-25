@@ -181,8 +181,7 @@ impl DocumentStore {
         // between checking if document exists and inserting/updating.
         // Hot path (the document already exists): `get_mut` borrows the key, so no
         // `Url` clone. Only a miss falls back to `entry` (owned key), which re-checks
-        // for a document a concurrent insert added between the `get_mut` and here —
-        // matching `apply_edit`.
+        // for a document a concurrent insert added between the `get_mut` and here.
         let incarnation = if let Some(mut doc) = self.documents.get_mut(&uri) {
             // Update in place, preserving the incarnation (an edit is the same lifetime).
             if let Some(tree) = new_tree {
@@ -305,8 +304,8 @@ impl DocumentStore {
     }
 
     /// Ensure a watermark channel exists for `uri` carrying the current lifetime's
-    /// `incarnation`, created at ticket 0. Called when a document is registered or
-    /// edited so the watermark's lifetime tracks the document's — it exists exactly
+    /// `incarnation`, created at ticket 0. Called when a document is registered
+    /// so the watermark's lifetime tracks the document's — it exists exactly
     /// while the document is open and is dropped when the document closes.
     ///
     /// Idempotent **within a lifetime**: an existing channel whose incarnation
@@ -2151,9 +2150,8 @@ mod tests {
         store.advance_watermark_for_incarnation(&uri, 7, incarnation);
         assert_eq!(watermark_of(&store, &uri), Some(7));
 
-        // An edit is the same lifetime: `ensure_watermark_entry` must hit its
-        // matching-incarnation fast path and leave the live ticket untouched (a
-        // reset to 0 would prematurely release readers gated behind ticket 7).
+        // An edit is the same lifetime and must leave the live ticket untouched
+        // (a reset to 0 would forget that ticket 7 is parsed).
         store.apply_edit(&uri, "xy".to_string(), &[], || ());
         assert_eq!(
             watermark_of(&store, &uri),

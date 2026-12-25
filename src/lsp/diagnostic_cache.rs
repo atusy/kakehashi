@@ -397,7 +397,8 @@ pub(crate) struct DiagnosticAggregator {
     /// The last set that actually completed a client-facing wire send. This is
     /// distinct from `last_published`, which advances when a set is recorded
     /// even if debounce withholds it. Keeping both lets an A -> pending B -> A
-    /// reversion cancel the wire debt instead of sending duplicate A.
+    /// reversion cancel the wire debt instead of sending duplicate A. Absent from
+    /// the admission of a send until its commit.
     last_wire_published: Mutex<HashMap<Url, Arc<[Diagnostic]>>>,
     /// Single-flight guard for the **workspace-wide** `workspace/diagnostic/refresh`
     /// nudge (#497). `workspace/diagnostic/refresh` is param-less and workspace-wide,

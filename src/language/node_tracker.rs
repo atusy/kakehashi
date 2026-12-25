@@ -875,7 +875,7 @@ impl NodeTracker {
         // Sort for guaranteed invariant (similar crate empirically sorted, but undocumented)
         edits.sort_unstable_by_key(|e| e.start_byte);
 
-        // NOTE: Non-overlapping invariant is validated at runtime in apply_text_diff()
+        // NOTE: Non-overlapping invariant is validated at runtime in edits_between()
         // with proper fallback handling. No duplicate check needed here.
 
         edits
@@ -1334,7 +1334,9 @@ impl NodeTracker {
     /// Callers therefore must latch FIRST and validate the pass's
     /// liveness/currency (incarnation, snapshot version) AFTER — only a
     /// post-latch check is guaranteed to observe the lifetime change that
-    /// produced the mixed latch and bail before minting under it.
+    /// produced the mixed latch and bail before minting under it. Doing both
+    /// under the document's guard is as good, because the lifetime cannot change
+    /// there.
     pub(crate) fn mint_epoch(&self, uri: &Url) -> (u64, u64) {
         (
             self.shift_generation(uri),

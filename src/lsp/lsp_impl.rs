@@ -678,8 +678,8 @@ pub struct Kakehashi {
     /// only so tests can toggle it per instance.
     experimental: std::sync::atomic::AtomicBool,
     /// Per-document coalescing scheduler for the off-ingress parse
-    /// (per-document-parse-scheduler ADR): `did_change` applies the edit and clears the
-    /// tree synchronously, then schedules the (re)parse here so the parse runs off
+    /// (per-document-parse-scheduler ADR): `TextIngress` applies the edit, which makes the
+    /// tree stale, as the message arrives, then schedules the (re)parse here so the parse runs off
     /// the ingress writer ticket, coalescing bursts to one reparse over the latest
     /// text. Shared (`Arc`) with the spawned parse loops.
     parse_scheduler: std::sync::Arc<parse_scheduler::ParseScheduler>,

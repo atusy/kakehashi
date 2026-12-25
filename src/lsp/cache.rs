@@ -1358,7 +1358,7 @@ print("hello")
 
         // CRITICAL: Apply the text diff to update tracker positions BEFORE re-parsing.
         // This is the production flow:
-        //   1. apply_text_diff() adjusts positions in NodeTracker
+        //   1. the edit adjusts positions in NodeTracker
         //   2. parse with new text
         //   3. populate_injections() finds existing region_id via adjusted positions
         // Without this step, positions shift and we get a new region_id (no cache hit).

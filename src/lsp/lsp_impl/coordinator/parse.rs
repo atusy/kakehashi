@@ -1121,7 +1121,7 @@ impl ParseCoordinator {
     /// Re-parse `uri`'s **latest** store text off the ingress path, for the
     /// per-document parse scheduler (`ReparseLoop::schedule`).
     ///
-    /// `did_change` bumps the content version synchronously (which makes the
+    /// `TextIngress` bumps the content version as an edit arrives (which makes the
     /// published tree stale for readers) and schedules this; it runs in a spawned
     /// loop, *not* on the writer ticket. When the document can derive an
     /// `incremental_seed` (the published tree with the edits since replayed) the
