@@ -228,9 +228,11 @@ Partially implemented:
     answered for the text without it. **A `didChange` that arrives before the saved
     text is parsed, or while the pass over its regions right after the parse still
     keeps the save waiting, therefore costs the virtual `didSave`**; the server
-    gets the next one. Once the document is at rest, a save arrives even with an
-    edit right behind it. Measured with up to 1,501 blocks and
-    an edit right before the save: always lost with the next edit in the same write,
+    gets the next one. In a document at rest, nothing normally keeps the save
+    waiting, and it arrives even with an edit right behind it. This is not
+    guaranteed: a save that first has to wait for the host bridge, for example
+    because another request uses it, can be overtaken there as well. Measured with
+    up to 1,501 blocks and an edit right before the save: always lost with the next edit in the same write,
     0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
     400 KB with 13,000 blocks, where holding back the next edit still lost 10 to
     30%, all are lost after 20 ms, and with full-text sync after 50 ms, too; from
