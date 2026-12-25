@@ -11,6 +11,7 @@ use crate::text::terminal::escape_terminal_controls;
 use url::Url;
 
 use crate::lsp::lsp_impl::Kakehashi;
+use crate::lsp::lsp_impl::snapshot_read::mint_at_revision;
 use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshot, DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics,
 };
@@ -450,7 +451,7 @@ impl DiagnosticSnapshotPreparer {
         // Virt layer: `None` = the document can never have virt diagnostics
         // (no injection query), distinct from `Some(vec![])` = gated off or
         // currently no regions (publish-empty-to-clear).
-        let virt_contexts: Option<Vec<DocumentRequestContext>> = if !layer_cfg
+        let virt_layer: Option<Option<Vec<DocumentRequestContext>>> = if !layer_cfg
             .allows(crate::config::settings::LayerSource::Virt)
         {
             log::debug!(
@@ -458,7 +459,7 @@ impl DiagnosticSnapshotPreparer {
                 "virt layer disabled for {} via layers.aggregation priorities",
                 escape_terminal_controls(&language_name)
             );
-            Some(Vec::new())
+            Some(Some(Vec::new()))
         } else {
             self.language
                 .injection_query(&language_name)
@@ -471,15 +472,26 @@ impl DiagnosticSnapshotPreparer {
                         .current_resolved_regions(uri, self.cache.semantic_token_generation())
                     {
                         Some(regions) => regions,
-                        None => std::sync::Arc::new(InjectionResolver::resolve_all(
-                            &self.language,
+                        // Overtaken by an edit: its parse schedules a new pull.
+                        None => std::sync::Arc::new(mint_at_revision(
+                            &self.documents,
                             self.bridge.node_tracker(),
                             uri,
-                            snapshot.tree(),
-                            snapshot.text(),
-                            injection_query.as_ref(),
                             snapshot.incarnation(),
-                        )),
+                            content_version,
+                            |mint_epoch| {
+                                InjectionResolver::resolve_all_at_epoch(
+                                    &self.language,
+                                    self.bridge.node_tracker(),
+                                    uri,
+                                    snapshot.tree(),
+                                    snapshot.text(),
+                                    injection_query.as_ref(),
+                                    snapshot.incarnation(),
+                                    mint_epoch,
+                                )
+                            },
+                        )?),
                     };
 
                     let mut contexts = Vec::new();
@@ -588,8 +600,12 @@ impl DiagnosticSnapshotPreparer {
                             client_progress_token: None,
                         });
                     }
-                    contexts
+                    Some(contexts)
                 })
+        };
+        let virt_contexts = match virt_layer {
+            Some(contexts) => Some(contexts?),
+            None => None,
         };
 
         // Host layer (host-document-bridge): participates when listed in the
