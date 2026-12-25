@@ -1289,7 +1289,7 @@ impl BridgeCoordinator {
     // Node tracker management (delegate to tracker)
     // ========================================
 
-    /// Apply input edits to update region positions using START-priority invalidation.
+    /// Apply input edits to update the positions of tracked regions and nodes.
     ///
     /// Returns ULIDs that were invalidated by this edit (for cleanup).
     pub(crate) fn apply_input_edits(&self, uri: &Url, edits: &[EditInfo]) -> Vec<Ulid> {

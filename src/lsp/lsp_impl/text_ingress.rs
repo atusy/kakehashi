@@ -335,7 +335,7 @@ impl TextIngress {
         let old_text = self.documents.get(uri)?.text_arc();
         let (text, edits) = apply_content_changes_with_edits(&old_text, changes);
 
-        // lazy-node-identity-tracking: START-priority invalidation. The
+        // lazy-node-identity-tracking: move or end the tracked ids. The
         // client's own edits are precise; a full document sync carries none,
         // so they are derived from a comparison of the texts.
         let node_edits = if edits.is_empty() {
