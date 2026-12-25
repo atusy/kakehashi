@@ -631,7 +631,7 @@ structures with different lifetimes carry the outcome:
   temporary-file URI a host document could share — with **single-flight**
   dedup — concurrent decision points for the same key await one in-flight
   query rather than racing their own (no existing lock covers this: the
-  per-URI `edit_lock` is released before the bridge's open fan-out
+  per-URI `side_effect_lock` is released before the bridge's open fan-out
   begins, so the protocol brings its own serialization). A joiner
   inherits the in-flight decision's remaining deadline, never a fresh
   one. The cache is policy, and policy is invalidatable — flushed and

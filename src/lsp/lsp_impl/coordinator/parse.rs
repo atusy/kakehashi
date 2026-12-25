@@ -210,17 +210,17 @@ impl HostLanguageReconciler {
                         document.incarnation() == incarnation
                             && document.language_id() == language.as_deref()
                     });
-                    let edit_lock = this.documents.edit_lock(&uri);
-                    let edit_guard = edit_lock.lock().await;
+                    let side_effect_lock = this.documents.side_effect_lock(&uri);
+                    let side_effect_guard = side_effect_lock.lock().await;
                     if !still_current() {
-                        this.documents.remove_edit_lock_if_unshared(&uri, &edit_lock);
+                        this.documents.remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
                         return;
                     }
                     // Initial opens and debounce register under this same lock.
                     // Cancel their old batch, then release ingress before waiting
                     // for outstanding host requests to release the bridge lock.
                     this.bridge.cancel_host_eager_open(&uri);
-                    drop(edit_guard);
+                    drop(side_effect_guard);
                     let settings_manager = this.settings_manager.clone();
                     let admission = crate::lsp::bridge::HostLanguageAdmission {
                         language: language.clone().expect("promotion carries a detected language"),
@@ -229,16 +229,16 @@ impl HostLanguageReconciler {
                     };
                     if !this.bridge.pool().reconcile_host_language(&uri, incarnation, admission, &still_current).await {
                         if this.documents.get(&uri).is_none() {
-                            this.documents.remove_edit_lock_if_unshared(&uri, &edit_lock);
+                            this.documents.remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
                         }
                         return;
                     }
                     // A later edit cannot erase an accepted language transition.
                     // Re-admit against its lifetime/label, not its old version,
                     // and read the latest text before registering replacement work.
-                    let _edit_guard = edit_lock.lock().await;
+                    let _side_effect_guard = side_effect_lock.lock().await;
                     let Some(document) = this.documents.get(&uri) else {
-                        this.documents.remove_edit_lock_if_unshared(&uri, &edit_lock);
+                        this.documents.remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
                         return;
                     };
                     if document.incarnation() != incarnation || document.language_id() != language.as_deref() {
@@ -563,8 +563,8 @@ impl ParseCoordinator {
         // still sending, so that pass cannot send its text after a request
         // that already resolved against this parse.
         let entry_mint_epoch = {
-            let edit_lock = self.documents.edit_lock(uri);
-            let _edit_guard = edit_lock.lock().await;
+            let side_effect_lock = self.documents.side_effect_lock(uri);
+            let _side_effect_guard = side_effect_lock.lock().await;
             let epoch = mint_epoch_at_revision(
                 &self.documents,
                 &tracker,
@@ -572,17 +572,18 @@ impl ParseCoordinator {
                 inputs.incarnation,
                 inputs.parsed_version,
             );
-            // The edit_lock() accessor above materializes a lock entry even
+            // The side_effect_lock() accessor above materializes a lock entry even
             // for a document a didClose already removed — drop it so raced
             // closes can't grow the map. Identity- AND share-checked: a reopen
             // racing this probe may already be using this very entry.
             if epoch.is_none() && self.documents.get(uri).is_none() {
-                self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+                self.documents
+                    .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
             }
             epoch
         };
         // Refused at the latch (the inputs moved on): one install, without
-        // regions — after the edit lock is released, so the handlers of edits,
+        // regions — after the side effect lock is released, so the handlers of edits,
         // saves and closes do not wait behind a stale publish and the evicted
         // tree's teardown.
         let Some(entry_mint_epoch) = entry_mint_epoch else {
@@ -1398,7 +1399,7 @@ mod tests {
             snapshot.clone(),
         );
         assert!(installed.host_language_changed);
-        let lock = server.documents.edit_lock(&uri);
+        let lock = server.documents.side_effect_lock(&uri);
         let guard = lock.lock().await;
         let task = reconciler.spawn(&uri, installed, &snapshot).unwrap();
         server

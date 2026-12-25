@@ -563,7 +563,7 @@ impl DiagnosticPublisher {
     /// reporting what the commit means for the forwarded-refresh editor nudge.
     ///
     /// The lineage check and synchronous cache mutation share the document's
-    /// edit lock with didClose/didOpen. This closes the check→commit race without
+    /// side effect lock with didClose/didOpen. This closes the check→commit race without
     /// holding the lock across the editor-facing republish await. An edit can
     /// still land right behind the check, which is no different from one right
     /// behind the commit: its own pull replaces the result.
@@ -573,11 +573,12 @@ impl DiagnosticPublisher {
         lineage: DiagnosticSnapshotLineage,
         outcome: PullLayerOutcome,
     ) -> ForwardedPrefetchSummary {
-        let edit_lock = self.documents.edit_lock(uri);
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(uri);
+        let side_effect_guard = side_effect_lock.lock().await;
         let Some(document) = self.documents.get(uri) else {
-            drop(edit_guard);
-            self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+            drop(side_effect_guard);
+            self.documents
+                .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
             log::debug!(target: LOG_TARGET, "Discarding refresh prefetch for closed {uri}");
             // Closed: nothing for the editor to re-pull.
             return ForwardedPrefetchSummary::default();
@@ -600,7 +601,7 @@ impl DiagnosticPublisher {
                 target: LOG_TARGET,
                 "Discarding refresh prefetch resolved under stale settings or languages for {uri}"
             );
-            drop(edit_guard);
+            drop(side_effect_guard);
             return ForwardedPrefetchSummary {
                 coverage_incomplete: true,
                 ..Default::default()
@@ -636,7 +637,7 @@ impl DiagnosticPublisher {
         // actually re-pull, the NEXT cycle's unchanged prefetch must still
         // forward instead of absorbing forever (the lag is cleared by the
         // covering pull).
-        drop(edit_guard);
+        drop(side_effect_guard);
         // `Deferred` counts as changed: the cache moved, only the geometry
         // re-anchor is pending — the editor's view is stale either way.
         let set_changed = self.republish(uri).await.nudges_pull_clients();
@@ -2463,7 +2464,7 @@ mod tests {
     /// Behavior-level pin for the mid-flight reload guards (the per-commit
     /// lineage check and the cycle-level fence): a settings reload landing
     /// while the prefetch is in flight must force the send, whichever guard
-    /// catches it — deleting BOTH turns this red. The doc's edit lock is the
+    /// catches it — deleting BOTH turns this red. The doc's side effect lock is the
     /// deterministic seam: the commit blocks on it, the reload lands, then
     /// the commit resumes and must classify itself stale.
     #[tokio::test]
@@ -2501,9 +2502,9 @@ mod tests {
         publisher.publish_pull_layer(&uri, Vec::new()).await;
         server.diagnostics.clear_pull_view_lag(&uri);
 
-        // Park the commit on the edit lock, land the reload, release.
-        let edit_lock = server.documents.edit_lock(&uri);
-        let guard = edit_lock.lock().await;
+        // Park the commit on the side effect lock, land the reload, release.
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
+        let guard = side_effect_lock.lock().await;
         let snapshot = server
             .diagnostics
             .begin_forwarded_refresh_debounce()

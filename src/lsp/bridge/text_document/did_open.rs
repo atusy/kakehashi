@@ -69,12 +69,12 @@ pub(crate) struct OpenExpectation<'a> {
 }
 
 /// Caller-owned document access for a revision-bound repair. Routing-provider
-/// requests and connection acquisition finish before the edit lock is taken.
+/// requests and connection acquisition finish before the side effect lock is taken.
 /// Queue-time workspace-folder announcements and connection liveness checks
 /// stay inside the edit/lifecycle critical section with the document enqueue.
 pub(crate) struct OpenRevision<'a> {
     pub(crate) content_version: u64,
-    pub(crate) edit_lock: &'a tokio::sync::Mutex<()>,
+    pub(crate) side_effect_lock: &'a tokio::sync::Mutex<()>,
     /// The caller also rejects retired query generations and reloads in progress.
     pub(crate) read: &'a (dyn Fn() -> Option<super::super::HostRevision> + Send + Sync),
 }
@@ -389,28 +389,28 @@ impl LanguageServerPool {
             //
             // A host request or another server's handshake can hold it for as
             // long as `INIT_TIMEOUT_SECS`. A repair must not wait for it while it
-            // holds the edit lock: the document's parses, saves and diagnostics
+            // holds the side effect lock: the document's parses, saves and diagnostics
             // would wait as long. It therefore waits for each lock without
             // holding the other. Once it has waited for the lifecycle lock it
             // keeps it, or overlapping host requests could keep it out for good,
-            // and only tries the edit lock, because open and close take the two in
-            // the other order. If the edit lock is busy just then, it starts over.
-            let (_edit_guard, lifecycle_guard) = match revision.as_ref() {
+            // and only tries the side effect lock, because open and close take the two in
+            // the other order. If the side effect lock is busy just then, it starts over.
+            let (_side_effect_guard, lifecycle_guard) = match revision.as_ref() {
                 Some(revision) => loop {
-                    let edit_guard = revision.edit_lock.lock().await;
+                    let side_effect_guard = revision.side_effect_lock.lock().await;
                     if is_superseded() {
                         return OpenOutcome::NotOpened;
                     }
                     if let Ok(lifecycle_guard) = lifecycle.try_write() {
-                        break (Some(edit_guard), lifecycle_guard);
+                        break (Some(side_effect_guard), lifecycle_guard);
                     }
-                    drop(edit_guard);
+                    drop(side_effect_guard);
                     let lifecycle_guard = lifecycle.write().await;
                     if is_superseded() {
                         return OpenOutcome::NotOpened;
                     }
-                    if let Ok(edit_guard) = revision.edit_lock.try_lock() {
-                        break (Some(edit_guard), lifecycle_guard);
+                    if let Ok(side_effect_guard) = revision.side_effect_lock.try_lock() {
+                        break (Some(side_effect_guard), lifecycle_guard);
                     }
                 },
                 None => (None, lifecycle.write().await),
@@ -484,7 +484,7 @@ impl LanguageServerPool {
                 return OpenOutcome::NotOpened;
             }
 
-            // Neither edits nor reloads wait for the edit lock. Recheck after the awaited
+            // Neither edits nor reloads wait for the side effect lock. Recheck after the awaited
             // locks, before this connection can receive old snapshot content.
             if is_superseded() {
                 return OpenOutcome::NotOpened;
@@ -987,11 +987,11 @@ mod tests {
     #[case::reload_before_enqueue(1, 2, false, OpenOutcome::NotOpened, false)]
     #[case::reload_during_enqueue(1, 3, false, OpenOutcome::NotOpened, true)]
     // A region whose route is disabled skips the enqueue-time checks, so only
-    // the check made on first taking the edit lock can reject a stale repair.
+    // the check made on first taking the side effect lock can reject a stale repair.
     #[case::current_unrouted(1, 0, true, OpenOutcome::Opened, false)]
     #[case::superseded_unrouted(2, 0, true, OpenOutcome::NotOpened, false)]
     #[tokio::test]
-    async fn repair_checks_content_revision_under_the_edit_lock(
+    async fn repair_checks_content_revision_under_the_side_effect_lock(
         #[case] current_version: u64,
         #[case] reject_read: usize,
         #[case] unrouted: bool,
@@ -1012,7 +1012,7 @@ mod tests {
             .unwrap();
             pool.set_host_routing_by_server(&routing_uri, "test-server", false);
         }
-        let edit_lock = tokio::sync::Mutex::new(());
+        let side_effect_lock = tokio::sync::Mutex::new(());
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let read = || {
             let count = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1020,7 +1020,7 @@ mod tests {
                 return None;
             }
             assert!(
-                edit_lock.try_lock().is_err(),
+                side_effect_lock.try_lock().is_err(),
                 "revision must be checked while edits are serialized"
             );
             Some(crate::lsp::bridge::HostRevision {
@@ -1040,7 +1040,7 @@ mod tests {
                     expected_connection: None,
                     revision: Some(super::OpenRevision {
                         content_version: 1,
-                        edit_lock: &edit_lock,
+                        side_effect_lock: &side_effect_lock,
                         read: &read,
                     }),
                 },
@@ -1060,8 +1060,8 @@ mod tests {
             opened
         );
         assert!(
-            edit_lock.try_lock().is_ok(),
-            "repair must release the edit lock"
+            side_effect_lock.try_lock().is_ok(),
+            "repair must release the side effect lock"
         );
     }
 
@@ -1074,7 +1074,7 @@ mod tests {
         pool.insert_connection(handle).await;
         let host_uri = test_host_uri("superseded_behind_request");
         pool.open_host_incarnation(&host_uri, 1).await;
-        let edit_lock = tokio::sync::Mutex::new(());
+        let side_effect_lock = tokio::sync::Mutex::new(());
         let read = || {
             Some(crate::lsp::bridge::HostRevision {
                 incarnation: 1,
@@ -1097,7 +1097,7 @@ mod tests {
                     expected_connection: None,
                     revision: Some(super::OpenRevision {
                         content_version: 1,
-                        edit_lock: &edit_lock,
+                        side_effect_lock: &side_effect_lock,
                         read: &read,
                     }),
                 },
@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repair_does_not_hold_the_edit_lock_while_a_host_request_runs() {
+    async fn repair_does_not_hold_the_side_effect_lock_while_a_host_request_runs() {
         let pool = std::sync::Arc::new(LanguageServerPool::new());
         let key = crate::lsp::bridge::ConnectionKey::for_server("test-server");
         let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
@@ -1122,12 +1122,12 @@ mod tests {
         let host_uri = test_host_uri("repair_behind_request");
         let uri = url_to_uri(&host_uri);
         pool.open_host_incarnation(&host_uri, 1).await;
-        let edit_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let side_effect_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
         let lifecycle = pool.host_lifecycle_lock(&host_uri);
         let host_request = lifecycle.read().await;
         let repair = tokio::spawn({
-            let (pool, edit_lock) = (pool.clone(), edit_lock.clone());
+            let (pool, side_effect_lock) = (pool.clone(), side_effect_lock.clone());
             async move {
                 let read = || {
                     Some(crate::lsp::bridge::HostRevision {
@@ -1146,7 +1146,7 @@ mod tests {
                         expected_connection: None,
                         revision: Some(super::OpenRevision {
                             content_version: 1,
-                            edit_lock: &edit_lock,
+                            side_effect_lock: &side_effect_lock,
                             read: &read,
                         }),
                     },
@@ -1169,9 +1169,11 @@ mod tests {
         .expect("the repair waits for the lifecycle lock");
 
         drop(
-            tokio::time::timeout(std::time::Duration::from_secs(1), edit_lock.lock())
+            tokio::time::timeout(std::time::Duration::from_secs(1), side_effect_lock.lock())
                 .await
-                .expect("the edit lock must stay free while the repair waits for the request"),
+                .expect(
+                    "the side effect lock must stay free while the repair waits for the request",
+                ),
         );
 
         // The next host request is in line already, and is as slow as this one.

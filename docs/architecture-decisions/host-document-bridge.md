@@ -115,16 +115,16 @@ Partially implemented:
   document was edited under while the request was in flight. The downstream
   computes the lazy fields against text synchronized immediately before the
   resolve on its own connection. After connection acquisition and the bounded
-  parse wait, completion captures the current text and geometry under the host
-  edit lock. It keeps that lock through sync and request enqueue, using the
+  parse wait, completion captures the current text and geometry under the host's
+  side effect lock. It keeps that lock through sync and request enqueue, using the
   existing host sync or virtual content fingerprint/version tracking, and
   releases it before waiting for the reply. This closes the deferred-forwarding
   window in #1053 without adding a second revision watermark. A failed sync
   suppresses the resolve. When the lifecycle lock is contended, the document is
   being opened, closed, or reopened on a server, typically because that server
-  was just replaced. The resolve must not wait for that while it holds the edit
+  was just replaced. The resolve must not wait for that while it holds the side effect
   lock, which would park the document's other work, such as saves and closes,
-  behind reconciliation. It releases the edit lock, waits for the lifecycle
+  behind reconciliation. It releases the side effect lock, waits for the lifecycle
   change, and starts over: it acquires the connection again and captures the
   text, revision, and region anew. These waits share the budget that requests
   already have for a re-open after a respawn (`REOPEN_WAIT`, 2 seconds); once it
@@ -218,7 +218,7 @@ Partially implemented:
     one that the server already has.
     Virtual forwarding binds the parse snapshot and projected content to the
     exact incarnation/content version observed at save time, revalidates that
-    version under the edit lock, and queues a required injection `didChange`
+    version under the side effect lock, and queues a required injection `didChange`
     before `didSave` under the virtual document's transition lock. If the 200ms
     settle expires, the document advances, or the `didChange` enqueue fails, it
     drops the virtual `didSave` instead of running a save hook on stale or later

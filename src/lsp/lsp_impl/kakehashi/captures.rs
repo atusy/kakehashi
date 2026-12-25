@@ -2829,8 +2829,8 @@ mod tests {
             .parse_coordinator()
             .parse_document(uri.clone(), Some("rust"), None, None)
             .await;
-        let edit_lock = server.documents.edit_lock(&uri);
-        let _side_effect = edit_lock.lock().await;
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
+        let _side_effect = side_effect_lock.lock().await;
         let walk = || {
             server.kakehashi_captures_full(CapturesFullParams {
                 text_document: TextDocumentIdentifier {

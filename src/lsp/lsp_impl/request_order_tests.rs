@@ -175,7 +175,7 @@ impl Editor {
             .service
             .inner()
             .documents
-            .edit_lock(&Url::parse(uri).unwrap());
+            .side_effect_lock(&Url::parse(uri).unwrap());
         lock.lock_owned().await
     }
 }

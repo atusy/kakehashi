@@ -16,10 +16,10 @@ impl Kakehashi {
         };
 
         // The text changed when this message arrived. What is left waits for
-        // the edit lock, behind a pass that may be sending to the virtual
+        // the side effect lock, behind a pass that may be sending to the virtual
         // documents closed below.
-        let edit_lock = self.documents.edit_lock(&uri);
-        let _edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(&uri);
+        let _side_effect_guard = side_effect_lock.lock().await;
 
         self.notifier()
             .log_trace(format!("[DID_CHANGE] START uri={}", uri))
@@ -45,11 +45,11 @@ impl Kakehashi {
             self.notifier()
                 .log_warning("Document not found for change event")
                 .await;
-            // We created an edit-lock entry above for a document that
+            // We created a side effect lock entry above for a document that
             // doesn't exist (a stray/reordered notification). Drop it so
             // the map can't grow unboundedly from such notifications.
             self.documents
-                .remove_edit_lock_if_unshared(&uri, &edit_lock);
+                .remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
             return;
         };
 

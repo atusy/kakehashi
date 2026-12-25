@@ -47,7 +47,7 @@ impl Kakehashi {
             return Ok(params);
         };
         // Refuse an old lifetime before connection acquisition or a parse
-        // wait on the reopened document. Rechecked under the edit lock.
+        // wait on the reopened document. Rechecked under the side effect lock.
         if !self.host_incarnation_is_current(&host_uri, envelope.incarnation) {
             return Ok(params);
         }
@@ -132,7 +132,7 @@ impl Kakehashi {
         let settings = self.settings_manager.load_settings();
         let mut revision_then = None;
         // Polled only after the origin connection is ready. Do not hold an
-        // edit lock during a handshake, parse wait, or downstream reply.
+        // side effect lock during a handshake, parse wait, or downstream reply.
         let document = async {
             let document = self.capture_resolve_document(envelope, host_uri).await?;
             revision_then = Some(document.revision.content_version);
@@ -167,7 +167,7 @@ impl Kakehashi {
     }
 
     /// Capture the current text of the item's document, and for a virtual item
-    /// the current geometry of its region, under the document's edit lock,
+    /// the current geometry of its region, under the document's side effect lock,
     /// which the result keeps. `None` when the item no longer belongs to the
     /// document as it is now.
     async fn capture_resolve_document(
@@ -181,8 +181,8 @@ impl Kakehashi {
         if !envelope.is_host_layer() {
             self.wait_for_resolve_parse(host_uri).await;
         }
-        let edit_lock = self.documents.edit_lock(host_uri);
-        let edit_guard = std::sync::Arc::clone(&edit_lock).lock_owned().await;
+        let side_effect_lock = self.documents.side_effect_lock(host_uri);
+        let side_effect_guard = std::sync::Arc::clone(&side_effect_lock).lock_owned().await;
         let prepared = (|| {
             if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
                 return None;
@@ -222,9 +222,9 @@ impl Kakehashi {
             ))
         })();
         let Some((language_id, text, geometry, revision)) = prepared else {
-            drop(edit_guard);
+            drop(side_effect_guard);
             self.documents
-                .remove_edit_lock_if_unshared(host_uri, &edit_lock);
+                .remove_side_effect_lock_if_unshared(host_uri, &side_effect_lock);
             return None;
         };
         Some(CompletionResolveDocument {
@@ -233,7 +233,7 @@ impl Kakehashi {
             text,
             geometry,
             revision,
-            edit_guard,
+            side_effect_guard,
         })
     }
 }
@@ -523,7 +523,11 @@ mod tests {
         served.until_waiting(&mut resolve, 2).await;
 
         assert!(
-            server.documents.edit_lock(&served.uri).try_lock().is_ok(),
+            server
+                .documents
+                .side_effect_lock(&served.uri)
+                .try_lock()
+                .is_ok(),
             "an edit must not wait for the resolve"
         );
         // The same length, so that the region keeps its identity.

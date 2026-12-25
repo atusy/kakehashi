@@ -10,11 +10,12 @@ impl Kakehashi {
         &self,
         uri: &url::Url,
     ) -> Option<u64> {
-        let edit_lock = self.documents.edit_lock(uri);
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(uri);
+        let side_effect_guard = side_effect_lock.lock().await;
         let closing_incarnation = self.clear_document_state_on_close_locked(uri).await;
-        drop(edit_guard);
-        self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+        drop(side_effect_guard);
+        self.documents
+            .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
         closing_incarnation
     }
 
@@ -27,7 +28,7 @@ impl Kakehashi {
         // open, see `DocumentStore::if_current`. Clearing after the removal
         // therefore leaves nothing behind: a store came first and is cleared, or
         // finds the document gone.
-        self.documents.remove_preserving_edit_lock(uri);
+        self.documents.remove_preserving_side_effect_lock(uri);
         self.captures_cache.retain(|key, _| key.0 != *uri);
         self.captures_walk_cache.retain(|key, _| key.0 != *uri);
         self.cancel_captures_walks_for_document(uri);
@@ -44,8 +45,8 @@ impl Kakehashi {
         uri: &url::Url,
         after_remove: impl std::future::Future<Output = ()>,
     ) {
-        let edit_lock = self.documents.edit_lock(uri);
-        let edit_guard = edit_lock.lock().await;
+        let side_effect_lock = self.documents.side_effect_lock(uri);
+        let side_effect_guard = side_effect_lock.lock().await;
         let closing_incarnation = self.clear_document_state_on_close_locked(uri).await;
         after_remove.await;
 
@@ -77,8 +78,9 @@ impl Kakehashi {
             .await;
         self.bridge.pool_arc().close_host_bridge_document(uri).await;
 
-        drop(edit_guard);
-        self.documents.remove_edit_lock_if_unshared(uri, &edit_lock);
+        drop(side_effect_guard);
+        self.documents
+            .remove_side_effect_lock_if_unshared(uri, &side_effect_lock);
     }
 
     pub(crate) async fn did_close_impl(&self, params: DidCloseTextDocumentParams) {

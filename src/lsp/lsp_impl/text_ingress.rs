@@ -270,7 +270,7 @@ impl TextIngress {
 
     /// Store the text of a `didOpen` and let what arrived behind it take
     /// effect. Returns the document's new incarnation. The caller holds the
-    /// document's edit lock, so the previous lifetime is torn down.
+    /// document's side effect lock, so the previous lifetime is torn down.
     pub(crate) fn open(
         &self,
         uri: &Url,
@@ -481,7 +481,7 @@ mod tests {
     async fn a_change_is_stored_while_another_task_holds_the_document() {
         let mut session = Session::start().await;
         session.open("first").await.unwrap();
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
 
         let edited = session.edit(5, "second");
@@ -529,7 +529,7 @@ mod tests {
         session.open("old lifetime").await.unwrap();
         let old = session.ingress.current_text(&session.uri).unwrap();
         // The close cannot finish yet, as when it waits for a language server.
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
 
         let close = session.send("textDocument/didClose", json!({}));
@@ -559,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn an_edit_belongs_to_the_last_of_two_waiting_opens() {
         let mut session = Session::start().await;
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
 
         let messages = [
@@ -656,7 +656,7 @@ mod tests {
     #[tokio::test]
     async fn messages_behind_an_open_that_ends_early_do_not_wait_for_it() {
         let mut session = Session::start().await;
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
         let open = session.open("opened");
         let edit = session.edit(0, "text");
@@ -676,7 +676,7 @@ mod tests {
         session.open("first").await.unwrap();
 
         // The handler of an earlier edit still runs, so the rejection waits.
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
         let earlier = session.edit(5, "second");
         // No text.
@@ -691,12 +691,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn messages_behind_a_close_leave_no_edit_lock_behind() {
+    async fn messages_behind_a_close_leave_no_side_effect_lock_behind() {
         let mut session = Session::start().await;
         session.open("text").await.unwrap();
 
         // The document is still there when they arrive.
-        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
         let close = session.send("textDocument/didClose", json!({}));
         let save = session.send("textDocument/didSave", json!({}));
@@ -705,9 +705,9 @@ mod tests {
         drop(lock);
         close.await.unwrap();
         save.await.unwrap();
-        assert!(!session.ingress.documents.has_edit_lock(&session.uri));
+        assert!(!session.ingress.documents.has_side_effect_lock(&session.uri));
         edit.await.unwrap();
-        assert!(!session.ingress.documents.has_edit_lock(&session.uri));
+        assert!(!session.ingress.documents.has_side_effect_lock(&session.uri));
     }
 
     /// An edit behind an open is stored with the open's text, before the open has

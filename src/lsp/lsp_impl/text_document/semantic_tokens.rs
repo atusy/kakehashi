@@ -926,8 +926,8 @@ impl Kakehashi {
         // through `delta_result`'s `Tokens` arm, which would clone it once
         // to build the intermediate value and again for the cache store.
         let (final_result, tokens_to_store) = if let Some(prev) = previous_tokens {
-            // Calculate delta or return full tokens outside the document edit
-            // lock. Only the final currency check and cache commit need to be
+            // Calculate delta or return full tokens outside the document's
+            // guard. Only the final currency check and cache commit need to be
             // serialized with didClose.
             let delta_result =
                 calculate_delta_or_full(&prev, current_tokens.as_ref(), &previous_result_id);
@@ -1313,8 +1313,8 @@ mod tests {
             .parse_coordinator()
             .parse_document(uri.clone(), Some("rust"), None, None)
             .await;
-        let edit_lock = server.documents.edit_lock(&uri);
-        let _side_effect = edit_lock.lock().await;
+        let side_effect_lock = server.documents.side_effect_lock(&uri);
+        let _side_effect = side_effect_lock.lock().await;
         let whole = Range {
             start: Position::new(0, 0),
             end: Position::new(1, 0),

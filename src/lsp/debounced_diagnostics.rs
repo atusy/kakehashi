@@ -306,16 +306,16 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
     // body wins, it registers eager/synthetic work before close performs its
     // cancellation cleanup; if close wins, liveness/incarnation rejects this
     // prior timer. The new await is also a cancellation checkpoint after sleep.
-    let edit_lock = documents.edit_lock(&uri);
-    let edit_guard = edit_lock.lock().await;
+    let side_effect_lock = documents.side_effect_lock(&uri);
+    let side_effect_guard = side_effect_lock.lock().await;
     let current_lineage = documents
         .get(&uri)
         .map(|doc| (doc.incarnation(), doc.content_version()));
     if current_lineage != Some((incarnation, content_version)) {
         if current_lineage.is_none() {
-            documents.remove_edit_lock_if_unshared(&uri, &edit_lock);
+            documents.remove_side_effect_lock_if_unshared(&uri, &side_effect_lock);
         }
-        drop(edit_guard);
+        drop(side_effect_guard);
         return;
     }
 
@@ -380,19 +380,20 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
 
         // Collection can outlive the timer body's entry gate. Serialize the
         // final liveness check + publication with didClose's
-        // `clear_document_state_on_close` edit-lock section: publish-first is
+        // `clear_document_state_on_close` side effect lock section: publish-first is
         // cleared by the following close, while close-first observes no matching
         // lifetime and returns. didClose also aborts this registered task.
-        let publish_edit_lock = publish_documents.edit_lock(&uri_clone);
-        let publish_edit_guard = publish_edit_lock.lock().await;
+        let publish_side_effect_lock = publish_documents.side_effect_lock(&uri_clone);
+        let publish_side_effect_guard = publish_side_effect_lock.lock().await;
         let current_lineage = publish_documents
             .get(&uri_clone)
             .map(|doc| (doc.incarnation(), doc.content_version()));
         if current_lineage != Some((incarnation, content_version)) {
             if current_lineage.is_none() {
-                publish_documents.remove_edit_lock_if_unshared(&uri_clone, &publish_edit_lock);
+                publish_documents
+                    .remove_side_effect_lock_if_unshared(&uri_clone, &publish_side_effect_lock);
             }
-            drop(publish_edit_guard);
+            drop(publish_side_effect_guard);
             return;
         }
 
@@ -417,7 +418,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
                 publisher.publish_pull_layer(&uri_clone, diagnostics).await;
             }
         }
-        drop(publish_edit_guard);
+        drop(publish_side_effect_guard);
     };
 
     // Register with SyntheticDiagnosticsManager for superseding
@@ -431,7 +432,7 @@ async fn execute_debounced_diagnostic(data: DebouncedDiagnosticData) {
         SyntheticDiagnosticTrigger::Change,
         future,
     );
-    drop(edit_guard);
+    drop(side_effect_guard);
 }
 
 #[cfg(test)]

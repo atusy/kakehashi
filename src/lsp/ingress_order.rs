@@ -631,7 +631,7 @@ where
     ///
     /// Only messages that the transport takes up without waiting for another one
     /// to finish. One that is started without a slot would be left alone after its
-    /// first step. By then it can stand in line for a lock, `edit_lock` for
+    /// first step. By then it can stand in line for a lock, `side_effect_lock` for
     /// example, and a tokio lock is handed to the next in line, polled or not. If
     /// the messages in all slots wait for that lock, nothing ever moves again.
     /// The rest stays in the list for the next edit.
