@@ -457,6 +457,32 @@ mod tests {
         assert!(!coordinator.has_parser_available(LUA));
     }
 
+    /// A load's messages are reported once. A skipped pattern in a query file
+    /// must not go unnoticed because an install came just after the load.
+    #[tokio::test]
+    async fn a_load_just_before_the_install_keeps_its_messages() {
+        let base = search_path(&[LUA]);
+        let settings = settings(&[&base]);
+        let coordinator = Arc::new(started(&settings, &[]));
+        let load = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move { coordinator.ensure_language_loaded_async(LUA).await }
+        });
+        tokio::task::yield_now().await;
+        // Without yielding, so that the load is published but not yet returned.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !coordinator.has_parser_available(LUA) {
+            assert!(std::time::Instant::now() < deadline, "the load never ended");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        reload(&coordinator, &settings, MARKDOWN);
+
+        let result = load.await.unwrap();
+        assert!(result.success);
+        assert!(!result.events.is_empty());
+    }
+
     /// A settings load retires what was loaded on demand. An install must not
     /// bring that back with what the registration held before.
     #[test]

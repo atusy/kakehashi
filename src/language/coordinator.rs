@@ -279,11 +279,7 @@ impl LanguageCoordinator {
             // publication as much as a registration is.
             let _in_flight = DynamicLoadInFlight::begin(&self.dynamic_loads_in_flight);
             let result = self.try_load_language_by_id(language_id, current_generation);
-            if self
-                .load_generation
-                .load(std::sync::atomic::Ordering::Acquire)
-                != current_generation
-            {
+            if self.load_overtaken(language_id, &result, current_generation) {
                 continue;
             }
             if self.configured_load_failed(language_id) {
@@ -294,6 +290,22 @@ impl LanguageCoordinator {
             }
             return result;
         }
+    }
+
+    /// Whether a load that began under `generation` has to be decided again.
+    ///
+    /// One that published before an install stands. Deciding it again would
+    /// find the registration and lose what the load had to report.
+    fn load_overtaken(
+        &self,
+        language_id: &str,
+        result: &LanguageLoadResult,
+        generation: u64,
+    ) -> bool {
+        self.load_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+            && !(result.success && self.has_current_parser_registration(language_id))
     }
 
     /// Already-decided verdict for a load, or `None` when a real attempt is
@@ -488,11 +500,7 @@ impl LanguageCoordinator {
                             ))
                         });
 
-                        if self
-                            .load_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            != current_generation
-                        {
+                        if self.load_overtaken(language_id, &result, current_generation) {
                             continue;
                         }
                         if self.configured_load_failed(language_id) {
