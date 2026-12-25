@@ -229,8 +229,9 @@ Partially implemented:
     text is parsed, or while the pass over its regions right after the parse still
     keeps the save waiting, therefore costs the virtual `didSave`**; the server
     gets the next one. Once the document is at rest, a save arrives even with an
-    edit right behind it. Measured with up to 1,501 blocks: always lost in the same write as
-    the save, 0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
+    edit right behind it. Measured with up to 1,501 blocks and
+    an edit right before the save: always lost with the next edit in the same write,
+    0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
     400 KB with 13,000 blocks, where holding back the next edit still lost 10 to
     30%, all are lost after 20 ms, and with full-text sync after 50 ms, too; from
     100 ms on it makes no difference. On a busy machine these times grow, for full-text sync to more
