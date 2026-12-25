@@ -1217,7 +1217,7 @@ impl LanguageServerPool {
 /// Translate an action's host-space ranges (diagnostics) back to virtual
 /// coordinates before forwarding a `codeAction/resolve`. A lazy action being
 /// resolved normally carries no `edit`, so only diagnostic ranges are handled;
-/// an inverse edit transform is not implemented (see `transform_workspace_edit_to_host`).
+/// an inverse edit transform is not implemented (see `transform_workspace_edit_into_region`).
 fn translate_action_ranges_host_to_virtual(action: &mut CodeAction, offset: &RegionOffset) {
     if let Some(diagnostics) = &mut action.diagnostics {
         for diagnostic in diagnostics {
@@ -2536,8 +2536,8 @@ mod tests {
     fn prefix_breaking_edit_disables_the_action() {
         // A blockquote region (`> ` prefix, width 2, on every line): a
         // multi-line replacement's host range contains the interior lines'
-        // prefixes, but its verbatim newText carries none — applying it would
-        // strip the prefixes and break the blockquote. The action must be
+        // prefixes, but its newText carries none, and this offset does not
+        // tell what they say. The action must be
         // disabled with the prefix-specific reason, not applied.
         let action = json!({
             "title": "Organize imports",

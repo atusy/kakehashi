@@ -421,7 +421,8 @@ fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Posi
 /// a completion item's own insertion, whose later lines the editor indents —
 /// where an edit that breaks a prefix cannot be rewritten into one that
 /// keeps it. Edits applied as written go through
-/// [`place_text_edits_in_region`] instead.
+/// [`place_text_edits_in_region`] instead, but for a color presentation's,
+/// which are only checked.
 pub(crate) fn text_edit_safe_in_region(
     e: &TextEdit,
     offset: &RegionOffset,
@@ -780,9 +781,9 @@ fn keep_line_prefixes(
 /// every region shape — preserves the newline separating content from the
 /// closing fence (the fence-boundary EOL rule).
 ///
-/// The virtual→host transform translates RANGES but emits `newText` verbatim
-/// — nothing re-inserts host line prefixes into replacement text. Two edit
-/// shapes would therefore strip or omit prefixes and structurally corrupt the
+/// This judges an edit as it is written; giving one the prefixes it lacks is
+/// [`place_text_edits_in_region`]'s part. Applied as written, two edit
+/// shapes would strip or omit prefixes and structurally corrupt the
 /// host document (a broken blockquote un-fences the injected block):
 /// - a MULTI-LINE range: the host range legitimately contains the interior/end
 ///   lines' prefixes, so replacing it deletes them. Unsafe iff any line after
@@ -807,8 +808,8 @@ fn keep_line_prefixes(
 /// BOUNDARY row (recorded as a trailing zero entry, or falling past the array)
 /// counts as prefixed, and edits touching it are rejected outright — the row's
 /// real prefix is unrecorded, so even a no-newline insertion at its column 0
-/// would land before the `> `. Callers must REJECT unsafe edits, never clamp —
-/// same contract as [`workspace_edit_within_region`]. Positions ABOVE the
+/// would land before the `> `. Callers must REJECT unsafe edits or place them,
+/// never clamp — same contract as [`workspace_edit_within_region`]. Positions ABOVE the
 /// region are this predicate's don't-care (the region bound rejects them).
 fn workspace_edit_preserves_line_prefixes(
     edit: &WorkspaceEdit,
@@ -847,8 +848,8 @@ fn workspace_edit_preserves_line_prefixes(
 /// (formatting-family responses, completion/inlayHint/colorPresentation item
 /// edits). Same contract: `false` means applying the edit verbatim would
 /// strip or omit the region's per-line host prefixes, or merge content into
-/// the closing fence (the fence-boundary EOL rule) — callers must reject
-/// or drop, never clamp.
+/// the closing fence (the fence-boundary EOL rule) — callers must reject,
+/// drop or place, never clamp.
 fn text_edit_preserves_line_prefixes(
     e: &TextEdit,
     offset: &RegionOffset,

@@ -211,10 +211,11 @@ and [`textDocument/prepareRename`](https://microsoft.github.io/language-server-p
 
 Renames a symbol within its embedded block. An edit that adds or joins lines
 in a block nested in a blockquote or a list item keeps the block's line prefix
-on them, as in formatting, when the block's edits come in one array and the
-server addresses nothing to the host document beside them. Spread over several
-`TextDocumentEdit`s, or beside host-addressed edits, they must keep the
-prefixes as they come, or the whole rename is refused. Edits that the server addresses
+on them, as in formatting, when the block's edits come in one array with
+nothing beside them that touches the host document or any file. Spread over
+several `TextDocumentEdit`s, or beside host-addressed edits or a file
+operation, they must keep the prefixes as they come, or the whole rename is
+refused. Edits that the server addresses
 to OTHER regions' virtual URIs are filtered out; edits to other real files
 (e.g. a cross-file rename from a project-aware server) pass through. An edit
 the server addresses to the host document itself must stay inside the block
@@ -238,7 +239,7 @@ servers per region; `maxFanOut` can set a lower limit.
 In a block nested in a blockquote or a list item, every line has text in
 front of it that the formatter never sees: `> `, or the item's indentation.
 An edit that adds, joins or removes lines there is rewritten to keep it. Each
-line it adds starts with that prefix; a line added empty gets the prefix
+line it adds starts with that prefix; a line added empty usually gets it
 without its trailing whitespace (`>`, or nothing in a list item). Text put on
 one of the block's blank lines, which have only that shorter prefix, gets the
 rest of it.
@@ -246,7 +247,7 @@ rest of it.
 A response whose edits would still corrupt the host document around the
 embedded block (escape the region, write onto the closing fence's line, or
 break line prefixes that cannot be restored — the block's lines do not all
-share one prefix made of `>` markers and indentation) is dropped **whole** — a
+share one prefix made of `>` markers and indentation, or are all blank) is dropped **whole** — a
 formatter answer is one atomic diff, so applying only its safe edits could
 duplicate or lose content. The same rules cover range and on-type formatting.
 
@@ -408,9 +409,8 @@ Edit safety differs by layer and direction. An INJECTION-layer action edit
 that adds or joins lines in a block nested in a blockquote or a list item keeps
 the block's line prefix on them, as in formatting — in the initial response,
 after `codeAction/resolve`, and in a relayed `workspace/applyEdit` alike —
-when the block's edits come in one array and nothing is addressed to the host
-document beside them; spread over several `TextDocumentEdit`s, or beside
-host-addressed edits, they must keep the prefixes as they come. One
+under the same conditions as for a rename; otherwise they must keep the prefixes
+as they come. One
 that cannot be represented in the host document (touching another injection
 region, virtual-document file operations, escaping the block, or breaking line
 prefixes that cannot be restored) is
