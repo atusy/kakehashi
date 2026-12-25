@@ -1879,10 +1879,10 @@ mod tests {
     }
 
     /// A retired grammar can still sit in the parser cache of a thread that
-    /// tokenized during the reload. The queries of the grammar installed in
+    /// tokenized during the reload, or in the pool. The queries of the grammar installed in
     /// its place do not belong to it.
     #[test]
-    fn an_installed_grammar_replaces_the_parsers_threads_have_cached() {
+    fn an_installed_grammar_replaces_the_cached_parsers() {
         let (Some(removed), Some(installed)) = (lua_search_path(), lua_search_path()) else {
             return;
         };
@@ -1897,18 +1897,20 @@ mod tests {
         assert!(parsers.parse("lua", "x = 1", None).is_some());
 
         let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+        let retired = parser_pool.lock().unwrap().acquire("lua").unwrap();
+        parser_pool.lock().unwrap().release("lua".into(), retired);
 
         let applied = apply(&language, &parser_pool, &settings, "lua");
 
         assert!(applied.loaded);
+        let installed = language
+            .language_registry_for_parallel()
+            .get("lua")
+            .unwrap();
         let tree = parsers.parse("lua", "x = 1", None).unwrap();
-        assert!(
-            Some(&*tree.language())
-                == language
-                    .language_registry_for_parallel()
-                    .get("lua")
-                    .as_ref()
-        );
+        assert!(*tree.language() == installed);
+        let pooled = parser_pool.lock().unwrap().acquire("lua").unwrap();
+        assert!(*pooled.language().unwrap() == installed);
     }
 
     /// Its queries are not reloaded then, whether or not an earlier version of

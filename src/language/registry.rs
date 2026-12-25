@@ -38,6 +38,16 @@ impl LanguageRegistry {
             .map(|entry| entry.value().clone())
     }
 
+    /// Whether `parser` was made for a grammar that another one has replaced
+    /// under `language_id` since. Caches keep parsers by that name.
+    pub(crate) fn has_replaced(&self, language_id: &str, parser: &tree_sitter::Parser) -> bool {
+        self.languages.get(language_id).is_some_and(|registered| {
+            parser
+                .language()
+                .is_none_or(|language| *language != *registered)
+        })
+    }
+
     /// The IDs of every registered language.
     pub(crate) fn language_ids(&self) -> Vec<String> {
         self.languages

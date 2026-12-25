@@ -386,8 +386,6 @@ fn apply_install(
         settings_manager.apply_settings_with_raw(raw_settings, settings.clone());
     }
     load_events.extend(language.ensure_language_loaded(installed).events);
-    // A parser cached under this name may be of a grammar retired before.
-    crate::analysis::semantic::invalidate_thread_local_parser_caches();
     // Once the language is there: everything built without it is out of date,
     // and what is built from now on finds it.
     cache.bump_semantic_token_generation();

@@ -145,6 +145,11 @@ impl LruParserCache {
         self.order.push(language_id);
     }
 
+    fn remove(&mut self, language_id: &str) {
+        self.parsers.remove(language_id);
+        self.order.retain(|cached| cached != language_id);
+    }
+
     /// Check if language is cached.
     fn contains(&self, language_id: &str) -> bool {
         self.parsers.contains_key(language_id)
@@ -215,6 +220,13 @@ impl ThreadLocalParserFactory {
             let cache = &mut state.1;
 
             // Get or create parser for this language
+            if cache
+                .parsers
+                .get(language_id)
+                .is_some_and(|parser| self.registry.has_replaced(language_id, parser))
+            {
+                cache.remove(language_id);
+            }
             if !cache.contains(language_id) {
                 let language = self.registry.get(language_id)?;
                 let mut parser = Parser::new();
