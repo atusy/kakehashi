@@ -100,19 +100,26 @@ fn has_actions(response: &Value) -> bool {
         .is_some_and(|actions| !actions.is_empty())
 }
 
-#[test]
-fn an_open_document_keeps_answering_while_and_after_another_language_is_installed() {
-    let install = HeldInstall::new();
+/// Open a Markdown document whose fence needs `lua`, and wait until the mock
+/// server offers `mode`'s actions on it while the install of `lua` waits.
+fn open_before_install(
+    install: &HeldInstall,
+    mode: &str,
+    env: &[(&str, &str)],
+) -> (LspClient, Vec<Value>) {
     let config = install.dir.path().join("config.toml");
     std::fs::write(&config, "").unwrap();
-    let mut client = LspClient::builder()
+    let mut builder = LspClient::builder()
         .arg("--config-file")
         .arg(config.to_str().unwrap())
         .env("KAKEHASHI_DATA_DIR", install.root().to_str().unwrap())
         .env("RUST_LOG", "kakehashi::auto_install=debug")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .env("ALL_PROXY", "http://127.0.0.1:1")
-        .build();
+        .env("ALL_PROXY", "http://127.0.0.1:1");
+    for (name, value) in env {
+        builder = builder.env(*name, *value);
+    }
+    let mut client = builder.build();
     client.send_request(
         "initialize",
         json!({
@@ -123,7 +130,7 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
             }}},
             "workspaceFolders": null,
             "initializationOptions": { "languageServers": { "mock-codeaction": {
-                "cmd": [env!("CARGO_BIN_EXE_mock-lsp-formatter"), "code-action"],
+                "cmd": [env!("CARGO_BIN_EXE_mock-lsp-formatter"), mode],
                 "languages": ["lua"]
             }}}
         }),
@@ -140,18 +147,18 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
     );
 
     let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    let actions = loop {
         let id = ask_code_action(&mut client);
         let response = client.receive_response_for_id_public(id);
         if has_actions(&response) {
-            break;
+            break response["result"].as_array().unwrap().clone();
         }
         assert!(
             Instant::now() < deadline,
             "no code action before the install"
         );
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     // Files put in place earlier than this would load without an install.
     let mut log = String::new();
     while !log.contains("Installing language 'lua'") {
@@ -159,6 +166,14 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
         std::thread::sleep(Duration::from_millis(20));
         log += &client.drain_stderr();
     }
+
+    (client, actions)
+}
+
+#[test]
+fn an_open_document_keeps_answering_while_and_after_another_language_is_installed() {
+    let install = HeldInstall::new();
+    let (mut client, _) = open_before_install(&install, "code-action", &[]);
 
     // Always several requests on the way, because something else may load a
     // lost language again within milliseconds. They are answered in any order.
