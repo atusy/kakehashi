@@ -409,11 +409,7 @@ fn only_overlaps(
     regions
         .chunk_by(|(previous, _), (key, _)| {
             group_end = previous.end_byte.max(group_end);
-            let overlaps = key.start_byte < group_end;
-            if !overlaps {
-                group_end = 0;
-            }
-            overlaps
+            key.start_byte < group_end
         })
         .filter_map(|group| match *group {
             [(old, Some(id)), (new, None)] | [(new, None), (old, Some(id))]
