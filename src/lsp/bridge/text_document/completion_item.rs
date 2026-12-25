@@ -604,7 +604,8 @@ fn prepare_completion_resolve_item(
     if let (Some(edits), Some(written)) = (
         &mut outgoing.additional_text_edits,
         &envelope.written_additional_text_edits,
-    ) {
+    ) && !edits.is_empty()
+    {
         edits.clone_from(written);
     }
     outgoing
@@ -1395,11 +1396,13 @@ mod tests {
         );
 
         // A client may take a resolved item without edits for the whole item.
-        item.additional_text_edits = None;
-        assert_eq!(
-            prepare_completion_resolve_item(&item, &envelope).additional_text_edits,
-            None
-        );
+        for dropped in [None, Some(Vec::new())] {
+            item.additional_text_edits = dropped.clone();
+            assert_eq!(
+                prepare_completion_resolve_item(&item, &envelope).additional_text_edits,
+                dropped
+            );
+        }
     }
 
     /// The virt resolve path's capability miss is logged like the host one,
