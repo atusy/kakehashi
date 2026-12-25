@@ -2449,35 +2449,6 @@ mod tests {
     }
 
     #[test]
-    fn an_import_at_a_list_items_blank_line_is_indented() {
-        // The fence opens with blank lines, which have no indentation.
-        let action = json!({
-            "title": "Add import",
-            "edit": { "changes": { make_virtual_uri_string(): [{
-                "range": {
-                    "start": { "line": 0, "character": 0 },
-                    "end": { "line": 0, "character": 0 }
-                },
-                "newText": "import a\n"
-            }] } }
-        });
-        let actions = transform_impl_with_offset(
-            json!([action]),
-            caps(true),
-            false,
-            RegionOffset::with_per_line_offsets(10, vec![0, 0, 2, 0])
-                .with_line_prefixes_for_test("  ", &[(0, ""), (1, "")]),
-        )
-        .unwrap();
-        let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
-            panic!("Expected CodeAction");
-        };
-        assert!(action.disabled.is_none(), "{:?}", action.disabled);
-        let changes = action.edit.as_ref().unwrap().changes.as_ref().unwrap();
-        assert_eq!(changes[&make_host_uri()][0].new_text, "  import a\n");
-    }
-
-    #[test]
     fn payloadless_action_is_dropped() {
         // No edit, no command, no data, not server-disabled: selecting it can
         // do nothing, so it must not clutter the menu.

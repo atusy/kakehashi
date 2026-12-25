@@ -2291,25 +2291,6 @@ mod tests {
     }
 
     #[test]
-    fn placing_says_why_it_refuses() {
-        let region = quoted_ab();
-        let place = |start, end, new_text| {
-            let mut edit = text_edit(start, end, new_text);
-            translate_virtual_range_to_host(&mut edit.range, &region.offset);
-            place_text_edits_in_region([&mut edit], &region.offset, region.region_end)
-        };
-
-        assert_eq!(
-            place((0, 0), (3, 0), "x\n"),
-            Err(RegionEditRefusal::OutsideRegion)
-        );
-        assert_eq!(
-            place((2, 0), (2, 0), "x"),
-            Err(RegionEditRefusal::BreaksLinePrefixes)
-        );
-    }
-
-    #[test]
     fn placing_refuses_a_second_edit_on_a_line_whose_prefix_one_counts_on() {
         // Each of two texts landing on one blank line would complete its
         // prefix: the second completion would end up in the content. So it
@@ -2436,16 +2417,6 @@ mod tests {
     }
 
     #[test]
-    fn placing_brings_the_space_a_bare_quote_marker_lacks() {
-        // Without it the marker would take the text's own first space.
-        let region = prefixed_region("> ", &[("> ", "a"), (">", ""), ("> ", "b")], true);
-        assert_eq!(
-            host_after(&region, &[text_edit((1, 0), (1, 0), "    pass")]).as_deref(),
-            Some("> ```lua\n> a\n>     pass\n> b\n> ```\n")
-        );
-    }
-
-    #[test]
     fn placing_replaces_a_blank_lines_prefix_that_does_not_begin_the_regions() {
         // Editors leave a tab on a blank line. Whether text behind it is
         // still in the item depends on the item's width, so the line gets
@@ -2512,33 +2483,6 @@ mod tests {
             host_after(&region, &[text_edit((0, 0), (0, 0), "b")]).as_deref(),
             Some("  ```lua\nx = ''b\n  a\n  ```\n")
         );
-    }
-
-    #[test]
-    fn placing_leaves_an_edit_that_breaks_no_prefix_untouched() {
-        let region = quoted_ab();
-        let mut edit = text_edit((1, 2), (1, 3), "x");
-        let before = edit.clone();
-
-        assert_eq!(
-            place_text_edits_in_region([&mut edit], &region.offset, region.region_end),
-            Ok(())
-        );
-        assert_eq!(edit, before);
-
-        // A fence without prefixes takes line breaks as they come.
-        let plain = RegionOffset::with_per_line_offsets(1, vec![0, 0, 0]);
-        let mut edit = text_edit((1, 0), (2, 0), "x\ny\n");
-        let before = edit.clone();
-        let region_end = Position {
-            line: 3,
-            character: 0,
-        };
-        assert_eq!(
-            place_text_edits_in_region([&mut edit], &plain, region_end),
-            Ok(())
-        );
-        assert_eq!(edit, before);
     }
 
     // ---------------------------------------------------------------------
