@@ -219,3 +219,65 @@ fn an_open_document_keeps_answering_while_and_after_another_language_is_installe
     let _ = client.send_request("shutdown", json!(null));
     client.send_notification("exit", json!(null));
 }
+
+/// The server re-opens the documents of a downstream that crashed. An install
+/// that ends meanwhile must not keep it from that: the command would then reach
+/// a downstream that does not know the document.
+#[test]
+fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
+    let install = HeldInstall::new();
+    let wire = install.dir.path().join("wire.log");
+    // Offering the actions, the mock exits once. The re-open is then held for
+    // longer than a command waits for it (2 s).
+    let (mut client, actions) = open_before_install(
+        &install,
+        "code-action-reopen-order",
+        &[
+            ("MOCK_LSP_WIRE_LOG", wire.to_str().unwrap()),
+            ("KAKEHASHI_E2E_STALL_REOPEN_MS", "5000"),
+        ],
+    );
+    let command = actions
+        .iter()
+        .find_map(|action| action["command"].as_str())
+        .expect("a routed command");
+    let mut execute = || {
+        client.send_request(
+            "workspace/executeCommand",
+            json!({ "command": command, "arguments": [] }),
+        )["result"]
+            .clone()
+    };
+    assert!(execute().is_null(), "the re-open is still held");
+
+    install.finish();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while execute().is_null() {
+        assert!(Instant::now() < deadline, "the command never went through");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let wire = std::fs::read_to_string(&wire).unwrap();
+    let methods: Vec<_> = wire
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    let respawn = methods
+        .iter()
+        .rposition(|method| *method == "initialize")
+        .unwrap();
+    assert!(respawn > 0, "the mock must have crashed once:\n{wire}");
+    let position = |wanted: &str| methods[respawn..].iter().position(|m| *m == wanted);
+    let opened = position("textDocument/didOpen");
+    assert!(
+        opened.is_some() && opened < position("workspace/executeCommand"),
+        "the command came without the document:\n{wire}"
+    );
+    assert!(
+        !methods.contains(&"workspace/didChangeConfiguration"),
+        "an install changes nothing a language server is told:\n{wire}"
+    );
+
+    let _ = client.send_request("shutdown", json!(null));
+    client.send_notification("exit", json!(null));
+}
