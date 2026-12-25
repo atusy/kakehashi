@@ -2009,20 +2009,22 @@ mod tests {
     /// The edit alone does not place the region; the tree of the parse does.
     #[rstest::rstest]
     #[case::text_added_at_the_end(&[(20, 20, 25)], (10, 25))]
-    #[case::text_added_behind_the_end(&[(20, 20, 25)], (10, 20))]
+    #[case::blank_text_added_behind_the_end(&[(20, 20, 25)], (10, 20))]
     #[case::text_added_at_the_start(&[(10, 10, 13)], (10, 23))]
     #[case::first_byte_deleted(&[(10, 11, 10)], (10, 19))]
     #[case::first_word_replaced(&[(10, 15, 11)], (10, 16))]
     #[case::text_replaced_across_the_start(&[(8, 12, 9)], (8, 17))]
     #[case::most_of_it_deleted_across_the_start(&[(0, 18, 0)], (0, 2))]
     #[case::text_replaced_across_the_end(&[(18, 25, 19)], (10, 19))]
-    #[case::ended_by_text_inside_it(&[(15, 15, 18)], (10, 16))]
+    #[case::ended_by_text_inside_it_with_a_blank_rest(&[(15, 15, 18)], (10, 16))]
     #[case::text_replaced_up_to_the_start(&[(9, 10, 11)], (10, 21))]
     #[case::text_added_before_the_start(&[(9, 9, 10)], (10, 21))]
     #[case::first_line_deleted_behind_a_prefix(&[(10, 15, 10)], (12, 15))]
     #[case::moved_by_text_added_at_the_start(&[(10, 10, 13)], (13, 23))]
     #[case::text_added_at_both_edges(&[(20, 20, 25), (10, 10, 13)], (10, 28))]
     #[case::text_added_at_the_start_and_removed(&[(10, 10, 13), (10, 13, 10)], (10, 20))]
+    #[case::text_added_at_the_start_and_the_old_text_deleted(&[(10, 10, 15), (15, 25, 15)], (10, 15))]
+    #[case::text_added_at_the_end_and_the_old_text_deleted(&[(20, 20, 25), (10, 20, 10)], (10, 15))]
     fn a_region_keeps_its_id(
         #[case] edits: &[(usize, usize, usize)],
         #[case] in_tree: (usize, usize),
@@ -2052,9 +2054,6 @@ mod tests {
     )]
     #[case::text_replaced_up_to_the_start_from_the_one_before(
         &[(0, 8), (10, 20)], &[(7, 10, 20)], &[(0, 12), (20, 30)]
-    )]
-    #[case::text_added_at_the_end_and_the_old_text_deleted(
-        &[(10, 20)], &[(20, 20, 25), (10, 20, 10)], &[(10, 15)]
     )]
     fn every_region_keeps_its_id(
         #[case] before: &[(usize, usize)],
@@ -2099,6 +2098,15 @@ mod tests {
         let after = mint_regions(&tracker, &uri, 1, &[(10, 25, "code"), (10, 25, "code")]);
 
         assert_eq!(after, [region, region]);
+    }
+
+    #[test]
+    fn a_reopened_document_gets_new_ids_for_regions_at_the_same_places() {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("reopened");
+        let before = mint_regions(&tracker, &uri, 1, &[(10, 20, "code")]);
+
+        assert_ne!(mint_regions(&tracker, &uri, 2, &[(10, 20, "code")]), before);
     }
 
     /// As many as before, yet one of them is gone.
@@ -2263,7 +2271,7 @@ mod tests {
         assert_eq!(after == [region], keeps);
     }
 
-    /// Text put in front of the rest can hide that there is a rest.
+    /// The lost text can be a part of a split block that is no region yet.
     #[rstest::rstest]
     #[case::blank(" \n\t", true)]
     #[case::nothing_but("", true)]
