@@ -200,6 +200,7 @@ fn e2e_request_behind_a_reopen_sees_the_edit_after_it() {
         // The language server may still be attaching to the reopened document,
         // so there may be no answer yet; there must be none for another text.
         let response = client.receive_response_for_id_public(id);
+        assert!(response.get("error").is_none(), "{response}");
         let line = answered_line(&response);
         assert!(
             line.as_deref().is_none_or(|line| line == edited),
