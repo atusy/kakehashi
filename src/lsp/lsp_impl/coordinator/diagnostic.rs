@@ -1,6 +1,5 @@
 use crate::config::settings::ResolvedAggregationConfig;
 use crate::document::DocumentStore;
-use crate::language::InjectionResolver;
 use crate::language::LanguageCoordinator;
 use crate::lsp::aggregation::server::{expand_priorities, truncate_entries};
 use crate::lsp::bridge::{BridgeCoordinator, ResolvedServerConfig};
@@ -11,7 +10,7 @@ use crate::text::terminal::escape_terminal_controls;
 use url::Url;
 
 use crate::lsp::lsp_impl::Kakehashi;
-use crate::lsp::lsp_impl::snapshot_read::mint_at_revision;
+use crate::lsp::lsp_impl::snapshot_read::resolve_regions_at_revision;
 use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshot, DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics,
 };
@@ -473,24 +472,16 @@ impl DiagnosticSnapshotPreparer {
                     {
                         Some(regions) => regions,
                         // Overtaken by an edit: its parse schedules a new pull.
-                        None => std::sync::Arc::new(mint_at_revision(
+                        None => std::sync::Arc::new(resolve_regions_at_revision(
                             &self.documents,
+                            &self.language,
                             self.bridge.node_tracker(),
                             uri,
+                            snapshot.tree(),
+                            snapshot.text(),
+                            injection_query.as_ref(),
                             snapshot.incarnation(),
                             content_version,
-                            |mint_epoch| {
-                                InjectionResolver::resolve_all_at_epoch(
-                                    &self.language,
-                                    self.bridge.node_tracker(),
-                                    uri,
-                                    snapshot.tree(),
-                                    snapshot.text(),
-                                    injection_query.as_ref(),
-                                    snapshot.incarnation(),
-                                    mint_epoch,
-                                )
-                            },
                         )?),
                     };
 

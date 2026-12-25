@@ -1329,34 +1329,6 @@ impl InjectionResolver {
         Self::resolve_from_regions(coordinator, tracker, uri, &injections, text, incarnation)
     }
 
-    /// [`resolve_all`](Self::resolve_all) for a caller that an edit can overtake;
-    /// see [`resolve_from_regions_at_epoch`](Self::resolve_from_regions_at_epoch).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_all_at_epoch(
-        coordinator: &LanguageCoordinator,
-        tracker: &NodeTracker,
-        uri: &Url,
-        tree: &Tree,
-        text: &str,
-        injection_query: &Query,
-        incarnation: u64,
-        mint_epoch: (u64, u64),
-    ) -> Option<Vec<ResolvedInjection>> {
-        let Some(regions) = collect_all_injections(&tree.root_node(), text, Some(injection_query))
-        else {
-            return Some(Vec::new());
-        };
-        Self::resolve_from_regions_at_epoch(
-            coordinator,
-            tracker,
-            uri,
-            &regions,
-            text,
-            incarnation,
-            mint_epoch,
-        )
-    }
-
     /// Resolve the exact bridge layers identified by opaque region IDs of one
     /// host snapshot, in order. A byte lookup alone is ambiguous when multiple
     /// query patterns assign alternate languages or geometry to the same host

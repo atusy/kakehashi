@@ -20,7 +20,7 @@ use url::Url;
 use crate::config::WorkspaceSettings;
 use crate::document::DocumentStore;
 use crate::error::LockResultExt;
-use crate::language::{InjectionResolver, LanguageCoordinator};
+use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
     BridgeCoordinator, ProgressConnectionId, RegionOffset, VirtualDocumentUri,
 };
@@ -29,7 +29,7 @@ use crate::lsp::diagnostic_cache::{
 };
 use crate::lsp::lsp_impl::Kakehashi;
 use crate::lsp::lsp_impl::coordinator::diagnostic::DiagnosticSnapshotPreparer;
-use crate::lsp::lsp_impl::snapshot_read::mint_at_revision;
+use crate::lsp::lsp_impl::snapshot_read::resolve_regions_at_revision;
 use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics_with_error_sink,
 };
@@ -2013,24 +2013,16 @@ impl DiagnosticPublisher {
         {
             Some(regions) => regions,
             // Overtaken by an edit: its parse republishes with its own geometry.
-            None => std::sync::Arc::new(mint_at_revision(
+            None => std::sync::Arc::new(resolve_regions_at_revision(
                 &self.documents,
+                &self.language,
                 self.bridge.node_tracker(),
                 host,
+                tree,
+                &current.text,
+                injection_query.as_ref(),
                 current.incarnation,
                 current.parsed_version,
-                |mint_epoch| {
-                    InjectionResolver::resolve_all_at_epoch(
-                        &self.language,
-                        self.bridge.node_tracker(),
-                        host,
-                        tree,
-                        &current.text,
-                        injection_query.as_ref(),
-                        current.incarnation,
-                        mint_epoch,
-                    )
-                },
             )?),
         };
         for resolved in resolved_regions.iter() {

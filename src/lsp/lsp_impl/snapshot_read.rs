@@ -8,6 +8,7 @@ use std::sync::Arc;
 use url::Url;
 
 use crate::document::snapshot::ParseSnapshot;
+use crate::language::injection::{InjectionResolver, ResolvedInjection, collect_all_injections};
 
 use super::Kakehashi;
 
@@ -190,6 +191,44 @@ pub(crate) fn mint_at_revision<T>(
             return None;
         }
     }
+}
+
+/// All injection regions of `uri`'s text at this revision. `None` once `uri` has
+/// moved on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_regions_at_revision(
+    documents: &crate::document::DocumentStore,
+    language: &crate::language::LanguageCoordinator,
+    tracker: &crate::language::NodeTracker,
+    uri: &Url,
+    tree: &tree_sitter::Tree,
+    text: &str,
+    injection_query: &tree_sitter::Query,
+    incarnation: u64,
+    content_version: u64,
+) -> Option<Vec<ResolvedInjection>> {
+    let Some(regions) = collect_all_injections(&tree.root_node(), text, Some(injection_query))
+    else {
+        return Some(Vec::new());
+    };
+    mint_at_revision(
+        documents,
+        tracker,
+        uri,
+        incarnation,
+        content_version,
+        |mint_epoch| {
+            InjectionResolver::resolve_from_regions_at_epoch(
+                language,
+                tracker,
+                uri,
+                &regions,
+                text,
+                incarnation,
+                mint_epoch,
+            )
+        },
+    )
 }
 
 /// The body of [`Kakehashi::wait_for_current_snapshot`], over a bare
