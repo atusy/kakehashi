@@ -26,13 +26,13 @@ use super::install::InstallCoordinatorDeps;
 /// Keeps closed-document lock cleanup tied to the future's lifetime, including
 /// cancellation while routing or waiting for a connection. This owns a lock
 /// reference; the bridge acquires the mutex only around revision admission.
-struct ReopenEditLock<'a> {
+struct ReopenSideEffectLock<'a> {
     documents: &'a DocumentStore,
     uri: &'a Url,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
-impl<'a> ReopenEditLock<'a> {
+impl<'a> ReopenSideEffectLock<'a> {
     fn new(documents: &'a DocumentStore, uri: &'a Url) -> Self {
         Self {
             documents,
@@ -42,7 +42,7 @@ impl<'a> ReopenEditLock<'a> {
     }
 }
 
-impl Drop for ReopenEditLock<'_> {
+impl Drop for ReopenSideEffectLock<'_> {
     fn drop(&mut self) {
         if self.documents.get(self.uri).is_none() {
             self.documents
@@ -1189,7 +1189,7 @@ impl InjectionCoordinator {
                         continue;
                     };
                     let settings = this.settings_manager.load_settings();
-                    let side_effect_lock = ReopenEditLock::new(&this.documents, &uri);
+                    let side_effect_lock = ReopenSideEffectLock::new(&this.documents, &uri);
                     let read = || this.reopen_document_revision(&uri, revision);
                     let outcome = this
                         .bridge
@@ -1235,7 +1235,7 @@ impl InjectionCoordinator {
         key: &crate::lsp::bridge::ConnectionKey,
         injections: Vec<BridgeInjection>,
     ) -> crate::lsp::bridge::OpenOutcome {
-        let side_effect_lock = ReopenEditLock::new(&self.documents, uri);
+        let side_effect_lock = ReopenSideEffectLock::new(&self.documents, uri);
         let read = || self.reopen_document_revision(uri, revision);
         let outcome = self
             .bridge
