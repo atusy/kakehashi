@@ -346,6 +346,8 @@ pub(super) fn compute_line_prefixes(
     // formatting pipeline reads one: any other text ahead of a line (a
     // comment leader a query left out, a delimiter the region opens after)
     // is the host's own, and nothing says the lines an edit adds repeat it.
+    // Every line having the same one says nothing either: in a string whose
+    // lines all open with an excluded `\t`, the escape is text of each line.
     let marker = marker?;
     if !marker.chars().all(|c| c == '>' || c.is_whitespace()) {
         return None;
