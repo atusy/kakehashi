@@ -470,9 +470,7 @@ pub(crate) enum RegionEditRefusal {
 /// both count on that prefix being in the host as it is now. Such an edit
 /// must be the only one of the set on its line — unless every edit there
 /// inserts whole lines ahead of it, as several imports added at one place do:
-/// each of them leaves the line, with its prefix, as it found it. Nor may
-/// another edit be on a blank line that one joins to a blank line above
-/// ([`Kept::JoiningABlankLine`]).
+/// each of them leaves the line, with its prefix, as it found it.
 ///
 /// An edit that opens with a line break at a line's start turns the prefix
 /// standing there into that of an added empty line. It is given without its
@@ -506,14 +504,10 @@ pub(crate) fn place_text_edits_in_region<'a>(
             // prefix does not leave the line as it was.
             let inserts_whole_lines = ends_a_line && e.range.start == e.range.end;
             touched_lines.push((start.line, end.line, inserts_whole_lines));
-            match kept {
-                Kept::CountingOnItsLine => needs_its_line.push(start.line),
-                Kept::JoiningABlankLine => needs_its_line.push(end.line),
-                Kept::Alone => {
-                    if let Some(bare) = bare_prefix_to_open_with(e, offset) {
-                        empty_first_lines.push((e, bare));
-                    }
-                }
+            if kept == Kept::CountingOnItsLine {
+                needs_its_line.push(start.line);
+            } else if let Some(bare) = bare_prefix_to_open_with(e, offset) {
+                empty_first_lines.push((e, bare));
             }
             continue;
         }
@@ -640,10 +634,6 @@ enum Kept {
     /// The edit counts on the prefix of the line it starts on being in the
     /// host as it is now: no other edit of its set may be on that line.
     CountingOnItsLine,
-    /// The edit joins what a blank line has behind its prefix to a blank
-    /// line with a short one, whose missing part that whitespace may become:
-    /// no other edit of its set may put text behind it.
-    JoiningABlankLine,
 }
 
 /// Rewrite a host-translated edit that adds, joins or removes lines of a
@@ -729,8 +719,8 @@ fn keep_line_prefixes(
     // A short prefix, with text about to stand behind it? When the edit joins
     // lines, the text may be what the range's last line keeps: a short
     // line's is none, any other line's is not known here and counts.
-    let joins_lines = lines.len() == 1 && end_line != start_line;
-    let joins_text = joins_lines && prefixes.of_short_line(end_line).is_none();
+    let joins_text =
+        lines.len() == 1 && end_line != start_line && prefixes.of_short_line(end_line).is_none();
     if own_if_short.is_some() && (!first_text.is_empty() || joins_text) {
         if !at_line_start(start, start_line) {
             return None;
@@ -742,8 +732,6 @@ fn keep_line_prefixes(
             new_text.push_str(uniform);
         }
         kept = Kept::CountingOnItsLine;
-    } else if own_if_short.is_some() && joins_lines {
-        kept = Kept::JoiningABlankLine;
     }
 
     if lines.len() == 1 {
@@ -2360,18 +2348,18 @@ mod tests {
     }
 
     #[test]
-    fn placing_refuses_text_behind_whitespace_another_edit_joins_to_a_short_prefix() {
-        // The tab ending up behind the first line's two spaces is no content
-        // any more: the list item takes it for the rest of its indentation.
+    fn placing_keeps_the_whitespace_of_a_blank_line_joined_to_a_short_one() {
+        // Behind the first line's two spaces alone, the list item would take
+        // the joined tab for the rest of its indentation.
         let list = prefixed_region("    ", &[("  ", ""), ("\t", "\t"), ("    ", "a")], true);
         let joins = text_edit((0, 0), (1, 0), "");
         assert_eq!(
-            host_after(&list, &[joins.clone(), text_edit((1, 1), (1, 1), "x")]),
-            None
+            host_after(&list, std::slice::from_ref(&joins)).as_deref(),
+            Some("    ```lua\n    \t\n    a\n    ```\n")
         );
         assert_eq!(
-            host_after(&list, &[joins]).as_deref(),
-            Some("    ```lua\n  \t\n    a\n    ```\n")
+            host_after(&list, &[joins, text_edit((1, 1), (1, 1), "x")]).as_deref(),
+            Some("    ```lua\n    \tx\n    a\n    ```\n")
         );
     }
 

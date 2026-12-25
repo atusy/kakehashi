@@ -16,8 +16,9 @@ use crate::text::lsp_lines;
 pub(super) struct LinePrefixes {
     /// The prefix an added line takes; `None` when it is not known.
     uniform: Option<Box<str>>,
-    /// The blank lines behind a bare `>`, or behind a prefix that begins with
-    /// none of those of the lines of text, by virtual line, ascending.
+    /// The blank lines behind a bare `>`, and the empty ones behind a prefix
+    /// that begins with none of those of the lines of text, by virtual line,
+    /// ascending.
     short_lines: Vec<(u32, Box<str>)>,
 }
 
@@ -71,7 +72,8 @@ impl LinePrefixes {
         let mut host_lines = lsp_lines(&host_text[host_line_start..]);
         let mut at = host_line_start;
         let mut text_prefixes: Vec<&str> = Vec::new();
-        let mut blank_lines: Vec<(u32, &str)> = Vec::new();
+        // By line: its prefix, and whether it has nothing behind it.
+        let mut blank_lines: Vec<(u32, &str, bool)> = Vec::new();
         for (line, (text, line_break)) in (0u32..).zip(lsp_lines(virtual_content)) {
             let column = columns.get(line as usize).copied().unwrap_or(0);
             let is_last = line_break.is_empty();
@@ -81,7 +83,7 @@ impl LinePrefixes {
                 // ahead of it, its column is all there is to keep a text
                 // from being put at its start.
                 if text_prefixes.is_empty() {
-                    blank_lines.push((line, ""));
+                    blank_lines.push((line, "", true));
                 }
                 break;
             }
@@ -97,7 +99,7 @@ impl LinePrefixes {
             }
             has_lone_cr |= line_break == "\r";
             if text.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
-                blank_lines.push((line, prefix));
+                blank_lines.push((line, prefix, text.is_empty()));
             } else if !text_prefixes.contains(&prefix) {
                 text_prefixes.push(prefix);
             }
@@ -121,7 +123,7 @@ impl LinePrefixes {
         // Without a line of text, any prefix there is shows the container.
         if text_prefixes.is_empty()
             && behind.is_empty()
-            && blank_lines.iter().all(|(_, prefix)| prefix.is_empty())
+            && blank_lines.iter().all(|(_, prefix, _)| prefix.is_empty())
         {
             return None;
         }
@@ -132,10 +134,14 @@ impl LinePrefixes {
         };
         let short_lines: Vec<_> = blank_lines
             .into_iter()
-            .filter(|(_, own)| {
-                own.ends_with('>') || !text_prefixes.iter().any(|prefix| own.starts_with(prefix))
+            // Whitespace of the region's own is only left where the containers
+            // have all of their prefix: such a line lacks nothing, however it
+            // is indented.
+            .filter(|(_, own, is_empty)| {
+                own.ends_with('>')
+                    || *is_empty && !text_prefixes.iter().any(|prefix| own.starts_with(prefix))
             })
-            .map(|(line, own)| (line, own.into()))
+            .map(|(line, own, _)| (line, own.into()))
             .collect();
         (uniform.is_some() || !short_lines.is_empty()).then(|| Self {
             uniform: uniform.map(Into::into),
@@ -330,6 +336,12 @@ mod tests {
             Some(LinePrefixes::for_test(None, &[(0, ""), (1, ""), (2, "")]))
         );
         assert_eq!(read("\n\n```\n", 0..2, "\n\n", &[0, 0, 0]), None);
+        // So does another line's own, whose whitespace shows that it has all
+        // of the prefix itself.
+        assert_eq!(
+            read("\n\t\t\n", 0..4, "\n\t\n", &[0, 1, 0]),
+            Some(LinePrefixes::for_test(None, &[(0, ""), (2, "")]))
+        );
         // So does a marker of their own, where nothing closes the fence.
         assert_eq!(
             read(">\n>\n", 1..4, "\n\n", &[1, 1, 0]),
