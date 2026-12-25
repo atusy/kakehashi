@@ -58,9 +58,17 @@ impl Kakehashi {
             // overtakes it, an unversioned edit from the command is refused. Nor
             // does this cover the servers of the host document, which are brought
             // up to date only after a pause in typing.
-            self.parse_scheduler
-                .wait_for_running(FORWARD_WAIT_LIMIT)
-                .await;
+            if !self
+                .parse_scheduler
+                .wait_until_forwarded(FORWARD_WAIT_LIMIT)
+                .await
+            {
+                log::debug!(
+                    target: "kakehashi::bridge",
+                    "executeCommand: edits are still being forwarded after \
+                     {FORWARD_WAIT_LIMIT:?}; sending the command ahead of them"
+                );
+            }
             pool.dispatch_execute_command(params, &settings, upstream_id)
                 .await
         };
