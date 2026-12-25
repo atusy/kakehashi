@@ -275,6 +275,9 @@ fn an_invalid_file_that_an_answer_hid_is_reported_as_such() {
         Value::Null,
         publish_diagnostics(json!({ "maxWaitMs": 5000 })),
     );
+    poll_settings(&mut client, "the answer should apply", |settings| {
+        settings["features"]["textDocument/publishDiagnostics"]["maxWaitMs"] == 5000
+    });
     switch_project(&mut client, &patient, &broken);
     answer_pull(&mut client, json!({}));
 
