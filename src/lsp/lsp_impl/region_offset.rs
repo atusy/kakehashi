@@ -681,6 +681,19 @@ mod tests {
         );
     }
 
+    /// An LF put right behind a lone CR ends no further line.
+    #[test]
+    fn a_line_break_that_joins_a_lone_cr_is_refused_in_a_nested_fence() {
+        let insert = |host: &str| {
+            insert_at_line(tree_sitter_md::LANGUAGE.into(), FENCE_QUERY, host, 1, "\n")
+        };
+        assert_eq!(insert("> ```lua\r> a\r> b\r> ```\r"), None);
+        assert_eq!(
+            insert("> ```lua\n> a\n> b\n> ```\n").as_deref(),
+            Some("> ```lua\n> a\n> \n> b\n> ```\n")
+        );
+    }
+
     /// The item's lines of text are indented by tabs here and by spaces
     /// there: which of them a text on the blank line would need is not known.
     #[test]
