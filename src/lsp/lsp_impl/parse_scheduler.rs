@@ -27,14 +27,15 @@ struct SchedState {
     /// watermark). The latest scheduled edit wins; a single coalesced parse
     /// covers the whole contiguous run up to here.
     ticket: Option<u64>,
+    /// Never sent on: it is dropped with this entry when the loop ends, which
+    /// tells [`ParseScheduler::wait_for_running`].
+    running: tokio::sync::watch::Sender<()>,
 }
 
 /// Coalescing scheduler: at most one parse loop runs per document at a time.
 #[derive(Default)]
 pub(crate) struct ParseScheduler {
     states: DashMap<Url, SchedState>,
-    /// Wakes [`Self::wait_for_running`] when a loop ends.
-    ended: tokio::sync::Notify,
 }
 
 impl ParseScheduler {
@@ -83,6 +84,7 @@ impl ParseScheduler {
                     parsing: true,
                     dirty: false,
                     ticket,
+                    running: tokio::sync::watch::Sender::default(),
                 });
                 true
             }
@@ -131,9 +133,6 @@ impl ParseScheduler {
                 true
             }
         });
-        if !continue_loop {
-            self.ended.notify_waiters();
-        }
         continue_loop
     }
 
@@ -145,7 +144,6 @@ impl ParseScheduler {
     /// (every later edit only marks it `dirty`, never re-spawning).
     pub(crate) fn clear(&self, uri: &Url) {
         self.states.remove(uri);
-        self.ended.notify_waiters();
     }
 
     /// Wait until the loops that run now have ended, for at most `limit`. A loop
@@ -153,20 +151,14 @@ impl ParseScheduler {
     /// edit that was scheduled before the call. Typing on keeps a loop running,
     /// which is what the limit is for.
     pub(crate) async fn wait_for_running(&self, limit: Duration) {
-        let mut running: Vec<Url> = self
+        let running: Vec<_> = self
             .states
             .iter()
-            .map(|state| state.key().clone())
+            .map(|state| state.running.subscribe())
             .collect();
         let all_ended = async {
-            loop {
-                // Created before the check, so that no end in between is missed.
-                let ended = self.ended.notified();
-                running.retain(|uri| self.states.contains_key(uri));
-                if running.is_empty() {
-                    return;
-                }
-                ended.await;
+            for mut loop_running in running {
+                while loop_running.changed().await.is_ok() {}
             }
         };
         let _ = tokio::time::timeout(limit, all_ended).await;
@@ -363,8 +355,25 @@ mod tests {
             "a later loop is not waited for"
         );
 
+        s.finish(&other);
+        s.schedule(&u, Some(3));
+        let waiting = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { s.wait_for_running(LIMIT).await }
+        });
+        tokio::task::yield_now().await;
+        s.start_pass(&u);
+        s.finish(&u);
+        s.schedule(&u, Some(4));
+        waiting.await.unwrap();
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "nor one of the same document"
+        );
+
         s.wait_for_running(LIMIT).await;
-        assert_eq!(start.elapsed(), LIMIT, "the other loop never ends");
+        assert_eq!(start.elapsed(), LIMIT, "the last loop never ends");
     }
 
     #[test]
