@@ -367,17 +367,14 @@ fn a_completion_that_brings_a_line_into_a_list_item_fence_indents_that_line() {
 }
 
 #[test]
-fn resolving_a_completion_keeps_the_line_it_brings_indented_once() {
-    // The server resolves by filling `detail` into the item it is sent and
-    // answering with it: the line the item brought at completion comes back
-    // in the answer, and must be placed as it was the first time.
+fn resolving_a_completion_keeps_the_lines_it_brings_indented_once() {
     let capabilities = json!({ "textDocument": { "completion": { "completionItem": {
         "resolveSupport": { "properties": ["detail"] }
     }}}});
     let (mut client, _config_dir) =
         open_with_mock("completion-resolve-additional-line", capabilities, LIST);
 
-    let item = request_until(
+    let mut item = request_until(
         &mut client,
         "textDocument/completion",
         json!({
@@ -390,21 +387,35 @@ fn resolving_a_completion_keeps_the_line_it_brings_indented_once() {
                 .and_then(|items| items.first().cloned())
         },
     );
-    let resolved = client.send_request("completionItem/resolve", item);
+    // The server answers the first resolve with the edits it was sent and
+    // one more, the second without any, the third with what it was sent. The
+    // editor keeps the edits it has when an answer brings none. Each time the
+    // server must be sent what it wrote, and the editor hold it placed.
+    let mut resolved = Vec::new();
+    for _ in 0..3 {
+        let answer = client.send_request("completionItem/resolve", item.clone())["result"].clone();
+        for (field, value) in answer.as_object().expect("a resolved item") {
+            item[field] = value.clone();
+        }
+        resolved.push(item.clone());
+    }
     shutdown_client(&mut client);
 
-    let resolved = &resolved["result"];
-    assert!(
-        resolved["detail"].is_string(),
-        "the resolve must have reached the server: {resolved}"
-    );
-    let edits = resolved["additionalTextEdits"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the resolved item lost the line it brings: {resolved}"));
-    assert_eq!(
-        apply_edits(LIST, edits),
-        "# Test\n\n- item\n\n  ```lua\n  -- import\n  local x = 1\n  ```\n"
-    );
+    let received = [
+        "-- import\n",
+        "-- import\n-- resolved\n",
+        "-- import\n-- resolved\n",
+    ];
+    for (item, received) in resolved.iter().zip(received) {
+        assert_eq!(item["detail"], received, "sent to the server: {item}");
+        let edits = item["additionalTextEdits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the item lost the lines it brings: {item}"));
+        assert_eq!(
+            apply_edits(LIST, edits),
+            "# Test\n\n- item\n\n  ```lua\n  -- import\n  -- resolved\n  local x = 1\n  ```\n"
+        );
+    }
 }
 
 #[test]

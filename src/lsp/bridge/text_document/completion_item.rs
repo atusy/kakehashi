@@ -370,11 +370,12 @@ impl LanguageServerPool {
                     let mut resolved_envelope = envelope;
                     resolved_envelope.offset = (&offset).into();
                     resolved_envelope.region_end = Some((region_end.line, region_end.character));
-                    resolved_envelope.written_additional_text_edits = rewritten_text_edits(
-                        written,
-                        resolved.additional_text_edits.as_ref(),
-                        &offset,
-                    );
+                    // Without any, the client may go on holding the edits it
+                    // has, which are those the envelope remembers.
+                    if let Some(served) = &resolved.additional_text_edits {
+                        resolved_envelope.written_additional_text_edits =
+                            rewritten_text_edits(written, Some(served), &offset);
+                    }
                     re_envelope_item(&mut resolved, &resolved_envelope);
                     Ok(resolved)
                 } else {
