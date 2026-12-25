@@ -1,9 +1,9 @@
 //! `SettingsManager`: workspace settings (`ArcSwap`, hot-swappable via
 //! `apply_settings`) plus initialize-only state — `client_capabilities` and
-//! `folderless_root` (both `OnceLock`) — and `root_path` with its `root_scope`,
-//! which are not initialize-only; see below.
+//! `folderless_root` (both `OnceLock`) — and `config_root`, which is not
+//! initialize-only; see below.
 //!
-//! `root_path` is an `ArcSwap`, not a `OnceLock`, because `initialize()` is not
+//! `config_root` is an `ArcSwap`, not a `OnceLock`, because `initialize()` is not
 //! its only writer: `didChangeWorkspaceFolders` restores it when the client's
 //! folder list changes. Configuration depends on that value — it is the base
 //! every relative path in a client-supplied layer is resolved against
@@ -42,13 +42,20 @@ pub(crate) struct SettingsSnapshot {
     pub(crate) generation: u64,
 }
 
-pub(crate) struct SettingsManager {
-    root_path: ArcSwap<Option<PathBuf>>,
-    /// The client's own URI for `root_path`, as the `scopeUri` of a
+/// The root the session's configuration is resolved for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ConfigRoot {
+    /// The directory client layers are anchored to and the project config is
+    /// read from — `None` when the session has no root.
+    pub(crate) path: Option<PathBuf>,
+    /// The client's own URI for `path`, as the `scopeUri` of a
     /// `workspace/configuration` pull — `None` when the root is not one the
-    /// client named (the launch-directory fallback), or there is none. Written
-    /// together with `root_path`, under the same settings-reload transaction.
-    root_scope: ArcSwap<Option<Uri>>,
+    /// client named (the launch-directory fallback), or there is none.
+    pub(crate) scope: Option<Uri>,
+}
+
+pub(crate) struct SettingsManager {
+    config_root: ArcSwap<ConfigRoot>,
     /// The root to fall back to once the client's workspace-folder list is
     /// empty: the roots `initialize` was given below `workspaceFolders` —
     /// `rootUri`, then the deprecated `rootPath` — resolved during `initialize`
@@ -61,10 +68,7 @@ pub(crate) struct SettingsManager {
     ///
     /// A `OnceLock` because no rung below `workspaceFolders` can change after
     /// the handshake — only the folder list does.
-    ///
-    /// Paired with the client's URI for it, the scope a pull names once the
-    /// session falls back to this root.
-    folderless_root: OnceLock<(Option<PathBuf>, Option<Uri>)>,
+    folderless_root: OnceLock<ConfigRoot>,
     settings_snapshot: ArcSwap<SettingsSnapshot>,
     /// Allocator for [`SettingsSnapshot::generation`] values. Only ever read
     /// through the snapshot (see [`Self::settings_generation`]); the atomic
@@ -92,13 +96,9 @@ pub(crate) struct SettingsManager {
 impl std::fmt::Debug for SettingsManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SettingsManager")
-            .field("root_path", &"ArcSwap<Option<PathBuf>>")
+            .field("config_root", &"ArcSwap<ConfigRoot>")
             .field("settings_snapshot", &"ArcSwap<SettingsSnapshot>")
-            .field("root_scope", &"ArcSwap<Option<Uri>>")
-            .field(
-                "folderless_root",
-                &"OnceLock<(Option<PathBuf>, Option<Uri>)>",
-            )
+            .field("folderless_root", &"OnceLock<ConfigRoot>")
             .field("client_capabilities", &"OnceLock<ClientCapabilities>")
             .finish()
     }
@@ -129,8 +129,7 @@ impl SettingsManager {
         });
 
         Self {
-            root_path: ArcSwap::new(Arc::new(None)),
-            root_scope: ArcSwap::new(Arc::new(None)),
+            config_root: ArcSwap::default(),
             folderless_root: OnceLock::new(),
             settings_snapshot: ArcSwap::new(Arc::new(SettingsSnapshot {
                 raw_settings: Arc::new(raw_settings),
@@ -225,49 +224,29 @@ impl SettingsManager {
     /// folder list changes, where the ladder stops before that last rung.
     ///
     /// A writer must hold the settings-reload transaction and re-derive the
-    /// settings under it; see the module doc for why, and for the two
-    /// carve-outs that exist today.
-    ///
-    /// `scope` is the client's URI for that root, or `None` for a root the
-    /// client did not name; see `root_scope`.
-    pub(crate) fn set_root(&self, path: Option<PathBuf>, scope: Option<Uri>) {
-        self.root_scope.store(Arc::new(scope));
-        self.root_path.store(Arc::new(path));
+    /// settings under it; see the module doc for why.
+    pub(crate) fn set_config_root(&self, root: ConfigRoot) {
+        self.config_root.store(Arc::new(root));
     }
 
-    /// Get the current workspace root path.
-    pub(crate) fn root_path(&self) -> Arc<Option<PathBuf>> {
-        self.root_path.load_full()
-    }
-
-    /// The scope a `workspace/configuration` pull names: the client's URI for
-    /// the current root, or `None` when the client did not name that root.
-    pub(crate) fn root_scope(&self) -> Option<Uri> {
-        self.root_scope.load().as_ref().clone()
+    /// The root the session's configuration is currently resolved for.
+    pub(crate) fn config_root(&self) -> Arc<ConfigRoot> {
+        self.config_root.load_full()
     }
 
     /// Record the root a later folder change falls back to once the client's
     /// folder list is empty. Set once, during `initialize`.
-    pub(crate) fn set_folderless_root(&self, path: Option<PathBuf>, scope: Option<Uri>) {
+    pub(crate) fn set_folderless_root(&self, root: ConfigRoot) {
         // First-write-wins, like `set_capabilities`: the LSP handshake runs at
         // most once per session, and the one initialize path that can fail and
         // be retried returns before reaching this call.
-        let _ = self.folderless_root.set((path, scope));
+        let _ = self.folderless_root.set(root);
     }
 
-    /// The root for a session with no workspace folders — `None` before
+    /// The root for a session with no workspace folders — empty before
     /// `initialize` resolves one, and also when no rung of its ladder answered.
-    pub(crate) fn folderless_root_path(&self) -> Option<PathBuf> {
-        self.folderless_root
-            .get()
-            .and_then(|(path, _)| path.clone())
-    }
-
-    /// The client's URI for [`Self::folderless_root_path`], when it has one.
-    pub(crate) fn folderless_root_scope(&self) -> Option<Uri> {
-        self.folderless_root
-            .get()
-            .and_then(|(_, scope)| scope.clone())
+    pub(crate) fn folderless_root(&self) -> ConfigRoot {
+        self.folderless_root.get().cloned().unwrap_or_default()
     }
 
     /// Load the current workspace settings.
@@ -480,7 +459,7 @@ mod tests {
         let manager = SettingsManager::new();
 
         // Verify initial state
-        assert!(manager.root_path().is_none());
+        assert!(manager.config_root().path.is_none());
         assert!(manager.client_capabilities().is_none());
         assert!(!manager.supports_semantic_tokens_refresh());
     }
@@ -519,9 +498,12 @@ mod tests {
         let manager = SettingsManager::new();
         let path = PathBuf::from("/test/path");
 
-        manager.set_root(Some(path.clone()), None);
+        manager.set_config_root(ConfigRoot {
+            path: Some(path.clone()),
+            scope: None,
+        });
 
-        assert_eq!(manager.root_path().as_ref(), &Some(path));
+        assert_eq!(manager.config_root().path, Some(path));
     }
 
     #[test]
@@ -529,11 +511,14 @@ mod tests {
         let manager = SettingsManager::new();
 
         // First set a path
-        manager.set_root(Some(PathBuf::from("/initial")), None);
+        manager.set_config_root(ConfigRoot {
+            path: Some(PathBuf::from("/initial")),
+            scope: None,
+        });
         // Then set to None
-        manager.set_root(None, None);
+        manager.set_config_root(ConfigRoot::default());
 
-        assert!(manager.root_path().is_none());
+        assert!(manager.config_root().path.is_none());
     }
 
     #[test]

@@ -70,12 +70,9 @@ impl Kakehashi {
             .client_workspace()
             .folders
             .and_then(|folders| folders.first().cloned());
-        let (root_path, root_scope) = config_root_after_folder_change(
+        let config_root = config_root_after_folder_change(
             first_folder.as_ref().map(|folder| &folder.uri),
-            (
-                self.settings_manager.folderless_root_path(),
-                self.settings_manager.folderless_root_scope(),
-            ),
+            self.settings_manager.folderless_root(),
         );
 
         // The root stays local until the settings derived from it are the ones
@@ -88,7 +85,7 @@ impl Kakehashi {
             .recover_poison("client_layers replay")
             .to_fold_order();
         match self
-            .recompose_settings(root_path.as_deref(), client_layers)
+            .recompose_settings(config_root.path.as_deref(), client_layers)
             .await
         {
             Ok(super::recompose::Recomposed {
@@ -103,9 +100,8 @@ impl Kakehashi {
                     .write()
                     .recover_poison("settings_base root change") = base;
                 let warnings = Self::misconfigured_settings_warnings(&settings);
-                let root_changed = *self.settings_manager.root_path() != root_path
-                    || self.settings_manager.root_scope() != root_scope;
-                self.settings_manager.set_root(root_path, root_scope);
+                let root_changed = *self.settings_manager.config_root() != config_root;
+                self.settings_manager.set_config_root(config_root);
                 self.apply_raw_settings_locked(
                     &reload,
                     ReloadTrigger::WorkspaceFolders,
@@ -569,7 +565,7 @@ mod tests {
                 .await;
         let server = service.inner();
         assert!(
-            server.settings_manager.root_path().is_some(),
+            server.settings_manager.config_root().path.is_some(),
             "precondition: the launch directory stands in as the root"
         );
 
@@ -795,8 +791,8 @@ mod tests {
         let server = service.inner();
         let launch_directory = server
             .settings_manager
-            .root_path()
-            .as_ref()
+            .config_root()
+            .path
             .clone()
             .expect("precondition: the launch directory stands in as the root");
 
@@ -920,8 +916,8 @@ mod tests {
         let server = service.inner();
         let launch_directory = server
             .settings_manager
-            .root_path()
-            .as_ref()
+            .config_root()
+            .path
             .clone()
             .expect("precondition: the launch directory stands in as the root");
 

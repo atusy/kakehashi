@@ -5,10 +5,11 @@ use crate::config::unknown_keys::{
     sort_and_dedup_unknown_keys, unknown_workspace_setting_keys,
 };
 use serde_json::Value;
-use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams, Uri};
+use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams};
 
 use crate::config::{RawWorkspaceSettings, WorkspaceSettings, merge_workspace_settings};
 use crate::error::LockResultExt;
+use crate::lsp::settings_manager::ConfigRoot;
 
 use super::super::{Kakehashi, ReloadTrigger, lock_settings_reload};
 
@@ -138,10 +139,9 @@ pub(crate) enum ConfigurationIngress {
     /// The client pushed `workspace/didChangeConfiguration`.
     Push,
     /// kakehashi asked, via `workspace/configuration`, while `asked_at` was
-    /// the selected configuration root and `scope` the client's URI for it.
+    /// the selected configuration root.
     Pull {
-        asked_at: Option<std::path::PathBuf>,
-        scope: Option<Uri>,
+        asked_at: std::sync::Arc<ConfigRoot>,
     },
 }
 
@@ -249,10 +249,9 @@ impl Kakehashi {
 
     /// One round trip: ask, and apply whatever comes back.
     async fn pull_client_configuration_once(&self) {
-        let asked_at = self.settings_manager.root_path().as_ref().clone();
-        let scope = self.settings_manager.root_scope();
+        let asked_at = self.settings_manager.config_root();
         let items = vec![ConfigurationItem {
-            scope_uri: scope.clone(),
+            scope_uri: asked_at.scope.clone(),
             section: Some("kakehashi".to_string()),
         }];
         // Bounded by shutdown: this await lives in a service future —
@@ -303,7 +302,7 @@ impl Kakehashi {
 
         self.apply_client_configuration(
             serde_json::json!({ "kakehashi": section }),
-            ConfigurationIngress::Pull { asked_at, scope },
+            ConfigurationIngress::Pull { asked_at },
         )
         .await;
     }
@@ -445,8 +444,8 @@ impl Kakehashi {
                     self.apply_pushed_layer(parsed).await;
                 }
             }
-            ConfigurationIngress::Pull { asked_at, scope } => {
-                self.apply_pulled_layer(parsed, asked_at, scope).await;
+            ConfigurationIngress::Pull { asked_at } => {
+                self.apply_pulled_layer(parsed, asked_at).await;
             }
         }
     }
@@ -474,13 +473,13 @@ impl Kakehashi {
         // its own — after the merge below it is indistinguishable from a value
         // that arrived from a config file and was already anchored to that
         // file's directory.
-        let root_path = self.settings_manager.root_path();
+        let config_root = self.settings_manager.config_root();
         // A base that cannot be represented leaves the pushed values as written,
         // which is the pre-#732 meaning; `anchor_settings_paths` warns about it.
         // Not fatal, matching this handler's existing posture of keeping the
         // previous settings in effect rather than taking the session down.
         let _ =
-            crate::config::paths::anchor_settings_paths(&mut parsed, root_path.as_ref().as_deref());
+            crate::config::paths::anchor_settings_paths(&mut parsed, config_root.path.as_deref());
 
         // Checked on the pushed layer, not the merge below: an empty container
         // inherited from a file layer would otherwise be re-announced on every
@@ -546,9 +545,8 @@ impl Kakehashi {
     }
 
     /// Put a pull answer in place of the previous one and rebuild the
-    /// settings: `parsed` is the client's configuration for `scope`, asked
-    /// while `asked_at` was the root, or `None` for an answer holding nothing
-    /// for kakehashi.
+    /// settings: `parsed` is the client's configuration for the root
+    /// `asked_at`, or `None` for an answer holding nothing for kakehashi.
     ///
     /// Rebuilt from the retained layers rather than merged onto the snapshot
     /// in effect, because the snapshot still holds the previous answer and the
@@ -557,13 +555,8 @@ impl Kakehashi {
     async fn apply_pulled_layer(
         &self,
         parsed: Option<RawWorkspaceSettings>,
-        asked_at: Option<std::path::PathBuf>,
-        scope: Option<Uri>,
+        asked_at: std::sync::Arc<ConfigRoot>,
     ) {
-        let ingress = ConfigurationIngress::Pull {
-            asked_at: asked_at.clone(),
-            scope: scope.clone(),
-        };
         // Anchoring, the root it reads, and publication share the reload
         // transaction, as for a push.
         let reload = lock_settings_reload().await;
@@ -571,17 +564,15 @@ impl Kakehashi {
         // Asked for one root and answered after the session moved to another:
         // the answer describes a workspace no longer selected. The root change
         // that moved it pulls again for the new scope, so this one is dropped
-        // rather than applied over settings it was never asked for. Compared
-        // by path as well as scope, since an unscoped session has no scope to
-        // tell its roots apart by.
-        if *self.settings_manager.root_path() != asked_at
-            || self.settings_manager.root_scope() != scope
-        {
+        // rather than applied over settings it was never asked for. The
+        // comparison covers the path as well as the scope, since an unscoped
+        // session has no scope to tell its roots apart by.
+        if self.settings_manager.config_root() != asked_at {
             drop(reload);
             log::debug!(
                 target: "kakehashi::config",
                 "Discarding a configuration answer read at a root no longer selected: \
-                 {asked_at:?} ({scope:?})"
+                 {asked_at:?}"
             );
             return;
         }
@@ -594,9 +585,8 @@ impl Kakehashi {
         if !layers.replace_pulled(parsed) {
             return;
         }
-        let root_path = self.settings_manager.root_path();
         match self
-            .recompose_client_layers(root_path.as_ref().as_deref(), layers.to_fold_order())
+            .recompose_client_layers(asked_at.path.as_deref(), layers.to_fold_order())
             .await
         {
             Ok(super::recompose::Recomposed { raw, settings, .. }) => {
@@ -633,7 +623,9 @@ impl Kakehashi {
                 .await;
                 drop(reload);
                 self.warn_on_misconfigured_settings(&warnings).await;
-                self.notifier().log_info(ingress.applied_message()).await;
+                self.notifier()
+                    .log_info(ConfigurationIngress::Pull { asked_at }.applied_message())
+                    .await;
             }
             Err(errs) => {
                 drop(reload);
@@ -895,9 +887,10 @@ mod tests {
     async fn pushed_relative_paths_anchor_to_the_workspace_root() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
-        server
-            .settings_manager
-            .set_root(Some(std::path::PathBuf::from("/workspace")), None);
+        server.settings_manager.set_config_root(ConfigRoot {
+            path: Some(std::path::PathBuf::from("/workspace")),
+            scope: None,
+        });
 
         server
             .did_change_configuration_impl(DidChangeConfigurationParams {
@@ -926,7 +919,9 @@ mod tests {
     async fn pushed_relative_paths_survive_an_unknown_workspace_root() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
-        server.settings_manager.set_root(None, None);
+        server
+            .settings_manager
+            .set_config_root(ConfigRoot::default());
 
         server
             .did_change_configuration_impl(DidChangeConfigurationParams {
