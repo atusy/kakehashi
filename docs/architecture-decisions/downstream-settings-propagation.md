@@ -288,7 +288,7 @@ The following are **deferred** and intentionally out of scope:
   The pull's `scopeUri` names the process-wide configuration root the client
   selected — the first workspace folder, else `rootUri`, else the deprecated
   `rootPath` converted to a file URI — sent as the client spelled it. It is
-  `null` whenever the root is not a `file:` location the client named: when
+  omitted whenever the root is not a `file:` location the client named: when
   kakehashi fell back to its launch directory (including when the first rung
   the client sent is not a `file:` URI — the ladder does not skip past it), and
   when a folder change leaves the session with no root at all. This keeps the
