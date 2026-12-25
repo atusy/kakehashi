@@ -441,6 +441,9 @@ fn e2e_unversioned_edit_is_refused_when_the_text_changed_during_its_command() {
             "contentChanges": [{ "range": { "start": position, "end": position }, "text": " " }]
         }),
     );
+    // A command goes out only after the text before it is on record. Without one,
+    // the edit could be refused because the text is not on record yet.
+    client.send_request_async("workspace/executeCommand", execute("mock.holds"));
     let deadline = Instant::now() + EDIT_TIMEOUT;
     let answer = loop {
         let message = client

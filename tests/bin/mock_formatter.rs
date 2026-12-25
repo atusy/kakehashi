@@ -236,8 +236,9 @@
 //!   such edit without sending it, and `mock.send-computed` sends it later and
 //!   answers what became of it: a server that is slow to send its edit. With
 //!   the argument `unversioned`, `mock.compute` prepares a `changes` map. With
-//!   `after-next-change`, `mock.send-computed` first waits for a `didChange`: a
-//!   command that goes on with the text it started from.
+//!   `after-next-change`, `mock.send-computed` first waits for a `didChange` and
+//!   for a `mock.holds` behind it: a command that goes on with the text it
+//!   started from, while the server answers others.
 //!
 //! `--stamp-resolve-process` tags completion/action data and resolved output with
 //! the process ID; `--reject-old-resolve` rejects data from another process.
@@ -1655,6 +1656,7 @@ fn main() {
                 }
                 if command == "mock.send-computed" {
                     if message.pointer("/params/arguments/0") == Some(&json!("after-next-change")) {
+                        let mut changed_text = false;
                         loop {
                             let next = read_message(&mut reader)
                                 .expect("stdin stays open until the document changes");
@@ -1665,6 +1667,10 @@ fn main() {
                                 if let (Some(uri), Some(text)) = (changed.as_str(), text.as_str()) {
                                     documents.insert(uri.to_string(), text.to_string());
                                 }
+                                changed_text = true;
+                            } else if changed_text && next["params"]["command"] == "mock.holds" {
+                                let holds = documents.values().any(|text| text.contains("victim"));
+                                respond(&mut writer, next.get("id").cloned(), json!(holds));
                                 break;
                             }
                         }
