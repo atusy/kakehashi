@@ -788,7 +788,9 @@ impl InstallCoordinator {
                 loaded: false,
             }
         });
-        if !applied.loaded
+        // Not after a panic that left an earlier version in use: the parse that
+        // is on its way with it publishes the first snapshot.
+        if !self.language.has_parser_available(language)
             && let Some(expected_incarnation) = expected_incarnation
         {
             self.documents
@@ -1326,7 +1328,7 @@ mod tests {
         let install = server.install_coordinator();
         let mut repair = Box::pin(install.maybe_auto_install_language(
             PANICS_ON_LOAD,
-            uri,
+            uri.clone(),
             true,
             Some(incarnation),
             InstallRequest::new(true),
@@ -1354,6 +1356,14 @@ mod tests {
                 .auto_install
                 .query_repair_failed(PANICS_ON_LOAD, server.cache.semantic_token_generation()),
             "the repair must wait for a retry"
+        );
+        let first_snapshot = server
+            .documents
+            .latest_snapshot(&uri)
+            .and_then(|view| view.slot.snapshot);
+        assert!(
+            first_snapshot.is_none(),
+            "requests must wait for the parse of the old parser"
         );
     }
 
