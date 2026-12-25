@@ -65,8 +65,8 @@
 //!   is not parsed yet or an earlier writer still runs, looks again afterwards.
 //!   It can then find an edit that was sent after it.
 //! - A message is started early only if the transport is sure to go on with it,
-//!   that is, if fewer messages than the transport handles at a time were
-//!   unfinished when it arrived; see [`IngressOrderGate::has_free_slot`]. A
+//!   that is, if fewer messages than the transport handles at a time are
+//!   unfinished ahead of it; see [`IngressOrderGate::start_waiting`]. A
 //!   request beyond that number can find a later edit, too.
 
 use std::future::Future;
@@ -559,7 +559,7 @@ pub struct IngressOrderGate<S: Service<Request>> {
     slots: usize,
     /// Cloned into the future of every message, and dropped when that ends.
     unfinished: Arc<()>,
-    /// The messages that an edit has to start, in the order they arrived.
+    /// The messages that nobody has started, in the order they arrived.
     unstarted: Vec<Weak<Unstarted<S::Response, S::Error>>>,
 }
 
@@ -597,17 +597,6 @@ impl<S: Service<Request>> IngressOrderGate<S> {
     #[cfg(test)]
     pub(crate) fn text_for_test(&self) -> Arc<TextIngress> {
         Arc::clone(self.text.as_ref().expect("a gate with documents"))
-    }
-
-    /// Whether the transport is sure to take up the next message without waiting
-    /// for another one to finish.
-    ///
-    /// A message that is started without a slot would be left alone after its first
-    /// step. By then it can stand in line for a lock, `edit_lock` for example, and
-    /// a tokio lock is handed to the next in line, polled or not. If the messages
-    /// in all slots wait for that lock, nothing ever moves again.
-    fn has_free_slot(&self) -> bool {
-        Arc::strong_count(&self.unfinished) - 1 < self.slots
     }
 }
 
@@ -649,13 +638,10 @@ where
         if req.method() == "textDocument/didChange" {
             self.start_waiting();
         }
-        let may_start_early = self.has_free_slot();
         let unstarted = Arc::new(Mutex::new(Some(self.in_order(req))));
         self.unstarted
             .retain(|earlier| earlier.upgrade().is_some_and(|m| is_waiting(&m)));
-        if may_start_early {
-            self.unstarted.push(Arc::downgrade(&unstarted));
-        }
+        self.unstarted.push(Arc::downgrade(&unstarted));
         let unfinished = Arc::clone(&self.unfinished);
         Box::pin(async move {
             let _unfinished = unfinished;
@@ -674,8 +660,20 @@ where
     /// Run every message that the transport has not polled yet up to its first
     /// wait. Settings and other notifications are among them, because a request
     /// must not get ahead of those before it.
+    ///
+    /// Only messages that the transport takes up without waiting for another one
+    /// to finish. One that is started without a slot would be left alone after its
+    /// first step. By then it can stand in line for a lock, `edit_lock` for
+    /// example, and a tokio lock is handed to the next in line, polled or not. If
+    /// the messages in all slots wait for that lock, nothing ever moves again.
+    /// The rest stays in the list for the next edit.
     fn start_waiting(&mut self) {
-        for message in self.unstarted.drain(..) {
+        self.unstarted
+            .retain(|message| message.upgrade().is_some_and(|m| is_waiting(&m)));
+        let unfinished = Arc::strong_count(&self.unfinished) - 1;
+        let ahead = unfinished.saturating_sub(self.unstarted.len());
+        let slots = self.slots.saturating_sub(ahead).min(self.unstarted.len());
+        for message in self.unstarted.drain(..slots) {
             let Some(message) = message.upgrade() else {
                 continue;
             };
@@ -1833,6 +1831,38 @@ mod tests {
         let _third = gate.call(request("textDocument/hover", 3));
         let _edit = gate.call(notification("textDocument/didChange", URI));
         assert_eq!(started.load(Ordering::Relaxed), 4, "the slot is free again");
+    }
+
+    /// A message that arrived without a slot can have one by the time of the edit.
+    /// Starting only those behind it would swap two changes of the settings.
+    #[tokio::test]
+    async fn an_edit_does_not_pass_over_a_message_that_got_a_slot_later() {
+        let started = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut next = 0;
+        let mut gate = IngressOrderGate::build(
+            Answering({
+                let started = Arc::clone(&started);
+                move || {
+                    next += 1;
+                    let (started, id) = (Arc::clone(&started), next);
+                    async move {
+                        started.lock().unwrap().push(id);
+                        serde_json::Value::Null
+                    }
+                }
+            }),
+            None,
+            2,
+        );
+        let first = gate.call(request("textDocument/hover", 1));
+        let second = gate.call(request("textDocument/hover", 2));
+        let _without_slot = gate.call(request("textDocument/hover", 3));
+        first.await.unwrap();
+        second.await.unwrap();
+        let _behind = gate.call(request("textDocument/hover", 4));
+        let _edit = gate.call(notification("textDocument/didChange", URI));
+
+        assert_eq!(*started.lock().unwrap(), [1, 2, 3, 4]);
     }
 
     #[tokio::test]
