@@ -641,11 +641,13 @@ fn reverse_hint_into_virtual(
 ) -> String {
     let offset = RegionOffset::from(&envelope.offset);
     translate_host_position_to_virtual(&mut outgoing.position, &offset);
-    if let Some(written) = &envelope.written_text_edits {
-        outgoing.text_edits = Some(written.clone());
-    } else if let Some(edits) = &mut outgoing.text_edits {
-        for edit in edits {
-            translate_host_range_to_virtual(&mut edit.range, &offset);
+    if let Some(edits) = &mut outgoing.text_edits {
+        if let Some(written) = &envelope.written_text_edits {
+            edits.clone_from(written);
+        } else {
+            for edit in edits {
+                translate_host_range_to_virtual(&mut edit.range, &offset);
+            }
         }
     }
     let virtual_uri = VirtualDocumentUri::new(
