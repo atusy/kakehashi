@@ -242,7 +242,8 @@ An edit that adds, joins or removes lines there is rewritten to keep it. Each
 line it adds starts with that prefix; a line added empty usually gets it
 without its trailing whitespace (`>`, or nothing in a list item). Text put on
 one of the block's blank lines that has only that shorter prefix gets the rest
-of it.
+of it. (Under the `concatenated` server strategy it does not where the line
+count stays the same: every line then keeps the prefix it had.)
 
 A response whose edits would still corrupt the host document around the
 embedded block (escape the region, write onto the closing fence's line, or
