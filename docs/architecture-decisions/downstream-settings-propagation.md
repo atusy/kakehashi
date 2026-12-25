@@ -247,9 +247,9 @@ The following are **deferred** and intentionally out of scope:
   project whose files are not valid under the old answer: the answer is
   withdrawn at the reload then, because rejecting the reload would also skip
   the re-pull and keep the session in the project it left. If the re-pull
-  answers `null`, errors, or times out, the old root's answer therefore keeps
-  applying. That differs from an answer that *arrives* for a root the session
-  has left, which is discarded (see `scopeUri` below).
+  errors or times out, the old root's answer therefore keeps applying. That
+  differs from an answer that *arrives* for a root the session has left, which
+  is discarded (see `scopeUri` below).
 
   The answer is ingested as a push of the same section is (unknown keys
   aside, see configuration-merging-strategy), but retained differently. A push
@@ -257,10 +257,20 @@ The following are **deferred** and intentionally out of scope:
   scope asked, so it **replaces the previous answer** and lands at its own
   arrival, above older pushes — the newest answer is the newest statement of
   the client's configuration. An answer holding nothing for kakehashi
-  withdraws the previous one; `null`, an error, or a timeout is no answer and
-  changes nothing — which also means an editor that answers `null` once
-  nothing is configured has no way to withdraw an earlier answer; LSP defines
-  `null` as "cannot provide", so it is not read as "nothing configured".
+  withdraws the previous one, and nothing else: `initializationOptions` and
+  pushes stay. An error or a timeout is no answer and changes nothing.
+
+  `null`, or a response without an element for the section, counts as holding
+  nothing. LSP defines `null` as the client being unable to provide the
+  setting, which could also be read as no answer. But Neovim
+  (`workspace/configuration` in `runtime/lua/vim/lsp/handlers.lua`) and
+  vscode-languageclient (`getConfiguration` in
+  `client/src/common/configuration.ts`) both answer `null` when the section is
+  simply not set. Read as no answer, removing the last setting would do nothing
+  until a restart, and a switch from a configured project to an unconfigured
+  one would keep the old project's settings and servers. The price is that a
+  client which answers `null` because it failed to read its configuration
+  loses the previous answer until the next one.
 
   Because the fold is not associative, taking the previous answer out cannot
   be done on the merged snapshot. Each applied answer rebuilds the settings
