@@ -31,6 +31,17 @@ fn enqueue_did_save_if_content_synced(
     Some(enqueue_did_save())
 }
 
+fn virtual_did_save(
+    virtual_uri: &str,
+    included_text: Option<&str>,
+) -> JsonRpcNotification<serde_json::Value> {
+    let mut params = serde_json::json!({ "textDocument": { "uri": virtual_uri } });
+    if let Some(text) = included_text {
+        params["text"] = text.into();
+    }
+    JsonRpcNotification::new("textDocument/didSave", params)
+}
+
 impl LanguageServerPool {
     /// Forward `textDocument/willSave` to every open virtual document of
     /// `host_uri`, on each live server that advertises `willSave` (#357). The
@@ -136,16 +147,10 @@ impl LanguageServerPool {
                     None
                 };
 
-                let virtual_uri = virtual_uri.to_uri_string();
-                let params = if include_text {
-                    serde_json::json!({
-                        "textDocument": { "uri": virtual_uri },
-                        "text": injection.content,
-                    })
-                } else {
-                    serde_json::json!({ "textDocument": { "uri": virtual_uri } })
-                };
-                let notification = JsonRpcNotification::new("textDocument/didSave", params);
+                let notification = virtual_did_save(
+                    &virtual_uri.to_uri_string(),
+                    include_text.then_some(injection.content.as_str()),
+                );
                 let _ = enqueue_did_save_if_content_synced(did_change, || {
                     handle.send_notification(notification)
                 });
