@@ -15,8 +15,8 @@ async fn saved_parse_is_current(
     content_version: u64,
 ) -> bool {
     // The next edit does not wait for this handler, and may be stored already.
-    // No parse of the saved text will be current then, and everything behind the
-    // save waits for this answer.
+    // No parse of the saved version will be current then, nor after a settings
+    // reload, and everything behind the save waits for this answer.
     let overtaken = server
         .documents
         .get(uri)
