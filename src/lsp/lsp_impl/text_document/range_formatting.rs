@@ -26,7 +26,6 @@ use tokio::task::JoinSet;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{DocumentRangeFormattingParams, NumberOrString, Range, TextEdit};
 
-use crate::language::InjectionResolver;
 use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::{
     dispatch_preferred, dispatch_preferred_with_tokens, mint_region_progress_source,
@@ -116,21 +115,7 @@ impl Kakehashi {
                 return Ok(None);
             };
 
-            let all_regions = match self
-                .documents
-                .current_resolved_regions(&uri, self.cache.semantic_token_generation())
-            {
-                Some(regions) => regions,
-                None => std::sync::Arc::new(InjectionResolver::resolve_all(
-                    &self.language,
-                    self.bridge.node_tracker(),
-                    &uri,
-                    snapshot.tree(),
-                    snapshot.text(),
-                    injection_query.as_ref(),
-                    snapshot.incarnation(),
-                )),
-            };
+            let all_regions = self.regions_to_format(&uri, &snapshot, injection_query.as_ref());
 
             if all_regions.is_empty() {
                 return Ok(None);
