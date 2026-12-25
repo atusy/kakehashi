@@ -384,6 +384,7 @@ impl CacheCoordinator {
                     incarnation,
                     OtherNamedLayers::Retire {
                         is_live: &|| self.semantic_token_generation() == generation,
+                        text,
                     },
                     std::iter::empty(),
                 )?;
@@ -429,6 +430,7 @@ impl CacheCoordinator {
                 incarnation,
                 OtherNamedLayers::Retire {
                     is_live: &|| self.semantic_token_generation() == generation,
+                    text,
                 },
                 region_keys,
             )?;

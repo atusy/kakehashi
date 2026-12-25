@@ -183,7 +183,6 @@ const LIST_FENCE: (&str, u32, &str) = (
 #[case::line_above_the_first(FENCE, &[((2, 6), (3, 0), "\n\n")], (4, "\nlocal x = 1\nprint(x)\n"))]
 #[case::line_break_after_the_opener(FENCE, &[((2, 6), (2, 6), "\n")], (4, "\nlocal x = 1\nprint(x)\n"))]
 #[case::first_line_deleted_in_a_list(LIST_FENCE, &[((3, 0), (4, 0), "")], (3, "print(x)\n"))]
-#[case::fence_closed(OPEN_FENCE, &[((2, 2), (2, 2), "`")], (1, "local x = 1\n"))]
 fn e2e_an_edited_block_keeps_its_virtual_document(
     #[case] before: Host,
     #[case] edits: &[Edit],
@@ -191,6 +190,21 @@ fn e2e_an_edited_block_keeps_its_virtual_document(
 ) {
     let (uri_before, uri_after) = uris_around(before, edits, after);
     assert_eq!(uri_after, uri_before);
+}
+
+/// The block cannot be told from one that was split, whose diagnostics can be
+/// about the part that is gone.
+#[rstest::rstest]
+#[case::fence_closed(OPEN_FENCE, &[((2, 2), (2, 2), "`")], (1, "local x = 1\n"))]
+#[case::text_and_fence_pasted_at_the_start(FENCE, &[((3, 0), (3, 0), "return 5\n```\n")], (3, "return 5\n"))]
+#[case::fence_typed_in_the_middle(FENCE, &[((4, 0), (4, 0), "``"), ((4, 2), (4, 2), "`\n")], (3, "local x = 1\n"))]
+fn e2e_a_block_that_loses_text_at_its_end_gets_a_new_virtual_document(
+    #[case] before: Host,
+    #[case] edits: &[Edit],
+    #[case] after: (u32, &str),
+) {
+    let (uri_before, uri_after) = uris_around(before, edits, after);
+    assert_ne!(uri_after, uri_before);
 }
 
 /// Two blocks pasted into one: neither may take over its document, whose
