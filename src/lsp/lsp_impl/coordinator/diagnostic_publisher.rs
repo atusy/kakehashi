@@ -1817,8 +1817,8 @@ impl DiagnosticPublisher {
     }
 
     /// Re-run `republish` for `host` once no reload is in progress, bounded:
-    /// the deferral otherwise relies on the reparse loop, which an injected
-    /// language's auto-install reload never triggers for the host.
+    /// the deferral otherwise relies on the reparse loop, which the install
+    /// of an injected language never triggers for the host.
     ///
     /// Bound to the document lifetime that deferred: a close and reopen at
     /// the same URI gets its own waiter, and this one exits when its
@@ -1861,9 +1861,8 @@ impl DiagnosticPublisher {
                     .recover_poison("DiagnosticPublisher::retry_republish_when_settled")
                     .reload_in_progress();
                 // A host parser discovered from `searchPaths` loses its
-                // registration to any reload's generation bump and is only
-                // re-published on request; ask for it, or the wait would
-                // only expire.
+                // registration to a settings reload and is only re-published
+                // on request; ask for it, or the wait would only expire.
                 if !reloading && !this.language.has_parser_available(&host_language) {
                     let _ = this
                         .language
