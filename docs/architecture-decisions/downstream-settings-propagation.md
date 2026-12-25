@@ -276,10 +276,10 @@ The following are **deferred** and intentionally out of scope:
   be done on the merged snapshot. Each applied answer rebuilds the settings
   instead, folding the retained client layers over the defaults-and-files
   prefix kept from the load that last read the configuration files
-  (initialize, or a root change) — a prefix checkpoint, which #948 records as
+  (initialize, or a folder change) — a prefix checkpoint, which #948 records as
   safe. The files are not read again for a pull, so a file saved half-edited
   since cannot drop out of effect because the editor's settings changed; an
-  edited file takes effect at the next root change, as before. The rebuild
+  edited file takes effect at the next folder change, as before. The rebuild
   inherits one gap #948 tracks for root changes, now reachable on every pull:
   a parser directory appended to the settings in effect after an install is
   in no layer, so a rebuild drops it (#948 describes when that is reachable —

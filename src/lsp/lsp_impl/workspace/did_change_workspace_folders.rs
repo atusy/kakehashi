@@ -110,7 +110,7 @@ impl Kakehashi {
         } = recomposed;
         match settings {
             Ok(settings) => {
-                // The files were read for the new root: the prefix a later
+                // The files were just read again: the prefix a later
                 // client-layer rebuild resumes from is theirs now.
                 *self
                     .settings_base
@@ -796,9 +796,9 @@ mod tests {
     }
 
     /// A pull rebuilds the settings to take the previous answer out, but the
-    /// configuration files were read when the root was selected and are not
-    /// read again for it: a project file saved half-edited in between must not
-    /// silently drop out of effect because the editor's settings changed.
+    /// configuration files are not read again for it: a project file saved
+    /// half-edited since the last load must not silently drop out of effect
+    /// because the editor's settings changed.
     #[tokio::test]
     #[serial(xdg_env)]
     async fn a_pull_does_not_reread_the_configuration_files() {
@@ -844,7 +844,7 @@ mod tests {
         );
         assert!(
             from_project(server),
-            "the project file read at the root change must stay in effect"
+            "the project file as read at initialize must stay in effect"
         );
     }
 

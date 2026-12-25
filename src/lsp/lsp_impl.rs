@@ -589,8 +589,8 @@ pub struct Kakehashi {
     client_layers: std::sync::RwLock<client_layers::ClientLayers>,
     /// The defaults-and-files prefix of the settings in effect, retained from
     /// the load that last read the configuration files (initialize, or a
-    /// workspace-root change), so a change to a client layer alone can be
-    /// rebuilt without reading them again. Written and read under the
+    /// folder change), so a change to a client layer alone can be rebuilt
+    /// without reading them again. After initialize, written and read under the
     /// settings-reload transaction, together with what it was folded into.
     settings_base: std::sync::RwLock<RawWorkspaceSettings>,
     /// Explicit config layers retained after their single allowed read, so a
