@@ -143,7 +143,8 @@ so the next replacement still learns it owes a re-open.
 This is sound across intervening edits because region ids are position-keyed
 and shifted by edits rather than re-minted (lazy-node-identity-tracking), so a
 region keeps its identity across the edits that happen while a connection is
-being replaced.
+being replaced, unless one replaces or splits it. Its document then opens under
+the new identity.
 
 Repair then benefits every request path, not just `workspace/executeCommand`,
 and the routing token no longer has to name a document.

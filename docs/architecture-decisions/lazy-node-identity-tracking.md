@@ -80,7 +80,7 @@ This matches AST semantics: a `fenced_code_block` remains the "same" block when 
 
 An injection region's ID keys the virtual document a downstream server holds. A new ID means that the server gets a `didClose` and a `didOpen` and analyzes the text from scratch, so typing in a block must not cost its ID. The START rule is too strict for that: text typed at the first column of a code block changes the block's text, not which block it is.
 
-An edit alone does not say whether text put at an edge belongs to the region. For region keys, the edit therefore only moves the range to the widest place the region can now have: text put at either edge is included, and a START that was replaced moves to the start of the edit. The ID ends there only if one edit covered the whole region, because what is there now is another text, or if several regions of one kind and layer land on the same range.
+An edit alone does not say whether text put at an edge belongs to the region. For region keys, the edit therefore only moves the range, and widens it where it leaves an edge open: text inserted at either edge is included, and a START that was replaced moves to the start of the edit. The tree can still have the region elsewhere, for example up to the next fence after the closing one was deleted. The ID ends there only if one edit covered the whole region, because what is there now is another text, or if several regions of one kind and layer land on the same range.
 
 The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
 
@@ -95,9 +95,9 @@ Everything else gets a new ID, and every region key outside the batch is dropped
 
 A batch from outside the parse pass (`OtherNamedLayers::Keep`) need not name every region. It uses exact keys only, and neither passes an ID on nor drops one.
 
-**A kept ID does not vouch for text.** An answer computed for the old text can arrive after any edit, also one in the middle of a block, where the ID was always kept. Where such an answer is refused, a check of the text or version that was last sent to that server, or of the host revision, does it, never the ID. Four things have no such check, and an edit at the edge of a block now meets them like one in its middle always did:
+**A kept ID does not vouch for text.** An answer computed for the old text can arrive after any edit, also one in the middle of a block, where the ID was always kept. A kept ID refuses no such answer. What can refuse it is a check of the block's text, the document version or the host revision. These have no such check, and an edit at the edge of a block now meets them like one in its middle always did:
 
-- An unversioned edit that the server computed for the old text, but that arrives after the new text was sent, cannot be told from a current one, even if the server has read the new text by then.
+- An unversioned edit, or the selection of a `window/showDocument`, that the server computed for the old text, but that arrives after the new text was sent. It cannot be told from a current one, even if the server has read the new text by then.
 - Arguments of a command can carry positions, which only the server understands.
 - A completion item from an older list is resolved with the range it had then, as long as the block starts at the same place.
 - Pushed diagnostics are shown until the server's next push, moved along with the block. A server that checks only on open and save pushes at the next save.
@@ -274,7 +274,7 @@ More text
 
 - **Memory efficient**: Only requested nodes are tracked (O(k) where k = tracked nodes)
 - **Container stability**: Parent nodes retain ID when contents change
-- **Continuity while typing**: A bridge region keeps its virtual document through edits at its edges
+- **Continuity while typing**: A bridge region keeps its virtual document through most edits at its edges
 - **Correct invalidation**: Nodes whose START lies inside the old edit range are explicitly removed
 - **Clean node lifecycle**: node-ID entries die with `Document` on `didClose`;
   only the bounded-per-URI lifecycle marker described above remains
@@ -289,6 +289,7 @@ More text
 - **START shifts outside range**: Nodes whose START shifts due to earlier edits are preserved
 - **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone, and a lookup after the reparse matches only a node at exactly that key. A node id whose node the tree has elsewhere stays tracked until `didClose` but resolves to nothing. A bridge region that the batch cannot pair gets a new ID, and no edit names the old one. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
 - **Splitting or joining blocks ends their IDs**: typing the closing fence of a new block does this once, because the unclosed block had run into the text behind it
+- **Text put directly behind a block can end its ID**: the key includes that text. If the tree has it outside the block, it looks like text the block lost
 - **Regions pair by position, not content**: a block whose text is replaced by several edits, or nearly all of it by one, keeps its ID. It is enough that the last line break stays, as when the lines are selected without it. Its server receives the new text as a change of the document
 - **A refused batch can cost an ID**: a request then resolves the regions by exact key. If text was put at an edge of a block and the tree has it outside, that mints a new ID before a pass can pair the old one
 - **Injection region reordering**: When code blocks are inserted or deleted above tracked injection regions, those regions' container nodes are preserved (START unchanged), but their ordinal position changes. Systems relying on positional region IDs (e.g., `region-0`, `region-1`) must handle URI changes via close/reopen cycles
