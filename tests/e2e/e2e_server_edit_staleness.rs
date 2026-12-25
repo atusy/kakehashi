@@ -420,19 +420,21 @@ fn e2e_unversioned_edit_is_refused_when_the_text_changed_during_its_command() {
         "workspace/executeCommand",
         command("mock.compute", "unversioned"),
     );
-    let commands_received = || {
+    let received = |method: &str| {
         std::fs::read_to_string(wire_log(&config_dir))
             .unwrap_or_default()
-            .matches("workspace/executeCommand")
+            .matches(method)
             .count()
     };
-    let before = commands_received();
+    let before = received("workspace/executeCommand");
     let sending = client.send_request_async(
         "workspace/executeCommand",
         command("mock.send-computed", "after-next-change"),
     );
-    poll_until(300, 100, || (commands_received() > before).then_some(()))
-        .expect("the server starts the command");
+    poll_until(300, 100, || {
+        (received("workspace/executeCommand") > before).then_some(())
+    })
+    .expect("the server starts the command");
     let position = json!({ "line": 1, "character": 5 });
     client.send_notification(
         "textDocument/didChange",
@@ -441,8 +443,13 @@ fn e2e_unversioned_edit_is_refused_when_the_text_changed_during_its_command() {
             "contentChanges": [{ "range": { "start": position, "end": position }, "text": " " }]
         }),
     );
-    // A command goes out only after the text before it is on record. Without one,
-    // the edit could be refused because the text is not on record yet.
+    // The server holds its edit back until a command arrives behind the text. A
+    // command waits for the text only for a limited time, so this one is sent when
+    // the text is there. By the time it arrives, the text is on record as well.
+    poll_until(300, 100, || {
+        (received("textDocument/didChange") > 0).then_some(())
+    })
+    .expect("the server is sent the new text");
     client.send_request_async("workspace/executeCommand", execute("mock.holds"));
     let deadline = Instant::now() + EDIT_TIMEOUT;
     let answer = loop {
