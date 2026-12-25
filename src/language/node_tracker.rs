@@ -234,8 +234,10 @@ impl UriEntries {
     /// at coordinates an edit has already shifted.
     ///
     /// Regions pair within one kind and layer if they overlap each other and no
-    /// other. Of two regions one was split into, neither takes the id: with it
-    /// would go diagnostics that can be about the text of the other.
+    /// other of that kind. Of two regions one was split into, neither takes the
+    /// id, whatever their languages: with it would go diagnostics that can be
+    /// about the text of the other. Regions of another kind do not count, because
+    /// the prose behind a fence is one, and closing the fence uncovers it.
     fn reconcile_regions(&mut self, batch: &[PositionKey], incarnation: u64) {
         let batch: HashSet<PositionKey> = batch.iter().copied().collect();
         let mut old: HashMap<PositionKey, TrackedUlid> = HashMap::new();
@@ -371,14 +373,14 @@ impl PositionKey {
 }
 
 /// The pairs of an `old` and a `new` region of one kind and layer that overlap
-/// each other and no other region of either side.
+/// each other and no other region of their kind, in any layer.
 fn only_overlaps(
     old: impl IntoIterator<Item = PositionKey>,
     new: impl IntoIterator<Item = PositionKey>,
 ) -> Vec<(PositionKey, PositionKey)> {
     let mut regions: Vec<(PositionKey, bool)> = old.into_iter().map(|key| (key, true)).collect();
     regions.extend(new.into_iter().map(|key| (key, false)));
-    regions.sort_unstable_by_key(|(key, _)| (key.kind, key.layer, key.start_byte, key.end_byte));
+    regions.sort_unstable_by_key(|(key, _)| (key.kind, key.start_byte, key.end_byte));
 
     // Regions that overlap directly or through others, with where the last ends.
     let mut groups: Vec<(usize, Vec<(PositionKey, bool)>)> = Vec::new();
@@ -386,8 +388,7 @@ fn only_overlaps(
         let key = region.0;
         match groups.last_mut() {
             Some((end_byte, group))
-                if (group[0].0.kind, group[0].0.layer) == (key.kind, key.layer)
-                    && key.start_byte < *end_byte =>
+                if group[0].0.kind == key.kind && key.start_byte < *end_byte =>
             {
                 *end_byte = key.end_byte.max(*end_byte);
                 group.push(region);
@@ -398,7 +399,9 @@ fn only_overlaps(
     groups
         .into_iter()
         .filter_map(|(_, group)| match group[..] {
-            [(old, true), (new, false)] | [(new, false), (old, true)] => Some((old, new)),
+            [(old, true), (new, false)] | [(new, false), (old, true)] if old.layer == new.layer => {
+                Some((old, new))
+            }
             _ => None,
         })
         .collect()
@@ -2099,6 +2102,34 @@ mod tests {
             resolved
         );
         assert_eq!(tracker.lookup_node(&uri, &region), None);
+    }
+
+    /// Blocks count in every language, but not the prose that closing a fence
+    /// uncovers.
+    #[rstest::rstest]
+    #[case::another_language("code", "python", false)]
+    #[case::another_kind("prose", "lua", true)]
+    fn a_split_leaves_the_id_only_without_another_part_of_the_kind(
+        #[case] kind: &'static str,
+        #[case] language: &str,
+        #[case] keeps: bool,
+    ) {
+        let tracker = NodeTracker::new();
+        let uri = test_uri("split_kind_layer");
+        let region = mint_regions(&tracker, &uri, 1, &[(10, 30, "code")])[0];
+
+        let after = tracker
+            .mint_named_batch_if_unshifted_for_incarnation(
+                &uri,
+                tracker.mint_epoch(&uri),
+                1,
+                OtherNamedLayers::Retire { is_live: &|| true },
+                [(10, 18, "code", 0, "lua"), (20, 30, kind, 0, language)],
+            )
+            .unwrap();
+
+        assert_eq!(after[0] == region, keeps);
+        assert_ne!(after[1], region);
     }
 
     /// A region that already has an id counts as a part as well.

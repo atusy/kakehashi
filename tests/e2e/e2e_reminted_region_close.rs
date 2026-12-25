@@ -44,7 +44,7 @@ fn init_client() -> (LspClient, tempfile::TempDir) {
             "workspaceFolders": null,
             "initializationOptions": {
                 "languageServers": {
-                    "mock-open": { "cmd": [mock_bin(), "open-documents"], "languages": ["lua"] }
+                    "mock-open": { "cmd": [mock_bin(), "open-documents"], "languages": ["lua", "python"] }
                 }
             }
         }),
@@ -195,8 +195,10 @@ fn e2e_an_edited_block_keeps_its_virtual_document(
 
 /// Two blocks pasted into one: neither may take over its document, whose
 /// diagnostics would then be shown on text the server reported nothing about.
-#[test]
-fn e2e_blocks_split_from_one_get_new_virtual_documents() {
+#[rstest::rstest]
+#[case::of_one_language("lua")]
+#[case::of_two_languages("python")]
+fn e2e_blocks_split_from_one_get_new_virtual_documents(#[case] language: &str) {
     let (mut client, _config_dir) = init_client();
     let uri = "file:///test_region_split.md";
     let (host_text, line, block_text) = FENCE;
@@ -222,7 +224,7 @@ fn e2e_blocks_split_from_one_get_new_virtual_documents() {
                     "start": { "line": line, "character": 0 },
                     "end": { "line": line, "character": 0 }
                 },
-                "text": "return 5\n```\n\n```lua\n"
+                "text": format!("return 5\n```\n\n```{language}\n")
             }]
         }),
     );
