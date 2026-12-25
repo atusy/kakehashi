@@ -338,11 +338,11 @@ fn swap_languages<T>(
     // BEFORE the reload guard is released: a request that started after the
     // transitional bump above but before the swap computed against the OLD
     // queries yet stamped the new generation — without this bump those
-    // products would be accepted as current for the whole awaited propagate
-    // that follows in the caller, and a publish landing between the guard's release and the bump
-    // would be accepted by readers that treat "no reload in progress" plus a
-    // current stamp as settled. (The final bump after apply_settings covers
-    // the settings-side inputs the apply swaps.)
+    // products would be accepted as current (for a settings application,
+    // through the whole awaited propagate that follows), and a publish landing
+    // between the guard's release and the bump would be accepted by readers
+    // that treat "no reload in progress" plus a current stamp as settled. (The
+    // caller's last bump covers what it changes afterwards.)
     cache.bump_semantic_token_generation();
     // Invalidate again after the synchronous swap: the first bump rejects
     // pre-reload checkouts, while this one rejects parsers acquired while the

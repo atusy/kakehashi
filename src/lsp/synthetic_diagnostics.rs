@@ -40,7 +40,7 @@ pub(crate) enum SyntheticDiagnosticTrigger {
 }
 
 /// Which settings and languages a pull was resolved with. Two parts, because
-/// an install changes the languages alone.
+/// an install usually changes the languages alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SurfaceGeneration {
     pub(crate) settings: u64,
