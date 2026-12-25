@@ -61,6 +61,12 @@ impl LanguageCoordinator {
     /// is registered stays valid, and a configured parser that failed stays
     /// refused until it loads. Blocking: reads files, and compiles the queries
     /// whose text is new.
+    ///
+    /// Like every load, it reads without the lock of an install that may be
+    /// replacing the files at this moment. If that install fails and puts the
+    /// old files back, the next install or configuration reload corrects what
+    /// was read. Waiting for the lock would hold this install up for as long as
+    /// the other one downloads.
     pub(crate) fn prepare_install_reload(
         &self,
         settings: &WorkspaceSettings,
