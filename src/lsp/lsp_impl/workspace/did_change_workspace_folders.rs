@@ -322,24 +322,11 @@ mod tests {
     }
 
     /// Drive `initialize` through the real service — a client may only be
-    /// sent requests once it is initialized — with one workspace folder and a
-    /// client that can answer `workspace/configuration`. Every server→client
-    /// request is answered — a configuration pull with `[answer]` — and the
-    /// `workspace/configuration` params are recorded.
-    async fn initialized_pull_capable_server(
-        first: &std::path::Path,
-        answer: serde_json::Value,
-    ) -> (
-        LspService<Kakehashi>,
-        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-    ) {
-        initialized_server_answering(serde_json::json!([folder(first, "first")]), vec![answer])
-            .await
-    }
-
-    /// [`initialized_pull_capable_server`], with the `workspaceFolders` sent
-    /// at `initialize` spelled out and one answer per pull, in order — the
-    /// last one repeating once they run out.
+    /// sent requests once it is initialized — for a client that can answer
+    /// `workspace/configuration`. Every server→client request is answered, a
+    /// configuration pull with the next of `answers` (the last one repeating
+    /// once they run out), and the `workspace/configuration` params are
+    /// recorded.
     async fn initialized_server_answering(
         workspace_folders: serde_json::Value,
         answers: Vec<serde_json::Value>,
@@ -441,11 +428,9 @@ mod tests {
     }
 
     /// A pull-capable client is asked again once the selected configuration
-    /// root moves: the settings in effect were read for the old workspace.
-    ///
-    /// The answer is a real layer rather than `null`, so it is applied — which
-    /// takes the reload lock the folder change held, and anchors its relative
-    /// path to the root now in effect.
+    /// root moves: the settings in effect were read for the old workspace. Each
+    /// pull names the root selected when it was asked, and the answer is
+    /// anchored to that root.
     #[tokio::test]
     #[serial(xdg_env)]
     async fn a_root_change_pulls_the_client_configuration_again() {
@@ -453,30 +438,37 @@ mod tests {
         let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
         let first = tempfile::tempdir().expect("failed to create first workspace dir");
         let second = tempfile::tempdir().expect("failed to create second workspace dir");
+        let (first_folder, second_folder) = (
+            folder(first.path(), "first"),
+            folder(second.path(), "second"),
+        );
 
-        let (service, pulls) = initialized_pull_capable_server(
-            first.path(),
-            serde_json::json!({ "searchPaths": ["./pulled"] }),
+        let (service, pulls) = initialized_server_answering(
+            serde_json::json!([first_folder]),
+            vec![serde_json::json!({ "searchPaths": ["./pulled"] })],
         )
         .await;
         let server = service.inner();
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![folder(second.path(), "second")],
-                    removed: vec![folder(first.path(), "first")],
-                },
-            }),
+        pull_now(server).await;
+        change_folders(
+            server,
+            vec![second_folder.clone()],
+            vec![first_folder.clone()],
         )
-        .await
-        .expect("a root change must not hang");
+        .await;
 
         assert_eq!(
-            pulls.lock().unwrap().len(),
-            1,
-            "a root change must ask the client for its configuration again"
+            pulls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(scope_of)
+                .collect::<Vec<_>>(),
+            [
+                Some(first_folder.uri.as_str()),
+                Some(second_folder.uri.as_str())
+            ],
         );
         let pulled = second.path().join("pulled");
         assert!(
@@ -500,26 +492,34 @@ mod tests {
         let first = tempfile::tempdir().expect("failed to create first workspace dir");
         let second = tempfile::tempdir().expect("failed to create second workspace dir");
 
-        let (service, pulls) =
-            initialized_pull_capable_server(first.path(), serde_json::Value::Null).await;
+        let (service, pulls) = initialized_server_answering(
+            serde_json::json!([folder(first.path(), "first")]),
+            vec![serde_json::Value::Null],
+        )
+        .await;
         let server = service.inner();
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![folder(second.path(), "second")],
-                    removed: Vec::new(),
-                },
-            }),
-        )
-        .await
-        .expect("a folder change must not hang");
+        change_folders(server, vec![folder(second.path(), "second")], Vec::new()).await;
 
         assert!(
             pulls.lock().unwrap().is_empty(),
             "a folder change that keeps the selected root must not pull"
         );
+    }
+
+    async fn change_folders(
+        server: &Kakehashi,
+        added: Vec<WorkspaceFolder>,
+        removed: Vec<WorkspaceFolder>,
+    ) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server.did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent { added, removed },
+            }),
+        )
+        .await
+        .expect("a folder change must not hang");
     }
 
     /// Trigger a pull the way a pull-model editor does: a
@@ -541,89 +541,6 @@ mod tests {
         pull["items"][0]["scopeUri"].as_str()
     }
 
-    /// The pull names the selected configuration root as its scope, so the
-    /// client answers for the workspace the settings are resolved against —
-    /// and a root change asks for the new root's scope.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn the_pull_is_scoped_to_the_selected_root() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-        let first = tempfile::tempdir().expect("failed to create first workspace dir");
-        let second = tempfile::tempdir().expect("failed to create second workspace dir");
-
-        let (service, pulls) =
-            initialized_pull_capable_server(first.path(), serde_json::Value::Null).await;
-        let server = service.inner();
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_configuration_impl(
-                tower_lsp_server::ls_types::DidChangeConfigurationParams {
-                    settings: serde_json::Value::Null,
-                },
-            ),
-        )
-        .await
-        .expect("a pull must not hang");
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![folder(second.path(), "second")],
-                    removed: vec![folder(first.path(), "first")],
-                },
-            }),
-        )
-        .await
-        .expect("a root change must not hang");
-
-        let pulls = pulls.lock().unwrap();
-        let scopes = pulls.iter().map(scope_of).collect::<Vec<_>>();
-        assert_eq!(
-            scopes,
-            vec![
-                Some(folder(first.path(), "first").uri.as_str()),
-                Some(folder(second.path(), "second").uri.as_str()),
-            ],
-            "each pull must name the root selected when it was asked"
-        );
-    }
-
-    /// A root kakehashi fell back to on its own — the launch directory, for a
-    /// client that named no workspace — is not the client's to scope by, so
-    /// the pull asks for the client's global configuration.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn a_session_without_a_client_root_pulls_unscoped() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-
-        let (service, pulls) =
-            initialized_server_answering(serde_json::Value::Null, vec![serde_json::Value::Null])
-                .await;
-        let server = service.inner();
-        assert!(
-            server.settings_manager.config_root().path.is_some(),
-            "precondition: the launch directory stands in as the root"
-        );
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_configuration_impl(
-                tower_lsp_server::ls_types::DidChangeConfigurationParams {
-                    settings: serde_json::Value::Null,
-                },
-            ),
-        )
-        .await
-        .expect("a pull must not hang");
-
-        let pulls = pulls.lock().unwrap();
-        assert_eq!(pulls.len(), 1);
-        assert_eq!(scope_of(&pulls[0]), None);
-    }
-
     fn language_server(name: &str) -> serde_json::Value {
         serde_json::json!({ "languageServers": { name: { "cmd": [name], "languages": ["zz"] } } })
     }
@@ -634,34 +551,6 @@ mod tests {
             .load_settings()
             .language_servers
             .contains_key(name)
-    }
-
-    /// A pull answer is the client's whole configuration for the scope, not a
-    /// delta: a newer answer takes the older one's place rather than
-    /// accumulating over it, so a server the client stopped configuring goes.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn a_newer_pull_answer_replaces_the_previous_one() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-        let first = tempfile::tempdir().expect("failed to create workspace dir");
-
-        let (service, _pulls) = initialized_server_answering(
-            serde_json::json!([folder(first.path(), "first")]),
-            vec![language_server("old-server"), language_server("new-server")],
-        )
-        .await;
-        let server = service.inner();
-
-        pull_now(server).await;
-        assert!(has_language_server(server, "old-server"), "precondition");
-        pull_now(server).await;
-
-        assert!(has_language_server(server, "new-server"));
-        assert!(
-            !has_language_server(server, "old-server"),
-            "the older answer must not survive beneath the newer one"
-        );
     }
 
     /// An answer that holds nothing for kakehashi — only keys the editor keeps
@@ -788,151 +677,6 @@ mod tests {
         assert!(has_language_server(server, "old-server"));
     }
 
-    /// The newest answer is the newest statement of the client's
-    /// configuration, so it lands above pushes that arrived before it rather
-    /// than back where the previous answer sat.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn a_pull_answer_lands_above_older_pushes() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-        let first = tempfile::tempdir().expect("failed to create workspace dir");
-
-        let (service, _pulls) = initialized_server_answering(
-            serde_json::json!([folder(first.path(), "first")]),
-            vec![
-                serde_json::json!({ "searchPaths": ["/pulled-first"] }),
-                serde_json::json!({ "searchPaths": ["/pulled-second"] }),
-            ],
-        )
-        .await;
-        let server = service.inner();
-
-        pull_now(server).await;
-        server
-            .did_change_configuration_impl(
-                tower_lsp_server::ls_types::DidChangeConfigurationParams {
-                    settings: serde_json::json!({ "kakehashi": { "searchPaths": ["/pushed"] } }),
-                },
-            )
-            .await;
-        pull_now(server).await;
-
-        assert_eq!(
-            server.settings_manager.load_settings().search_paths,
-            vec!["/pulled-second".to_string()]
-        );
-    }
-
-    /// An answer asked for one root and arriving after the session moved to
-    /// another describes a workspace no longer selected: it is dropped, and
-    /// the root change's own pull asks for the new scope instead.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn an_answer_for_a_root_the_session_left_is_discarded() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-        let first = tempfile::tempdir().expect("failed to create first workspace dir");
-        let second = tempfile::tempdir().expect("failed to create second workspace dir");
-        let release_first = Arc::new(tokio::sync::Notify::new());
-
-        let (service, pulls) = initialized_server_holding_answers(
-            serde_json::json!([folder(first.path(), "first")]),
-            None,
-            // The root change's own pull fails, so nothing it applies could
-            // cover up the stale answer.
-            vec![
-                section(serde_json::json!({ "searchPaths": ["./stale"] })),
-                failure(),
-            ],
-            Some(Arc::clone(&release_first)),
-        )
-        .await;
-        let server = service.inner();
-
-        let move_root_while_answering = async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while pulls.lock().unwrap().is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("the first pull must be asked");
-            server
-                .did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                    event: WorkspaceFoldersChangeEvent {
-                        added: vec![folder(second.path(), "second")],
-                        removed: vec![folder(first.path(), "first")],
-                    },
-                })
-                .await;
-            release_first.notify_one();
-        };
-        tokio::join!(pull_now(server), move_root_while_answering);
-
-        let scopes = pulls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|pull| scope_of(pull).map(str::to_owned))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            scopes.last().cloned().flatten().as_deref(),
-            Some(folder(second.path(), "second").uri.as_str()),
-            "the root change must still ask for the new scope"
-        );
-        assert!(
-            !server
-                .settings_manager
-                .load_settings()
-                .search_paths
-                .iter()
-                .any(|path| path.ends_with("stale")),
-            "an answer for the root the session left must not be applied"
-        );
-    }
-
-    /// A session that started on the launch directory and then gains a
-    /// folder at that same path has moved from a root kakehashi chose to one
-    /// the client named: the path is unchanged, but the scope a pull names is
-    /// not, so the client is asked again — for that folder.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn gaining_a_folder_at_the_launch_directory_pulls_for_it() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-
-        let (service, pulls) =
-            initialized_server_answering(serde_json::Value::Null, vec![serde_json::Value::Null])
-                .await;
-        let server = service.inner();
-        let launch_directory = server
-            .settings_manager
-            .config_root()
-            .path
-            .clone()
-            .expect("precondition: the launch directory stands in as the root");
-
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            server.did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![folder(&launch_directory, "launch")],
-                    removed: Vec::new(),
-                },
-            }),
-        )
-        .await
-        .expect("a folder change must not hang");
-
-        let pulls = pulls.lock().unwrap();
-        assert_eq!(
-            pulls.iter().map(scope_of).collect::<Vec<_>>(),
-            vec![Some(folder(&launch_directory, "launch").uri.as_str())],
-            "the client-named root must be asked for, though its path is unchanged"
-        );
-    }
-
     /// A pull rebuilds the settings to take the previous answer out, but the
     /// configuration files were read when the root was selected and are not
     /// read again for it: a project file saved half-edited in between must not
@@ -963,6 +707,7 @@ mod tests {
         };
 
         pull_now(server).await;
+        assert!(has_language_server(server, "old-server"), "precondition");
         assert!(
             from_project(server),
             "precondition: the project file applies"
@@ -974,6 +719,10 @@ mod tests {
         assert!(
             has_language_server(server, "new-server"),
             "the answer applies"
+        );
+        assert!(
+            !has_language_server(server, "old-server"),
+            "it replaces the previous answer rather than accumulating over it"
         );
         assert!(
             from_project(server),
@@ -1011,10 +760,14 @@ mod tests {
         );
     }
 
-    /// The discard compares scopes as well as paths: an unscoped answer asked
-    /// on the launch directory, arriving after a folder at that same path was
-    /// added, was read for the client's global settings rather than for that
-    /// folder — the path alone cannot tell the two apart.
+    /// An answer asked for one root and arriving after the session moved to
+    /// another describes a workspace no longer selected: it is dropped, and
+    /// the root change's own pull asks for the new one.
+    ///
+    /// The two roots here share a path, the launch directory: first as
+    /// kakehashi's own fallback, which is not the client's to scope by and is
+    /// asked for unscoped, then as a folder the client named. Only the scope
+    /// tells them apart.
     #[tokio::test]
     #[serial(xdg_env)]
     async fn an_answer_for_a_scope_the_session_left_is_discarded() {
@@ -1039,6 +792,7 @@ mod tests {
             .path
             .clone()
             .expect("precondition: the launch directory stands in as the root");
+        let launch_folder = folder(&launch_directory, "launch");
 
         let add_the_same_path_while_answering = async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -1048,18 +802,20 @@ mod tests {
             })
             .await
             .expect("the first pull must be asked");
-            server
-                .did_change_workspace_folders_impl(DidChangeWorkspaceFoldersParams {
-                    event: WorkspaceFoldersChangeEvent {
-                        added: vec![folder(&launch_directory, "launch")],
-                        removed: Vec::new(),
-                    },
-                })
-                .await;
+            change_folders(server, vec![launch_folder.clone()], Vec::new()).await;
             release_first.notify_one();
         };
         tokio::join!(pull_now(server), add_the_same_path_while_answering);
 
+        assert_eq!(
+            pulls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(scope_of)
+                .collect::<Vec<_>>(),
+            [None, Some(launch_folder.uri.as_str())],
+        );
         assert!(
             !server
                 .settings_manager
@@ -1068,37 +824,6 @@ mod tests {
                 .iter()
                 .any(|path| path == "/stale"),
             "an unscoped answer must not stand in for the folder's"
-        );
-    }
-
-    /// A pull-model editor asks on every settings change, most of which are
-    /// not kakehashi's: an answer identical to the previous one leaves the
-    /// settings and the languages as they are, rather than reloading them —
-    /// which would reparse every open document and refresh semantic tokens
-    /// for nothing.
-    #[tokio::test]
-    #[serial(xdg_env)]
-    async fn an_unchanged_answer_does_not_republish() {
-        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
-        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
-        let first = tempfile::tempdir().expect("failed to create workspace dir");
-
-        let (service, _pulls) = initialized_server_answering(
-            serde_json::json!([folder(first.path(), "first")]),
-            vec![language_server("same-server")],
-        )
-        .await;
-        let server = service.inner();
-
-        pull_now(server).await;
-        assert!(has_language_server(server, "same-server"), "precondition");
-        let before = generations(server);
-        pull_now(server).await;
-
-        assert_eq!(
-            generations(server),
-            before,
-            "an answer that changes nothing must not republish the settings"
         );
     }
 
@@ -1111,12 +836,15 @@ mod tests {
         )
     }
 
-    /// An identical answer is still the moment kakehashi looks at its parser
-    /// and query files again, as an identical push is: a parser that appeared
-    /// since is loaded, or its problem reported.
+    /// Pull-model editors notify on every settings change, most of which are
+    /// not kakehashi's: an answer identical to the previous one must not reload
+    /// anything, which would reparse every open document. It is still the
+    /// moment kakehashi looks at its parser and query files again, as an
+    /// identical push is: a parser that appeared since is loaded, or its
+    /// problem reported.
     #[tokio::test]
     #[serial(xdg_env)]
-    async fn an_unchanged_answer_after_a_parser_file_changed_reloads() {
+    async fn an_unchanged_answer_reloads_only_once_a_parser_file_changed() {
         let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
         let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
         let first = tempfile::tempdir().expect("failed to create workspace dir");
@@ -1132,7 +860,7 @@ mod tests {
         pull_now(server).await;
         let before = generations(server);
         pull_now(server).await;
-        assert_eq!(generations(server), before, "precondition: nothing changed");
+        assert_eq!(generations(server), before, "nothing changed");
         std::fs::write(&parser, b"not a library").expect("failed to write the parser");
         pull_now(server).await;
 

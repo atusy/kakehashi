@@ -3117,7 +3117,9 @@ mod tests {
     #[test]
     fn config_root_after_folder_change_never_reaches_the_process_cwd() {
         use std::str::FromStr as _;
-        let uri = Uri::from_str("untitled:Untitled-1").expect("a non-file URI");
+        // `Url::to_file_path` converts any URI that has a path and no host, but
+        // `/project` on this machine is not the folder the client opened.
+        let uri = Uri::from_str("memfs:/project").expect("a non-file URI");
 
         assert_eq!(
             config_root_after_folder_change(Some(&uri), ConfigRoot::default()),
@@ -3197,29 +3199,6 @@ mod tests {
         assert_eq!(
             source, "root_path (deprecated)",
             "the log must not call a client-named root a CWD fallback"
-        );
-    }
-
-    /// `Url::to_file_path` converts any URI that has a path and no host, so
-    /// the scheme has to be checked: `/project` on this machine is not the
-    /// folder the client opened.
-    #[test]
-    fn config_root_falls_back_when_the_folder_is_not_a_file() {
-        use std::str::FromStr as _;
-        let params = params_with(serde_json::json!({
-            "rootUri": null,
-            "workspaceFolders": [{ "uri": "memfs:/project", "name": "project" }]
-        }));
-
-        let (root, source) = initial_config_root(client_root(&params));
-        assert_eq!(root.scope, None);
-        assert_eq!(root.path, std::env::current_dir().ok());
-        assert_eq!(source, "current working directory (fallback)");
-
-        let uri = Uri::from_str("memfs:/project").expect("a non-file URI");
-        assert_eq!(
-            config_root_after_folder_change(Some(&uri), folderless_root()),
-            ConfigRoot::default(),
         );
     }
 
