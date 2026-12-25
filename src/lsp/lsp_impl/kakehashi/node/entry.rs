@@ -25,7 +25,6 @@ use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{Position, TextDocumentIdentifier};
 use url::Url;
 
-use crate::analysis::SemanticSnapshotIdentity;
 use crate::language::loader::static_node_kind;
 use crate::lsp::lsp_impl::kakehashi::node::injection_stack::injection_stack_at;
 use crate::lsp::lsp_impl::snapshot_read::mint_epoch_at_revision;
@@ -406,31 +405,22 @@ impl Kakehashi {
             return Ok(Value::Null);
         };
         if let Some((scopes, unresolved)) = scopes {
-            // Match captures' retirement discipline: neither an edit nor query
-            // publication may supersede the complete geometry before pruning.
-            let snapshot = SemanticSnapshotIdentity {
-                parsed_version: snapshot.parsed_version,
-                incarnation,
-                generation,
-            };
-            self.if_snapshot_is_current(&uri, snapshot, || {
-                let pool = self
-                    .parser_pool
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if !pool.reload_in_progress()
-                    && self.cache.semantic_token_generation() == generation
-                {
-                    self.bridge.node_tracker().retain_tree_scopes(
-                        &uri,
-                        mint_epoch,
-                        incarnation,
-                        &scopes,
-                        &unresolved,
-                        generation,
-                    );
-                }
-            });
+            // As for captures: the parser pool's lock keeps query publication out.
+            // An edit or a close makes the tracker refuse the pruning.
+            let pool = self
+                .parser_pool
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !pool.reload_in_progress() && self.cache.semantic_token_generation() == generation {
+                self.bridge.node_tracker().retain_tree_scopes(
+                    &uri,
+                    mint_epoch,
+                    incarnation,
+                    &scopes,
+                    &unresolved,
+                    generation,
+                );
+            }
         }
         Ok(result)
     }
