@@ -28,12 +28,12 @@ use super::super::pool::{
     ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool, UpstreamId,
 };
 use super::super::protocol::{
-    JsonRpcRequest, RegionOffset, RequestId, response_has_jsonrpc_error,
-    translate_host_range_to_virtual,
+    JsonRpcRequest, RegionOffset, RequestId, response_has_jsonrpc_error, rewritten_text_edits,
+    text_edits_as_written, translate_host_range_to_virtual,
 };
 use super::completion::{
-    EnvelopeContext, KakehashiEnvelope, additional_edits_as_written, envelope_item_data,
-    rewritten_additional_edits, strip_envelope, transform_completion_item,
+    EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
+    transform_completion_item,
 };
 use super::did_open::LifecycleCleanup;
 use super::host::{HostDocument, sync_host_document};
@@ -359,7 +359,8 @@ impl LanguageServerPool {
             .await?
         {
             Some(mut resolved) => {
-                let written = additional_edits_as_written(&resolved, &offset);
+                let written =
+                    text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);
                 if transform_completion_item(&mut resolved, &offset, region_end, None) {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
@@ -369,8 +370,11 @@ impl LanguageServerPool {
                     let mut resolved_envelope = envelope;
                     resolved_envelope.offset = (&offset).into();
                     resolved_envelope.region_end = Some((region_end.line, region_end.character));
-                    resolved_envelope.written_additional_text_edits =
-                        rewritten_additional_edits(written, &resolved, &offset);
+                    resolved_envelope.written_additional_text_edits = rewritten_text_edits(
+                        written,
+                        resolved.additional_text_edits.as_ref(),
+                        &offset,
+                    );
                     re_envelope_item(&mut resolved, &resolved_envelope);
                     Ok(resolved)
                 } else {

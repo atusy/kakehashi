@@ -618,6 +618,38 @@ fn stands_as_written(e: &TextEdit, offset: &RegionOffset, region_end: Position) 
                 .is_some_and(|(line, prefixes)| prefixes.is_short_at(line)))
 }
 
+/// The edits an answer carries, as the server wrote them, set aside before
+/// they are translated and placed ([`place_text_edits_in_region`]) when the
+/// offset knows the region's line prefixes — the only case in which placing
+/// can rewrite them. A later resolve must send them back like this
+/// ([`rewritten_text_edits`]).
+pub(crate) fn text_edits_as_written(
+    edits: Option<&Vec<TextEdit>>,
+    offset: &RegionOffset,
+) -> Option<Vec<TextEdit>> {
+    offset.line_prefixes()?;
+    edits.cloned()
+}
+
+/// `written` if placing the edits rewrote them rather than only translating
+/// their ranges: what the envelope of the item they belong to must remember
+/// for its resolve. `None` when the item keeps no edits, or keeps them as
+/// plain translation would leave them.
+pub(crate) fn rewritten_text_edits(
+    written: Option<Vec<TextEdit>>,
+    served: Option<&Vec<TextEdit>>,
+    offset: &RegionOffset,
+) -> Option<Vec<TextEdit>> {
+    let (written, served) = (written?, served?);
+    let rewritten = written.len() != served.len()
+        || written.iter().zip(served).any(|(written, served)| {
+            let mut range = written.range;
+            translate_virtual_range_to_host(&mut range, offset);
+            written.new_text != served.new_text || range != served.range
+        });
+    rewritten.then_some(written)
+}
+
 /// What [`keep_line_prefixes`] made of an edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kept {
