@@ -13,7 +13,7 @@ use serde::Deserialize;
 use tokio::sync::watch;
 use tower_lsp_server::jsonrpc::Request;
 use tower_lsp_server::ls_types::{
-    DidChangeTextDocumentParams, TextDocumentContentChangeEvent, Uri,
+    DidChangeTextDocumentParams, DidOpenTextDocumentParams, TextDocumentContentChangeEvent, Uri,
 };
 use ulid::Ulid;
 use url::Url;
@@ -172,7 +172,11 @@ impl TextIngress {
     pub(crate) fn arrive(&self, request: &Request, ticket: u64) -> Option<Arrival> {
         match request.method() {
             "textDocument/didOpen" => {
-                let uri = document_uri(request)?;
+                // The server rejects an open that it cannot decode. If the
+                // document is open already, the edits behind it still count, so
+                // they must not queue up for a text that never comes.
+                let params = DidOpenTextDocumentParams::deserialize(request.params()?).ok()?;
+                let uri = uri_to_url(&params.text_document.uri).ok()?;
                 Some(Arrival::Open {
                     _guard: self.expect_open(uri, ticket),
                 })
@@ -529,7 +533,10 @@ mod tests {
         };
 
         // Behind an open that has not stored its text.
-        let _open = ingress.arrive(&message("textDocument/didOpen", json!({})), 1);
+        let open = json!({ "textDocument": {
+            "languageId": "plaintext", "version": 1, "text": "opened"
+        } });
+        let _open = ingress.arrive(&message("textDocument/didOpen", open), 1);
         ingress.arrive(&edit("saved early"), 2);
         let early = ingress.arrive(&save, 3);
         ingress.arrive(&edit("edited"), 4);
@@ -545,21 +552,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn messages_behind_an_open_that_fails_do_not_wait_for_it() {
+    async fn messages_behind_an_open_that_ends_early_do_not_wait_for_it() {
         let mut session = Session::start().await;
-        // No text: the server refuses the message before its handler runs.
-        let open = session.send("textDocument/didOpen", json!({}));
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+        let open = session.open("opened");
         let edit = session.edit(0, "text");
         let request = session.send(
             "textDocument/hover",
             json!({ "position": { "line": 0, "character": 0 } }),
         );
 
-        let _ = open.await;
+        drop(open);
+        drop(holder);
         request.await.unwrap();
         edit.await.unwrap();
         assert_eq!(session.text(), None);
         assert!(session.ingress.pending.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edit_behind_a_rejected_open_changes_the_open_document() {
+        let mut session = Session::start().await;
+        session.open("first").await.unwrap();
+
+        // The handler of an earlier edit still runs, so the rejection waits.
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+        let earlier = session.edit(5, "second");
+        // No text.
+        let rejected = session.send("textDocument/didOpen", json!({}));
+        let edit = session.edit(6, "third");
+        drop(holder);
+        earlier.await.unwrap();
+        let _ = rejected.await;
+        edit.await.unwrap();
+
+        assert_eq!(session.text().as_deref(), Some("third"));
     }
 
     /// An edit behind an open is stored with the open's text, before the open has
