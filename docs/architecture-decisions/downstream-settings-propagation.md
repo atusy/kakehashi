@@ -253,8 +253,9 @@ The following are **deferred** and intentionally out of scope:
   An answer that does not make valid settings is discarded like an invalid
   push, and leaves the previous answer in effect. After a switch that is the old
   project's: it can cover up what is wrong with the new project's file until the
-  answer that takes it out. The report names both places, since the state cannot
-  be repaired without dropping either the file or a push.
+  answer that takes it out. That answer is rejected, and reported, each time it
+  comes, until the file is corrected and kakehashi restarted. The alternative
+  is to drop the file or a push to make the rest valid.
 
   The answer is ingested as a push of the same section is (unknown keys
   aside, see configuration-merging-strategy), but retained differently. A push
@@ -284,7 +285,8 @@ The following are **deferred** and intentionally out of scope:
   (initialize, or a folder change) — a prefix checkpoint, which #948 records as
   safe. The files are not read again for a pull, so a file saved half-edited
   since cannot drop out of effect because the editor's settings changed; an
-  edited file takes effect at the next folder change, as before. The rebuild
+  edited file takes effect at the next folder change, as before (one given with
+  `--config-file` only after a restart). The rebuild
   inherits one gap #948 tracks for root changes, now reachable on every pull:
   a parser directory appended to the settings in effect after an install is
   in no layer, so a rebuild drops it (#948 describes when that is reachable —

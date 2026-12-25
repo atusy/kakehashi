@@ -272,6 +272,10 @@ and the rest applies.
 An answer that does not make valid settings is reported and discarded, so the
 previous answer stays, also when that one was given for another project.
 
+Neovim writes an empty Lua table as `[]`. For the whole section that means the
+same as `{}`; for a map below it, such as `languageServers`, write
+`vim.empty_dict()`.
+
 A field answered with an empty container (`{}` or `[]`) means what the same
 spelling means in a config file — for most settings, it clears the value below
 it (see [Omitted, empty, and non-empty](#omitted-empty-and-non-empty) for the
