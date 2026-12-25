@@ -454,6 +454,7 @@ fn main() {
                     | "inlay-hint-delayed-resolve"
                     | "inlay-hint-reopen-delayed-resolve"
                     | "inlay-hint-escaping-resolve"
+                    | "inlay-hint-echo-resolve"
                     | "inlay-hint-slow-resolve"
                     | "inlay-hint-progress" => json!({
                         "inlayHintProvider": { "resolveProvider": true },
@@ -2345,7 +2346,14 @@ fn main() {
                                     "start": { "line": 0, "character": 0 },
                                     "end": { "line": 0, "character": 0 }
                                 },
-                                "newText": "existing "
+                                // `inlay-hint-echo-resolve`: accepting the
+                                // hint adds a whole line, so a test can see
+                                // where a line-prefixed region puts it.
+                                "newText": if mode == "inlay-hint-echo-resolve" {
+                                    "-- hint\n"
+                                } else {
+                                    "existing "
+                                }
                             }],
                             "data": data
                         }])
@@ -2673,6 +2681,35 @@ fn main() {
                 }
             }
             "inlayHint/resolve" => {
+                if mode == "inlay-hint-echo-resolve" {
+                    // Resolve by filling fields into the hint as it was sent,
+                    // as many servers do: another accept edit and a tooltip
+                    // that quotes the edits received, so a test can see what
+                    // the bridge sent back. A hint that already has a tooltip
+                    // is answered without its edits, as by a server that
+                    // leaves out what it did not change.
+                    let mut hint = message["params"].clone();
+                    let received: String = hint["textEdits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|edit| edit["newText"].as_str())
+                        .collect();
+                    if hint.get("tooltip").is_some() {
+                        hint["textEdits"] = Value::Null;
+                    } else if let Some(edits) = hint["textEdits"].as_array_mut() {
+                        edits.push(json!({
+                            "range": {
+                                "start": { "line": 0, "character": 0 },
+                                "end": { "line": 0, "character": 0 }
+                            },
+                            "newText": "-- resolved\n"
+                        }));
+                    }
+                    hint["tooltip"] = json!(received);
+                    respond(&mut writer, id, hint);
+                    continue;
+                }
                 if mode == "inlay-hint-marker-resolve" {
                     record_mock_event(&mode, "request", &message);
                 }
