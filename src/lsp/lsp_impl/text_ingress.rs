@@ -702,7 +702,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn messages_behind_a_close_leave_nothing_behind() {
+    async fn messages_behind_a_close_leave_no_edit_lock_behind() {
         let mut session = Session::start().await;
         session.open("text").await.unwrap();
 
