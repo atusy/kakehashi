@@ -232,9 +232,11 @@ The following are **deferred** and intentionally out of scope:
   invalid: that keeps the old root, so an answer would anchor to a workspace
   the editor has left. Asking has a price: an answer that changes the
   settings in effect is published again, so the reload's reparse of open
-  documents and semantic-token refresh happen a second time (an answer that
-  rebuilds to the same settings is not republished). Accepted, because a
-  root change is rare next to an edit.
+  documents and semantic-token refresh happen a second time. Accepted, because
+  a root change is rare next to an edit. An answer that rebuilds to the same
+  settings is treated as an identical push is: it reloads only when a parser
+  or query file changed on disk, or a failed load or query repair waits for a
+  retry.
 
   Until that answer arrives, the previous answer stays in effect — it was
   read for the old root, and the reload replays it anchored to the new one.

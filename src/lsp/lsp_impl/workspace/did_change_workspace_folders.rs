@@ -1001,8 +1001,9 @@ mod tests {
 
     /// A pull-model editor asks on every settings change, most of which are
     /// not kakehashi's: an answer identical to the previous one leaves the
-    /// settings as they are, rather than republishing them — which would
-    /// reparse every open document and refresh semantic tokens for nothing.
+    /// settings and the languages as they are, rather than reloading them —
+    /// which would reparse every open document and refresh semantic tokens
+    /// for nothing.
     #[tokio::test]
     #[serial(xdg_env)]
     async fn an_unchanged_answer_does_not_republish() {
@@ -1019,12 +1020,50 @@ mod tests {
 
         pull_now(server).await;
         assert!(has_language_server(server, "same-server"), "precondition");
-        let before = server.settings_manager.load_settings_pair();
+        let before = generations(server);
         pull_now(server).await;
 
-        assert!(
-            Arc::ptr_eq(&before, &server.settings_manager.load_settings_pair()),
+        assert_eq!(
+            generations(server),
+            before,
             "an answer that changes nothing must not republish the settings"
         );
+    }
+
+    /// The generations a settings reload advances: what was computed under an
+    /// earlier one is computed again.
+    fn generations(server: &Kakehashi) -> (u64, u64) {
+        (
+            server.settings_manager.settings_generation(),
+            server.cache.semantic_token_generation(),
+        )
+    }
+
+    /// An identical answer is still the moment kakehashi looks at its parser
+    /// and query files again, as an identical push is: a parser that appeared
+    /// since is loaded, or its problem reported.
+    #[tokio::test]
+    #[serial(xdg_env)]
+    async fn an_unchanged_answer_after_a_parser_file_changed_reloads() {
+        let xdg_scratch = tempfile::tempdir().expect("failed to create scratch XDG_CONFIG_HOME");
+        let _xdg_guard = XdgConfigHomeGuard::set(xdg_scratch.path());
+        let first = tempfile::tempdir().expect("failed to create workspace dir");
+        let parser = first.path().join("zz.so");
+
+        let (service, _pulls) = initialized_server_answering(
+            serde_json::json!([folder(first.path(), "first")]),
+            vec![serde_json::json!({ "languages": { "zz": { "parser": parser } } })],
+        )
+        .await;
+        let server = service.inner();
+
+        pull_now(server).await;
+        let before = generations(server);
+        pull_now(server).await;
+        assert_eq!(generations(server), before, "precondition: nothing changed");
+        std::fs::write(&parser, b"not a library").expect("failed to write the parser");
+        pull_now(server).await;
+
+        assert_ne!(generations(server), before);
     }
 }

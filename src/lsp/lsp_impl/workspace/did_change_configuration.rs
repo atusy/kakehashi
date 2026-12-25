@@ -597,31 +597,20 @@ impl Kakehashi {
                     .client_layers
                     .write()
                     .recover_poison("client_layers pull") = layers;
+                let warnings = Self::misconfigured_settings_warnings(&settings);
+                let outcome = self
+                    .apply_raw_settings_locked(&reload, ReloadTrigger::Configuration, raw, settings)
+                    .await;
+                drop(reload);
                 // A pull-model editor asks on every settings change, most of
-                // them not kakehashi's, so most answers rebuild exactly the
-                // settings in effect. Publishing those would reparse every open
-                // document and refresh semantic tokens for nothing. Compared
-                // serialized: the raw settings carry no `PartialEq`, and the
-                // cost is small next to the reload it saves.
-                let unchanged = matches!(
-                    (
-                        serde_json::to_value(&raw),
-                        serde_json::to_value(&*self.settings_manager.load_raw_settings()),
-                    ),
-                    (Ok(rebuilt), Ok(in_effect)) if rebuilt == in_effect
-                );
-                if unchanged {
+                // them not kakehashi's, so most answers repeat the one in
+                // effect. Whether such an answer still needs a reload is
+                // decided above, where changed parser and query files count
+                // too; one that needed none is not worth repeating the
+                // warnings and the message for.
+                if !outcome.languages_reloaded {
                     return;
                 }
-                let warnings = Self::misconfigured_settings_warnings(&settings);
-                self.apply_raw_settings_locked(
-                    &reload,
-                    ReloadTrigger::Configuration,
-                    raw,
-                    settings,
-                )
-                .await;
-                drop(reload);
                 self.warn_on_misconfigured_settings(&warnings).await;
                 self.notifier()
                     .log_info(ConfigurationIngress::Pull { asked_at }.applied_message())

@@ -1,0 +1,175 @@
+//! End-to-end tests for the configuration kakehashi reads from the editor with
+//! `workspace/configuration`.
+//!
+//! The client here behaves as pull-model editors do: its
+//! `didChangeConfiguration` carries no settings, and the settings are what it
+//! answers when kakehashi asks.
+//!
+//! Run with: `cargo test --features e2e --test e2e e2e_configuration_pull::`
+
+use crate::helpers::lsp_client::{LspClient, test_data_dir};
+use crate::helpers::lsp_polling::poll_until;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn folder(dir: &TempDir) -> Value {
+    json!({
+        "uri": url::Url::from_directory_path(dir.path())
+            .expect("valid file URI")
+            .to_string(),
+        "name": "project"
+    })
+}
+
+/// Start a session on `project` whose editor answers the start-up pull with
+/// `answer`.
+fn start(project: &TempDir, initialization_options: Value, answer: Value) -> LspClient {
+    let mut client = LspClient::new();
+    client.send_request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "workspaceFolders": [folder(project)],
+            "capabilities": { "workspace": { "configuration": true, "workspaceFolders": true } },
+            "initializationOptions": initialization_options
+        }),
+    );
+    client.send_notification("initialized", json!({}));
+    answer_pull(&mut client, answer);
+    client
+}
+
+/// Wait for kakehashi to ask for its section, and answer it with `section`.
+/// Returns the scope it asked for.
+fn answer_pull(client: &mut LspClient, section: Value) -> Value {
+    let (id, params) = client
+        .wait_for_server_request("workspace/configuration", Duration::from_secs(10))
+        .expect("kakehashi should ask for its configuration");
+    client.send_response(id, json!([section]));
+    params["items"][0]["scopeUri"].clone()
+}
+
+/// The editor's settings changed, and hold `section` for kakehashi now.
+fn change_settings(client: &mut LspClient, section: Value) {
+    client.send_notification(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": null }),
+    );
+    answer_pull(client, section);
+}
+
+fn effective_settings(client: &mut LspClient) -> Value {
+    client.send_request("kakehashi/internal/effectiveConfiguration", json!({}))["result"]
+        ["settings"]
+        .clone()
+}
+
+/// Poll until the settings in effect satisfy `predicate`.
+fn poll_settings(client: &mut LspClient, what: &str, predicate: impl Fn(&Value) -> bool) {
+    let settled = poll_until(50, 100, || {
+        predicate(&effective_settings(client)).then_some(())
+    });
+    assert!(
+        settled.is_some(),
+        "{what}; last seen: {}",
+        effective_settings(client)
+    );
+}
+
+/// The token types of `document`, in order.
+fn token_types(client: &mut LspClient, document: &str) -> Vec<u64> {
+    let tokens = client.send_request(
+        "textDocument/semanticTokens/full",
+        json!({ "textDocument": { "uri": document } }),
+    );
+    tokens["result"]["data"]
+        .as_array()
+        .map(|data| {
+            data.chunks(5)
+                .filter_map(|token| token[3].as_u64())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Editors answer on every settings change, most of them not kakehashi's, so
+/// most answers repeat the previous one. Such an answer is still the moment
+/// kakehashi looks at its query files again.
+#[test]
+fn an_identical_answer_picks_up_a_changed_query_file() {
+    let project = TempDir::new().unwrap();
+    let queries = project.path().join("queries").join("lua");
+    std::fs::create_dir_all(&queries).unwrap();
+    let highlights = queries.join("highlights.scm");
+    std::fs::write(&highlights, "(identifier) @variable\n").unwrap();
+    let settings = json!({ "searchPaths": [project.path(), test_data_dir()] });
+
+    let mut client = start(&project, Value::Null, settings.clone());
+    poll_settings(&mut client, "the answer should apply", |in_effect| {
+        in_effect["searchPaths"] == settings["searchPaths"]
+    });
+    let document = "file:///configuration_pull.lua";
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": document, "languageId": "lua", "version": 1, "text": "x = 1\n"
+        } }),
+    );
+    let before = poll_until(100, 50, || {
+        let types = token_types(&mut client, document);
+        (!types.is_empty()).then_some(types)
+    })
+    .expect("the document should be highlighted");
+
+    std::fs::write(&highlights, "(identifier) @function\n").unwrap();
+    change_settings(&mut client, settings);
+
+    let changed = poll_until(100, 50, || {
+        let types = token_types(&mut client, document);
+        (!types.is_empty() && types != before).then_some(())
+    });
+    assert!(
+        changed.is_some(),
+        "the new query should take effect without an edit or a restart"
+    );
+}
+
+/// A repeated answer changed nothing, so it is not worth a word in the
+/// editor's log each time some unrelated setting changes.
+#[test]
+fn an_identical_answer_is_not_announced() {
+    let project = TempDir::new().unwrap();
+    let settings = json!({ "searchPaths": ["/pulled"] });
+    let mut client = start(&project, Value::Null, settings.clone());
+    poll_settings(&mut client, "the answer should apply", |in_effect| {
+        in_effect["searchPaths"] == settings["searchPaths"]
+    });
+
+    change_settings(&mut client, settings.clone());
+    // Asked only after the answer before was dealt with, so whatever that
+    // answer had to say precedes this request.
+    client.send_notification(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": null }),
+    );
+    let (id, _, messages) = client
+        .wait_for_server_request_watching(
+            "workspace/configuration",
+            Duration::from_secs(10),
+            &["window/logMessage"],
+        )
+        .expect("kakehashi should ask again");
+    client.send_response(id, json!([settings]));
+
+    let announced = messages
+        .iter()
+        .filter(|(_, params)| {
+            params["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Applied the configuration"))
+        })
+        .count();
+    assert_eq!(announced, 0, "messages: {messages:?}");
+}
