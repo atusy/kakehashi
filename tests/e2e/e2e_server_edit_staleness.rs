@@ -237,6 +237,11 @@ fn e2e_apply_edit_computed_before_a_reopening_is_not_placed_in_the_reopened_text
         }
     };
     assert_eq!(answer["result"]["applied"], json!(false), "{answer}");
+    let reason = answer["result"]["failureReason"].as_str();
+    assert!(
+        reason.is_some_and(|reason| reason.contains("computed against version 1 ")),
+        "refused for its version, not for another reason: {answer}"
+    );
 
     // One computed for the second opening goes through.
     client.send_request("workspace/executeCommand", execute("mock.compute"));
