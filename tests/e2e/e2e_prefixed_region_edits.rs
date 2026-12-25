@@ -406,3 +406,46 @@ fn resolving_a_completion_keeps_the_line_it_brings_indented_once() {
         "# Test\n\n- item\n\n  ```lua\n  -- import\n  local x = 1\n  ```\n"
     );
 }
+
+#[test]
+fn resolving_an_inlay_hint_keeps_the_lines_it_brings_indented_once() {
+    let (mut client, _config_dir) = open_with_mock("inlay-hint-echo-resolve", json!({}), LIST);
+
+    let mut hint = request_until(
+        &mut client,
+        "textDocument/inlayHint",
+        json!({
+            "textDocument": { "uri": URI },
+            "range": {
+                "start": { "line": 5, "character": 2 },
+                "end": { "line": 5, "character": 13 }
+            }
+        }),
+        |result| result.as_array().and_then(|hints| hints.first().cloned()),
+    );
+    // The server answers the first resolve with the edits it was sent and
+    // one more, the later ones without any. Each time it must be sent what
+    // it wrote, and the editor must be given both edits placed.
+    let mut resolved = Vec::new();
+    for _ in 0..3 {
+        hint = client.send_request("inlayHint/resolve", hint)["result"].clone();
+        resolved.push(hint.clone());
+    }
+    shutdown_client(&mut client);
+
+    let received = [
+        "-- hint\n",
+        "-- hint\n-- resolved\n",
+        "-- hint\n-- resolved\n",
+    ];
+    for (hint, received) in resolved.iter().zip(received) {
+        assert_eq!(hint["tooltip"], received, "sent to the server: {hint}");
+        let edits = hint["textEdits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the hint lost the lines it brings: {hint}"));
+        assert_eq!(
+            apply_edits(LIST, edits),
+            "# Test\n\n- item\n\n  ```lua\n  -- hint\n  -- resolved\n  local x = 1\n  ```\n"
+        );
+    }
+}
