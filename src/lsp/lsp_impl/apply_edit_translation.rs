@@ -245,7 +245,10 @@ impl ApplyEditTranslator {
             Some(sent) => *sent,
             None => {
                 let sent = self.last_sent(virtual_uri, connection, connection_generation)?;
-                if !sent.recorded_by(text_sequence) {
+                // There is no older text of a block that never changed. A command
+                // without an answer counts for as long as its process lives, but
+                // it does not keep edits from the blocks opened since.
+                if !sent.recorded_by(text_sequence) && !sent.is_the_first() {
                     return Err(format!(
                         "kakehashi: the text of {virtual_uri} changed while the server was \
                          working on the edit, and the edit does not say which text it is for; \
@@ -977,18 +980,32 @@ mod tests {
     }
 
     /// Only a version can tell that an edit is for a text that was sent after
-    /// its arrival or during its command.
+    /// its arrival or during its command, unless there has been no other text.
     #[rstest::rstest]
     #[tokio::test]
     async fn an_unversioned_edit_is_not_for_a_text_sent_later(
         #[values(Shape::Versioned, Shape::Unversioned, Shape::ChangesMap)] shape: Shape,
     ) {
         let connection = test_connection();
-        let host = HostWithBlock::new();
+        let mut host = HostWithBlock::new();
         host.open_on(&connection).await;
+        let version = 1;
+        assert!(
+            translator_for(&host)
+                .translate_arrived_at(replace_char(&host, shape, version, 6), &connection, 0, 0)
+                .await
+                .is_ok(),
+            "the server has had no other text"
+        );
+
+        let text = host.documents.get(&host.url).unwrap().text().to_string();
+        let gap = text.find("local").unwrap() + "local".len();
+        host.edit(gap..gap, " ");
+        host.forward_to(&connection).await;
+        let version = 2;
         let translated = |text_sequence| {
             let translator = translator_for(&host);
-            let params = replace_char(&host, shape, 1, 6);
+            let params = replace_char(&host, shape, version, 6);
             let connection = connection.clone();
             async move {
                 translator
@@ -997,12 +1014,12 @@ mod tests {
             }
         };
 
-        // The open is the first text sent.
-        assert!(translated(1).await.is_ok());
+        // The change is the second text sent.
+        assert!(translated(2).await.is_ok());
         match shape {
-            Shape::Versioned => assert!(translated(0).await.is_ok()),
+            Shape::Versioned => assert!(translated(1).await.is_ok()),
             _ => {
-                let reason = translated(0).await.unwrap_err();
+                let reason = translated(1).await.unwrap_err();
                 assert!(reason.contains("while the server was working"), "{reason}");
             }
         }

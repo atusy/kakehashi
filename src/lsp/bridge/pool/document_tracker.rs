@@ -145,6 +145,12 @@ impl SentContent {
         self.version
     }
 
+    /// Whether it is the only text the process has had for the document: a
+    /// document that is opened again goes on counting.
+    pub(crate) fn is_the_first(&self) -> bool {
+        self.version == DID_OPEN_VERSION
+    }
+
     /// Whether the send was recorded when [`DocumentTracker::sync_sequence`]
     /// stood at `sequence`.
     pub(crate) fn recorded_by(&self, sequence: u64) -> bool {
