@@ -1249,11 +1249,8 @@ fn main() {
                         .collect();
                     let resolves = item["data"]["resolves"].as_u64().unwrap_or(0);
                     if resolves == 0 {
-                        if let Some(edits) = item["additionalTextEdits"].as_array_mut() {
-                            let mut edit = edits[0].clone();
-                            edit["newText"] = json!("-- resolved\n");
-                            edits.push(edit);
-                        }
+                        item["additionalTextEdits"][0]["newText"] =
+                            json!(format!("{received}-- resolved\n"));
                     } else if resolves == 1
                         && let Some(fields) = item.as_object_mut()
                     {
