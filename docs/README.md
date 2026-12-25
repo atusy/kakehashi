@@ -1106,7 +1106,7 @@ accepts them — reinstall with `--force` to line them up again. A kill that
 leaves the parser itself missing needs no `--force`: a plain re-run sees the
 missing half and fetches it.
 
-Three more limits worth knowing, all of them about a language being *loaded*
+Four more limits worth knowing, all of them about a language being *loaded*
 while it is being installed, or about files upstream does not provide:
 
 - Publication is atomic per file, not to readers. A running server that loads a
@@ -1119,12 +1119,18 @@ while it is being installed, or about files upstream does not provide:
   server, since the install repairs the disk and the reload clears the cached
   verdict. Installing while nothing is using the language avoids the whole
   situation.
+- `injections.scm` is optional, for the language itself and for its base
+  languages, but only a 404 means that upstream does not ship it. Any other
+  download failure (another HTTP error, a timeout, a broken connection) fails
+  the install and leaves what was installed before as it was, also with
+  `--force`. Run the command again once the download works.
 - Base languages are tracked by name, not by which query kind needed them. A
-  base language is fetched with whatever kinds upstream publishes for it, and
-  the optional kinds are best-effort: if upstream does not ship the base
-  language's `injections.scm`, or that one download fails, a language whose own
-  `injections.scm` inherits it installs successfully and fails to load its
-  injections. A plain re-run skips the base language as complete —
+  base language is fetched with whatever kinds upstream publishes for it: if
+  upstream does not ship the base language's `injections.scm`, a language whose
+  own `injections.scm` inherits it installs successfully and fails to load its
+  injections. If upstream adds the file later, or if an older kakehashi
+  installed the base language although that download had failed, a plain re-run
+  still skips the base language as complete —
   `kakehashi language install <base> --force` is what re-fetches it, followed by
   a server reload if it has already cached the failure.
 - Staging files left behind by a process that was killed are collected by

@@ -1335,7 +1335,13 @@ fn stage_queries_recursive(
                         other => Err(other),
                     };
                 }
-                // Log but continue for optional files
+                // Only a 404 says upstream does not have the file. After any
+                // other failure it may well exist, and going on would publish
+                // a language that counts as complete, so nothing would fetch
+                // the file later.
+                if !matches!(e, QueryInstallError::HttpStatus { code: 404, .. }) {
+                    return Err(e);
+                }
                 eprintln!(
                     "Note: {} not available for {} ({})",
                     query_file, language, e
@@ -4648,6 +4654,196 @@ mod tests {
             !queries_parent.join("raced_lang").exists(),
             "uninstall tombstone must prevent restoring canonical queries"
         );
+    }
+
+    const UNAVAILABLE_RESPONSE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    /// What is under `queries/` apart from the lock files, which are reused
+    /// infrastructure and not install residue.
+    fn published_or_staged(data_dir: &Path) -> Vec<String> {
+        fs::read_dir(data_dir.join("queries"))
+            .expect("read queries parent")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect()
+    }
+
+    /// Published without the file, the language would count as complete and
+    /// nothing would fetch it later.
+    #[test]
+    fn an_unavailable_optional_query_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/busy_lang/highlights.scm",
+                ok_response("(identifier) @variable\n"),
+            ),
+            (
+                "/busy_lang/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "busy_lang",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, url })
+                    if url.ends_with("/busy_lang/injections.scm")
+            ),
+            "the install must fail with the real error, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    /// Not every temporary failure has a status code.
+    #[test]
+    fn an_interrupted_optional_query_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/cut_lang/highlights.scm",
+                ok_response("(identifier) @variable\n"),
+            ),
+            (
+                "/cut_lang/injections.scm",
+                "HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n(comm"
+                    .to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "cut_lang",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(&result, Err(QueryInstallError::HttpError(_))),
+            "a cut connection must fail the install, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_optional_query_upstream_lacks_does_not_fail_the_install() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_query_file_server(vec![(
+            "/plain_lang/highlights.scm",
+            "(identifier) @variable\n",
+        )]);
+
+        let installed = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "plain_lang",
+            temp.path(),
+            false,
+        )
+        .expect("a 404 for an optional file means upstream does not have it");
+
+        assert_eq!(installed.files_downloaded, ["highlights.scm"]);
+        let queries_dir = temp.path().join("queries").join("plain_lang");
+        assert!(queries_dir.join(QUERY_INSTALL_COMPLETE_MARKER).is_file());
+        assert!(!queries_dir.join("injections.scm").exists());
+    }
+
+    /// The parent's files are as load-bearing as the language's own.
+    #[test]
+    fn an_unavailable_optional_query_of_a_parent_publishes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/calm_child/highlights.scm",
+                ok_response("; inherits: busy_parent\n(identifier) @variable\n"),
+            ),
+            (
+                "/calm_child/injections.scm",
+                ok_response("; inherits: busy_parent\n"),
+            ),
+            (
+                "/busy_parent/highlights.scm",
+                ok_response("(comment) @comment\n"),
+            ),
+            (
+                "/busy_parent/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "calm_child",
+            temp.path(),
+            false,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, url })
+                    if url.ends_with("/busy_parent/injections.scm")
+            ),
+            "the parent's error must fail the install, got {:?}",
+            result.err()
+        );
+        assert_eq!(published_or_staged(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn force_reinstall_preserves_existing_queries_on_optional_download_failure() {
+        let temp = TempDir::new().unwrap();
+        let queries_dir = temp.path().join("queries").join("stable_lang");
+        fs::create_dir_all(&queries_dir).unwrap();
+        fs::write(queries_dir.join("highlights.scm"), "working highlights").unwrap();
+        fs::write(queries_dir.join("injections.scm"), "working injections").unwrap();
+        write_install_marker(&queries_dir).unwrap();
+        let base_url = spawn_http_response_server(vec![
+            (
+                "/stable_lang/highlights.scm",
+                ok_response("newer highlights"),
+            ),
+            (
+                "/stable_lang/injections.scm",
+                UNAVAILABLE_RESPONSE.to_string(),
+            ),
+        ]);
+
+        let result = install_queries_with_dependencies_from_allowing_http_for_tests(
+            &base_url,
+            "stable_lang",
+            temp.path(),
+            true,
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(QueryInstallError::HttpStatus { code: 503, .. })
+            ),
+            "the install must fail with the real error, got {:?}",
+            result.err()
+        );
+        assert_eq!(
+            fs::read_to_string(queries_dir.join("highlights.scm")).unwrap(),
+            "working highlights"
+        );
+        assert_eq!(
+            fs::read_to_string(queries_dir.join("injections.scm")).unwrap(),
+            "working injections"
+        );
+        assert!(queries_dir.join(QUERY_INSTALL_COMPLETE_MARKER).is_file());
+        assert_eq!(published_or_staged(temp.path()), ["stable_lang"]);
     }
 
     #[test]
