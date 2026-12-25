@@ -600,7 +600,10 @@ fn prepare_completion_resolve_item(
     translate_item_ranges_host_to_virtual(&mut outgoing, &RegionOffset::from(&envelope.offset));
     // Edits the bridge rewrote to keep the region's line prefixes go back as
     // the server wrote them, not as they were served — if the client still
-    // has them: the server may answer with what it is sent.
+    // has them: the server may answer with what it is sent. Not only while the
+    // text is the one they were written for: like the ranges above, they are
+    // what the client holds and applies either way, and typing between
+    // completion and resolve is the usual case.
     if let (Some(edits), Some(written)) = (
         &mut outgoing.additional_text_edits,
         &envelope.written_additional_text_edits,
