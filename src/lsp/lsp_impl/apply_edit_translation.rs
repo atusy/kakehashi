@@ -951,6 +951,28 @@ mod tests {
         assert_eq!(versions(&map), [json!(7), json!(null), json!(null)]);
     }
 
+    /// An edit above the block leaves its text as it is, but moves it. Until the
+    /// new text is parsed, the block's old place must not go out with the new
+    /// version.
+    #[tokio::test]
+    async fn refuses_while_the_present_text_is_not_parsed() {
+        let connection = test_connection();
+        let host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        let text = host.documents.get(&host.url).unwrap().text().to_string();
+        host.documents
+            .change(&host.url, format!("# title\n\n{text}"), 42, &[], || ());
+
+        translator_for_editor(&host, true)
+            .translate(
+                replace_char(&host, Shape::Unversioned, 1, 6),
+                &connection,
+                0,
+            )
+            .await
+            .expect_err("the block's place in the present text is not known");
+    }
+
     /// Only a version can tell that an edit is for a text that was sent after
     /// its arrival or during its command.
     #[rstest::rstest]
