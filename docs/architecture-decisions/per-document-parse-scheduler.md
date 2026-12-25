@@ -449,6 +449,12 @@ scheduler keeps the text in the store in the first place.
   instead. An edit's reparse gets its ticket as the message arrives, an open's
   parse within the gated handler. Both tickets are issued in wire order, so the
   watermark order still equals wire order.
+- Requests that name a document but do not wait for all earlier writes, such as
+  hover and completion, normally do not wait at the gate, because the text already
+  has every edit before them. If the last one is queued behind a `didOpen` that has
+  not stored its text, they wait until both are stored, for at most 200 ms. The
+  wait is limited because the open itself waits for the previous lifetime's
+  teardown, which can take much longer. This wait does not cover the parse.
 - Host-tier work is out of scope here — it neither needs the tree nor waits on the
   parse; see parse-decoupled-document-lifecycle.
 

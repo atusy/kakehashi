@@ -23,7 +23,7 @@ mod settings;
 pub use bridge::LanguageServerPool;
 pub use ingress_order::IngressOrderGate;
 pub(crate) use ingress_order::{
-    current_writer_ticket, mark_current_edit_applied, reclaim_current_writer_sequence,
+    current_writer_ticket, mark_edits_applied, reclaim_current_writer_sequence,
 };
 pub use lsp_impl::Kakehashi;
 pub use protocol_response_patch::ProtocolResponsePatch;

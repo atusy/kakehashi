@@ -52,9 +52,6 @@ impl Kakehashi {
                 .remove_edit_lock_if_unshared(&uri, &edit_lock);
             return;
         };
-        // The requests behind this edit can read the document now; the rest of
-        // this handler does not change its text.
-        crate::lsp::mark_current_edit_applied();
 
         // NOTE: We intentionally do NOT invalidate the semantic token cache here.
         // The cached tokens (with their result_id) are needed for delta calculations.

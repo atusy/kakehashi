@@ -67,8 +67,10 @@ gates:
 - **Edits of one document apply one after the other**, each to the text the
   previous one left. The ingress gate does this: it changes the text inside its
   synchronous `call`, in the order the messages arrive, without waiting for a
-  lock. A request can therefore never be answered for a text
-  without an edit that was sent before it. Before an edit, the gate runs the
+  lock. A request can therefore not be answered for a text
+  without an edit that was sent before it. There is one exception: an edit behind
+  a `didOpen` whose text cannot be stored yet, which a request waits for only for a
+  limited time (see per-document-parse-scheduler). Before an edit, the gate runs the
   messages that arrived ahead of it up to their first wait, so a request takes its
   snapshot before an edit behind it is applied. A request can still be answered
   for a later text if it has to wait for a snapshot or for the handler of an
@@ -552,7 +554,8 @@ polling; bounded by parse completion and released early by supersede/cancel).
 No other *per-keystroke* read ever waits.
 These are waits for a parse. Before they run at all, the ones above also wait at
 the ingress gate for the handlers of all earlier writes. Others, such as hover and
-completion, need only the text and wait there for a pending `didOpen` at most.
+completion, need only the text. They wait there only for an edit that is queued
+behind a `didOpen`, for at most 200 ms (see per-document-parse-scheduler).
 
 *(`kakehashi/node/*` stays staleness-reject: a node request resolves to a
 specific live-position node, so a stale-position answer is wrong, not merely

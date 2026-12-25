@@ -1814,8 +1814,8 @@ async fn serve_lsp() {
     // may start a message ahead of the transport only if there is a slot for it.
     const INGRESS_CONCURRENCY: usize = 64;
 
-    // Outermost: change the stored text as the messages arrive, so no request
-    // can miss an edit that preceded it on the wire, and assign per-document
+    // Outermost: change the stored text as the messages arrive, so that a request
+    // sees the edits that preceded it on the wire, and assign per-document
     // tickets that run the notification handlers in that order (#342).
     let service = IngressOrderGate::new(service, text_ingress, INGRESS_CONCURRENCY);
 

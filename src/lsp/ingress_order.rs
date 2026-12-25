@@ -10,11 +10,10 @@
 //! *before* buffering the returned futures, so what happens inside `call`
 //! happens in wire order, and before every later message:
 //!
-//! - **The text changes there** ([`TextIngress`]). A request can never miss an
-//!   edit that was sent before it, gated or not. The text of a `didOpen` is the
+//! - **The text changes there** ([`TextIngress`]), so a request finds every edit
+//!   that was sent before it, gated or not. The text of a `didOpen` is the
 //!   exception, because the previous lifetime may still be closing. Edits and
-//!   saves behind it are queued, and requests that are not gated below wait
-//!   until it is stored.
+//!   saves behind it are queued until it is stored.
 //! - **Tickets are assigned there**, for the work that has to wait. Messages take
 //!   part in one of two roles:
 //!
@@ -44,13 +43,11 @@
 //!   the wire, such as the closed documents of removed regions — without
 //!   serializing its computation against later edits or other documents.
 //! - **Every other request that names a document** (hover, completion,
-//!   on-type formatting, ...) needs only the text, so it waits for no ticket. A
-//!   gate without a [`TextIngress`] leaves the text to the `didChange` handler.
-//!   There, such a request waits until the closest `didChange` in front of it is
-//!   *applied*, for at most [`EDIT_WAIT_LIMIT`]. The server has no such gate, only
-//!   tests do.
+//!   on-type formatting, ...) needs only the text, so it waits for no ticket. Only
+//!   if the closest `didChange` in front of it is queued behind a `didOpen`, it
+//!   waits until that edit is *applied*, for at most [`EDIT_WAIT_LIMIT`].
 //!
-//! Everything else passes through, apart from the wait for a pending open.
+//! Everything else passes through.
 //!
 //! **An edit first starts what arrived before it.** The transport can read
 //! many messages before it polls their futures, so a request can still be
@@ -85,11 +82,11 @@ use tower_lsp_server::jsonrpc::{Request, Response};
 
 use crate::error::LockResultExt;
 use crate::lsp::bridge::envelope::ENVELOPE_KEY;
-use crate::lsp::lsp_impl::text_ingress::TextIngress;
+use crate::lsp::lsp_impl::text_ingress::{Arrival, TextIngress};
 
-/// How long after its arrival a request waits for the edit in front of it, where
-/// the gate does not change the text itself. Past that, it runs on the text there
-/// is, as it would without the wait.
+/// How long after its arrival a request waits for an edit that is queued behind a
+/// `didOpen`. Past that, it runs on the text there is, as it would without the
+/// wait. The open can take long: it waits for the close of the previous lifetime.
 const EDIT_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 tokio::task_local! {
@@ -115,8 +112,8 @@ tokio::task_local! {
     /// without resetting tickets for a live document.
     static RECLAIM_WRITER_SEQUENCE: Arc<AtomicBool>;
 
-    /// The completion state of the current writer's document, so that a
-    /// `didChange` handler can report its edit as applied before it returns.
+    /// The completion state of the current writer's document, so that a `didOpen`
+    /// handler can report the edits queued behind it as applied.
     static WRITER_COMPLETION: Arc<DocCompletion>;
 }
 
@@ -144,21 +141,20 @@ pub(crate) fn reclaim_current_writer_sequence() {
     let _ = RECLAIM_WRITER_SEQUENCE.try_with(|flag| flag.store(true, Ordering::Release));
 }
 
-/// Release the requests waiting for the current `didChange`: its edit is in the
-/// document store. A handler that returns without calling this releases them
-/// when its ticket completes.
-pub(crate) fn mark_current_edit_applied() {
-    if let Some(ticket) = current_writer_ticket() {
-        let _ = WRITER_COMPLETION.try_with(|completion| completion.mark_applied(ticket));
-    }
+/// Release the requests that wait for the edits of the current writer's document
+/// up to `ticket`: they are in the document store. An edit that never gets there
+/// releases them when its own ticket completes.
+pub(crate) fn mark_edits_applied(ticket: u64) {
+    let _ = WRITER_COMPLETION.try_with(|completion| completion.mark_applied(ticket));
 }
 
 /// Per-document sequencing state.
 struct DocSeq {
     /// Last issued writer ticket (tickets start at 1; 0 = none issued).
     tail: u64,
-    /// The ticket of the last `didChange` (0 = none issued).
-    last_edit: u64,
+    /// The ticket of the last `didChange` that did not change the text on arrival
+    /// (0 = there was none).
+    last_waiting_edit: u64,
     /// Completion channel + out-of-order ledger shared with issued guards.
     completion: Arc<DocCompletion>,
 }
@@ -171,8 +167,8 @@ struct DocCompletion {
     /// them with an error, which they treat as "nothing left to wait for".
     done: watch::Sender<u64>,
     /// Every edit up to this ticket is applied, or has ended without that. At
-    /// least `done`, and ahead of it while a `didChange` handler still runs after
-    /// applying its edit.
+    /// least `done`, and ahead of it once a `didOpen` has applied the edits queued
+    /// behind it, whose handlers run later.
     applied: watch::Sender<u64>,
     /// Tickets completed ahead of a still-running predecessor. `done` only
     /// advances through consecutive tickets, so a hypothetical selectively
@@ -243,7 +239,7 @@ impl DocumentSequencer {
         }
         let mut entry = self.docs.entry(uri.to_string()).or_insert_with(|| DocSeq {
             tail: 0,
-            last_edit: 0,
+            last_waiting_edit: 0,
             completion: Arc::new(DocCompletion {
                 done: watch::Sender::new(0),
                 applied: watch::Sender::new(0),
@@ -301,20 +297,21 @@ impl DocumentSequencer {
         (barrier, (tail > 0).then_some(tail))
     }
 
-    /// Record that `ticket`, just issued for `uri`, belongs to a `didChange`.
-    fn note_edit(&self, uri: &str, ticket: u64) {
+    /// Record that `ticket`, just issued for `uri`, belongs to a `didChange` that
+    /// did not change the text on arrival.
+    fn note_waiting_edit(&self, uri: &str, ticket: u64) {
         if let Some(mut entry) = self.docs.get_mut(uri) {
-            entry.last_edit = ticket;
+            entry.last_waiting_edit = ticket;
         }
     }
 
-    /// What a request for `uri` must wait behind to see the edits before it:
-    /// the last `didChange` ticketed, or `None` when it is applied already.
+    /// What a request for `uri` must wait behind to see the edits before it, or
+    /// `None` when they are all applied.
     fn edit_barrier(&self, uri: &str) -> Option<ReaderBarrier> {
         let entry = self.docs.get(uri)?;
         let applied = &entry.completion.applied;
-        (*applied.borrow() < entry.last_edit).then(|| ReaderBarrier {
-            target: entry.last_edit,
+        (*applied.borrow() < entry.last_waiting_edit).then(|| ReaderBarrier {
+            target: entry.last_waiting_edit,
             rx: applied.subscribe(),
         })
     }
@@ -360,7 +357,7 @@ impl Drop for WriterGate {
 
 /// A wait target snapshotted at `call` time: the ticket that `rx` must reach.
 /// For a reader, the writer tail ticket is to complete; for another request, the
-/// last edit is to be applied.
+/// last waiting edit is to be applied.
 pub(crate) struct ReaderBarrier {
     target: u64,
     rx: watch::Receiver<u64>,
@@ -380,31 +377,14 @@ enum Role {
     /// Mutates document state; applies in strict wire order per URI.
     Writer {
         uri: String,
-        edit: bool,
         close: bool,
         reclaim_if_missing: bool,
     },
     /// Reads the document tree; waits for writers that preceded it.
     Reader { uri: String },
-    /// Any other request that names a document; waits, for a limited time, for
-    /// the edits that preceded it to be applied.
+    /// Any other request that names a document; waits, for a limited time, if an
+    /// edit that preceded it is queued.
     BehindEdit { uri: String },
-}
-
-/// Run a request once the text of the `didOpen` before it is stored.
-fn behind_open<R: 'static, E: 'static>(
-    pending_open: Option<watch::Receiver<()>>,
-    request: impl Future<Output = Result<R, E>> + Send + 'static,
-) -> Handling<R, E> {
-    match pending_open {
-        None => Box::pin(request),
-        Some(mut stored) => Box::pin(async move {
-            // Nothing is ever sent: the channel closes when the text is
-            // stored, or when the open failed.
-            let _ = stored.changed().await;
-            request.await
-        }),
-    }
 }
 
 /// Classify a request and extract its `textDocument.uri`, both synchronously.
@@ -458,7 +438,6 @@ fn classify(req: &Request) -> Option<Role> {
             let uri = text_document_uri(req)?;
             Some(Role::Writer {
                 uri,
-                edit: false,
                 close: false,
                 reclaim_if_missing: true,
             })
@@ -467,7 +446,6 @@ fn classify(req: &Request) -> Option<Role> {
             let uri = text_document_uri(req)?;
             Some(Role::Writer {
                 uri,
-                edit: method == "textDocument/didChange",
                 close: method == "textDocument/didClose",
                 reclaim_if_missing: false,
             })
@@ -697,36 +675,26 @@ where
                     .text
                     .as_ref()
                     .and_then(|text| text.arrive(&req, gate.ticket()));
+                if arrival.as_ref().is_some_and(Arrival::is_waiting_edit) {
+                    self.sequencer.note_waiting_edit(uri, gate.ticket());
+                }
                 Some((gate, arrival))
             }
             _ => None,
-        };
-        let pending_open = match &role {
-            None | Some(Role::BehindEdit { .. }) => {
-                self.text.as_ref().and_then(|text| text.pending_open(&req))
-            }
-            // Readers wait for the whole `didOpen` handler.
-            Some(Role::Writer { .. } | Role::Reader { .. }) => None,
         };
         // The inner call must stay synchronous inside `call` so nested
         // middleware (e.g. RequestIdCapture) keeps seeing wire order too.
         let inner_fut = self.inner.call(req);
         match role {
-            None => behind_open(pending_open, inner_fut),
+            None => Box::pin(inner_fut),
             Some(Role::Writer {
                 uri,
-                edit,
                 close,
                 reclaim_if_missing,
             }) => {
                 let sequencer = Arc::clone(&self.sequencer);
                 let (mut gate, arrival) = writer.expect("a writer has a ticket");
                 let ticket = gate.ticket();
-                // An edit that changed the text above is not to be waited for. One
-                // behind an open changes it together with the open.
-                if edit && self.text.is_none() {
-                    sequencer.note_edit(&uri, ticket);
-                }
                 let inner_fut = WRITER_COMPLETION.scope(Arc::clone(&gate.completion), inner_fut);
                 Box::pin(async move {
                     gate.wait_turn().await;
@@ -776,7 +744,7 @@ where
                 // Like a reader's, the barrier is snapshotted at `call` time, so
                 // that an edit arriving later is not waited for.
                 match self.sequencer.edit_barrier(&uri) {
-                    None => behind_open(pending_open, inner_fut),
+                    None => Box::pin(inner_fut),
                     Some(barrier) => {
                         // Not counted from the first poll of the returned future,
                         // which comes when one of the server's request slots is

@@ -390,6 +390,13 @@ Requests for the host document itself follow host-document-bridge.
 
 The rule compares texts inside the bridge. It does not cover:
 
+- **An edit right behind a reopening.** The new `didOpen` cannot store its text
+  while the close before it still waits, for example for a language server, and
+  an edit behind it has nothing to change until then. Hover, completion, signature
+  help, on-type formatting and the other requests that do not wait for all earlier
+  writes wait for such an edit for at most 200 ms after they arrive (see
+  per-document-parse-scheduler). After that they take the document as it is, which
+  can be the text from before the close.
 - **A client that moves on** after sending the request. Only the client can tell.
 - **A configuration reload during an edit's forwarding.** The forwarding can
   finish after a newer request and put the older block text back until the

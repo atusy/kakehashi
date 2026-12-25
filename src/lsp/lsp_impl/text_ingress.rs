@@ -1,8 +1,10 @@
 //! Changing the stored text in the order the client's messages arrive.
 //!
 //! The ingress gate calls this synchronously for every document notification,
-//! before the message's handler and any later message, so a request can never see
-//! an open document without an edit that was sent before it. Handlers keep the work that has to wait for something.
+//! before the message's handler and any later message, so a request finds the text
+//! with every edit that was sent before it. Only what is behind a `didOpen` that
+//! cannot store its text yet has to wait for that. Handlers keep the work that has
+//! to wait for something.
 //! A handler that runs without the gate (one-shot CLI, unit tests) finds that
 //! nothing was done on arrival and does the same step itself.
 
@@ -10,7 +12,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
-use tokio::sync::watch;
 use tower_lsp_server::jsonrpc::Request;
 use tower_lsp_server::ls_types::{
     DidChangeTextDocumentParams, DidOpenTextDocumentParams, TextDocumentContentChangeEvent, Uri,
@@ -59,6 +60,12 @@ tokio::task_local! {
 }
 
 impl Arrival {
+    /// Whether this is an edit that has not changed the text: it is queued behind
+    /// an open, or the document is not open.
+    pub(crate) fn is_waiting_edit(&self) -> bool {
+        matches!(self, Self::Change(slot) if slot.get().is_none())
+    }
+
     /// Run a handler with access to what happened when its message arrived.
     pub(crate) async fn scope<F: Future>(self, handler: F) -> F::Output {
         ARRIVAL.scope(self, handler).await
@@ -100,8 +107,6 @@ enum Queued {
 struct PendingOpen {
     ticket: u64,
     queued: Vec<Queued>,
-    /// Dropped with the entry, which wakes the requests waiting for it.
-    stored: watch::Sender<()>,
 }
 
 /// The `didOpen`s that arrived but have not stored their text.
@@ -214,21 +219,6 @@ impl TextIngress {
         }
     }
 
-    /// A receiver that closes once the text of a `didOpen` that arrived before
-    /// `request` is stored, or that open failed. `None` when there is none.
-    pub(crate) fn pending_open(&self, request: &Request) -> Option<watch::Receiver<()>> {
-        let pending = self
-            .pending
-            .0
-            .lock()
-            .recover_poison("TextIngress::pending_open");
-        if pending.is_empty() {
-            return None;
-        }
-        let open = pending.get(&document_uri(request)?)?.back()?;
-        Some(open.stored.subscribe())
-    }
-
     fn expect_open(&self, uri: Url, ticket: u64) -> PendingOpenGuard {
         self.pending
             .0
@@ -239,7 +229,6 @@ impl TextIngress {
             .push_back(PendingOpen {
                 ticket,
                 queued: Vec::new(),
-                stored: watch::Sender::new(()),
             });
         PendingOpenGuard {
             pending: Arc::clone(&self.pending),
@@ -301,8 +290,15 @@ impl TextIngress {
         let incarnation = self.documents.insert(uri.clone(), text, language_id, None);
         self.bridge.open_tracker_incarnation(uri, incarnation);
         if let Some(open) = ticket.and_then(|ticket| take_pending(&mut pending, uri, ticket)) {
+            let last_edit = open.queued.iter().rev().find_map(|message| match message {
+                Queued::Change { ticket, .. } => Some(*ticket),
+                Queued::Save(_) => None,
+            });
             for message in open.queued {
                 self.run(uri, message);
+            }
+            if let Some(ticket) = last_edit {
+                crate::lsp::mark_edits_applied(ticket);
             }
         }
         incarnation
@@ -468,6 +464,19 @@ mod tests {
             )
         }
 
+        fn hover(&mut self) -> Running {
+            let params = json!({
+                "textDocument": { "uri": self.uri.as_str() },
+                "position": { "line": 0, "character": 0 }
+            });
+            self.gate.call(
+                Request::build("textDocument/hover")
+                    .params(params)
+                    .id(2)
+                    .finish(),
+            )
+        }
+
         fn text(&self) -> Option<String> {
             let current = self.ingress.current_text(&self.uri)?;
             Some(current.text.to_string())
@@ -543,13 +552,10 @@ mod tests {
         assert_eq!(&*current.text, "old lifetime");
         assert_eq!(current.content_version, old.content_version);
 
-        let mut request = std::pin::pin!(session.send(
-            "textDocument/hover",
-            json!({ "position": { "line": 0, "character": 0 } }),
-        ));
+        let mut request = std::pin::pin!(session.hover());
         assert!(
             futures::poll!(request.as_mut()).is_pending(),
-            "there is no text to answer for before the reopen"
+            "the edited text is not there before the reopen"
         );
 
         drop(holder);
@@ -576,22 +582,12 @@ mod tests {
             session.open("second"),
             session.edit(6, "2nd"),
         ];
-        let request = session.send(
-            "textDocument/hover",
-            json!({ "position": { "line": 0, "character": 0 } }),
-        );
-        let mut request = std::pin::pin!(request);
         drop(holder);
 
-        for (index, message) in messages.into_iter().enumerate() {
+        for message in messages {
             message.await.unwrap();
-            // The request is behind the second open, not only behind the first.
-            if index < 3 {
-                assert!(futures::poll!(request.as_mut()).is_pending());
-            }
         }
         assert_eq!(session.text().as_deref(), Some("2nd"));
-        within_seconds(request).await.unwrap();
     }
 
     #[tokio::test]
@@ -677,15 +673,12 @@ mod tests {
         let holder = lock.lock().await;
         let open = session.open("opened");
         let edit = session.edit(0, "text");
-        let request = session.send(
-            "textDocument/hover",
-            json!({ "position": { "line": 0, "character": 0 } }),
-        );
+        let request = session.hover();
 
         drop(open);
         drop(holder);
-        within_seconds(request).await.unwrap();
         edit.await.unwrap();
+        within_seconds(request).await.unwrap();
         assert_eq!(session.text(), None);
         assert!(session.ingress.pending.0.lock().unwrap().is_empty());
     }
