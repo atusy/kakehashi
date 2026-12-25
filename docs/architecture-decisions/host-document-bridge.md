@@ -238,8 +238,9 @@ Partially implemented:
     looked at, or, behind a `didOpen` that has not stored its text, as soon as it
     has. A save does not hold back the text of that `didChange`: a request behind it
     would then be answered for the text without it. **A `didChange` that arrives before the saved
-    text is parsed, or before the pass that sends it to the servers has started,
-    therefore costs the virtual `didSave`**; the server gets the next one. Once that
+    text is parsed therefore costs the virtual `didSave`. One that arrives before the
+    pass that sends the saved text has started costs it for the blocks whose text
+    still has to be sent**; the server gets the next one. Once that
     pass runs, a `didChange` normally does not cost it any more. The save then waits
     behind the pass, mostly because the pass is still sending the edit right before
     the save, rarely because it waits for a connection. This is not guaranteed: the
