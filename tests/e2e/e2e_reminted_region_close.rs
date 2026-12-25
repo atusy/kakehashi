@@ -2,17 +2,19 @@
 //! kakehashi mints anew leaves no virtual document behind.
 //!
 //! A server that has to open a document anew loses its diagnostics until it has
-//! analyzed the text again. A region id is never used twice, so an unchanged
-//! virtual URI shows that the document was not closed in between.
+//! analyzed the text again. An unchanged virtual URI does not show that it kept
+//! the document, which can be closed and opened again under the same one, so the
+//! server also counts what it is asked to open.
 //!
-//! When an edit replaces a region as a whole, the region is minted under a new
-//! id and opened under a new virtual URI; the document opened under the old id
-//! must be closed. A server that reads every open document together (gopls)
-//! otherwise sees the same code twice and reports each declaration as a
+//! When an edit replaces a region as a whole, or splits it, the region is minted
+//! under a new id and opened under a new virtual URI; the document opened under
+//! the old id must be closed. A server that reads every open document together
+//! (gopls) otherwise sees the same code twice and reports each declaration as a
 //! redeclaration.
 //!
 //! Uses the `mock-lsp-formatter` binary in `open-documents` mode: its hover
-//! names the asked document's text and every URI the process holds open.
+//! names the asked document's text, every URI the process holds open and the
+//! number of documents it was asked to open.
 //!
 //! Run with: `cargo test --features e2e --test e2e e2e_reminted_region_close::`
 
@@ -54,12 +56,13 @@ fn init_client() -> (LspClient, tempfile::TempDir) {
 }
 
 /// What the downstream server holds, as its hover at `position` reports it:
-/// the text of the document the position maps into, and every open URI.
+/// the text of the document the position maps into, every open URI and the number
+/// of documents opened so far.
 fn downstream_state(
     client: &mut LspClient,
     uri: &str,
     position: (u32, u32),
-) -> Option<(String, Vec<String>)> {
+) -> Option<(String, Vec<String>, u64)> {
     let response = client.send_request(
         "textDocument/hover",
         json!({
@@ -80,26 +83,26 @@ fn downstream_state(
         .iter()
         .filter_map(|uri| uri.as_str().map(str::to_string))
         .collect();
-    Some((text, open))
+    Some((text, open, state.get("opens")?.as_u64()?))
 }
 
 /// Wait until the server holds the region as `text` in its only open document,
-/// and return the URI of that document.
+/// and return the URI of that document with the number of documents opened so far.
 fn expect_single_document(
     client: &mut LspClient,
     uri: &str,
     position: (u32, u32),
     text: &str,
-) -> String {
+) -> (String, u64) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut last = None;
     while Instant::now() < deadline {
         last = downstream_state(client, uri, position);
-        if let Some((held, open)) = &last
+        if let Some((held, open, opens)) = &last
             && held == text
             && let [only] = open.as_slice()
         {
-            return only.clone();
+            return (only.clone(), *opens);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -118,8 +121,13 @@ type Host = (&'static str, u32, &'static str);
 /// The start and end of a range, both as line and character, and its new text.
 type Edit = ((u32, u32), (u32, u32), &'static str);
 
-/// The virtual URI of the only block before and after `edits`, sent one by one.
-fn uris_around(before: Host, edits: &[Edit], after: (u32, &str)) -> (String, String) {
+/// The virtual URI of the only block, with the number of documents opened so far,
+/// before and after `edits`, sent one by one.
+fn documents_around(
+    before: Host,
+    edits: &[Edit],
+    after: (u32, &str),
+) -> ((String, u64), (String, u64)) {
     let (mut client, _config_dir) = init_client();
     let uri = "file:///test_region_keeps_document.md";
     let (host_text, line, block_text) = before;
@@ -134,7 +142,7 @@ fn uris_around(before: Host, edits: &[Edit], after: (u32, &str)) -> (String, Str
             }
         }),
     );
-    let uri_before = expect_single_document(&mut client, uri, (line, 4), block_text);
+    let document_before = expect_single_document(&mut client, uri, (line, 4), block_text);
     for (index, (start, end, text)) in edits.iter().enumerate() {
         client.send_notification(
             "textDocument/didChange",
@@ -149,11 +157,13 @@ fn uris_around(before: Host, edits: &[Edit], after: (u32, &str)) -> (String, Str
                 }]
             }),
         );
+        // Answered for the edited text, so no two edits share a parse.
+        downstream_state(&mut client, uri, (line, 4));
     }
     let (line, block_text) = after;
-    let uri_after = expect_single_document(&mut client, uri, (line, 4), block_text);
+    let document_after = expect_single_document(&mut client, uri, (line, 4), block_text);
     shutdown(&mut client);
-    (uri_before, uri_after)
+    (document_before, document_after)
 }
 
 const FENCE: Host = (
@@ -188,8 +198,9 @@ fn e2e_an_edited_block_keeps_its_virtual_document(
     #[case] edits: &[Edit],
     #[case] after: (u32, &str),
 ) {
-    let (uri_before, uri_after) = uris_around(before, edits, after);
-    assert_eq!(uri_after, uri_before);
+    let (document_before, document_after) = documents_around(before, edits, after);
+    assert_eq!(document_before.1, 1);
+    assert_eq!(document_after, document_before);
 }
 
 /// The block cannot be told from one that was split, whose diagnostics can be
@@ -203,7 +214,7 @@ fn e2e_a_block_that_loses_text_at_its_end_gets_a_new_virtual_document(
     #[case] edits: &[Edit],
     #[case] after: (u32, &str),
 ) {
-    let (uri_before, uri_after) = uris_around(before, edits, after);
+    let ((uri_before, _), (uri_after, _)) = documents_around(before, edits, after);
     assert_ne!(uri_after, uri_before);
 }
 
@@ -227,7 +238,7 @@ fn e2e_blocks_split_from_one_get_new_virtual_documents(#[case] language: &str) {
             }
         }),
     );
-    let before = expect_single_document(&mut client, uri, (line, 4), block_text);
+    let (before, _) = expect_single_document(&mut client, uri, (line, 4), block_text);
 
     client.send_notification(
         "textDocument/didChange",
@@ -246,7 +257,7 @@ fn e2e_blocks_split_from_one_get_new_virtual_documents(#[case] language: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let state = downstream_state(&mut client, uri, (line, 4));
-        if let Some((held, open)) = &state
+        if let Some((held, open, _)) = &state
             && held == "return 5\n"
             && open.len() == 2
             && !open.contains(&before)
@@ -266,8 +277,8 @@ fn e2e_blocks_split_from_one_get_new_virtual_documents(#[case] language: &str) {
 /// document.
 #[test]
 fn e2e_a_block_replaced_as_a_whole_gets_a_new_virtual_document() {
-    let (uri_before, uri_after) =
-        uris_around(FENCE, &[((3, 0), (5, 0), "return 5\n")], (3, "return 5\n"));
+    let ((uri_before, _), (uri_after, _)) =
+        documents_around(FENCE, &[((3, 0), (5, 0), "return 5\n")], (3, "return 5\n"));
     assert_ne!(uri_after, uri_before);
 }
 

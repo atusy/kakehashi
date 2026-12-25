@@ -24,12 +24,13 @@
 //!   the host bridge forwards the real client URI and returns the response
 //!   verbatim (host-document-bridge).
 //! - `open-documents` — advertises `hoverProvider`; answers hover on a
-//!   document it holds with a JSON string naming that document's text and
-//!   every URI it holds open (`{"text": .., "open": [..]}`). Used by
-//!   `tests/e2e/e2e_reminted_region_close.rs` to prove a region an edit mints
-//!   anew does not leave its old virtual document open beside the new one, and
-//!   by `tests/e2e/e2e_request_text.rs` and `tests/e2e/e2e_text_order.rs` to
-//!   prove which text a hover was answered for.
+//!   document it holds with a JSON string naming that document's text, every
+//!   URI it holds open and how many `didOpen`s it got for any document
+//!   (`{"text": .., "open": [..], "opens": n}`). Used by
+//!   `tests/e2e/e2e_reminted_region_close.rs` to prove an edited region keeps its
+//!   virtual document, and one an edit mints anew does not leave its old one open
+//!   beside the new one, and by `tests/e2e/e2e_request_text.rs` and
+//!   `tests/e2e/e2e_text_order.rs` to prove which text a hover was answered for.
 //! - `options-echo` — advertises `documentFormattingProvider`; replaces the
 //!   text with a line echoing the received `FormattingOptions` (`tabSize`,
 //!   `insertSpaces`), so tests can assert the options a client sent actually
@@ -261,6 +262,7 @@ fn main() {
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
     let mut documents: HashMap<String, String> = HashMap::new();
+    let mut opens = 0;
     // `edit-until-synced` mode: the version each held document came with.
     let mut versions: HashMap<String, i64> = HashMap::new();
     // `workspace-folders` mode: every folder URI this server has been told
@@ -706,6 +708,7 @@ fn main() {
                         .and_then(Value::as_str),
                 ) {
                     documents.insert(uri.to_string(), text.to_string());
+                    opens += 1;
                     // The `-reopen-delayed-` resolvers answer their parked
                     // reply on the reopened lifetime's own `didOpen`: the
                     // upstream has processed the close and the reopen by the
@@ -1048,7 +1051,10 @@ fn main() {
                         .map(|text| {
                             let mut open: Vec<&String> = documents.keys().collect();
                             open.sort();
-                            json!({ "contents": json!({ "text": text, "open": open }).to_string() })
+                            json!({
+                                "contents": json!({ "text": text, "open": open, "opens": opens })
+                                    .to_string()
+                            })
                         })
                         .unwrap_or(Value::Null)
                 } else if mode.starts_with("will-save") {
