@@ -239,15 +239,18 @@ impl Kakehashi {
         Ok(result)
     }
 
-    /// The document's injection regions: those the current parse resolved, or
-    /// else those of `snapshot`.
+    /// The injection regions of `snapshot`: those the current parse resolved,
+    /// or else resolved here. `ContentModified` once the document has moved
+    /// past the snapshot: its text and the regions may then be of two
+    /// revisions, and an edit's line prefixes are read from both.
     pub(super) fn regions_to_format(
         &self,
         uri: &url::Url,
         snapshot: &crate::document::model::DocumentSnapshot,
         injection_query: &tree_sitter::Query,
-    ) -> Arc<Vec<ResolvedInjection>> {
-        self.documents
+    ) -> Result<Arc<Vec<ResolvedInjection>>> {
+        let regions = self
+            .documents
             .current_resolved_regions(uri, self.cache.semantic_token_generation())
             .unwrap_or_else(|| {
                 Arc::new(InjectionResolver::resolve_all(
@@ -259,7 +262,13 @@ impl Kakehashi {
                     injection_query,
                     snapshot.incarnation(),
                 ))
-            })
+            });
+        // Checked after the read: regions of a newer parse are only there once
+        // the document has moved past the snapshot.
+        if snapshot.superseded().is_cancelled() {
+            return Err(crate::error::content_modified_error());
+        }
+        Ok(regions)
     }
 
     /// Format every safe bridge virtual document (the **virt** layer): resolve
@@ -280,7 +289,7 @@ impl Kakehashi {
             return Ok(None);
         };
 
-        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref());
+        let all_regions = self.regions_to_format(uri, snapshot, injection_query.as_ref())?;
 
         if all_regions.is_empty() {
             return Ok(None);
@@ -3109,5 +3118,39 @@ mod tests {
         // with the surrounding pre-existing tests, this guards the intent
         // of the fix.
         baseline_token.cancel();
+    }
+
+    /// The regions can already be those of a newer text, whose lines may stand
+    /// behind other prefixes than the ones the snapshot's text shows.
+    #[tokio::test]
+    async fn an_overtaken_snapshot_has_no_regions_to_format() {
+        let (service, _socket) = tower_lsp_server::LspService::new(Kakehashi::new);
+        let kakehashi = service.inner();
+        let uri = url::Url::parse("file:///overtaken.md").unwrap();
+        let markdown = tree_sitter::Language::from(tree_sitter_md::LANGUAGE);
+        let query = tree_sitter::Query::new(&markdown, "").unwrap();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&markdown).unwrap();
+        let mut parse = |text: &str| parser.parse(text, None);
+        let quoted = "> ```lua\n> a\n> b\n> ```\n";
+        kakehashi.documents.insert(
+            uri.clone(),
+            quoted.to_string(),
+            Some("markdown".to_string()),
+            parse(quoted),
+        );
+        let snapshot = kakehashi.documents.get(&uri).unwrap().snapshot().unwrap();
+        assert!(kakehashi.regions_to_format(&uri, &snapshot, &query).is_ok());
+
+        let listed = "- ```lua\n  a\n  b\n  ```\n";
+        kakehashi
+            .documents
+            .update_document(uri.clone(), listed.to_string(), parse(listed));
+
+        let error = kakehashi
+            .regions_to_format(&uri, &snapshot, &query)
+            .err()
+            .expect("the snapshot's text is not the regions' any more");
+        assert_eq!(error, crate::error::content_modified_error());
     }
 }

@@ -115,7 +115,7 @@ impl Kakehashi {
                 return Ok(None);
             };
 
-            let all_regions = self.regions_to_format(&uri, &snapshot, injection_query.as_ref());
+            let all_regions = self.regions_to_format(&uri, &snapshot, injection_query.as_ref())?;
 
             if all_regions.is_empty() {
                 return Ok(None);
