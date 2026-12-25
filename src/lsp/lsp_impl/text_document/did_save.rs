@@ -83,12 +83,12 @@ impl Kakehashi {
         // any pending full-text didChange on the same downstream queue.
         let edit_lock = self.documents.edit_lock(&uri);
         let edit_guard = edit_lock.lock().await;
-        // The document is also gone if the save arrived while the close before it
-        // was still waiting.
-        let is_open = self.documents.get(&uri).is_some();
+        let ingress = self.text_ingress();
         let saved_document = match save_on_arrival() {
-            Some(slot) => slot.get().filter(|_| is_open).cloned(),
-            None => self.text_ingress().current_text(&uri),
+            Some(slot) => slot
+                .get()
+                .and_then(|saved| ingress.saved_revision(&uri, saved)),
+            None => ingress.current_text(&uri),
         };
 
         // Forward didSave to both bridge layers, in host-before-virt order.

@@ -303,6 +303,16 @@ impl TextIngress {
         })
     }
 
+    /// The revision that the text of a save has by now. `None` when the document
+    /// is gone, as when the save arrived while the close before it still waited.
+    pub(crate) fn saved_revision(&self, uri: &Url, saved: &SavedText) -> Option<SavedText> {
+        let current = self.current_text(uri)?;
+        // A settings reload gives the same text a new version. An edit always
+        // stores a new text, even if it reads the same.
+        let is_unedited = Arc::ptr_eq(&current.text, &saved.text);
+        Some(if is_unedited { current } else { saved.clone() })
+    }
+
     /// Apply one `didChange` to the stored text and to the tracked nodes, stop
     /// the work it makes obsolete and schedule the reparse. `None` when the
     /// document is not open.
@@ -549,6 +559,40 @@ mod tests {
         ingress.arrive(&edit("edited again"), 6);
         assert_eq!(saved_text(&late).as_deref(), Some("edited"));
         assert_eq!(session.text().as_deref(), Some("edited again"));
+    }
+
+    #[tokio::test]
+    async fn a_saved_text_outlives_a_reload_but_not_an_edit() {
+        let mut session = Session::start().await;
+        session.open("text").await.unwrap();
+        let revision = |saved: &SavedText| {
+            let revision = session.ingress.saved_revision(&session.uri, saved)?;
+            Some((revision.incarnation, revision.content_version))
+        };
+        let current = || session.ingress.current_text(&session.uri).unwrap();
+
+        let saved = current();
+        session.ingress.documents.invalidate_all_parses();
+        let reloaded = current();
+        assert_ne!(reloaded.content_version, saved.content_version);
+        assert_eq!(
+            revision(&saved),
+            Some((reloaded.incarnation, reloaded.content_version))
+        );
+
+        let same = saved.text.to_string();
+        let edited = session
+            .ingress
+            .documents
+            .apply_edit(&session.uri, same, &[], || ());
+        assert!(edited.is_some());
+        assert_eq!(
+            revision(&saved),
+            Some((saved.incarnation, saved.content_version))
+        );
+
+        session.ingress.documents.remove(&session.uri);
+        assert_eq!(revision(&saved), None);
     }
 
     #[tokio::test]
