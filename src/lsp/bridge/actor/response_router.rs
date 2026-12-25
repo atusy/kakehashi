@@ -291,7 +291,7 @@ impl ResponseRouter {
     /// is queued: every text on record was queued earlier then. One that is
     /// queued, but not on record yet, counts as sent behind the command, so an
     /// edit for it can be refused without need, but none is accepted wrongly.
-    /// Call [`Self::forget_command`] if the command is not sent after all.
+    /// [`Self::remove`] takes the note back if the command is not sent after all.
     pub(in crate::lsp::bridge) fn record_command(&self, id: RequestId) {
         let mut state = self
             .state
@@ -301,12 +301,13 @@ impl ResponseRouter {
         state.commands.insert(id, sequence);
     }
 
-    pub(in crate::lsp::bridge) fn forget_command(&self, id: RequestId) {
+    #[cfg(test)]
+    pub(crate) fn unanswered_commands(&self) -> usize {
         self.state
             .lock()
-            .recover_poison("ResponseRouter::forget_command")
+            .recover_poison("ResponseRouter::unanswered_commands")
             .commands
-            .remove(&id);
+            .len()
     }
 
     /// The latest text sequence that an edit arriving from the server now is
@@ -572,14 +573,22 @@ impl ResponseRouter {
     /// Returns `true` if the request was removed, `false` if it wasn't pending.
     pub(crate) fn remove(&self, id: RequestId) -> bool {
         let mut state = self.state.lock().recover_poison("ResponseRouter::remove");
-        let removed = state.pending.remove(&id).is_some();
+        let removed = state.pending.remove(&id);
         state.failures.remove(&id);
 
-        if removed {
+        if let Some(pending) = &removed {
             Self::remove_cancel_mapping_inner(&mut state, id);
+            // The writer skips a queued request that is not pending any more. One
+            // that it has begun to write can be running although nobody waits.
+            if matches!(
+                pending.delivery,
+                RequestDelivery::Queued | RequestDelivery::CancelledQueued
+            ) {
+                state.commands.remove(&id);
+            }
         }
 
-        removed
+        removed.is_some()
     }
 
     /// Retire a request whose waiter gave up at its deadline; returns whether
@@ -973,7 +982,7 @@ mod tests {
         assert_eq!(router.edit_text_sequence(), 6);
     }
 
-    /// No answer will come for a command that the writer drops.
+    /// No answer will come for a command that the writer does not get or drops.
     #[test]
     fn a_command_that_never_reached_the_server_does_not_count() {
         let texts = Arc::new(AtomicU64::new(3));
@@ -982,15 +991,27 @@ mod tests {
         let _removed_rx = router.register(removed);
         router.record_command(removed);
         router.remove(removed);
+        assert_eq!(router.unanswered_commands(), 0);
+        let (timed_out, running) = (RequestId::new(3), RequestId::new(4));
+        let _timed_out_rx = router.register(timed_out);
+        router.record_command(timed_out);
+        router.retire_on_timeout(timed_out);
+        assert!(!router.claim_for_write(timed_out));
+        assert_eq!(router.unanswered_commands(), 0);
         let _cancelled_rx = router.register_with_upstream(cancelled, Some(UpstreamId::Number(7)));
         router.record_command(cancelled);
         router.prepare_cancel_by_upstream(&UpstreamId::Number(7));
         texts.store(4, Ordering::SeqCst);
 
-        assert!(!router.claim_for_write(removed));
         assert_eq!(router.edit_text_sequence(), 3);
         assert!(!router.claim_for_write(cancelled));
         assert_eq!(router.edit_text_sequence(), 4);
+
+        let _running_rx = router.register(running);
+        router.record_command(running);
+        assert!(router.claim_for_write(running));
+        router.remove(running);
+        assert_eq!(router.unanswered_commands(), 1, "it did reach the server");
     }
 
     #[test]

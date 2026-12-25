@@ -483,22 +483,32 @@ impl ConnectionHandle {
                 return Err(BridgeError::SerializationFailed);
             }
         };
-        match self.tx.try_send(OutboundMessage::Tracked {
-            payload,
-            request_id,
-        }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // Clean up router registration on failure (idempotent)
-                self.router.remove(request_id);
-                Err(BridgeError::QueueFull)
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                // Clean up router registration on failure (idempotent)
-                self.router.remove(request_id);
-                Err(BridgeError::ChannelClosed)
-            }
+        self.queue_request(payload, request_id)
+    }
+
+    /// Hand a registered request to the writer task, or remove its router entry.
+    /// Every request goes through here, so a command is on record however it is
+    /// sent, whether for the editor or for a peer server.
+    fn queue_request(
+        &self,
+        payload: serde_json::Value,
+        request_id: RequestId,
+    ) -> Result<(), BridgeError> {
+        if payload["method"] == "workspace/executeCommand" {
+            self.router.record_command(request_id);
         }
+        self.tx
+            .try_send(OutboundMessage::Tracked {
+                payload,
+                request_id,
+            })
+            .map_err(|error| {
+                self.router.remove(request_id);
+                match error {
+                    mpsc::error::TrySendError::Full(_) => BridgeError::QueueFull,
+                    mpsc::error::TrySendError::Closed(_) => BridgeError::ChannelClosed,
+                }
+            })
     }
 
     /// Ask an advertising downstream server for its routing refinement.
@@ -568,20 +578,7 @@ impl ConnectionHandle {
         params: Option<serde_json::Value>,
         request_id: RequestId,
     ) -> Result<(), BridgeError> {
-        match self.tx.try_send(OutboundMessage::Tracked {
-            payload: build_request_value(method, params, request_id),
-            request_id,
-        }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.router.remove(request_id);
-                Err(BridgeError::QueueFull)
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.router.remove(request_id);
-                Err(BridgeError::ChannelClosed)
-            }
-        }
+        self.queue_request(build_request_value(method, params, request_id), request_id)
     }
 
     /// Send a raw payload for echo-server tests.
@@ -1487,6 +1484,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(handle.router().awaiting_downstream_count(), 1);
+    }
+
+    /// The text a command may not know is judged by its record, so one that a
+    /// peer server asked for needs it too, and one that was not sent must have none.
+    #[tokio::test]
+    async fn a_command_is_on_record_if_it_was_queued_whoever_sent_it() {
+        const COMMAND: &str = "workspace/executeCommand";
+        let handle = crate::lsp::bridge::pool::test_helpers::create_handle_with_state(
+            ConnectionState::Ready,
+        )
+        .await;
+        let router = handle.router();
+        let (id, _command_rx) = handle.register_request().unwrap();
+        handle
+            .send_request(JsonRpcRequest::new(id.as_i64(), COMMAND, ()), id)
+            .unwrap();
+        assert_eq!(router.unanswered_commands(), 1);
+        let (id, _peer_rx) = handle.register_request().unwrap();
+        handle
+            .send_request_value(COMMAND.to_string(), None, id)
+            .unwrap();
+        assert_eq!(router.unanswered_commands(), 2);
+
+        // Nothing is awaited, so the writer cannot take any of them.
+        let mut waiting = Vec::new();
+        loop {
+            let (id, rx) = handle.register_request().unwrap();
+            waiting.push(rx);
+            if handle
+                .send_request_value("custom/other".to_string(), None, id)
+                .is_err()
+            {
+                break;
+            }
+        }
+        let (id, _refused_rx) = handle.register_request().unwrap();
+        assert!(
+            handle
+                .send_request_value(COMMAND.to_string(), None, id)
+                .is_err()
+        );
+        assert_eq!(router.unanswered_commands(), 2);
     }
 
     #[test]
