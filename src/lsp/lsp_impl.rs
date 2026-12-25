@@ -1348,6 +1348,9 @@ impl LanguageServer for Kakehashi {
 mod discovery_lifecycle_tests;
 
 #[cfg(test)]
+mod request_order_tests;
+
+#[cfg(test)]
 mod settings_reload_tests;
 
 #[cfg(test)]

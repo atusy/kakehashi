@@ -390,18 +390,16 @@ Requests for the host document itself follow host-document-bridge.
 
 The rule compares texts inside the bridge. It does not cover:
 
-- **A request that overtakes its own edit.** An edit waits for the document
-  notifications before it and while something else works on the document under its
-  edit lock, and a request the client sent after the edit can run first. It then
-  reads the previous text, which is still current, and is answered for it. Known
-  ways to get there include a key that arrives before the previous edit has been
-  forwarded, such as a held key in a document with hundreds of blocks; a key right
-  after a save, whose handling includes a wait for the parse; and, rarely, a key
-  that arrives just when the debounced diagnostics for the previous edit start or
-  publish. This concerns hover,
-  completion, signature help, on-type formatting and the other requests that are
-  not ordered behind edits on arrival. Range formatting and diagnostic pulls, for
-  example, are.
+- **An edit that is applied too late.** A request about a document waits at the
+  ingress gate for the edit in front of it. Hover, completion, signature help,
+  on-type formatting and the other requests that wait for that edit only do so for
+  at most 200 ms after they arrive (see per-document-parse-scheduler). After that
+  they take the document as it is. Usually that is the previous text, which is
+  still current, so they are answered for it. An edit can be that late while
+  something else holds the document's edit lock, such as the re-opening of a
+  respawned server's documents, or while it is queued behind a slow save, open or
+  close. Range formatting and diagnostic pulls, for example, wait for all earlier
+  edits without this limit.
 - **A client that moves on** after sending the request. Only the client can tell.
 - **A configuration reload during an edit's forwarding.** The forwarding can
   finish after a newer request and put the older block text back until the
