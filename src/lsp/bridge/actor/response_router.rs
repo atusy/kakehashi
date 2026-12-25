@@ -310,9 +310,9 @@ impl ResponseRouter {
             .len()
     }
 
-    /// The latest text sequence that an edit arriving from the server now is
-    /// surely not older than, as far as the bridge can tell: a text sent behind
-    /// a command that the server still runs may be unknown to that command.
+    /// The latest text sequence that an edit arriving from the server now can be
+    /// taken to know: a text sent behind a command that the server still runs may
+    /// be unknown to that command.
     pub(in crate::lsp::bridge) fn edit_text_sequence(&self) -> u64 {
         let state = self
             .state

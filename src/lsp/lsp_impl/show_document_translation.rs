@@ -164,7 +164,7 @@ impl ShowDocumentTranslator {
         region_id: &str,
     ) -> Option<RegionOffset> {
         // Read before the geometry, for the reason given in
-        // `ApplyEditTranslator::translate`.
+        // `ApplyEditTranslator::translate_arrived_at`.
         let sent = self
             .bridge
             .last_sent(virtual_uri, connection, connection_generation)?;

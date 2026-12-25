@@ -425,7 +425,7 @@ The decision therefore **separates three concerns that today all ride the tracke
   exclusive lock, the same lock the `didChange` edit-shift takes. The latch is
   necessary but not sufficient on its own: it must belong to the version the
   pass works on. `didChange` shifts the tracker and bumps `content_version`
-  under one guard of the document (`DocumentStore::apply_edit`), and the pass
+  under one guard of the document (`DocumentStore::change`), and the pass
   captures the latch **and** validates liveness + lifetime + currency
   (incarnation and `parsed_version == content_version`) under one guard too
   (`mint_epoch_at_revision`). It therefore never sees half an edit, and

@@ -40,10 +40,12 @@
 //! **Unversioned edits** do not say which text they are for. One is refused if
 //! the present text was sent only after the edit had arrived, or behind a
 //! command (`workspace/executeCommand`) that the server had not answered by
-//! then: a command can go on working with the text it started from. If the user
-//! runs a command and does not type, no text is sent behind it, and its edit
-//! goes through. A second edit from the same command is refused once the first
-//! has changed the block, because it could be for the text from before.
+//! then: a command can go on working with the text it started from. Nothing
+//! tells which command an edit belongs to, so each unanswered one counts, for
+//! any block on that connection. If the user runs a command and does not type,
+//! no text is sent behind it, and its edit goes through. A second edit from the
+//! same command is refused once the first has changed the block, because it
+//! could be for the text from before.
 //!
 //! What remains unseen: an unversioned edit that the server starts on its own,
 //! or sends after answering the command, and that crosses a `didChange`; and an
@@ -339,7 +341,7 @@ impl ApplyEditTranslator {
     /// Unversioned edits (`version: null`) and the `changes` map (which
     /// carries no versions) have nothing to validate here — the spec defines a
     /// missing version as "apply without a version check"; the text check in
-    /// [`Self::translate`] still applies to them. A VERSIONED entry
+    /// [`Self::translate_arrived_at`] still applies to them. A VERSIONED entry
     /// is validated even with an EMPTY edit vector: per spec the version is a
     /// per-document precondition on the whole apply, so a downstream may send
     /// `edits: []` purely to assert "only apply the rest if this document is
@@ -411,8 +413,10 @@ impl ApplyEditTranslator {
 /// (no-op virtual entries via [`remove_empty_virtual_entries`], foreign
 /// no-op entries via the transform), which shifts the indices of everything
 /// after them, so a `failedChange` computed by the editor against the
-/// forwarded array would misindex the downstream's original array. It never
-/// reorders or inserts, so an unchanged count means the indices still align.
+/// forwarded array would misindex the downstream's original array. It leaves
+/// the entries of a `documentChanges` array in order and inserts none, so an
+/// unchanged count means the indices still align. A `changes` map, which has no
+/// indices, counts as 0 until [`pin_to_host_version`] makes an array of it.
 pub(super) fn document_change_count(params: &ApplyWorkspaceEditParams) -> usize {
     match &params.edit.document_changes {
         None => 0,
