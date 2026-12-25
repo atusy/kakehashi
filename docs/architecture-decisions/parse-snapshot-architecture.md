@@ -115,19 +115,27 @@ remain until their callers migrate. The contracts are distinct:
   `parsed_version` and releases waiting readers (who then fall through to their
   empty / `null` / `ContentModified` paths), which the old boolean `has_tree`
   could not express.
-- A reload that invalidates the open documents (`Document::invalidate_parse`; the
-  reload after an install does not) takes two versions: it publishes a tree-less
+- A reload that invalidates the open documents (`Document::invalidate_parse`; a
+  finished install does not) takes two versions: it publishes a tree-less
   placeholder at the first and leaves the document at the second. The placeholder
   trails the document, so a reader needs no case of its own for it and treats it
   as it treats an edit whose reparse is pending. What a reader does have to know
-  is that a reload retires languages loaded on demand: one that looks its language
-  up before it waits can find none, or another one that the path points to, until
-  the document's own language has been loaded again. No parse ever reads the
+  is that such a reload retires languages loaded on demand: one that looks its
+  language up before it waits can find none, or another one that the path points
+  to, until the document's own language has been loaded again. No parse ever reads the
   placeholder's version, so the equal-version arm below cannot attach a tree
   parsed before the reload, and the reparse replaces the placeholder whether or
   not it produces a tree. Stamping
   the placeholder at the document's own version made it look like a finished
   parse without a tree, and readers answered `null` or no tokens (#923).
+- A finished install retires nothing. It only adds and replaces: what differs on
+  disk is worked out on a scratch copy, and only that is published, so no request
+  finds another language gone (`src/language/coordinator/install_reload.rs`). A
+  query that can no longer be read keeps answering, and a loaded grammar stays,
+  because the open trees belong to it and an install reparses only the documents
+  that waited for it. The next reload that invalidates the documents settles both,
+  except for a parser file replaced at the same path: a process maps it only once,
+  so that takes a restart.
 - `parsed_version` is the document content version consumed by the parse;
   `current_incarnation` is the per-lifetime guard. The separately retained
   watermark tracks ingress writer tickets, which are not content versions.
@@ -183,7 +191,7 @@ currency verdict, recording the former once in a `OnceLock` outside the compute
 work unit so a contained panic after the hand-off cannot lose it.
 
 The bridge and whole-document region views are one `ResolvedRegions` value
-with one settings generation. They become available together; independent
+with one token generation. They become available together; independent
 optional fields would permit partial publication and conflicting stamps that
 no populate pass produces. `None` means unavailable (also after skipped or
 cancelled resolution), not a promise that a later publish will complete it.
@@ -196,7 +204,7 @@ pair the old text/tree with new regions. Generation mismatch preserves inline
 fallback rather than turning an unavailable result into a definitive empty one.
 
 Whole-document requests also check that the host parser is published and no
-query reload is in progress, then recheck the reload flag and settings generation
+query reload is in progress, then recheck the reload flag and token generation
 after reading or resolving regions. This applies to cached regions too: a parse
 can publish old-query regions under a transitional generation. An unavailable
 read makes the one-shot virtual layer return `ContentModified`. Under `preferred`,
@@ -206,8 +214,8 @@ as complete. A settled language without an injection query returns an empty
 region set. Pull diagnostics retains degraded-answer debt instead of
 marking the document covered. Its immediate recovery check requires settled
 queries as well as a current tree. An unsettled recovery check also starts one
-reload-completion waiter for the current document lifetime, because
-auto-install reloads do not reparse other hosts. The initial read may have been
+reload-completion waiter for the current document lifetime, because a finished
+install does not reparse other hosts. The initial read may have been
 tree-less even though its parse finished before debt registration. The waiter
 reloads a missing host parser and requests recovery once geometry is readable;
 a still-pending parse retains the post-parse recovery path. The waiter survives
@@ -371,16 +379,16 @@ The decision therefore **separates three concerns that today all ride the tracke
   and is not claimed to be — an edit that inserts a region renumbers ordinals.
 - **Cross-edit token reuse** (the injection-token-cache-reuse benefit): the cache
   is already content-validated at read (its entry carries `validity_hash` = content
-  ⊕ language, and the settings `generation`), but its *key* is today the tracker
+  ⊕ language, and the token `generation`), but its *key* is today the tracker
   ULID. The change is to **drop `region_id` from the key** — key on the content
   identity (implemented as `(uri, validity_hash)`, the content ⊕ resolved-language
-  fold), keeping the settings `generation` as entry metadata checked at read, not
+  fold), keeping the token `generation` as entry metadata checked at read, not
   as a key component. The key **must stay stable
   across edits** for reuse to work, so it must not include anything that turns over
-  per edit; the `generation` here is the **config/settings epoch** (bumped only on a
-  settings reload, the #530 discipline — *not* the per-edit parse-run counter), so a
-  byte-identical region reuses across edits and is invalidated only on a real config
-  change. Two snapshots' byte-identical regions thus reuse tokens without any stable
+  per edit; the `generation` here is the **epoch of the settings and queries** (bumped by
+  a settings reload and by every finished install, the #530 discipline — *not* the
+  per-edit parse-run counter), so a byte-identical region reuses across edits and is
+  invalidated only by one of these. Two snapshots' byte-identical regions thus reuse tokens without any stable
   id. That in turn reworks **eviction** — and this companion decision is now
   **implemented**: the key is `(uri, validity_hash)` (content ⊕ resolved
   language, one shared fold), spatial `invalidate_for_edits` is deleted

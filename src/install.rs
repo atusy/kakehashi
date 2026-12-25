@@ -78,6 +78,27 @@ pub(crate) fn test_data_dir() -> PathBuf {
     .clone()
 }
 
+/// The parser library of a test language, or `None` where there is none and a
+/// test has to skip: a build without network, such as the Nix package, neither
+/// has the grammars nor can download them.
+#[cfg(test)]
+pub(crate) fn test_parser(language: &str) -> Option<PathBuf> {
+    let library = format!("parser/{language}.{}", std::env::consts::DLL_EXTENSION);
+    let grammars = std::env::var_os("TREE_SITTER_GRAMMARS")
+        .map_or_else(|| PathBuf::from("deps/tree-sitter"), PathBuf::from)
+        .join(&library);
+    let parser = if grammars.exists() {
+        grammars
+    } else {
+        test_data_dir().join(&library)
+    };
+    if !parser.exists() {
+        eprintln!("skipping: {language} parser not built");
+        return None;
+    }
+    Some(parser)
+}
+
 /// Test-support helpers exposed to integration tests under `tests/`.
 ///
 /// Gated to test-only builds: lib unit tests reach it via `cfg(test)`, and

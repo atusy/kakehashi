@@ -408,7 +408,7 @@ impl Kakehashi {
         let replay_layer = parsed.clone();
 
         // Snapshot read, derivation, and publication must share the same reload
-        // transaction as post-install search-path updates, or either path can
+        // transaction as the search-path update of an install, or either path can
         // overwrite a concurrent update derived from a stale snapshot. The root
         // read below is part of that: `didChangeWorkspaceFolders` stores a new
         // root inside this same transaction, and anchoring against a root read

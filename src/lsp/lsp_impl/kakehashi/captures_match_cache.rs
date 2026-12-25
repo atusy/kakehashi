@@ -575,7 +575,7 @@ mod tests {
         );
         assert!(
             cache.get_host(&uri, "highlights", 111, 8).is_none(),
-            "settings generation mismatch must miss"
+            "token generation mismatch must miss"
         );
         assert!(
             cache.get_host(&uri, "locals", 111, 7).is_none(),
@@ -606,7 +606,7 @@ mod tests {
 
         assert!(
             cache.get_layer(&uri, 1, 8).is_none(),
-            "settings generation mismatch must miss"
+            "token generation mismatch must miss"
         );
     }
 

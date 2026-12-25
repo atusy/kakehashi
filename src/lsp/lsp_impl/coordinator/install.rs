@@ -10,8 +10,7 @@ use crate::lsp::bridge::BridgeCoordinator;
 use crate::lsp::cache::CacheCoordinator;
 use crate::lsp::client::ClientNotifier;
 use crate::lsp::lsp_impl::{
-    Kakehashi, ReloadLanguageState, ReloadTrigger, SettingsReloadInput,
-    apply_shared_settings_locked, build_notifier, lock_settings_reload,
+    InstallApplied, Kakehashi, apply_install, build_notifier, lock_settings_reload,
 };
 use crate::lsp::settings_manager::SettingsManager;
 use tower_lsp_server::Client;
@@ -193,6 +192,7 @@ impl InstallCompletion {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct InstallCoordinator {
     client: Client,
     language: std::sync::Arc<LanguageCoordinator>,
@@ -418,7 +418,8 @@ impl InstallCoordinator {
             // A lock held exclusively by an install (staging or publishing)
             // or an uninstall is not evidence of a missing language. Leave the answer
             // to a later pass instead of spawning an install that would find
-            // nothing to do and still reload every document's queries.
+            // nothing to do and still read every language again and refresh every
+            // document.
             QueryChainState::Busy => {
                 self.auto_install
                     .forget_query_dependency_check(language, check.generation);
@@ -512,10 +513,11 @@ impl InstallCoordinator {
         if let Some(data_dir) = result.outcome.data_dir().cloned() {
             // The install is the retry; one whose parser then cannot be
             // loaded records itself as a failure again (see
-            // `reload_language_after_install`).
+            // `apply_finished_install`).
             self.auto_install
                 .resolve_query_repair_retry(language, failure_revision);
-            parsed = self
+            let loaded;
+            (loaded, parsed) = self
                 .reload_language_after_install(
                     language,
                     &data_dir,
@@ -531,7 +533,7 @@ impl InstallCoordinator {
                 return InstallCompletion {
                     same_lifetime: true,
                     parsed,
-                    queries_reloaded: true,
+                    queries_reloaded: loaded,
                 };
             }
             drop(result);
@@ -576,13 +578,14 @@ impl InstallCoordinator {
             if let Some(data_dir) = terminal.data_dir()
                 && self.same_document_incarnation(&uri, expected_incarnation)
             {
+                let mut queries_reloaded = query_repair;
                 if query_repair && !completion_token.owner_settled() {
                     // A cancelled owner may publish its successful install
                     // outcome before reloading. Refresh explicitly rather than
                     // treating a terminal artifact outcome as a query-store ack.
                     // An owner that completed the claim itself already
                     // reloaded; repeating it would refresh every document again.
-                    parsed = self
+                    (queries_reloaded, parsed) = self
                         .reload_language_after_install(
                             language,
                             data_dir,
@@ -607,14 +610,14 @@ impl InstallCoordinator {
                     return InstallCompletion {
                         same_lifetime: true,
                         parsed,
-                        queries_reloaded: query_repair,
+                        queries_reloaded,
                     };
                 }
                 if request.allow_recovery {
                     // The queries were reloaded (by the owner or above); the
                     // retry only needs a tree. Letting it re-decide keeps a
                     // repair request from owning another install and a second
-                    // workspace-wide reload. The reload it would skip already
+                    // refresh of every document. The reload it would skip already
                     // happened, so its completion still authorizes downstream
                     // work for the repaired queries.
                     let mut retried = Box::pin(self.maybe_auto_install_language(
@@ -629,7 +632,7 @@ impl InstallCoordinator {
                         },
                     ))
                     .await;
-                    retried.queries_reloaded |= query_repair;
+                    retried.queries_reloaded |= queries_reloaded;
                     return retried;
                 }
                 return InstallCompletion::default();
@@ -678,6 +681,9 @@ impl InstallCoordinator {
     /// The re-parse re-reads the latest store text itself
     /// ([`reparse_installed_document`](ParseCoordinator::reparse_installed_document)),
     /// so no open-time text is threaded here.
+    ///
+    /// Also returns whether the language was loaded. That it can be used does
+    /// not say so: an older version stays in use when the load panics.
     pub(crate) async fn reload_language_after_install(
         &self,
         language: &str,
@@ -685,42 +691,34 @@ impl InstallCoordinator {
         uri: Url,
         is_injection: bool,
         expected_incarnation: Option<u64>,
-        claim: Option<&mut InstallResult>,
-    ) -> Option<super::parse::ParseLineage> {
-        let reload = lock_settings_reload().await;
-        let settings_snapshot = self.settings_manager.load_settings_pair();
-        let (updated_raw_settings, updated_settings) = updated_settings_after_install(
-            &settings_snapshot.raw_settings,
-            &settings_snapshot.settings,
-            data_dir,
-        );
-
-        self.apply_raw_settings_locked(&reload, updated_raw_settings, updated_settings)
-            .await;
-
-        let load_result = self.language.ensure_language_loaded_async(language).await;
-        let global_loaded = self.language.has_parser_available(language);
-        if !global_loaded && let Some(expected_incarnation) = expected_incarnation {
-            self.documents
-                .publish_giveup_snapshot(&uri, expected_incarnation);
+        mut claim: Option<&mut InstallResult>,
+    ) -> (bool, Option<super::parse::ParseLineage>) {
+        // From here on, the install reaches the languages, the waiters and the
+        // client even if the request that owns it is cancelled. Cancelled
+        // earlier, it leaves the reload to a waiter or to the next need.
+        let task = {
+            let this = self.clone();
+            let language = language.to_string();
+            let data_dir = data_dir.to_path_buf();
+            let uri = uri.clone();
+            let claim = claim.as_deref_mut().map(InstallResult::hand_over_claim);
+            tokio::spawn(async move {
+                this.apply_finished_install(&language, &data_dir, &uri, expected_incarnation, claim)
+                    .await
+            })
+        };
+        let global_loaded = task.await.unwrap_or_else(|error| {
+            log::error!(
+                target: "kakehashi::install",
+                "Applying the install of {language:?} did not finish: {error}"
+            );
+            false
+        });
+        if !global_loaded && let Some(claim) = claim {
+            claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
         }
-        if let Some(claim) = claim {
-            if !global_loaded {
-                claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
-                // An owned install that cannot be loaded failed like any
-                // other: it waits for a retry.
-                self.auto_install
-                    .record_query_repair_failure(language, self.cache.semantic_token_generation());
-            }
-            claim.complete_claim();
-        }
-        drop(reload);
 
-        self.notifier()
-            .log_language_events(&load_result.events)
-            .await;
-
-        if global_loaded && !is_injection {
+        let parsed = if global_loaded && !is_injection {
             // Resurrection-safe, off-ingress reparse: re-detects the language from
             // the current document lifetime and persists through a non-inserting
             // `install_parse`, so a didClose/reopen during the install can't receive a tree for
@@ -731,34 +729,89 @@ impl InstallCoordinator {
                 .await
         } else {
             None
-        }
+        };
+        (global_loaded, parsed)
     }
 
-    async fn apply_raw_settings_locked(
+    /// Load what an install put on disk, settle its claim, and tell the client.
+    /// Returns whether the language can be used now.
+    async fn apply_finished_install(
         &self,
-        reload: &tokio::sync::MutexGuard<'static, ()>,
-        raw_settings: crate::config::RawWorkspaceSettings,
-        settings: WorkspaceSettings,
-    ) {
-        let _outcome = apply_shared_settings_locked(
-            reload,
-            &self.client,
-            ReloadLanguageState {
-                language: &self.language,
-                parser_pool: &self.parser_pool,
-                documents: &self.documents,
-                trigger: ReloadTrigger::Install,
-                reload_required: false,
-            },
-            &self.settings_manager,
-            &self.cache,
-            &self.bridge,
-            SettingsReloadInput {
-                raw_settings: Some(raw_settings),
-                settings,
-            },
-        )
-        .await;
+        language: &str,
+        data_dir: &std::path::Path,
+        uri: &Url,
+        expected_incarnation: Option<u64>,
+        claim: Option<InstallResult>,
+    ) -> bool {
+        let reload = lock_settings_reload().await;
+        let settings_snapshot = self.settings_manager.load_settings_pair();
+        let (updated_raw_settings, updated_settings) = updated_settings_after_install(
+            &settings_snapshot.raw_settings,
+            &settings_snapshot.settings,
+            data_dir,
+        );
+        let added_search_path = (updated_settings.search_paths
+            != settings_snapshot.settings.search_paths)
+            .then_some(updated_raw_settings);
+
+        let coordinator = std::sync::Arc::clone(&self.language);
+        let parser_pool = std::sync::Arc::clone(&self.parser_pool);
+        let cache = std::sync::Arc::clone(&self.cache);
+        let settings_manager = std::sync::Arc::clone(&self.settings_manager);
+        let installed = language.to_string();
+        let applied = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert_ne!(installed, tests::PANICS_ON_LOAD);
+            apply_install(
+                &coordinator,
+                &parser_pool,
+                &cache,
+                &settings_manager,
+                &updated_settings,
+                added_search_path,
+                &installed,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| {
+            // How far it came is unknown, so nothing built until now may count
+            // as current.
+            self.cache.bump_semantic_token_generation();
+            InstallApplied {
+                load_events: vec![
+                    crate::language::LanguageEvent::log(
+                        crate::language::LanguageLogLevel::Error,
+                        format!("Loading {language:?} after its install did not finish: {error}"),
+                    ),
+                    crate::language::LanguageEvent::semantic_tokens_refresh(language),
+                ],
+                loaded: false,
+            }
+        });
+        if !applied.loaded
+            && let Some(expected_incarnation) = expected_incarnation
+        {
+            self.documents
+                .publish_giveup_snapshot(uri, expected_incarnation);
+        }
+        if !applied.loaded {
+            // An install that cannot be loaded failed like any other: it waits
+            // for a retry.
+            self.auto_install
+                .record_query_repair_failure(language, self.cache.semantic_token_generation());
+        }
+        if let Some(mut claim) = claim {
+            if !applied.loaded {
+                claim.outcome = crate::lsp::auto_install::InstallOutcome::Failed;
+            }
+            claim.complete_claim();
+        }
+        drop(reload);
+
+        self.notifier()
+            .log_language_events(&applied.load_events)
+            .await;
+        applied.loaded
     }
 
     fn notifier(&self) -> ClientNotifier<'_> {
@@ -810,6 +863,9 @@ mod tests {
     use std::path::Path;
     use std::task::Poll;
     use tower_lsp_server::LspService;
+
+    /// An installed language whose load panics.
+    pub(super) const PANICS_ON_LOAD: &str = "panics_on_load";
 
     #[tokio::test]
     async fn parser_loaded_by_discovery_still_gets_a_first_dependency_check() {
@@ -1246,6 +1302,61 @@ mod tests {
         );
     }
 
+    /// The old parser and tree still answer after a load that panicked, but
+    /// the documents must not be processed as if they had the new queries.
+    #[rstest::rstest]
+    #[case::the_owner(true)]
+    #[case::a_waiter_for_a_cancelled_owner(false)]
+    #[tokio::test]
+    async fn a_reload_that_panicked_has_not_reloaded_the_queries(#[case] owner: bool) {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register(PANICS_ON_LOAD.into(), tree_sitter_rust::LANGUAGE.into());
+        let uri = Url::parse("file:///workspace/panics.md").unwrap();
+        let incarnation = server
+            .documents
+            .insert(uri.clone(), String::new(), None, None);
+        let success = crate::lsp::auto_install::InstallOutcome::Success {
+            data_dir: "/installed".into(),
+        };
+        let install = server.install_coordinator();
+        let mut repair = Box::pin(install.maybe_auto_install_language(
+            PANICS_ON_LOAD,
+            uri,
+            true,
+            Some(incarnation),
+            InstallRequest::new(true),
+        ));
+
+        let completion = if owner {
+            server
+                .auto_install
+                .script_next_install(PANICS_ON_LOAD, success);
+            repair.await
+        } else {
+            let claim = server.auto_install.begin_test_claim(
+                PANICS_ON_LOAD,
+                query_dependency_paths(&server.settings_manager.load_settings(), PANICS_ON_LOAD),
+            );
+            assert!(futures::poll!(&mut repair).is_pending());
+            claim.publish_without_reload(success);
+            repair.await
+        };
+
+        assert!(completion.same_lifetime);
+        assert!(!completion.queries_reloaded);
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(PANICS_ON_LOAD, server.cache.semantic_token_generation()),
+            "the repair must wait for a retry"
+        );
+    }
+
     #[tokio::test]
     async fn query_repair_request_survives_a_siblings_publication() {
         let (service, _socket) = LspService::new(Kakehashi::new);
@@ -1329,7 +1440,7 @@ mod tests {
             .reparse_installed_document(uri.clone(), "rust", Some(incarnation))
             .await
             .expect("initial parse");
-        let parsed = server
+        let (loaded, parsed) = server
             .install_coordinator()
             .reload_language_after_install(
                 "rust",
@@ -1340,6 +1451,7 @@ mod tests {
                 None,
             )
             .await;
+        assert!(loaded);
         assert!(parsed.is_none(), "reload retains the current tree");
         let mut completion = InstallCompletion {
             same_lifetime: true,
@@ -1670,6 +1782,282 @@ mod tests {
         );
     }
 
+    /// A client can cancel the request whose install is loading. The language
+    /// must become usable all the same, and those who wait must hear of it.
+    #[tokio::test]
+    async fn an_install_is_applied_although_its_request_is_cancelled() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        let language = "missing";
+        let install = server.install_coordinator();
+        let mut result = server.auto_install.begin_test_result(
+            language,
+            crate::lsp::auto_install::InstallOutcome::Success {
+                data_dir: std::path::PathBuf::from("/installed"),
+            },
+        );
+        let waiter = server
+            .auto_install
+            .try_install(language, Vec::new())
+            .await
+            .completion
+            .clone()
+            .expect("the install is still claimed");
+        let load_generation = server.language.load_generation();
+        let token_generation = server.cache.semantic_token_generation();
+
+        let busy = lock_settings_reload().await;
+        let mut request = Box::pin(install.reload_language_after_install(
+            language,
+            Path::new("/installed"),
+            Url::parse("file:///workspace/missing.txt").unwrap(),
+            true,
+            None,
+            Some(&mut result),
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(request);
+        drop(result);
+        drop(busy);
+
+        let mut receiver = waiter.receiver.clone();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            receiver.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the claim must be settled")
+        .unwrap()
+        .clone();
+        assert!(waiter.owner_settled());
+        assert_eq!(
+            outcome,
+            Some(crate::lsp::auto_install::InstallOutcome::Failed),
+            "nothing is there to load"
+        );
+        assert!(server.language.load_generation() > load_generation);
+        assert!(server.cache.semantic_token_generation() > token_generation);
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(language, server.cache.semantic_token_generation())
+        );
+        // The refresh goes the same way, but only to a client that supports it.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !format!("{:?}", socket.next().await.unwrap()).contains(language) {}
+        })
+        .await
+        .expect("the client must hear that the load failed");
+    }
+
+    /// A search path that holds a Lua parser without queries, or `None` where
+    /// the test has to skip.
+    fn lua_search_path() -> Option<tempfile::TempDir> {
+        let parser = crate::install::test_parser("lua")?;
+        let library = format!("parser/lua.{}", std::env::consts::DLL_EXTENSION);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("parser")).unwrap();
+        std::fs::copy(parser, dir.path().join(&library)).unwrap();
+        Some(dir)
+    }
+
+    fn only_search_path(dir: &tempfile::TempDir) -> WorkspaceSettings {
+        WorkspaceSettings {
+            search_paths: vec![dir.path().to_string_lossy().into_owned()],
+            ..Default::default()
+        }
+    }
+
+    fn apply(
+        language: &LanguageCoordinator,
+        parser_pool: &std::sync::Mutex<DocumentParserPool>,
+        settings: &WorkspaceSettings,
+        installed: &str,
+    ) -> InstallApplied {
+        apply_install(
+            language,
+            parser_pool,
+            &CacheCoordinator::new(),
+            &SettingsManager::new(),
+            settings,
+            None,
+            installed,
+        )
+    }
+
+    /// A language without highlights asks for no refresh when it loads, but
+    /// documents may have it as an injection host.
+    #[test]
+    fn an_install_asks_for_a_refresh_whatever_the_language_brings() {
+        let Some(dir) = lua_search_path() else {
+            return;
+        };
+        let settings = only_search_path(&dir);
+        let language = LanguageCoordinator::new();
+        language.load_settings(&settings);
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+
+        let applied = apply(&language, &parser_pool, &settings, "lua");
+
+        assert!(applied.loaded);
+        assert!(applied.load_events.iter().any(|event| matches!(
+            event,
+            crate::language::LanguageEvent::SemanticTokensRefresh { .. }
+        )));
+    }
+
+    /// The parsers and queries in use are only replaced behind the fence of a
+    /// reload, so parsers checked out before do not return to the pool.
+    #[test]
+    fn an_install_gives_a_loaded_dependent_its_parents_new_queries() {
+        use crate::language::parser_pool::ParserCheckout;
+        let Some(dir) = lua_search_path() else {
+            return;
+        };
+        let write_highlights = |language: &str, text: &str| {
+            let queries = dir.path().join("queries").join(language);
+            std::fs::create_dir_all(&queries).unwrap();
+            std::fs::write(queries.join("highlights.scm"), text).unwrap();
+        };
+        write_highlights("lua", "; inherits: parent\n");
+        write_highlights("parent", "(identifier) @old\n");
+        let settings = only_search_path(&dir);
+        let language = LanguageCoordinator::new();
+        language.load_settings(&settings);
+        assert!(language.ensure_language_loaded("lua").success);
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+        let checked_out = || match parser_pool.lock().unwrap().acquire_versioned("lua") {
+            ParserCheckout::Acquired(_, generation) => generation,
+            _ => panic!("lua is loaded and nothing is reloading"),
+        };
+        let before = checked_out();
+
+        write_highlights("parent", "(identifier) @new\n");
+        apply(&language, &parser_pool, &settings, "parent");
+
+        assert_eq!(
+            language.highlight_query("lua").unwrap().capture_names(),
+            ["new"]
+        );
+        assert_ne!(checked_out(), before);
+    }
+
+    /// A retired grammar can still sit in the parser cache of a thread that
+    /// tokenized during the reload, or in the pool. The queries of the grammar installed in
+    /// its place do not belong to it.
+    #[test]
+    fn an_installed_grammar_replaces_the_cached_parsers() {
+        let (Some(removed), Some(installed)) = (lua_search_path(), lua_search_path()) else {
+            return;
+        };
+        let settings = only_search_path(&installed);
+        let language = LanguageCoordinator::new();
+        language.load_settings(&only_search_path(&removed));
+        assert!(language.ensure_language_loaded("lua").success);
+        language.load_settings(&settings);
+        let parsers = crate::analysis::semantic::ThreadLocalParserFactory::new(
+            language.language_registry_for_parallel(),
+        );
+        assert!(parsers.parse("lua", "x = 1", None).is_some());
+
+        let parser_pool = std::sync::Mutex::new(language.create_document_parser_pool());
+        let retired = parser_pool.lock().unwrap().acquire("lua").unwrap();
+        parser_pool.lock().unwrap().release("lua".into(), retired);
+
+        let applied = apply(&language, &parser_pool, &settings, "lua");
+
+        assert!(applied.loaded);
+        let installed = language
+            .language_registry_for_parallel()
+            .get("lua")
+            .unwrap();
+        let tree = parsers.parse("lua", "x = 1", None).unwrap();
+        assert!(*tree.language() == installed);
+        let pooled = parser_pool.lock().unwrap().acquire("lua").unwrap();
+        assert!(*pooled.language().unwrap() == installed);
+    }
+
+    /// Its queries are not reloaded then, whether or not an earlier version of
+    /// the language is in use.
+    #[tokio::test]
+    async fn an_install_whose_load_panics_has_failed() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        let server = service.inner();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register(PANICS_ON_LOAD.into(), tree_sitter_rust::LANGUAGE.into());
+        let mut result = server.auto_install.begin_test_result(
+            PANICS_ON_LOAD,
+            crate::lsp::auto_install::InstallOutcome::Success {
+                data_dir: std::path::PathBuf::from("/installed"),
+            },
+        );
+        let before = server.cache.semantic_token_generation();
+        let install = server.install_coordinator();
+        let reload = install.reload_language_after_install(
+            PANICS_ON_LOAD,
+            Path::new("/installed"),
+            Url::parse("file:///workspace/panics.txt").unwrap(),
+            true,
+            None,
+            Some(&mut result),
+        );
+        let told = async {
+            loop {
+                let message = socket.next().await.unwrap();
+                if format!("{message:?}").contains("did not finish") {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(reload, told)
+        })
+        .await
+        .expect("the client must be told");
+
+        let generation = server.cache.semantic_token_generation();
+        assert!(generation > before, "what was built before is out of date");
+        assert_eq!(
+            result.outcome,
+            crate::lsp::auto_install::InstallOutcome::Failed
+        );
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(PANICS_ON_LOAD, generation)
+        );
+    }
+
+    /// Publishing settings fences work in flight, such as the re-open of a
+    /// host document, and an install reparses no document to repair it.
+    #[tokio::test]
+    async fn reload_after_install_publishes_settings_only_for_a_new_search_path() {
+        let (service, mut socket) = LspService::new(Kakehashi::new);
+        // Unread messages would block the second install.
+        tokio::spawn(async move { while socket.next().await.is_some() {} });
+        let server = service.inner();
+        let install = async || {
+            server
+                .install_coordinator()
+                .reload_language_after_install(
+                    "missing",
+                    Path::new("/installed"),
+                    Url::parse("file:///workspace/missing.txt").unwrap(),
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+            server.settings_manager.settings_generation()
+        };
+        let before = server.settings_manager.settings_generation();
+        let added = install().await;
+        assert!(added > before, "the install directory is new");
+        assert_eq!(install().await, added, "it is known by now");
+    }
+
     #[tokio::test]
     async fn reload_failure_completes_claim_as_failed() {
         let (service, _socket) = LspService::new(Kakehashi::new);
@@ -1714,6 +2102,12 @@ mod tests {
         assert_eq!(
             claim.outcome,
             crate::lsp::auto_install::InstallOutcome::Failed
+        );
+        assert!(
+            server
+                .auto_install
+                .query_repair_failed(language, server.cache.semantic_token_generation()),
+            "the failure must count in the generation the reload ends in"
         );
         assert_eq!(
             completion.borrow_and_update().clone(),
@@ -1787,6 +2181,7 @@ mod tests {
         assert!(completion.same_lifetime);
         assert!(
             owner_parse
+                .1
                 .expect("owner produced a parse")
                 .matches(&server.documents.get(&first).unwrap())
         );

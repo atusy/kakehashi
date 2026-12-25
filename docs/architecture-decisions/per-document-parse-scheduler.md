@@ -197,8 +197,8 @@ refactor surface.
 Install is **not** a per-document operation the owner owns. `try_install` dedupes
 per language: the second document of the same uninstalled language gets an
 `AlreadyInstalling` outcome, while the install "winner" mutates **global** state
-(pushing the data dir into `search_paths`, re-applying settings, calling
-`ensure_language_loaded`). So the two operations are separated deliberately:
+(adding the data dir to the search paths if it is missing, publishing the
+languages that changed on disk, calling `ensure_language_loaded`). So the two operations are separated deliberately:
 
 - **Global install** — shared, deduplicated, deadline-bounded (see below), owned
   by a process-wide installer. The owner *subscribes* to its completion; it does

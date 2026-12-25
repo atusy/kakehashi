@@ -4,6 +4,8 @@ mod injection;
 mod interpolation;
 mod legend;
 mod parallel;
+#[cfg(test)]
+pub(crate) use parallel::ThreadLocalParserFactory;
 pub(crate) use parallel::invalidate_thread_local_parser_caches;
 mod range;
 mod token_collector;

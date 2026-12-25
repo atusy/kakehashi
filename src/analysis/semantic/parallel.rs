@@ -145,6 +145,11 @@ impl LruParserCache {
         self.order.push(language_id);
     }
 
+    fn remove(&mut self, language_id: &str) {
+        self.parsers.remove(language_id);
+        self.order.retain(|cached| cached != language_id);
+    }
+
     /// Check if language is cached.
     fn contains(&self, language_id: &str) -> bool {
         self.parsers.contains_key(language_id)
@@ -215,6 +220,13 @@ impl ThreadLocalParserFactory {
             let cache = &mut state.1;
 
             // Get or create parser for this language
+            if cache
+                .parsers
+                .get(language_id)
+                .is_some_and(|parser| self.registry.has_replaced(language_id, parser))
+            {
+                cache.remove(language_id);
+            }
             if !cache.contains(language_id) {
                 let language = self.registry.get(language_id)?;
                 let mut parser = Parser::new();
@@ -603,8 +615,8 @@ enum SingleDiscovery {
     /// The injection language/parser isn't loaded yet — a *transient* gap.
     /// The inline path taints `discovery_complete`; the producer path DROPS
     /// the region from the stored discovery (sound: the failed load is
-    /// negative-cached until a reload, which bumps the generation and
-    /// invalidates the store).
+    /// negative-cached until a settings reload or an install, and both bump
+    /// the generation and invalidate the store).
     Incomplete,
     /// The region is permanently invalid (out-of-bounds byte range) — nothing is
     /// dropped, so discovery stays complete.
@@ -945,9 +957,9 @@ fn rebuild_context<'a>(
 ///
 /// Regions whose language/parser isn't loaded are DROPPED from the stored
 /// discovery rather than tainting it: the inline path would produce no tokens
-/// for them either, and the failed load is negative-cached until a reload —
-/// which bumps the generation, invalidating this discovery — so the store can
-/// never mask a later-loadable region.
+/// for them either, and the failed load is negative-cached until a settings
+/// reload or an install — both bump the generation, invalidating this
+/// discovery — so the store can never mask a later-loadable region.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn build_document_discovery(
@@ -1062,9 +1074,9 @@ pub(crate) fn build_document_discovery_cancellable(
             // inline path's own drop of that region — the reuse output stays
             // byte-identical. Storing (rather than the reference impl's
             // never-store-partial taint) is sound because a failed load can
-            // only become a success through a settings/post-install reload
-            // (`ensure_language_loaded` negative-caches failures until
-            // `load_settings`), and that reload bumps the semantic-token
+            // only become a success through a settings reload or an install
+            // (`ensure_language_loaded` negative-caches failures until one of
+            // them), and both bump the semantic-token
             // generation — which invalidates this discovery and forces the
             // inline re-discovery that picks the region back up.
             SingleDiscovery::Incomplete => {}
@@ -1421,7 +1433,7 @@ pub(crate) fn collect_injection_tokens_parallel(
     const PARALLEL_THRESHOLD: usize = 4;
 
     // Resolve cache hits before the fan-out (#529, read half): an eligible region
-    // whose content hash and settings generation still match a stored entry is
+    // whose content hash and token generation still match a stored entry is
     // re-anchored to its current host line and never re-tokenized; only misses go
     // to the Rayon workers. Eligibility comes from each context's `region_cache`:
     // computed fresh when contexts were discovered inline, or carried in the owned
@@ -3704,8 +3716,8 @@ local b = 2
     /// DROPPED from the stored discovery — matching the inline path, which
     /// drops it too, so reuse output stays byte-identical. Storing (rather
     /// than the former never-store-partial taint) is sound because a failed
-    /// load is negative-cached until a settings/post-install reload, and that
-    /// reload bumps the semantic-token generation, invalidating this
+    /// load is negative-cached until a settings reload or an install, and both
+    /// bump the semantic-token generation, invalidating this
     /// discovery. Here EVERY region is unresolvable, so the stored discovery
     /// is present but empty.
     #[test]

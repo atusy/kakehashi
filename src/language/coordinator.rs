@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tree_sitter::Language;
 
+mod install_reload;
+
 /// How many failed language loads are remembered (see
 /// `LanguageCoordinator::failed_loads`). Every one is re-read by each reload
 /// trial, and names can come from document text (code-fence info strings).
@@ -78,44 +80,54 @@ pub(crate) struct LanguageCoordinator {
     /// re-scanning the filesystem. Validity lives in the READ: an entry only
     /// suppresses when its generation equals the current one, so an insert
     /// racing a reload (any check-then-insert window) lands inert instead of
-    /// re-poisoning — no clear-vs-store ordering to get right. The clear on
-    /// `load_settings` is memory hygiene, not the correctness mechanism.
+    /// re-poisoning — no clear-vs-store ordering to get right.
     failed_loads: dashmap::DashMap<String, u64>,
     /// Serializes [`Self::record_failed_load`]'s bound check with its insert.
     failed_load_bound: Mutex<()>,
-    /// Explicit configured parser failures override same-generation dynamic
-    /// discovery. This closes the reload window where fallback publication can
-    /// race ahead of validating `languages.<id>.parser`.
+    /// Explicit configured parser failures override dynamic discovery for as
+    /// long as they stand (see [`Self::registrations_valid_from`]). This closes
+    /// the reload window where fallback publication can race ahead of
+    /// validating `languages.<id>.parser`.
     configured_load_failures: dashmap::DashMap<String, u64>,
-    /// Reload-scoped registry entries, tagged with the settings generation that
+    /// Reload-scoped registry entries, tagged with the load generation that
     /// resolved their library path. Manually pre-registered/built-in entries are
-    /// untagged; configured and dynamically discovered parsers must match the
-    /// current generation before they are cache hits.
+    /// untagged; configured and dynamically discovered parsers are cache hits
+    /// only from [`Self::registrations_valid_from`] on.
     reload_scoped_registrations: dashmap::DashMap<String, u64>,
     /// Original query kinds displaced by configured overrides on untagged
     /// built-in registrations. Keeping each kind separately lets a partial
     /// override preserve and later restore all other built-in query kinds.
     builtin_queries: dashmap::DashMap<(String, QueryKind), Arc<tree_sitter::Query>>,
-    /// Serializes settings-generation changes with registry publication so a
-    /// load resolved under an old configuration cannot overwrite or retag a
-    /// parser registered by a newer reload.
+    /// Serializes load-generation changes with registry publication so a load
+    /// resolved under an old configuration, or before an install, cannot
+    /// overwrite or retag a parser registered since.
     registration_lock: Mutex<()>,
     /// Makes each config/query/registry reload one state transition. Without
-    /// this, concurrent didChangeConfiguration and post-install reloads can
+    /// this, a concurrent didChangeConfiguration and a finished install could
     /// combine one settings payload's languages with another's search paths.
     settings_reload_lock: Mutex<()>,
-    /// Bumped by every `load_settings` (the only event that can make a
-    /// failed load succeed) before the hygiene clear. Read-validated against
+    /// Bumped by every `load_settings` and every finished install (the only
+    /// events that can make a failed load succeed). Read-validated against
     /// `failed_loads` entries; see there.
     load_generation: std::sync::atomic::AtomicU64,
+    /// The oldest [`load_generation`](Self::load_generation) whose
+    /// registrations and configured failures still stand. `load_generation`
+    /// answers whether a running load may publish and whether a recorded
+    /// failure still counts; this answers whether what is registered is valid.
+    registrations_valid_from: std::sync::atomic::AtomicU64,
+    /// An install changed how a language in use is injected. It leaves the open
+    /// documents alone, so what depends on their regions (documents opened on
+    /// language servers, diagnostics) waits for the next edit or reload, and
+    /// the comparison with the disk no longer shows it.
+    injections_replaced_by_install: std::sync::atomic::AtomicBool,
     /// Single-flight marker for [`ensure_language_loaded_async`](Self::ensure_language_loaded_async):
     /// a language with an in-flight first load has an entry here, so a
     /// concurrent request for the same language parks on the winner's
     /// `Notify` instead of independently dlopen-ing the parser and
     /// recompiling its queries (#575). Scoped to the async entry point only
     /// — the synchronous `ensure_language_loaded` (called from non-tokio
-    /// contexts: the ComputePool-run selection-range walk, tests) does not
-    /// participate, so a sync caller racing an async one on the same
+    /// contexts: the ComputePool-run selection-range walk, a finished install,
+    /// tests) does not participate, so a sync caller racing an async one on the same
     /// language can still duplicate the load once; narrower than the
     /// pre-#575 free-for-all, and the common case (an LSP request burst)
     /// goes exclusively through the async path.
@@ -125,12 +137,13 @@ pub(crate) struct LanguageCoordinator {
     /// published back, so the query store's `Arc` identity tracks content: a
     /// reload can tell "re-read, unchanged" from "re-read, edited" without
     /// comparing sources. Holds `Weak`s, so it never keeps a replaced query
-    /// alive; dead entries are pruned on each settings load. Shared with
-    /// [`Self::scratch_sharing_caches`] copies.
+    /// alive; dead entries are pruned on each settings load and install. Shared
+    /// with [`Self::scratch_sharing_caches`] copies.
     compiled_queries: Arc<Mutex<CompiledQueries>>,
-    /// Set on a [`Self::scratch_sharing_caches`] copy: its load is a trial
-    /// whose events are discarded. It keeps the one warning a settings load
-    /// logs directly (deprecated `aliases`) out of the log; the query
+    /// Set on a [`Self::scratch_sharing_caches`] copy, whose load is not the
+    /// live one: a reload trial discards its events, and an install reports
+    /// those of the languages it changes. It keeps the one warning a settings
+    /// load logs directly (deprecated `aliases`) out of the log; the query
     /// loader's rare pattern-split and combination warnings still fire.
     is_trial: bool,
     /// The queries the latest [`Self::reload_would_change_languages`] trial
@@ -161,8 +174,8 @@ pub(crate) struct LanguageCoordinator {
 ///
 /// Such a load may have read its files before they changed and publish
 /// what it read after a reload trial compared the registrations: without a
-/// settings reload bumping the generation, nothing would reject that stale
-/// publication, so the trial must not call the files unchanged meanwhile.
+/// settings reload or an install bumping the generation, nothing would reject
+/// that stale publication, so the trial must not call the files unchanged meanwhile.
 struct DynamicLoadInFlight<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl<'a> DynamicLoadInFlight<'a> {
@@ -244,6 +257,8 @@ impl LanguageCoordinator {
             registration_lock: Mutex::new(()),
             settings_reload_lock: Mutex::new(()),
             load_generation: std::sync::atomic::AtomicU64::new(0),
+            registrations_valid_from: std::sync::atomic::AtomicU64::new(0),
+            injections_replaced_by_install: std::sync::atomic::AtomicBool::new(false),
             config_warnings: RwLock::new(Vec::new()),
             load_inflight: dashmap::DashMap::new(),
             compiled_queries: Arc::new(Mutex::new(HashMap::new())),
@@ -272,14 +287,10 @@ impl LanguageCoordinator {
             // publication as much as a registration is.
             let _in_flight = DynamicLoadInFlight::begin(&self.dynamic_loads_in_flight);
             let result = self.try_load_language_by_id(language_id, current_generation);
-            if self
-                .load_generation
-                .load(std::sync::atomic::Ordering::Acquire)
-                != current_generation
-            {
+            if self.load_overtaken(language_id, &result, current_generation) {
                 continue;
             }
-            if self.configured_load_failed(language_id, current_generation) {
+            if self.configured_load_failed(language_id) {
                 return LanguageLoadResult::default();
             }
             if !result.success {
@@ -287,6 +298,29 @@ impl LanguageCoordinator {
             }
             return result;
         }
+    }
+
+    /// Whether a load that began under `generation` has to be decided again.
+    ///
+    /// One that published before an install stands if the install left its
+    /// registration as it was. Deciding it again would find the registration
+    /// and lose what the load had to report. Where a settings load or an
+    /// install has replaced something since, that may be out of date.
+    fn load_overtaken(
+        &self,
+        language_id: &str,
+        result: &LanguageLoadResult,
+        generation: u64,
+    ) -> bool {
+        self.load_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+            && !(result.success
+                && self.still_stands(generation)
+                && self
+                    .reload_scoped_registrations
+                    .get(language_id)
+                    .is_some_and(|registered| *registered == generation))
     }
 
     /// Already-decided verdict for a load, or `None` when a real attempt is
@@ -304,10 +338,10 @@ impl LanguageCoordinator {
         language_id: &str,
         current_generation: u64,
     ) -> Option<LanguageLoadResult> {
-        if self.configured_load_failed(language_id, current_generation) {
+        if self.configured_load_failed(language_id) {
             return Some(LanguageLoadResult::default());
         }
-        if self.has_current_parser_registration(language_id, current_generation) {
+        if self.has_current_parser_registration(language_id) {
             return Some(LanguageLoadResult::success_with(Vec::new()));
         }
         if self
@@ -320,18 +354,26 @@ impl LanguageCoordinator {
         None
     }
 
-    fn configured_load_failed(&self, language_id: &str, current_generation: u64) -> bool {
+    fn configured_load_failed(&self, language_id: &str) -> bool {
         self.configured_load_failures
             .get(language_id)
-            .is_some_and(|generation| *generation == current_generation)
+            .is_some_and(|generation| self.still_stands(*generation))
     }
 
-    fn has_current_parser_registration(&self, language_id: &str, current_generation: u64) -> bool {
+    fn has_current_parser_registration(&self, language_id: &str) -> bool {
         self.language_registry.contains(language_id)
             && self
                 .reload_scoped_registrations
                 .get(language_id)
-                .is_none_or(|generation| *generation == current_generation)
+                .is_none_or(|generation| self.still_stands(*generation))
+    }
+
+    /// Whether what was registered under `generation` is still valid.
+    fn still_stands(&self, generation: u64) -> bool {
+        generation
+            >= self
+                .registrations_valid_from
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Record a failed load, tagged with the generation captured BEFORE the
@@ -473,14 +515,10 @@ impl LanguageCoordinator {
                             ))
                         });
 
-                        if self
-                            .load_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            != current_generation
-                        {
+                        if self.load_overtaken(language_id, &result, current_generation) {
                             continue;
                         }
-                        if self.configured_load_failed(language_id, current_generation) {
+                        if self.configured_load_failed(language_id) {
                             return LanguageLoadResult::default();
                         }
                         return result;
@@ -530,6 +568,20 @@ impl LanguageCoordinator {
     /// Visibility: pub(crate) - called by LSP layer during initialization and
     /// settings updates to configure language support.
     pub(crate) fn load_settings(&self, settings: &WorkspaceSettings) -> LanguageLoadSummary {
+        let results = self.load_settings_by_language(settings);
+        let mut summary = LanguageLoadSummary::default();
+        summary.events.extend(self.config_warning_events());
+        for (language_id, result) in results {
+            summary.record(&language_id, result);
+        }
+        summary
+    }
+
+    /// [`Self::load_settings`] with each language's result kept apart.
+    fn load_settings_by_language(
+        &self,
+        settings: &WorkspaceSettings,
+    ) -> Vec<(String, LanguageLoadResult)> {
         let _reload = self
             .settings_reload_lock
             .lock()
@@ -537,20 +589,25 @@ impl LanguageCoordinator {
         self.prune_compiled_queries();
         self.config_store.update_from_settings(settings);
         self.clear_derived_languages();
-        // A reload (new search paths, or the post-install reload) is the only
-        // event that can turn a failed load into a success — bump the
+        // A reload is one of the two events (a finished install is the other)
+        // that can turn a failed load into a success — bump the
         // generation so every existing negative entry stops suppressing
         // (validity is read-side; see `failed_loads`). The stale entries stay:
         // they are how a later reload trial knows which languages documents
-        // were waiting for, which a reload that reparses nothing (the
-        // post-install one) does not retry. A success removes its entry.
+        // were waiting for, which a finished install does not retry. A success
+        // removes its entry.
         {
             let _registration = self
                 .registration_lock
                 .lock()
                 .recover_poison("LanguageCoordinator::load_settings(generation)");
-            self.load_generation
+            let generation = 1 + self
+                .load_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.registrations_valid_from
+                .store(generation, std::sync::atomic::Ordering::Release);
+            self.injections_replaced_by_install
+                .store(false, std::sync::atomic::Ordering::Release);
         }
         self.configured_load_failures.clear();
 
@@ -567,8 +624,7 @@ impl LanguageCoordinator {
         let (base_languages, derived_languages): (Vec<_>, Vec<_>) = eager_load_candidates
             .into_iter()
             .partition(|(_, config)| config.base.is_none());
-        let mut summary = LanguageLoadSummary::default();
-        summary.events.extend(self.config_warning_events());
+        let mut results = Vec::new();
         let search_paths = self.config_store.search_paths();
 
         for (lang_name, _) in skipped_languages {
@@ -582,7 +638,7 @@ impl LanguageCoordinator {
         // Pass 1: Load all languages WITHOUT base (normal path)
         for (lang_name, config) in &base_languages {
             let result = self.load_single_language(lang_name, config, &search_paths);
-            summary.record(lang_name, result);
+            results.push((String::from(*lang_name), result));
         }
 
         // Pass 2: For each language WITH base, register base's parser and queries
@@ -600,11 +656,11 @@ impl LanguageCoordinator {
                 &search_paths,
                 &mut visiting,
             );
-            summary.record(derived_name, result);
+            results.push((String::from(*derived_name), result));
         }
 
         self.settle_trial_findings();
-        summary
+        results
     }
 
     /// Settle what the latest trial found, now that the reload it called for
@@ -644,12 +700,9 @@ impl LanguageCoordinator {
             .registration_lock
             .lock()
             .recover_poison("LanguageCoordinator::settle_trial_findings(registration)");
-        let generation = self
-            .load_generation
-            .load(std::sync::atomic::Ordering::Acquire);
         for language_id in vanished {
             if self.reload_scoped_registrations.contains_key(&language_id)
-                && !self.has_current_parser_registration(&language_id, generation)
+                && !self.has_current_parser_registration(&language_id)
             {
                 self.language_registry.unregister(&language_id);
                 self.reload_scoped_registrations.remove(&language_id);
@@ -682,11 +735,11 @@ impl LanguageCoordinator {
         // Snapshot before the trial: the held `Arc`s keep every currently
         // published query interned, so an unchanged re-read resolves to it.
         // Every registration and every recorded failure counts, whatever
-        // generation tagged it: a reload that invalidates no parse (the
-        // post-install one) leaves languages that open documents still use
-        // tagged with an older generation, and their re-read is as much this
-        // reload's job as a current one's.
-        let current = self.language_state(None);
+        // generation tagged it: a finished install leaves the failures from
+        // before it to the next document that needs them, and what an earlier
+        // reload retired may not have been loaded again yet. Their re-read is
+        // as much this reload's job as a current one's.
+        let current = self.registered_languages();
         let failed: Vec<String> = self
             .failed_loads
             .iter()
@@ -695,17 +748,8 @@ impl LanguageCoordinator {
 
         let scratch = self.scratch_sharing_caches();
         let _ = scratch.load_settings(settings);
-        let scratch_generation = scratch
-            .load_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        for language_id in current.keys().chain(&failed) {
-            if !scratch.has_current_parser_registration(language_id, scratch_generation)
-                && !scratch.configured_load_failed(language_id, scratch_generation)
-            {
-                let _ = scratch.ensure_language_loaded(language_id);
-            }
-        }
-        let trial = scratch.language_state(Some(scratch_generation));
+        let _ = scratch.load_on_demand(current.keys().chain(&failed));
+        let trial = scratch.current_languages();
         *self
             .trial_vanished
             .lock()
@@ -730,6 +774,9 @@ impl LanguageCoordinator {
         // every configuration push did before the skip existed: that is the
         // only way their warnings reach the user.
         let changed = current != trial
+            || self
+                .injections_replaced_by_install
+                .load(std::sync::atomic::Ordering::Acquire)
             || scratch
                 .load_problems
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -778,7 +825,7 @@ impl LanguageCoordinator {
         scratch
     }
 
-    /// The settings-load generation, for tests that pin a reload skipped
+    /// The load generation, for tests that pin a reload skipped
     /// the load entirely.
     #[cfg(test)]
     pub(crate) fn load_generation(&self) -> u64 {
@@ -786,23 +833,50 @@ impl LanguageCoordinator {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Every language registered (under `generation`, or under any when
-    /// `None`), with the grammar and queries a document of that language is
-    /// parsed and highlighted with.
-    fn language_state(&self, generation: Option<u64>) -> HashMap<String, LoadedLanguage> {
+    /// Every registered language, retired ones included.
+    fn registered_languages(&self) -> HashMap<String, LoadedLanguage> {
         self.language_registry
             .language_ids()
             .into_iter()
-            .filter(|language_id| {
-                generation.is_none_or(|generation| {
-                    self.has_current_parser_registration(language_id, generation)
-                })
-            })
             .filter_map(|language_id| {
-                let language = self.language_registry.get(&language_id)?;
-                let queries =
-                    QueryKind::ALL.map(|kind| self.query_store.get_query(kind, &language_id));
-                Some((language_id, LoadedLanguage { language, queries }))
+                let loaded = self.registered_language(&language_id)?;
+                Some((language_id, loaded))
+            })
+            .collect()
+    }
+
+    /// Every registered language whose registration still stands.
+    fn current_languages(&self) -> HashMap<String, LoadedLanguage> {
+        let mut languages = self.registered_languages();
+        languages.retain(|language_id, _| self.has_current_parser_registration(language_id));
+        languages
+    }
+
+    /// The grammar and queries a document of `language_id` is parsed and
+    /// highlighted with.
+    fn registered_language(&self, language_id: &str) -> Option<LoadedLanguage> {
+        Some(LoadedLanguage {
+            language: self.language_registry.get(language_id)?,
+            queries: QueryKind::ALL.map(|kind| self.query_store.get_query(kind, language_id)),
+        })
+    }
+
+    /// Load each of `languages` that the settings did not already decide,
+    /// returning the results of the attempts made.
+    fn load_on_demand<'a>(
+        &self,
+        languages: impl Iterator<Item = &'a String>,
+    ) -> Vec<(String, LanguageLoadResult)> {
+        languages
+            .filter(|language_id| {
+                !self.has_current_parser_registration(language_id)
+                    && !self.configured_load_failed(language_id)
+            })
+            .map(|language_id| {
+                (
+                    language_id.clone(),
+                    self.ensure_language_loaded(language_id),
+                )
             })
             .collect()
     }
@@ -995,7 +1069,7 @@ impl LanguageCoordinator {
         let current_generation = self
             .load_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        if self.has_current_parser_registration(base_name, current_generation) {
+        if self.has_current_parser_registration(base_name) {
             return Ok(());
         }
 
@@ -1263,14 +1337,14 @@ impl LanguageCoordinator {
             .load_generation
             .load(std::sync::atomic::Ordering::Acquire)
             != expected_generation
-            || self.configured_load_failed(language_id, expected_generation)
+            || self.configured_load_failed(language_id)
         {
             return false;
         }
         // A duplicate of a load that already published (concurrent first
         // loads are admitted): the language is in place, and clearing its
         // queries again would reopen the parser-without-queries window.
-        if self.has_current_parser_registration(language_id, expected_generation) {
+        if self.has_current_parser_registration(language_id) {
             return true;
         }
         // Queries BEFORE the parser: `has_parser_available` reads the registry
@@ -1290,7 +1364,7 @@ impl LanguageCoordinator {
     /// Resolve and load a parser for the given language.
     ///
     /// Publication is deliberately separate so the caller can serialize it
-    /// with settings-generation changes. Returns `Ok(Language)` on success,
+    /// with load-generation changes. Returns `Ok(Language)` on success,
     /// or `Err(LanguageLoadResult)` with an appropriate failure event.
     ///
     /// `missing_parser_level` controls how a missing parser is reported:
@@ -1723,11 +1797,8 @@ impl LanguageCoordinator {
     /// Visibility: pub(crate) - called by LSP layer (lsp_impl) to check parser
     /// availability before attempting language operations.
     pub(crate) fn has_parser_available(&self, language_name: &str) -> bool {
-        let generation = self
-            .load_generation
-            .load(std::sync::atomic::Ordering::Acquire);
-        !self.configured_load_failed(language_name, generation)
-            && self.has_current_parser_registration(language_name, generation)
+        !self.configured_load_failed(language_name)
+            && self.has_current_parser_registration(language_name)
     }
 
     /// Whether a stored host label carries parser or configuration identity
@@ -2105,7 +2176,7 @@ impl LanguageCoordinator {
             .load_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let pre_registered =
-            config.parser.is_none() && self.has_current_parser_registration(lang_name, generation);
+            config.parser.is_none() && self.has_current_parser_registration(lang_name);
         let pre_registered_is_builtin =
             pre_registered && self.reload_scoped_registrations.get(lang_name).is_none();
         let configured_query_kinds = config.queries.as_ref().map(|queries| {
@@ -4211,9 +4282,9 @@ mod tests {
         assert!(coordinator.failed_loads.len() <= MAX_REMEMBERED_FAILED_LOADS);
     }
 
-    /// A reload that reparses nothing (the post-install one) must not make
-    /// the trial forget a language a document failed to load: when its
-    /// parser appears later, an identical push has to pick it up.
+    /// An intervening reload must not make the trial forget a language a
+    /// document failed to load: when its parser appears later, an identical
+    /// push has to pick it up.
     #[test]
     fn reload_trial_retries_a_language_that_failed_before_an_intervening_reload() {
         let grammars = std::env::var("TREE_SITTER_GRAMMARS").unwrap_or_else(|_| {
@@ -4238,7 +4309,6 @@ mod tests {
         let coordinator = LanguageCoordinator::new();
         coordinator.load_settings(&settings);
         assert!(!coordinator.ensure_language_loaded("lua").success);
-        // The post-install reload of some other language.
         coordinator.load_settings(&settings);
 
         fs::create_dir_all(dir.path().join("parser")).unwrap();
@@ -4261,8 +4331,8 @@ mod tests {
         assert!(coordinator.ensure_language_loaded("lua").success);
     }
 
-    /// A reload that invalidates no parse (the post-install one) leaves a
-    /// language open documents still use tagged with an older generation.
+    /// A reload leaves a language open documents still use tagged with an
+    /// older generation until something loads it again.
     /// The trial must re-read it like a current one: here it no longer loads
     /// at all, which documents would see on the next reload.
     #[test]
@@ -4627,7 +4697,7 @@ mod tests {
                 .get("racing")
                 .is_none()
         );
-        assert!(coordinator.configured_load_failed("racing", generation));
+        assert!(coordinator.configured_load_failed("racing"));
     }
 
     /// A reader that finds the parser registered must also find its queries:

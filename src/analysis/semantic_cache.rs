@@ -23,7 +23,7 @@ const SEMANTIC_BASELINE_HISTORY: usize = 8;
 /// The newest baseline is always kept even when one result alone exceeds this.
 const SEMANTIC_BASELINE_BYTES_PER_DOCUMENT: usize = 512 * 1024;
 
-/// Identity of one immutable parse snapshot under one settings generation.
+/// Identity of one immutable parse snapshot under one token generation.
 /// Parsed versions restart when a URI closes and reopens, so incarnation is
 /// part of the key rather than an optional lifecycle check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +38,7 @@ pub(crate) struct SemanticSnapshotIdentity {
 pub struct CachedSemanticTokens {
     pub tokens: Arc<SemanticTokens>,
     /// The resolved language these tokens were computed for. The `cache_key`
-    /// folds only text ⊕ settings generation, so it can't tell the same URL
+    /// folds only text ⊕ token generation, so it can't tell the same URL
     /// re-opened under a DIFFERENT language apart. `didClose` evicts the entry
     /// (`CacheCoordinator::remove_document`), but a pre-close request already
     /// computing can `store` its tokens *after* that eviction under the unchanged
@@ -53,7 +53,7 @@ pub struct CachedSemanticTokens {
     pub snapshot: SemanticSnapshotIdentity,
     /// Opaque validity key these tokens were computed under (built by
     /// `CacheCoordinator::token_cache_key`: the FNV-1a hash of the document text
-    /// folded with the settings generation). Lets a repeat request on an
+    /// folded with the token generation). Lets a repeat request on an
     /// *unchanged* document under *unchanged* settings serve the cached tokens
     /// instead of re-tokenizing — the `result_id` can't (it is a fresh global
     /// counter per response). A text edit OR a config/query reload changes the
@@ -167,7 +167,7 @@ impl SemanticTokenCache {
     }
 
     /// Get cached tokens if they were computed for this exact `language` under
-    /// this `cache_key` — i.e. the resolved language, document text, AND settings
+    /// this `cache_key` — i.e. the resolved language, document text, AND token
     /// generation are unchanged since they were cached, so re-tokenizing would
     /// reproduce them. Returns None on a mismatch (language switch, text edit, or
     /// config reload) or no entry.
@@ -187,7 +187,7 @@ impl SemanticTokenCache {
         })
     }
 
-    /// Get cached tokens for the exact parse snapshot and settings generation.
+    /// Get cached tokens for the exact parse snapshot and token generation.
     ///
     /// This is a narrower but cheaper hit path than [`get_if_current`]: it avoids
     /// rebuilding the full-document content hash when the caller already knows it
@@ -253,7 +253,7 @@ impl Default for SemanticTokenCache {
 ///
 /// Exact-viewport companion to the full-token cache. Range is local kakehashi
 /// tree-sitter compute (no downstream fan-out), so the result is a pure function
-/// of the document text, the requested `range`, and the settings generation —
+/// of the document text, the requested `range`, and the token generation —
 /// keying by all three is safe. The hit is narrow (only an *identical-viewport*
 /// re-request of an unchanged document under unchanged settings), so a single
 /// most-recent entry per URI is kept rather than a per-range map. Different
@@ -266,14 +266,14 @@ pub struct CachedRangeTokens {
     /// a differing range is a miss even when text/settings are unchanged.
     pub range: Range,
     /// The resolved language these tokens were computed for. The `cache_key` folds
-    /// only text + settings generation, so it cannot distinguish the same URI+text
+    /// only text + token generation, so it cannot distinguish the same URI+text
     /// re-opened under a DIFFERENT language (a `didClose`/`didOpen` language switch,
     /// which neither edits the text nor bumps the generation). Pinning the language
     /// makes such a request miss and recompute instead of serving wrong-language
     /// tokens. (A *same*-language re-open yields identical tokens, so it correctly
     /// still hits.)
     pub language: String,
-    /// The `cache_key` (FNV-1a of text folded with the settings generation, built
+    /// The `cache_key` (FNV-1a of text folded with the token generation, built
     /// by `CacheCoordinator::cache_key_for`) the tokens were computed under.
     pub cache_key: u64,
 }
@@ -313,7 +313,7 @@ impl SemanticTokenRangeCache {
 
     /// Return the cached tokens iff the most-recent entry matches the requested
     /// viewport `range`, the resolved `language`, AND the `cache_key` (text +
-    /// settings generation unchanged). None on a scroll, a language switch, a text
+    /// token generation unchanged). None on a scroll, a language switch, a text
     /// edit, a settings reload, or no entry.
     pub fn get_if_current(
         &self,
@@ -449,8 +449,8 @@ impl Default for InjectionMap {
 /// hashes no longer present in the parse's live region set — without it,
 /// typing inside a region would leak one entry per keystroke content.
 ///
-/// `generation` (the settings/query epoch — bumped on config reload only,
-/// never per edit, the #530 discipline) stays in the *value* and is checked
+/// `generation` (the settings/query epoch — bumped by a configuration
+/// reload or an install, never per edit, the #530 discipline) stays in the *value* and is checked
 /// at read, so stale-generation entries read as misses even before the
 /// reload's `clear()` reclaims them.
 ///
@@ -502,7 +502,7 @@ impl InjectionTokenCache {
     }
 
     /// Store region-local tokens under the region's content-addressed
-    /// `validity_hash`, tagged with the settings `generation` they were
+    /// `validity_hash`, tagged with the token `generation` they were
     /// computed under. Overwrites any prior entry for the same content —
     /// byte-identical regions (including duplicates within one document)
     /// share the entry.
@@ -537,7 +537,7 @@ impl InjectionTokenCache {
 
     /// Retrieve region-local tokens for this exact content (`validity_hash`
     /// keys content ⊕ resolved language) iff they were computed under the
-    /// same settings generation. A config reload reads as a miss so the
+    /// same token generation. A config reload reads as a miss so the
     /// region is recomputed under the new queries.
     pub(crate) fn get(
         &self,
@@ -1024,7 +1024,7 @@ mod tests {
             cache
                 .get_if_same_snapshot(&uri, "rust", snapshot(42, 3, 8))
                 .is_none(),
-            "different settings generation must miss"
+            "different token generation must miss"
         );
         assert!(
             cache
@@ -1044,7 +1044,7 @@ mod tests {
     fn get_if_current_misses_on_language_switch() {
         // A `didClose`/`didOpen` that re-assigns the same URI to a different
         // language keeps the text (and thus `cache_key`) identical, since the key
-        // folds only text ⊕ settings generation. `didClose` evicts, but a
+        // folds only text ⊕ token generation. `didClose` evicts, but a
         // pre-close request still computing can store under the unchanged key
         // after that eviction, and the reopen bumps no generation — so without the
         // language guard the cache would serve the previous language's tokens for

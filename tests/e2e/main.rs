@@ -32,6 +32,7 @@ mod e2e_didchange_forwarding;
 mod e2e_didclose_forwarding;
 mod e2e_host_bridge;
 mod e2e_incremental_sync;
+mod e2e_install_reload;
 mod e2e_kakehashi_captures;
 mod e2e_kakehashi_node;
 mod e2e_kakehashi_node_accessors;

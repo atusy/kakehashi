@@ -134,21 +134,13 @@ pub(super) struct ReloadLanguageState<'a> {
     reload_required: bool,
 }
 
-/// What caused a settings application. Each trigger has its own answer to
-/// the two expensive follow-ups of a language reload: invalidating every
-/// open document's parse (whose reparse loop also re-drives injection
-/// processing, eager bridge opens and diagnostics) and asking the client to
-/// refresh semantic tokens.
+/// What caused a settings application. It decides whether a language reload
+/// is followed by its two expensive steps, see [`Self::reaches_documents`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReloadTrigger {
     /// `initialize`: no document is open and no client has consumed tokens,
     /// and a refresh request is not valid before `initialized`.
     Initialize,
-    /// A parser/query install finished: new files on disk, and possibly the
-    /// install directory newly added to the search paths. The install path
-    /// reparses the documents that waited for it itself, so only the refresh
-    /// is requested here.
-    Install,
     /// A workspace-root change re-read the project configuration. Always a
     /// full reload: the root feeds bridge connection keying (the client-root
     /// fallback), an input no settings comparison sees.
@@ -161,17 +153,14 @@ pub(super) enum ReloadTrigger {
 }
 
 impl ReloadTrigger {
-    fn invalidates_documents(self) -> bool {
-        match self {
-            Self::Initialize | Self::Install => false,
-            Self::WorkspaceFolders | Self::Configuration => true,
-        }
-    }
-
-    fn requests_semantic_refresh(self) -> bool {
+    /// Whether a language reload has to invalidate every open document's
+    /// parse (whose reparse loop also re-drives injection processing, eager
+    /// bridge opens and diagnostics) and to ask the client to refresh semantic
+    /// tokens.
+    fn reaches_documents(self) -> bool {
         match self {
             Self::Initialize => false,
-            Self::Install | Self::WorkspaceFolders | Self::Configuration => true,
+            Self::WorkspaceFolders | Self::Configuration => true,
         }
     }
 }
@@ -249,9 +238,9 @@ pub(super) struct SettingsReloadInput {
 }
 
 /// One server process owns one effective workspace settings snapshot. Keep the
-/// complete async reload transaction ordered across didChangeConfiguration and
-/// post-install reloads, including downstream propagation and SettingsManager
-/// publication after the synchronous language/query swap.
+/// complete async reload transaction ordered across didChangeConfiguration
+/// (including downstream propagation and SettingsManager publication after the
+/// synchronous language/query swap) and finished installs ([`apply_install`]).
 static SETTINGS_RELOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) async fn lock_settings_reload() -> tokio::sync::MutexGuard<'static, ()> {
@@ -307,14 +296,31 @@ pub(super) async fn apply_shared_settings(
 }
 
 /// The synchronous language half of a settings application: swap the
-/// parsers and queries, invalidate open documents' parses if the trigger
-/// asks for it, and fence every generation-stamped product built across the
-/// swap. Returns the load summary and the documents to reparse.
+/// parsers and queries, and invalidate open documents' parses if the trigger
+/// asks for it. Returns the load summary and the documents to reparse.
 fn reload_languages_locked(
     language_state: &ReloadLanguageState<'_>,
     cache: &CacheCoordinator,
     settings: &WorkspaceSettings,
 ) -> (crate::language::events::LanguageLoadSummary, Vec<Url>) {
+    swap_languages(language_state.parser_pool, cache, || {
+        let summary = language_state.language.load_settings(settings);
+        let reparse_uris = if language_state.trigger.reaches_documents() {
+            language_state.documents.invalidate_all_parses()
+        } else {
+            Vec::new()
+        };
+        (summary, reparse_uris)
+    })
+}
+
+/// Run `swap`, which replaces parsers and queries that are in use, and fence
+/// every generation-stamped product built across it.
+fn swap_languages<T>(
+    parser_pool: &std::sync::Mutex<DocumentParserPool>,
+    cache: &CacheCoordinator,
+    swap: impl FnOnce() -> T,
+) -> T {
     // TRANSITIONAL generation bump BEFORE any query/config mutation: from
     // this instant, every generation-stamped product built from the OLD
     // queries (snapshot-riding discovery/bridge/resolved regions, layer
@@ -326,29 +332,72 @@ fn reload_languages_locked(
     // built MID-swap against a half-updated query set.
     cache.bump_semantic_token_generation();
     crate::analysis::semantic::invalidate_thread_local_parser_caches();
-    let parser_reload = ParserReloadGuard::begin(language_state.parser_pool);
-    let summary = language_state.language.load_settings(settings);
-    let reparse_uris = if language_state.trigger.invalidates_documents() {
-        language_state.documents.invalidate_all_parses()
-    } else {
-        Vec::new()
-    };
+    let parser_reload = ParserReloadGuard::begin(parser_pool);
+    let swapped = swap();
     // Second bump IMMEDIATELY after the query swap, before any await and
     // BEFORE the reload guard is released: a request that started after the
     // transitional bump above but before the swap computed against the OLD
     // queries yet stamped the new generation — without this bump those
-    // products would be accepted as current for the whole awaited propagate
-    // that follows in the caller, and a publish landing between the guard's release and the bump
-    // would be accepted by readers that treat "no reload in progress" plus a
-    // current stamp as settled. (The final bump after apply_settings covers
-    // the settings-side inputs the apply swaps.)
+    // products would be accepted as current (for a settings application,
+    // through the whole awaited propagate that follows), and a publish landing
+    // between the guard's release and the bump would be accepted by readers
+    // that treat "no reload in progress" plus a current stamp as settled. (The
+    // caller's last bump covers what it changes afterwards.)
     cache.bump_semantic_token_generation();
     // Invalidate again after the synchronous swap: the first bump rejects
     // pre-reload checkouts, while this one rejects parsers acquired while the
     // registry and query stores were being replaced.
     drop(parser_reload);
     crate::analysis::semantic::invalidate_thread_local_parser_caches();
-    (summary, reparse_uris)
+    swapped
+}
+
+/// What [`apply_install`] did.
+#[derive(Default)]
+struct InstallApplied {
+    load_events: Vec<crate::language::LanguageEvent>,
+    /// Whether the installed language can be used now.
+    loaded: bool,
+}
+
+/// Make a finished install of `installed` usable, leaving every language that
+/// did not change alone. Blocking; the caller holds the settings reload lock.
+///
+/// `added_search_path` carries the settings to publish when the install
+/// directory was not among the search paths. Nothing else of the settings
+/// changes, so the servers behind the bridge are not told.
+fn apply_install(
+    language: &LanguageCoordinator,
+    parser_pool: &std::sync::Mutex<DocumentParserPool>,
+    cache: &CacheCoordinator,
+    settings_manager: &SettingsManager,
+    settings: &WorkspaceSettings,
+    added_search_path: Option<RawWorkspaceSettings>,
+    installed: &str,
+) -> InstallApplied {
+    let mut reload = language.prepare_install_reload(settings, installed);
+    let mut load_events = std::mem::take(&mut reload.events);
+    if reload.changes_languages() {
+        swap_languages(parser_pool, cache, || {
+            language.publish_install_reload(reload)
+        });
+    }
+    if let Some(raw_settings) = added_search_path {
+        settings_manager.apply_settings_with_raw(raw_settings, settings.clone());
+    }
+    load_events.extend(language.ensure_language_loaded(installed).events);
+    // Once the language is there: everything built without it is out of date,
+    // and what is built from now on finds it.
+    cache.bump_semantic_token_generation();
+    // One request to refresh, whatever the load reported: unchanged documents
+    // may hold regions of the installed language.
+    load_events.push(crate::language::LanguageEvent::semantic_tokens_refresh(
+        installed,
+    ));
+    InstallApplied {
+        load_events,
+        loaded: language.has_parser_available(installed),
+    }
 }
 
 pub(super) async fn apply_shared_settings_locked(
@@ -419,7 +468,7 @@ pub(super) async fn apply_shared_settings_locked(
     // the whole of this application a no-admittance window for stale acquires.
     bridge.supersede_force_start();
     // Path c: apply downstream config at this single reload choke point
-    // (initialize, didChangeConfiguration, auto-install reload): push runtime
+    // (initialize, didChangeConfiguration, workspace folders): push runtime
     // settings in place and recycle connections whose launch config changed.
     // At initialize time there are no connections yet, so it is a clean no-op
     // (downstream-settings-propagation).
@@ -449,16 +498,16 @@ pub(super) async fn apply_shared_settings_locked(
     // apply (kills stamps that read the new queries but the OLD
     // settings-side inputs, e.g. capture mappings, during the awaited
     // propagate).
-    // Done at this single choke point so every language reload
-    // (initialize, didChangeConfiguration, the workspace-folder change and
-    // the auto-install reload) is covered — a configuration application that
+    // Done at this single choke point so every settings application
+    // (initialize, didChangeConfiguration, the workspace-folder change) is
+    // covered — a configuration application that
     // skipped the language reload changed nothing it would fence — and
     // *before* the refresh below so the editor's re-request recomputes. The
     // generation bump (not a bare clear) also defeats a request that was
     // mid-tokenization across the reload and stores afterwards: it captured
     // an old generation, so its entry can't be served post-reload.
     // `didChange` deliberately does NOT invalidate (delta needs the previous
-    // tokens); only a query/config reload does.
+    // tokens); only a query/config reload or an install does.
     if reload_languages {
         cache.bump_semantic_token_generation();
     }
@@ -466,8 +515,7 @@ pub(super) async fn apply_shared_settings_locked(
     // workspace refresh for every language reload; ClientNotifier
     // capability-gates and coalesces it with any language-specific refresh
     // events in this batch.
-    let semantic_refresh_requested =
-        reload_languages && language_state.trigger.requests_semantic_refresh();
+    let semantic_refresh_requested = reload_languages && language_state.trigger.reaches_documents();
     if semantic_refresh_requested {
         summary
             .events
@@ -588,7 +636,7 @@ pub struct Kakehashi {
     >,
     /// Memoized captures walk results per `(uri, kind, injection-mode)`,
     /// tagged with the exact inputs they were computed from — snapshot
-    /// `(parsed_version, incarnation)` and the settings generation. A typing
+    /// `(parsed_version, incarnation)` and the token generation. A typing
     /// client sends `captures/full` AND `captures/full/delta` per keystroke;
     /// both walk the same snapshot, so the second (and any repeat on an
     /// unchanged document) serves the memo instead of re-executing the kind

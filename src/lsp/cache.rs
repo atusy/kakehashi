@@ -6,10 +6,10 @@
 //! — `semanticTokens/full/delta` needs the previous version for delta
 //! calculation, and dropping it on every edit would disable that. Two keys gate
 //! lookups instead: `result_id` (for the delta baseline) and a `cache_key` (the
-//! text content hash folded with a settings generation) that lets an unchanged
-//! document skip re-tokenizing. A query/config reload bumps the generation (see
-//! `bump_semantic_token_generation`) so post-reload requests recompute; `didChange`
-//! never invalidates.
+//! text content hash folded with a token generation) that lets an unchanged
+//! document skip re-tokenizing. A query/config reload or an install bumps the
+//! generation (see `bump_semantic_token_generation`) so later requests recompute;
+//! `didChange` never invalidates.
 
 use tower_lsp_server::ls_types::SemanticTokens;
 use tree_sitter::Tree;
@@ -56,8 +56,8 @@ pub(crate) struct CacheCoordinator {
     injection_map: InjectionMap,
     injection_token_cache: std::sync::Arc<InjectionTokenCache>,
     request_tracker: SemanticRequestTracker,
-    /// Settings generation folded into every semantic-token `cache_key`. Bumped
-    /// on a query/config reload so cached tokens computed under the old queries
+    /// Token generation folded into every semantic-token `cache_key`. Bumped on a
+    /// query/config reload and by an install so cached tokens computed under the old queries
     /// stop matching — even one stored *after* the reload's `clear` by a request
     /// that was already computing (it captured the pre-bump generation), which a
     /// bare clear could not prevent.
@@ -81,7 +81,7 @@ pub(crate) struct CacheCoordinator {
 /// resolution that only the bridge and the whole-document readers use.
 pub(crate) struct InjectionDiscovery {
     pub(crate) discovery: Option<std::sync::Arc<crate::document::DiscoveredInjections>>,
-    /// The settings generation the pass ran under (the same value the full
+    /// The token generation the pass ran under (the same value the full
     /// [`PopulatedInjections`] carries).
     pub(crate) generation: u64,
 }
@@ -691,7 +691,7 @@ impl CacheCoordinator {
         self.served_semantic_versions.get(uri).map(|v| *v)
     }
 
-    /// Snapshot the current settings generation. Take this in a token handler
+    /// Snapshot the current token generation. Take this in a token handler
     /// before reading ANY settings-dependent tokenization input
     /// (`ensure_language_loaded`, highlight query, capture mappings), and pass
     /// it to [`cache_key_for`](Self::cache_key_for) once the text is available.
@@ -744,7 +744,7 @@ impl CacheCoordinator {
     }
 
     /// Return the cached range tokens iff they were computed for this exact
-    /// viewport `range` and `language` under this `cache_key` (same text + settings
+    /// viewport `range` and `language` under this `cache_key` (same text + token
     /// generation), letting the caller skip the range re-tokenization. None on a
     /// scroll, a language switch, a text edit, a settings reload, or no entry.
     pub(crate) fn get_current_range_tokens(
@@ -759,7 +759,7 @@ impl CacheCoordinator {
     }
 
     /// Return the cached tokens iff they were computed for this `language` under
-    /// this `cache_key` (same text and settings generation), letting the caller
+    /// this `cache_key` (same text and token generation), letting the caller
     /// skip the full re-tokenization. None on a language switch, a text edit, a
     /// settings reload, or no entry.
     pub(crate) fn get_current_tokens(
@@ -771,7 +771,7 @@ impl CacheCoordinator {
         self.semantic_cache.get_if_current(uri, language, cache_key)
     }
 
-    /// Return cached full tokens for the exact parse snapshot and settings
+    /// Return cached full tokens for the exact parse snapshot and token
     /// generation before rebuilding the full-document content hash key.
     pub(crate) fn get_current_tokens_for_snapshot(
         &self,
@@ -783,8 +783,8 @@ impl CacheCoordinator {
             .get_if_same_snapshot(uri, language, snapshot)
     }
 
-    /// Bump the settings generation on a settings/query reload so every cached
-    /// token (computed under the old queries) stops matching, and clear the map
+    /// Bump the token generation on a settings/query reload or an install so
+    /// every cached token (computed under the old queries) stops matching, and clear the map
     /// to reclaim the now-dead entries. The bump — not the clear — is what makes
     /// this race-safe against a request that stores tokens after the clear.
     pub(crate) fn bump_semantic_token_generation(&self) {

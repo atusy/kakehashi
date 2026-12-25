@@ -104,6 +104,17 @@ impl InstallResult {
         }
     }
 
+    /// Move the claim to a result of its own, for a task that outlives the
+    /// caller to complete.
+    pub(crate) fn hand_over_claim(&mut self) -> Self {
+        Self {
+            outcome: self.outcome.clone(),
+            events: Vec::new(),
+            completion: None,
+            claim: self.claim.take(),
+        }
+    }
+
     pub(crate) fn complete_claim(&mut self) {
         if let Some(claim) = self.claim.take() {
             claim.complete(self.outcome.clone());
@@ -184,7 +195,7 @@ struct QueryDependencyChecks {
     /// configuration reload ran for it
     /// ([`AutoInstallManager::retire_query_repair_retries`]). Unlike `failed`,
     /// a new generation does not clear it, because a generation that
-    /// reparses nothing (a post-install reload) retries nothing.
+    /// reparses nothing (a finished install's) retries nothing.
     awaiting_retry: HashSet<String>,
     /// Per waiting language, the revision of its latest failure or deferred
     /// repair: a check's answer ends a wait only when none landed since the
@@ -836,7 +847,13 @@ impl AutoInstallManager {
             return InstallResult::with_claim(outcome, events, install_marker);
         }
 
-        // Log installation start
+        // Log installation start. The event reaches the client only when the
+        // installation has ended, which can take minutes.
+        log::debug!(
+            target: "kakehashi::auto_install",
+            "Installing language '{}'",
+            escape_terminal_controls(language)
+        );
         events.push(InstallEvent::Log {
             level: MessageType::INFO,
             message: format!(

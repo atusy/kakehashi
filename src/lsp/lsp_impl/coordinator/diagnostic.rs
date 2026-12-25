@@ -15,7 +15,9 @@ use crate::lsp::lsp_impl::text_document::publish_diagnostic::{
     DiagnosticSnapshot, DiagnosticSnapshotLineage, PullLayerOutcome, collect_push_diagnostics,
 };
 use crate::lsp::settings_manager::SettingsManager;
-use crate::lsp::synthetic_diagnostics::{SyntheticDiagnosticTrigger, SyntheticDiagnosticsManager};
+use crate::lsp::synthetic_diagnostics::{
+    SurfaceGeneration, SyntheticDiagnosticTrigger, SyntheticDiagnosticsManager,
+};
 
 fn document_matches_lineage(
     document: &crate::document::Document,
@@ -285,7 +287,7 @@ impl DiagnosticScheduler {
             uri,
             lineage.incarnation,
             lineage.content_version,
-            lineage.settings_generation,
+            lineage.surface,
             SyntheticDiagnosticTrigger::Open,
             future,
         );
@@ -336,12 +338,12 @@ impl DiagnosticScheduler {
             .await;
         };
 
-        let settings_generation = self.settings_manager.settings_generation();
+        let surface = self.snapshot_preparer.surface_generation();
         self.synthetic_diagnostics.spawn_task_for_lineage(
             uri,
             expected_incarnation,
             expected_content_version,
-            settings_generation,
+            surface,
             SyntheticDiagnosticTrigger::Save,
             future,
         );
@@ -363,6 +365,14 @@ impl DiagnosticScheduler {
 }
 
 impl DiagnosticSnapshotPreparer {
+    /// What a snapshot prepared now would be resolved with.
+    pub(crate) fn surface_generation(&self) -> SurfaceGeneration {
+        SurfaceGeneration {
+            settings: self.settings_manager.settings_generation(),
+            languages: self.cache.semantic_token_generation(),
+        }
+    }
+
     pub(crate) fn prepare_diagnostic_snapshot(&self, uri: &Url) -> Option<DiagnosticSnapshot> {
         self.prepare_diagnostic_snapshot_for_lineage(uri, None)
     }
@@ -384,6 +394,9 @@ impl DiagnosticSnapshotPreparer {
         uri: &Url,
         expected_lineage: Option<(u64, u64)>,
     ) -> Option<DiagnosticSnapshot> {
+        // Before any parser or query is read: a snapshot that saw the languages
+        // from before an install must not claim to have seen those after it.
+        let languages = self.cache.semantic_token_generation();
         let (snapshot, language_id, content_version) =
             snapshot_document_for_lineage(&self.documents, uri, expected_lineage)?;
         let language_name = self.language.detect_language(
@@ -401,7 +414,10 @@ impl DiagnosticSnapshotPreparer {
         // so the lineage's generation always names exactly the snapshot this
         // surface was resolved from (see `SettingsSnapshot::generation`).
         let settings_pair = self.settings_manager.load_settings_pair();
-        let settings_generation = settings_pair.generation;
+        let surface = SurfaceGeneration {
+            settings: settings_pair.generation,
+            languages,
+        };
         let settings = std::sync::Arc::clone(&settings_pair.settings);
         let layer_cfg = crate::lsp::lsp_impl::bridge_context::resolve_layer_config_from_settings(
             &settings,
@@ -655,7 +671,7 @@ impl DiagnosticSnapshotPreparer {
             lineage: DiagnosticSnapshotLineage {
                 incarnation: snapshot.incarnation(),
                 content_version,
-                settings_generation,
+                surface,
             },
             virt_contexts,
             host_pull_enabled,

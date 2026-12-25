@@ -4,8 +4,8 @@
 //! The off-ingress `populate_injections` runs the injection query once over a
 //! freshly parsed tree and records the result here (regions whose injected
 //! language cannot be resolved to a parser are DROPPED from the stored set —
-//! sound because a failed load is negative-cached until a reload, which bumps
-//! the generation and invalidates this discovery).
+//! sound because a failed load is negative-cached until a settings reload or an
+//! install, and both bump the generation and invalidate this discovery).
 //! A later `semanticTokens` request bound to that same tree rebuilds its
 //! injection contexts from this owned data instead of re-running the query — the
 //! query-match loop (`Q`) is the dominant cost of injection discovery, so
@@ -67,12 +67,13 @@ pub(crate) struct DiscoveredRegion {
 }
 
 /// The complete owned injection discovery for one parse of a document: every
-/// top-level single region plus the settings `generation` it was resolved under.
+/// top-level single region plus the token `generation` it was resolved under.
 ///
 /// Stored by the off-ingress write-back with unresolvable regions DROPPED
 /// (their injected language has no parser; the inline path would produce no
 /// tokens for them either, and the failed load is negative-cached until a
-/// reload — which bumps `generation`, invalidating this discovery). A document
+/// settings reload or an install — both bump `generation`, invalidating this
+/// discovery). A document
 /// with an `injection.combined` group stores a PARTIAL discovery (singles
 /// only, `complete: false`): the token-cache eviction sweep still needs the
 /// singles' cache identities, but context reuse must fall back inline (those
@@ -82,7 +83,7 @@ pub(crate) struct DiscoveredRegion {
 /// persisting an incomplete set.
 #[derive(Clone)]
 pub(crate) struct DiscoveredInjections {
-    /// Settings generation at discovery time. The reader skips reuse when it no
+    /// Token generation at discovery time. The reader skips reuse when it no
     /// longer matches the current generation — a reload rebuilt the injection /
     /// highlight queries, so the owned contexts (and the language resolution
     /// behind them) may be stale. One integer compare; the same discipline the

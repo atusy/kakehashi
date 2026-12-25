@@ -280,8 +280,8 @@ impl InjectionCoordinator {
             return None;
         }
         // Re-asked right before every successful answer: a reload that
-        // begins after the checks above (the auto-install reload does not
-        // even invalidate documents) would otherwise turn regions read from
+        // begins after the checks above (a finished install does not even
+        // invalidate documents) would otherwise turn regions read from
         // the old query into evidence.
         let settled =
             || !reload_in_progress() && self.cache.semantic_token_generation() == generation_before;
@@ -476,8 +476,8 @@ impl InjectionCoordinator {
         // lands once the language is in place run this pass for real.
         let Some(injections) = self.resolve_injection_data(uri, &host_language) else {
             // Nothing else re-runs this pass for a document whose sole parse
-            // overlapped a publication or reload window (an injected
-            // language's auto-install reload does not reparse hosts), so
+            // overlapped a publication or reload window (the install of an
+            // injected language does not reparse hosts), so
             // arrange the retry here. Every cause but one is transient (a
             // language still publishing, a reload, a generation bump between
             // the reads), and the cause is not re-sampled — it may already
@@ -813,9 +813,7 @@ impl InjectionCoordinator {
                     _ = tokio::time::sleep(INJECTION_RETRY_POLL) => {}
                 }
                 // A host parser discovered from `searchPaths` (not declared)
-                // loses its registration to the generation bump of any
-                // reload — including an injected language's auto-install,
-                // which re-ensures only the installed language — and nothing
+                // loses its registration to a settings reload, and nothing
                 // re-publishes it without a request. Ask for it here, or the
                 // wait below would only expire.
                 if !this.reload_in_progress() && !this.language.has_parser_available(&host_language)

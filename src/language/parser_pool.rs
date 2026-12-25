@@ -64,7 +64,8 @@ impl DocumentParserPool {
         self.reload_depth = self.reload_depth.saturating_sub(1);
     }
 
-    /// Whether a settings reload is swapping parsers and queries right now.
+    /// Whether a settings reload or an install is swapping parsers and queries
+    /// right now.
     /// Readers that combine a parser check with a query read must not trust
     /// the pair while this holds: the two can come from different generations.
     pub(crate) fn reload_in_progress(&self) -> bool {
@@ -103,10 +104,16 @@ impl DocumentParserPool {
     /// Returns from pool if available, otherwise creates new
     pub fn acquire(&mut self, language_id: &str) -> Option<Parser> {
         // Try to get from pool first
-        if let Some(parsers) = self.available.get_mut(language_id)
-            && let Some((_, parser)) = parsers.pop()
-        {
-            return Some(parser);
+        if let Some(parsers) = self.available.get_mut(language_id) {
+            while let Some((_, parser)) = parsers.pop() {
+                if !self
+                    .factory
+                    .language_registry
+                    .has_replaced(language_id, &parser)
+                {
+                    return Some(parser);
+                }
+            }
         }
 
         // Create new parser if not in pool
