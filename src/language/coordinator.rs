@@ -287,7 +287,7 @@ impl LanguageCoordinator {
             // publication as much as a registration is.
             let _in_flight = DynamicLoadInFlight::begin(&self.dynamic_loads_in_flight);
             let result = self.try_load_language_by_id(language_id, current_generation);
-            if self.load_overtaken(&result, current_generation) {
+            if self.load_overtaken(language_id, &result, current_generation) {
                 continue;
             }
             if self.configured_load_failed(language_id) {
@@ -302,14 +302,25 @@ impl LanguageCoordinator {
 
     /// Whether a load that began under `generation` has to be decided again.
     ///
-    /// One that published before an install stands. Deciding it again would
-    /// find the registration and lose what the load had to report. After a
-    /// settings load it does not, even if the language was registered anew.
-    fn load_overtaken(&self, result: &LanguageLoadResult, generation: u64) -> bool {
+    /// One that published before an install stands if the install left its
+    /// registration as it was. Deciding it again would find the registration
+    /// and lose what the load had to report. Where a settings load or an
+    /// install has replaced something since, that may be out of date.
+    fn load_overtaken(
+        &self,
+        language_id: &str,
+        result: &LanguageLoadResult,
+        generation: u64,
+    ) -> bool {
         self.load_generation
             .load(std::sync::atomic::Ordering::Acquire)
             != generation
-            && !(result.success && self.still_stands(generation))
+            && !(result.success
+                && self.still_stands(generation)
+                && self
+                    .reload_scoped_registrations
+                    .get(language_id)
+                    .is_some_and(|registered| *registered == generation))
     }
 
     /// Already-decided verdict for a load, or `None` when a real attempt is
@@ -504,7 +515,7 @@ impl LanguageCoordinator {
                             ))
                         });
 
-                        if self.load_overtaken(&result, current_generation) {
+                        if self.load_overtaken(language_id, &result, current_generation) {
                             continue;
                         }
                         if self.configured_load_failed(language_id) {

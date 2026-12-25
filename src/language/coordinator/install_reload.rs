@@ -187,6 +187,10 @@ impl LanguageCoordinator {
                 }
             }
             if live.is_some() {
+                if let Some(mut registered) = self.reload_scoped_registrations.get_mut(&language_id)
+                {
+                    *registered = reload.generation;
+                }
                 continue;
             }
             if derived {
@@ -619,6 +623,24 @@ mod tests {
         .await;
         assert!(result.success);
         assert!(!result.events.is_empty());
+    }
+
+    /// Unless the install replaced the queries they are about.
+    #[tokio::test]
+    async fn a_load_just_before_the_install_repairs_it_loses_its_messages() {
+        let Some(base) = search_path(&[LUA]) else {
+            return;
+        };
+        let highlights = QueryKind::Highlights;
+        write_query(base.path(), LUA, highlights, "; inherits: parent\n");
+        let settings = settings(&[&base]);
+        let result = load_and_then(started(&settings, &[]), |coordinator| {
+            write_query(base.path(), "parent", highlights, "(identifier) @new\n");
+            reload(coordinator, &settings, "parent");
+        })
+        .await;
+        assert!(result.success);
+        assert!(result.events.is_empty(), "{:?}", result.events);
     }
 
     /// They may be about files that a settings load has read again since.
