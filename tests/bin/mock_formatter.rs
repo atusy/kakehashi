@@ -1660,6 +1660,7 @@ fn main() {
                         loop {
                             let next = read_message(&mut reader)
                                 .expect("stdin stays open until the document changes");
+                            append_wire_log(next["method"].as_str().unwrap_or_default(), &next);
                             track_version(&next, &mut versions);
                             if next["method"] == "textDocument/didChange" {
                                 let changed = &next["params"]["textDocument"]["uri"];

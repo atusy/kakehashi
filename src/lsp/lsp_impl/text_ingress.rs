@@ -493,6 +493,7 @@ mod tests {
     async fn a_change_is_stored_while_another_task_holds_the_document() {
         let mut session = Session::start().await;
         session.open("first").await.unwrap();
+        assert_eq!(session.client_version(), Some(1));
         let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
 

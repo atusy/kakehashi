@@ -941,12 +941,16 @@ mod tests {
         let mut with_operation: WorkspaceEdit = serde_json::from_value(json!({
             "documentChanges": [
                 { "kind": "create", "uri": "file:///project/new.rs" },
+                entry(host),
                 entry(host)
             ]
         }))
         .unwrap();
         pin_to_host_version(&mut with_operation, &host_uri(), 7);
-        assert_eq!(versions(&with_operation), [json!(null), json!(7)]);
+        assert_eq!(
+            versions(&with_operation),
+            [json!(null), json!(7), json!(null)]
+        );
 
         // Neovim checks the first entry only, so the host's comes first.
         let files = ('a'..='k').map(|name| format!("file:///project/{name}.rs"));
@@ -979,7 +983,7 @@ mod tests {
         host.documents
             .change(&host.url, format!("# title\n\n{text}"), 42, &[], || ());
 
-        translator_for_editor(&host, true)
+        let reason = translator_for_editor(&host, true)
             .translate(
                 replace_char(&host, Shape::Unversioned, 1, 6),
                 &connection,
@@ -987,6 +991,7 @@ mod tests {
             )
             .await
             .expect_err("the block's place in the present text is not known");
+        assert!(reason.contains("the injected region changed"), "{reason}");
     }
 
     /// Only a version can tell that an edit is for a text that was sent after
