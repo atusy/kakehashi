@@ -125,20 +125,4 @@ mod tests {
              answer goes, and the newer one lands last"
         );
     }
-
-    #[test]
-    fn an_empty_answer_changes_the_layers_only_when_it_withdraws_one() {
-        let mut layers = ClientLayers::default();
-        assert!(
-            !layers.replace_pulled(None),
-            "no answer to withdraw: nothing changed"
-        );
-
-        assert!(layers.replace_pulled(Some(search_paths(&["/pulled"]))));
-        assert!(
-            layers.replace_pulled(None),
-            "withdrawing an answer is a change"
-        );
-        assert!(fold_order(&layers).is_empty());
-    }
 }

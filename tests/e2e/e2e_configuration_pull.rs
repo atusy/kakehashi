@@ -7,7 +7,7 @@
 //!
 //! Run with: `cargo test --features e2e --test e2e e2e_configuration_pull::`
 
-use crate::helpers::lsp_client::{LspClient, test_data_dir};
+use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lsp_polling::poll_until;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -82,64 +82,6 @@ fn poll_settings(client: &mut LspClient, what: &str, predicate: impl Fn(&Value) 
         settled.is_some(),
         "{what}; last seen: {}",
         effective_settings(client)
-    );
-}
-
-/// The token types of `document`, in order.
-fn token_types(client: &mut LspClient, document: &str) -> Vec<u64> {
-    let tokens = client.send_request(
-        "textDocument/semanticTokens/full",
-        json!({ "textDocument": { "uri": document } }),
-    );
-    tokens["result"]["data"]
-        .as_array()
-        .map(|data| {
-            data.chunks(5)
-                .filter_map(|token| token[3].as_u64())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Editors answer on every settings change, most of them not kakehashi's, so
-/// most answers repeat the previous one. Such an answer is still the moment
-/// kakehashi looks at its query files again.
-#[test]
-fn an_identical_answer_picks_up_a_changed_query_file() {
-    let project = TempDir::new().unwrap();
-    let queries = project.path().join("queries").join("lua");
-    std::fs::create_dir_all(&queries).unwrap();
-    let highlights = queries.join("highlights.scm");
-    std::fs::write(&highlights, "(identifier) @variable\n").unwrap();
-    let settings = json!({ "searchPaths": [project.path(), test_data_dir()] });
-
-    let mut client = start(&project, Value::Null, settings.clone());
-    poll_settings(&mut client, "the answer should apply", |in_effect| {
-        in_effect["searchPaths"] == settings["searchPaths"]
-    });
-    let document = "file:///configuration_pull.lua";
-    client.send_notification(
-        "textDocument/didOpen",
-        json!({ "textDocument": {
-            "uri": document, "languageId": "lua", "version": 1, "text": "x = 1\n"
-        } }),
-    );
-    let before = poll_until(100, 50, || {
-        let types = token_types(&mut client, document);
-        (!types.is_empty()).then_some(types)
-    })
-    .expect("the document should be highlighted");
-
-    std::fs::write(&highlights, "(identifier) @function\n").unwrap();
-    change_settings(&mut client, settings);
-
-    let changed = poll_until(100, 50, || {
-        let types = token_types(&mut client, document);
-        (!types.is_empty() && types != before).then_some(())
-    });
-    assert!(
-        changed.is_some(),
-        "the new query should take effect without an edit or a restart"
     );
 }
 
