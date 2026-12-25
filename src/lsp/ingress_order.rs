@@ -1750,6 +1750,38 @@ mod tests {
         assert_eq!(answer(reader).await, "old");
     }
 
+    /// The same with the gate changing the text itself.
+    #[tokio::test]
+    async fn requests_around_an_edit_read_the_text_of_their_place() {
+        let (service, _socket) = tower_lsp_server::LspService::new(crate::lsp::Kakehashi::new);
+        let ingress = service.inner().text_ingress();
+        let uri = url::Url::parse(URI).unwrap();
+        ingress.open(&uri, "old".to_string(), None, None);
+        let reader = Arc::new(service.inner().text_ingress());
+        let mut gate = IngressOrderGate::build(
+            Answering(move || {
+                let (reader, uri) = (Arc::clone(&reader), uri.clone());
+                async move { serde_json::json!(&*reader.current_text(&uri).unwrap().text) }
+            }),
+            Some(ingress),
+            64,
+        );
+
+        let before = gate.call(request("textDocument/hover", 1));
+        let _edit = gate.call(
+            Request::build("textDocument/didChange")
+                .params(serde_json::json!({
+                    "textDocument": { "uri": URI, "version": 2 },
+                    "contentChanges": [{ "text": "new" }]
+                }))
+                .finish(),
+        );
+        let after = gate.call(request("textDocument/hover", 2));
+
+        assert_eq!(answer(before).await, "old");
+        assert_eq!(answer(after).await, "new");
+    }
+
     /// The first step runs outside the transport's poll, but inside everything
     /// that the middleware sets up for a handler.
     #[tokio::test]
