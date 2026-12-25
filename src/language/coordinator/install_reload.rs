@@ -440,6 +440,50 @@ mod tests {
         assert!(!coordinator.language_registry.contains("dialect"));
     }
 
+    /// Whoever finds the parser parses, and looks for injections then.
+    #[test]
+    fn an_installed_language_gets_its_queries_before_its_parser() {
+        let base = search_path(&[]);
+        let mut settings = settings(&[&base]);
+        settings
+            .languages
+            .insert(LUA.into(), LanguageSettings::default());
+        settings.languages.insert(
+            "dialect".into(),
+            LanguageSettings {
+                base: Some(LUA.into()),
+                ..Default::default()
+            },
+        );
+        let coordinator = started(&settings, &[]);
+        add_parser(base.path(), LUA);
+        write_query(
+            base.path(),
+            LUA,
+            QueryKind::Injections,
+            "(comment) @injection.content",
+        );
+        let reload = coordinator.prepare_install_reload(&settings, LUA);
+
+        std::thread::scope(|scope| {
+            // Publishing the derived language stops here, short of its parser.
+            let derived = coordinator.derived_languages.read().unwrap();
+            let publishing = scope.spawn(|| coordinator.publish_install_reload(reload));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while coordinator.injection_query("dialect").is_none() {
+                let late = std::time::Instant::now() > deadline;
+                if late || publishing.is_finished() {
+                    drop(derived);
+                    panic!("the queries did not come first");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!coordinator.has_parser_available("dialect"));
+        });
+
+        assert!(coordinator.has_parser_available("dialect"));
+    }
+
     /// A load that began before the install may have read the old files.
     #[test]
     fn a_load_from_before_the_install_is_refused() {
