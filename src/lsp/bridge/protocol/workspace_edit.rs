@@ -569,14 +569,13 @@ fn bare_prefix_to_open_with<'o>(e: &TextEdit, offset: &'o RegionOffset) -> Optio
 
 /// Whether a host-translated edit of the request's own can be applied with
 /// the text the server wrote: it breaks no prefix
-/// ([`text_edit_preserves_line_prefixes`]) and puts nothing at the start of a
-/// blank line behind a short prefix ([`LinePrefixes::of_short_line`]). That check
+/// ([`text_edit_preserves_line_prefixes`]) and puts nothing on a blank line
+/// behind a short prefix ([`LinePrefixes::of_short_line`]). That check
 /// knows widths only and lets such an edit pass, but behind a blank line's
 /// prefix the text stands outside the region's container (a list item leaves
 /// its blank lines without indentation) or loses a column of its own (a
-/// blockquote's bare `>` takes the first space for its marker's). Further
-/// into the line, whitespace of the region's own stands ahead of the text:
-/// the container has all of its prefix there.
+/// blockquote's bare `>` takes the first space for its marker's). Wherever on
+/// that line the edit starts: a position past a line's end is its end.
 ///
 /// Whitespace counts as text here: written there, it would be read as the
 /// rest of the prefix. Line breaks alone do not. Without the prefixes' text
@@ -588,7 +587,6 @@ fn stands_as_written(e: &TextEdit, offset: &RegionOffset, region_end: Position) 
                 .start
                 .line
                 .checked_sub(offset.line())
-                .filter(|&line| e.range.start.character == offset.column_for_line(line))
                 .zip(offset.line_prefixes())
                 .is_some_and(|(line, prefixes)| prefixes.of_short_line(line).is_some()))
 }
@@ -2088,6 +2086,13 @@ mod tests {
             host_after(&two_blanks, &[text_edit((1, 0), (2, 0), "")]).as_deref(),
             Some("> ```lua\n> a\n>\n> ```\n")
         );
+    }
+
+    #[test]
+    fn placing_refuses_text_past_the_end_of_an_empty_line() {
+        // LSP reads such a position as the line's end, which is its start.
+        let list = prefixed_region("  ", &[("  ", "a"), ("", ""), ("  ", "b")], true);
+        assert_eq!(host_after(&list, &[text_edit((1, 3), (1, 3), "x")]), None);
     }
 
     #[test]
