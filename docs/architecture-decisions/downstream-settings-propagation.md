@@ -254,7 +254,7 @@ The following are **deferred** and intentionally out of scope:
   push, and leaves the previous answer in effect. After a switch that is the old
   project's: it can cover up what is wrong with the new project's file until the
   answer that takes it out. That answer is rejected, and reported, each time it
-  comes, until the file is corrected and kakehashi restarted. The alternative
+  comes, until the corrected file is read again (see below). The alternative
   is to drop the file or a push to make the rest valid.
 
   The answer is ingested as a push of the same section is (unknown keys
