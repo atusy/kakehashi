@@ -133,7 +133,7 @@ pub(super) fn compute_line_column_offsets(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinePrefixes {
     /// The prefix of every line that holds text; `None` when those lines do
-    /// not agree on one beyond its trailing whitespace. Never empty.
+    /// not agree on one. Never empty.
     uniform: Option<Box<str>>,
     /// The blank lines whose prefix no line of text has, by virtual line,
     /// ascending.
@@ -162,16 +162,14 @@ impl LinePrefixes {
             .map(|index| &*self.blank_lines[index].1)
     }
 
-    /// Whether text put on `virtual_line` lacks a part of the prefix the
-    /// region's lines of text have: a blank line whose own prefix is, but
-    /// for trailing whitespace, no more than the beginning of theirs. The
-    /// line a region opens on behind a delimiter is none — the host's own
-    /// text stands there, and nothing of a prefix is missing.
+    /// Whether text put on `virtual_line` lacks the prefix the region's lines
+    /// of text have: a blank line with a container's prefix that is not
+    /// theirs, be it shorter or indented differently. The line a region opens
+    /// on behind a delimiter is none — the host's own text stands there, and
+    /// nothing of a prefix is missing.
     pub(crate) fn is_short_at(&self, virtual_line: u32) -> bool {
-        self.of_blank_line(virtual_line).is_some_and(|own| {
-            self.uniform()
-                .is_none_or(|uniform| uniform.starts_with(own.trim_end()))
-        })
+        self.of_blank_line(virtual_line)
+            .is_some_and(is_container_prefix)
     }
 
     /// Whether a line of the region may start right behind a lone CR, which
@@ -247,10 +245,7 @@ pub(super) fn compute_line_prefixes(
             .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
     };
 
-    // The prefixes the lines of text have, and what those share: all of the
-    // prefix but its trailing whitespace.
     let mut text_prefixes: HashSet<&str> = HashSet::new();
-    let mut marker: Option<&str> = None;
     let mut blank_lines: Vec<(u32, &str)> = Vec::new();
     let mut has_lone_cr = false;
     let mut line: u32 = 0;
@@ -292,19 +287,17 @@ pub(super) fn compute_line_prefixes(
             return None;
         }
 
-        // A blank line is kept with whatever prefix it has; the lines of text
-        // must agree on theirs, but for trailing whitespace.
+        // A blank line is kept with whatever prefix it has.
         let mut record = |line: u32, prefix_start: usize, prefix_end: usize, content: &str| {
             let Some(prefix) = host_text.get(prefix_start..prefix_end) else {
                 return false;
             };
             if is_blank(content) {
                 blank_lines.push((line, prefix));
-                true
-            } else {
-                text_prefixes.insert(prefix);
-                *marker.get_or_insert(prefix.trim_end()) == prefix.trim_end()
+                return true;
             }
+            text_prefixes.insert(prefix);
+            is_container_prefix(prefix)
         };
         let mut line_start = start;
         // A line the range opens has the excluded bytes ahead of it for a
@@ -342,25 +335,16 @@ pub(super) fn compute_line_prefixes(
         previous_end = Some(end);
     }
 
-    // A line prefix is made of container markers and indentation, as the
-    // formatting pipeline reads one: any other text ahead of a line (a
-    // comment leader a query left out, a delimiter the region opens after)
-    // is the host's own, and nothing says the lines an edit adds repeat it.
-    // Every line having the same one says nothing either: in a string whose
-    // lines all open with an excluded `\t`, the escape is text of each line.
-    let marker = marker?;
-    if !marker.chars().all(|c| c == '>' || c.is_whitespace()) {
+    blank_lines.retain(|(_, prefix)| !text_prefixes.contains(prefix));
+    // A line of text with nothing ahead of it is in no container: nothing
+    // says that a blank line lacks something either.
+    if text_prefixes.is_empty() || text_prefixes.contains("") {
         return None;
     }
-    blank_lines.retain(|(_, prefix)| !text_prefixes.contains(prefix));
     let uniform = if text_prefixes.len() == 1 {
-        let uniform = text_prefixes.into_iter().next()?;
-        if uniform.is_empty() {
-            return None;
-        }
-        Some(uniform)
+        text_prefixes.into_iter().next()
     } else {
-        blank_lines.retain(|(_, prefix)| marker.starts_with(prefix.trim_end()));
+        blank_lines.retain(|(_, prefix)| is_container_prefix(prefix));
         if blank_lines.is_empty() {
             return None;
         }
@@ -374,6 +358,16 @@ pub(super) fn compute_line_prefixes(
             .collect(),
         has_lone_cr,
     })
+}
+
+/// Whether the host text ahead of a line is a line prefix: container markers
+/// and indentation, as the formatting pipeline reads one. Any other text
+/// there (a comment leader a query left out, a delimiter the region opens
+/// after) is the host's own, and nothing says the lines an edit adds repeat
+/// it. Every line having the same one says nothing either: in a string whose
+/// lines all open with an excluded `\t`, the escape is text of each line.
+fn is_container_prefix(text: &str) -> bool {
+    text.chars().all(|c| c == '>' || c.is_whitespace())
 }
 
 /// Per-parse wall-clock budget for every native parse that runs on the
@@ -893,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn line_prefixes_that_differ_in_whitespace_are_kept_for_the_blank_lines() {
+    fn line_prefixes_that_differ_are_kept_for_the_blank_lines() {
         // Which of the two a text on the blank line needs is not known, but
         // that it needs one is.
         assert_eq!(
@@ -905,6 +899,12 @@ mod tests {
         assert_eq!(
             line_prefixes_of("- item\n\n  ```lua\n\ta\n\n  b\n  ```\n"),
             Some(LinePrefixes::for_test(None, &[(1, "")]))
+        );
+
+        // Nor is it where the markers themselves are indented differently.
+        assert_eq!(
+            line_prefixes_of("> ```lua\n> a\n>\n > b\n> ```\n"),
+            Some(LinePrefixes::for_test(None, &[(1, ">")]))
         );
 
         // A lazy continuation line has no such prefix, and neither has a
