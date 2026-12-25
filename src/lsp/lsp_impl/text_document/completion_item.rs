@@ -258,7 +258,7 @@ fn completion_geometry_matches(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     #[cfg(unix)]
     use {crate::lsp::bridge::ConnectionHandle, std::sync::Arc};
@@ -307,12 +307,12 @@ mod tests {
     /// An open document with one HTML region, a server that has the document
     /// and the region open, and a completion item that server produced.
     #[cfg(unix)]
-    struct Served {
+    pub(in crate::lsp::lsp_impl) struct Served {
         service: tower_lsp_server::LspService<Kakehashi>,
         uri: Url,
         incarnation: u64,
-        item: CompletionItem,
-        origin: Arc<ConnectionHandle>,
+        pub(in crate::lsp::lsp_impl) item: CompletionItem,
+        pub(in crate::lsp::lsp_impl) origin: Arc<ConnectionHandle>,
     }
 
     #[cfg(unix)]
@@ -320,8 +320,7 @@ mod tests {
 
     #[cfg(unix)]
     impl Served {
-        async fn new(host_layer: bool) -> Self {
-            use crate::config::WorkspaceSettings;
+        pub(in crate::lsp::lsp_impl) async fn new(host_layer: bool) -> Self {
             use crate::lsp::bridge::{HostDocument, VirtualDocumentUri};
             use futures::StreamExt;
 
@@ -350,14 +349,7 @@ mod tests {
                     "workspaceMarkers": []
                 }))
                 .expect("valid server config");
-            server.settings_manager.apply_settings(WorkspaceSettings {
-                auto_install: false,
-                language_servers: std::collections::HashMap::from([(
-                    "test".to_string(),
-                    config.clone(),
-                )]),
-                ..Default::default()
-            });
+            apply_settings(server, &config, true);
 
             let uri = Url::parse("file:///resolve-lifecycle.rs").expect("valid uri");
             let incarnation =
@@ -432,8 +424,15 @@ mod tests {
             }
         }
 
-        fn server(&self) -> &Kakehashi {
+        pub(in crate::lsp::lsp_impl) fn server(&self) -> &Kakehashi {
             self.service.inner()
+        }
+
+        /// Publish settings that no longer select the server for the document
+        /// or its region.
+        pub(in crate::lsp::lsp_impl) fn deselect_server(&self) {
+            let settings = self.server().settings_manager.load_settings();
+            apply_settings(self.server(), &settings.language_servers["test"], false);
         }
 
         fn lifecycle(&self) -> Arc<tokio::sync::RwLock<()>> {
@@ -462,6 +461,31 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn apply_settings(
+        server: &Kakehashi,
+        config: &crate::config::settings::BridgeServerConfig,
+        selected: bool,
+    ) {
+        let bridge = serde_json::json!({
+            "bridge": { "_self": { "enabled": selected }, "html": { "enabled": selected } }
+        });
+        server
+            .settings_manager
+            .apply_settings(crate::config::WorkspaceSettings {
+                auto_install: false,
+                languages: std::collections::HashMap::from([(
+                    "rust".to_string(),
+                    serde_json::from_value(bridge).expect("valid language settings"),
+                )]),
+                language_servers: std::collections::HashMap::from([(
+                    "test".to_string(),
+                    config.clone(),
+                )]),
+                ..Default::default()
+            });
+    }
+
+    #[cfg(unix)]
     fn publish_parse(server: &Kakehashi, uri: &Url, text: &str) {
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -482,11 +506,13 @@ mod tests {
         );
     }
 
-    /// A connection that can resolve completion items and writes everything it
-    /// is sent to `received`.
+    /// A connection that can resolve completion items and code actions and
+    /// writes everything it is sent to `received`.
     #[cfg(unix)]
     async fn resolving_connection(received: &std::path::Path) -> Arc<ConnectionHandle> {
-        use tower_lsp_server::ls_types::{CompletionOptions, ServerCapabilities};
+        use tower_lsp_server::ls_types::{
+            CodeActionOptions, CodeActionProviderCapability, CompletionOptions, ServerCapabilities,
+        };
         let command = ["sh", "-c", "cat > \"$1\"", "sh"].map(String::from);
         let received = received.to_str().expect("a UTF-8 path").to_string();
         crate::lsp::bridge::test_helpers::create_handle_with_command(
@@ -494,6 +520,12 @@ mod tests {
             crate::lsp::bridge::ConnectionKey::for_server("test"),
             command.into_iter().chain([received]).collect(),
             Some(ServerCapabilities {
+                code_action_provider: Some(CodeActionProviderCapability::Options(
+                    CodeActionOptions {
+                        resolve_provider: Some(true),
+                        ..Default::default()
+                    },
+                )),
                 completion_provider: Some(CompletionOptions {
                     resolve_provider: Some(true),
                     ..Default::default()

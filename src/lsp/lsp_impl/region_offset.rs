@@ -77,6 +77,33 @@ impl Kakehashi {
         })
     }
 
+    /// Whether current settings still select `server` for what an item was made
+    /// for: a block of `injection_language`, or the host document itself
+    /// (`None`). A resolve may have to open the document on its server, which
+    /// it must not do on one the user has deselected since.
+    pub(super) fn settings_select_server(
+        &self,
+        host_url: &Url,
+        injection_language: Option<&str>,
+        server: &str,
+    ) -> bool {
+        let Some(host_language) = self.document_language(host_url) else {
+            return false;
+        };
+        let settings = self.settings_manager.load_settings();
+        let selected = match injection_language {
+            Some(language) => self.bridge.cached_configs_for_injection_language(
+                &settings,
+                &host_language,
+                language,
+            ),
+            None => self
+                .bridge
+                .cached_host_configs_for_language(&settings, &host_language),
+        };
+        selected.iter().any(|config| config.server_name == server)
+    }
+
     /// The parse wait a resolve gate pays before rebuilding its region: a hard
     /// bound, unlike the request handlers' wait, whose first-parse backstop
     /// (15s) is right for a request that needs an answer and wrong for a

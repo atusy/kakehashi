@@ -77,9 +77,32 @@ pub(super) struct HostResolveContext<'a> {
 }
 
 impl LanguageServerPool {
-    /// Flush received host changes before resolve, without reopening a closed
-    /// document or replacing the process that owns the item's opaque data.
-    /// Lifecycle, connection and sync locks cover enqueue only, not the reply.
+    /// What must be settled before a resolve sends the `didOpen` of a host
+    /// document: whether routing gives the document to this server, and the
+    /// workspace folders it chose. Takes the `connections` lock, and waits for a
+    /// routing answer that is on its way as every request on a host document
+    /// does, so the caller must not hold the document's side effect lock.
+    pub(super) async fn prepare_host_open(
+        &self,
+        uri: &Url,
+        handle: &Arc<ConnectionHandle>,
+    ) -> io::Result<()> {
+        self.wait_for_host_routing(uri).await;
+        if self.is_host_routing_suppressed(uri, handle.key()) {
+            return Err(io::Error::other("host document routing disabled"));
+        }
+        self.apply_host_routing_workspace_folders(uri, handle.key().server(), handle)
+            .await
+    }
+
+    /// Bring the server to the document's current text and send a resolve
+    /// behind it. Lifecycle, connection and sync locks cover enqueue only, not
+    /// the reply.
+    ///
+    /// An item bound to the process that made it (`connection_generation`) is
+    /// of no use to another one, so its resolve never opens the document. Any
+    /// other resolve may be the first message about the document on a process
+    /// that replaced the producer, and opens it like an ordinary request.
     pub(super) async fn enqueue_host_resolve<P: serde::Serialize>(
         &self,
         handle: &Arc<ConnectionHandle>,
@@ -87,6 +110,10 @@ impl LanguageServerPool {
         request: JsonRpcRequest<P>,
         request_id: RequestId,
     ) -> io::Result<()> {
+        let may_open = context.connection_generation.is_none();
+        if may_open {
+            self.prepare_host_open(context.uri, handle).await?;
+        }
         let lifecycle = self.request_host_lifecycle(context.uri).await?;
         if context
             .incarnation
@@ -109,9 +136,10 @@ impl LanguageServerPool {
             return Err(io::Error::other("host resolve producer generation changed"));
         }
         let mut docs = self.host_documents().await;
-        if !docs
-            .get(context.uri.as_str())
-            .is_some_and(|servers| servers.contains_key(key))
+        if !may_open
+            && !docs
+                .get(context.uri.as_str())
+                .is_some_and(|servers| servers.contains_key(key))
         {
             return Err(io::Error::other("host resolve document is no longer open"));
         }

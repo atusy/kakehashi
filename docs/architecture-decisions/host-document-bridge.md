@@ -106,6 +106,14 @@ Partially implemented:
   actions. Actions without a recognized routing envelope pass through;
   disabled results are preserved when the client supports them, and
   cancellation remains `RequestCancelled`.
+  A code action is not bound to the process that made it, so its resolve can be
+  the first message about the document on a process that replaced the producer.
+  Like every ordinary request it then opens the document itself, on both layers,
+  and does not wait for the re-open sweep, which can be held up by other
+  documents; the sweep finds the document open and leaves it. Before it
+  acquires the connection, and again once the connection is ready, the resolve
+  checks that current settings still select the server, so that it does not open
+  the document on a server the user has just deselected.
   `completionItem/resolve` carries no revision stamp: a completion list is
   meant to outlive ordinary edits — the editor filters it locally while the
   user keeps typing and resolves on accept — so before dispatch it checks the
