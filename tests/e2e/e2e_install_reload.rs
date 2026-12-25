@@ -238,6 +238,7 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
         "code-action-reopen-order",
         &[
             ("MOCK_LSP_WIRE_LOG", wire.to_str().unwrap()),
+            // The install needs a fraction of a second of it.
             ("KAKEHASHI_E2E_STALL_REOPEN_MS", "8000"),
         ],
     );
@@ -246,11 +247,12 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
         .find_map(|action| action["command"].as_str())
         .expect("a routed command");
     let execute = |client: &mut LspClient| {
-        client.send_request(
+        let response = client.send_request(
             "workspace/executeCommand",
             json!({ "command": command, "arguments": [] }),
-        )["result"]
-            .clone()
+        );
+        assert!(response.get("error").is_none(), "{response:?}");
+        response["result"].clone()
     };
     assert!(execute(&mut client).is_null(), "the re-open is still held");
 
