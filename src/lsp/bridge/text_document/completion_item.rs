@@ -6,7 +6,8 @@
 //! The caller supplies current text and geometry under the document side effect lock.
 //! Sync and resolve are enqueued together, then the lock is released before
 //! waiting for the reply. This prevents a resolve from overtaking the edit's
-//! deferred downstream synchronization.
+//! deferred downstream synchronization. The sync opens the document if the server
+//! does not have it, because an item may outlive the process that made it.
 //!
 //! Two paths share that degradation. The VIRT path translates coordinates and
 //! additionally serves the unresolved item when the resolved primary edit is
@@ -24,8 +25,7 @@ use tower_lsp_server::ls_types::{CompletionItem, Position};
 use url::Url;
 
 use super::super::pool::{
-    ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool,
-    NotificationSendResult, UpstreamId,
+    ConnectionHandle, ConnectionHandleSender, ConnectionState, LanguageServerPool, UpstreamId,
 };
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, response_has_jsonrpc_error,
@@ -43,7 +43,7 @@ use crate::config::{
 };
 use crate::lsp::bridge::actor::RouterCleanupGuard;
 use crate::lsp::bridge::envelope::nests_reserved_key;
-use crate::lsp::bridge::{HostRevision, VirtualDocumentUri};
+use crate::lsp::bridge::{HostRevision, RequestText, VirtualDocumentUri};
 
 /// Resolve text and coordinates as read under the side effect lock. Until sync +
 /// enqueue, the lock keeps other senders and a close out, but not an edit.
@@ -51,7 +51,7 @@ use crate::lsp::bridge::{HostRevision, VirtualDocumentUri};
 pub(crate) struct CompletionResolveDocument {
     pub(crate) host_uri: Url,
     pub(crate) language_id: String,
-    pub(crate) text: Arc<str>,
+    pub(crate) text: RequestText,
     pub(crate) geometry: Option<(RegionOffset, Position)>,
     pub(crate) revision: HostRevision,
     pub(crate) side_effect_guard: tokio::sync::OwnedMutexGuard<()>,
@@ -216,6 +216,11 @@ impl LanguageServerPool {
             return Ok(item);
         }
 
+        if let Err(error) = self.prepare_host_open(&host_url, &handle).await {
+            debug!(target: "kakehashi::bridge", "completionItem/resolve (host): {error}; returning unresolved");
+            re_envelope_item(&mut item, &envelope);
+            return Ok(item);
+        }
         let Some(document) = document.await else {
             re_envelope_item(&mut item, &envelope);
             return Ok(item);
@@ -441,6 +446,28 @@ impl LanguageServerPool {
         let mut router_guard = RouterCleanupGuard::new(Arc::clone(handle.router()), request_id);
 
         let queued = async {
+            let virtual_uri = if envelope.is_host_layer() {
+                None
+            } else {
+                let uri = crate::lsp::lsp_impl::url_to_uri(&document.host_uri)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                let virtual_uri =
+                    VirtualDocumentUri::new(&uri, &document.language_id, &envelope.region_id);
+                let routing_uri = Url::parse(&virtual_uri.to_uri_string())
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                if self.host_routing_by_server(&routing_uri, connection_key.server()) == Some(false)
+                {
+                    return Err(io::Error::other("virtual completion routing changed"));
+                }
+                // Before `connections`, which it takes itself.
+                self.apply_host_routing_workspace_folders(
+                    &routing_uri,
+                    connection_key.server(),
+                    handle,
+                )
+                .await?;
+                Some(virtual_uri)
+            };
             // Pin the generation through sync and enqueue, matching the normal
             // request path and excluding concurrent connection replacement.
             let connections = self.connections().await;
@@ -451,19 +478,25 @@ impl LanguageServerPool {
                     "completion origin was replaced or retired",
                 ));
             }
-            if envelope.is_host_layer() {
+            if let Some(virtual_uri) = virtual_uri {
+                self.ensure_document_holds_request_text(
+                    &mut ConnectionHandleSender(handle),
+                    &document.host_uri,
+                    &virtual_uri,
+                    &document.text,
+                    connection_key,
+                )
+                .await?;
+                handle
+                    .send_request(request, request_id)
+                    .map_err(io::Error::from)?;
+            } else {
                 if !self.accepts_host_language(&document.host_uri, &document.language_id)
                     || self.is_host_routing_suppressed(&document.host_uri, connection_key)
                 {
                     return Err(io::Error::other("host completion routing changed"));
                 }
                 let mut docs = self.host_documents().await;
-                if !docs
-                    .get(document.host_uri.as_str())
-                    .is_some_and(|connections| connections.contains_key(connection_key))
-                {
-                    return Err(io::Error::other("completion document is no longer open"));
-                }
                 sync_host_document(
                     &mut ConnectionHandleSender(handle),
                     &mut docs,
@@ -477,54 +510,6 @@ impl LanguageServerPool {
                     connection_key,
                 )
                 .await?;
-                handle
-                    .send_request(request, request_id)
-                    .map_err(io::Error::from)?;
-            } else {
-                let uri = crate::lsp::lsp_impl::url_to_uri(&document.host_uri)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                let virtual_uri =
-                    VirtualDocumentUri::new(&uri, &document.language_id, &envelope.region_id);
-                let routing_uri = Url::parse(&virtual_uri.to_uri_string())
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                if self.host_routing_by_server(&routing_uri, connection_key.server()) == Some(false)
-                {
-                    return Err(io::Error::other("virtual completion routing changed"));
-                }
-                let transition = self.open_transition_lock(&virtual_uri, connection_key);
-                let _transition = transition.lock().await;
-                // Synchronization requires an open virtual document. If its
-                // lifecycle changed after acquisition, leave the item unresolved.
-                if !self.is_document_opened_on_connection(&virtual_uri, connection_key) {
-                    return Err(io::Error::other("completion document is no longer open"));
-                }
-                if let Some(version) = self
-                    .increment_version_if_content_changed(
-                        &virtual_uri,
-                        connection_key,
-                        &document.text,
-                    )
-                    .await
-                {
-                    if !matches!(
-                        Self::send_didchange_for_virtual_doc(
-                            handle,
-                            &virtual_uri.to_uri_string(),
-                            &document.text,
-                            version,
-                        ),
-                        NotificationSendResult::Queued
-                    ) {
-                        return Err(io::Error::other("completion text sync was not queued"));
-                    }
-                    self.record_sent_content_fingerprint(
-                        &virtual_uri,
-                        connection_key,
-                        &document.text,
-                        version,
-                    )
-                    .await;
-                }
                 handle
                     .send_request(request, request_id)
                     .map_err(io::Error::from)?;
@@ -694,7 +679,7 @@ mod tests {
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: "markdown".into(),
-            text: Arc::from("text"),
+            text: RequestText::detached("text"),
             geometry: None,
             revision: HostRevision {
                 incarnation: 1,
@@ -765,7 +750,7 @@ mod tests {
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: envelope.injection_language.clone(),
-            text: Arc::from("text"),
+            text: RequestText::detached("text"),
             geometry: None,
             revision: HostRevision {
                 incarnation: 1,
@@ -870,7 +855,7 @@ mod tests {
         let document = CompletionResolveDocument {
             host_uri: uri,
             language_id: envelope.injection_language.clone(),
-            text: Arc::from("current text"),
+            text: RequestText::detached("current text"),
             geometry: None,
             revision: HostRevision {
                 incarnation: 1,

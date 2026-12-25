@@ -569,7 +569,8 @@ and their waits (ls-bridge-graceful-shutdown § Unconfirmed Termination).
   nothing to claim. The replacement then re-opens whichever currently open
   documents belong to it, per respawn-reopen-derives-its-targets. Only the `workspace/executeCommand`
   routes wait on the re-open barrier (execute-command-routing-token, fail-soft
-  if unsettled); other request paths open their own documents and do not
+  if unsettled); other request paths, `codeAction/resolve` and
+  `completionItem/resolve` included, open their own documents and do not
   wait. Restoration is therefore an observable catch-up window: `restart`
   resolves at verified `Ready` (the completion transition above), the re-open
   sweep runs after it, `documents` may briefly under-report, and a

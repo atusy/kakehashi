@@ -194,6 +194,7 @@ fn assert_resolved(response: &Value, completion: bool, new_pid: u64, data_pid: u
 /// A client whose server answered one resolve and then exited.
 struct CrashedServer {
     client: LspClient,
+    settings: Value,
     /// The item that was resolved, with the exited process's data.
     item: Value,
     pid: u64,
@@ -268,6 +269,7 @@ impl CrashedServer {
         assert_resolved(&resolved, completion, pid, pid);
         Self {
             client,
+            settings,
             item,
             pid,
             log,
@@ -283,6 +285,8 @@ impl CrashedServer {
 /// A resolve opens its own document on a process that replaced a crashed one:
 /// it needs nothing from the re-open sweep, which is held here.
 #[rstest::rstest]
+#[case::host_completion(true, true)]
+#[case::virtual_completion(true, false)]
 #[case::host_action(false, true)]
 #[case::virtual_action(false, false)]
 fn e2e_first_resolve_on_a_replacement_opens_its_document(
@@ -354,6 +358,35 @@ fn e2e_first_resolve_on_a_replacement_opens_its_document(
         "the late sweep opened the document again:\n{}",
         server.wire()
     );
+    shutdown_client(&mut server.client);
+}
+
+/// A resolve neither starts a server that settings no longer select for the
+/// item's language nor opens the document on it. A completion item, because it
+/// outlives the settings change; a code action is refused after any.
+#[rstest::rstest]
+#[case::host_completion(true)]
+#[case::virtual_completion(false)]
+fn e2e_completion_resolve_opens_nothing_on_a_deselected_server(#[case] host: bool) {
+    let completion = true;
+    let mut server = CrashedServer::new(completion, host, std::time::Duration::from_secs(1));
+    let layer = if host { "_self" } else { "lua" };
+    server.settings["languages"]["markdown"]["bridge"][layer] = json!({ "enabled": false });
+    server.client.send_notification(
+        "workspace/didChangeConfiguration",
+        json!({ "settings": server.settings }),
+    );
+    // The first attempts can meet the reload; later ones find it settled.
+    for _ in 0..30 {
+        let response = server
+            .client
+            .send_request(resolve_method(completion), server.item.clone());
+        assert!(!is_resolved(&response, completion), "{response}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let wire = server.wire();
+    assert_eq!(received(&wire, "initialize"), 1, "{wire}");
+    assert_eq!(received(&wire, "textDocument/didOpen"), 1, "{wire}");
     shutdown_client(&mut server.client);
 }
 

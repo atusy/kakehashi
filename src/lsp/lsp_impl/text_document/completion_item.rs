@@ -10,11 +10,12 @@ use url::Url;
 
 use super::super::Kakehashi;
 use crate::lsp::bridge::{
-    CompletionResolveDocument, HostRevision, LifecycleBusy, REOPEN_WAIT, RegionOffset, UpstreamId,
+    CompletionResolveDocument, HostRevision, LifecycleBusy, REOPEN_WAIT, RegionOffset, RequestText,
+    UpstreamId,
 };
 use crate::lsp::bridge::{KakehashiEnvelope, extract_envelope};
 use crate::lsp::current_upstream_id;
-use crate::lsp::lsp_impl::region_offset::{resolve_region, resolved_region_geometry};
+use crate::lsp::lsp_impl::region_offset::{resolve_regions_at, resolved_region_geometry};
 
 impl Kakehashi {
     /// Handle a `completionItem/resolve` request.
@@ -128,6 +129,11 @@ impl Kakehashi {
         host_uri: &Url,
         upstream_id: Option<UpstreamId>,
     ) -> std::result::Result<CompletionItem, LifecycleBusy> {
+        // The resolve may have to start the origin and open the document on
+        // it. Asked again once the connection is ready.
+        if !self.settings_select_item_origin(envelope, host_uri) {
+            return Ok(params);
+        }
         let unresolved = params.clone();
         let settings = self.settings_manager.load_settings();
         let mut revision_then = None;
@@ -166,10 +172,18 @@ impl Kakehashi {
         Ok(resolved)
     }
 
+    fn settings_select_item_origin(&self, envelope: &KakehashiEnvelope, host_uri: &Url) -> bool {
+        self.settings_select_server(
+            host_uri,
+            (!envelope.is_host_layer()).then_some(envelope.injection_language.as_str()),
+            &envelope.origin,
+        )
+    }
+
     /// Capture the current text of the item's document, and for a virtual item
     /// the current geometry of its region, under the document's side effect lock,
     /// which the result keeps. `None` when the item no longer belongs to the
-    /// document as it is now.
+    /// document as it is now, or its origin to the settings as they are now.
     async fn capture_resolve_document(
         &self,
         envelope: &KakehashiEnvelope,
@@ -184,12 +198,19 @@ impl Kakehashi {
         let side_effect_lock = self.documents.side_effect_lock(host_uri);
         let side_effect_guard = std::sync::Arc::clone(&side_effect_lock).lock_owned().await;
         let prepared = (|| {
-            if !self.host_incarnation_is_current(host_uri, envelope.incarnation) {
+            if !self.host_incarnation_is_current(host_uri, envelope.incarnation)
+                || !self.settings_select_item_origin(envelope, host_uri)
+            {
                 return None;
             }
-            let (host_text, incarnation, content_version) = {
+            let (host_text, incarnation, content_version, superseded) = {
                 let doc = self.documents.get(host_uri)?;
-                (doc.text_arc(), doc.incarnation(), doc.content_version())
+                (
+                    doc.text_arc(),
+                    doc.incarnation(),
+                    doc.content_version(),
+                    doc.version_cancel_token(),
+                )
             };
             if Some(incarnation) != envelope.incarnation {
                 return None;
@@ -197,13 +218,16 @@ impl Kakehashi {
             let (language_id, text, geometry) = if envelope.is_host_layer() {
                 (self.document_language(host_uri)?, host_text, None)
             } else {
-                let region = resolve_region(
+                let region = resolve_regions_at(
                     &self.documents,
                     &self.language,
                     &self.bridge,
                     host_uri,
-                    &envelope.region_id,
-                )?;
+                    &[&envelope.region_id],
+                    Some((incarnation, content_version)),
+                )
+                .pop()
+                .flatten()?;
                 let text = std::sync::Arc::from(region.virtual_content.as_str());
                 let (offset, end, contiguous, language) = resolved_region_geometry(region);
                 if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
@@ -213,7 +237,7 @@ impl Kakehashi {
             };
             Some((
                 language_id,
-                text,
+                RequestText::new(text, superseded),
                 geometry,
                 HostRevision {
                     incarnation,
@@ -660,6 +684,30 @@ pub(super) mod tests {
         assert_eq!(item, served.item);
         assert!(start.elapsed() >= REOPEN_WAIT);
         assert!(start.elapsed() < REOPEN_WAIT * 2);
+    }
+
+    /// Only the wait for the parse is bounded here: the connection is ready.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn resolve_waits_only_once_for_a_pending_parse() {
+        let served = Served::new(false).await;
+        let server = served.server();
+        server
+            .documents
+            .update_document(served.uri.clone(), format!("{TEXT} "), None);
+        let start = tokio::time::Instant::now();
+        server.wait_for_resolve_parse(&served.uri).await;
+        let one_wait = start.elapsed();
+        assert!(!one_wait.is_zero(), "the parse must be pending");
+
+        let start = tokio::time::Instant::now();
+        let item = server
+            .completion_resolve_impl(served.item.clone())
+            .await
+            .expect("resolve never fails by itself");
+
+        assert_eq!(item, served.item);
+        assert_eq!(start.elapsed(), one_wait);
     }
 
     #[cfg(unix)]
