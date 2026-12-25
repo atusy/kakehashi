@@ -24,7 +24,7 @@ fn settings_payload(settings: Value) -> (Value, Vec<String>) {
         let kakehashi = object
             .remove("kakehashi")
             .expect("kakehashi key should exist after object lookup");
-        if !kakehashi.is_object() {
+        if !kakehashi.is_object() && !carries_no_payload(&kakehashi) {
             return (kakehashi, Vec::new());
         }
 
@@ -834,13 +834,27 @@ mod tests {
     #[test]
     fn non_object_kakehashi_wrapper_reaches_parse_error_path() {
         let (payload, unknown_keys) = settings_payload(serde_json::json!({
-            "kakehashi": null,
+            "kakehashi": "a string",
             "autoInstall": false
         }));
 
-        assert_eq!(payload, serde_json::Value::Null);
         assert!(unknown_keys.is_empty());
         assert!(serde_json::from_value::<RawWorkspaceSettings>(payload).is_err());
+    }
+
+    /// A wrapper that says nothing must not hide the settings beside it, which
+    /// have no effect there: the user is told, as next to `{}`.
+    #[rstest::rstest]
+    #[case::null(Value::Null)]
+    #[case::empty_lua_table(serde_json::json!([]))]
+    #[case::empty_object(serde_json::json!({}))]
+    fn settings_beside_an_empty_kakehashi_wrapper_are_reported(#[case] wrapper: Value) {
+        let (_payload, unknown_keys) = settings_payload(serde_json::json!({
+            "kakehashi": wrapper,
+            "autoInstall": false
+        }));
+
+        assert_eq!(unknown_keys, ["autoInstall"]);
     }
 
     #[test]
