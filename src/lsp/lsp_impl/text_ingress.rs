@@ -465,6 +465,13 @@ mod tests {
         }
     }
 
+    /// For a wait that would otherwise be endless if it is wrong.
+    async fn within_seconds<F: Future>(waiting: F) -> F::Output {
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+            .await
+            .expect("still waiting")
+    }
+
     #[tokio::test]
     async fn a_change_is_stored_while_another_task_holds_the_document() {
         let mut session = Session::start().await;
@@ -545,6 +552,37 @@ mod tests {
         request.await.unwrap();
         edit.await.unwrap();
         assert_eq!(session.text().as_deref(), Some("second"), "applied once");
+    }
+
+    #[tokio::test]
+    async fn an_edit_belongs_to_the_last_of_two_waiting_opens() {
+        let mut session = Session::start().await;
+        let lock = session.ingress.documents.edit_lock(&session.uri);
+        let holder = lock.lock().await;
+
+        let messages = [
+            session.open("first"),
+            session.edit(5, "1st"),
+            session.send("textDocument/didClose", json!({})),
+            session.open("second"),
+            session.edit(6, "2nd"),
+        ];
+        let request = session.send(
+            "textDocument/hover",
+            json!({ "position": { "line": 0, "character": 0 } }),
+        );
+        let mut request = std::pin::pin!(request);
+        drop(holder);
+
+        for (index, message) in messages.into_iter().enumerate() {
+            message.await.unwrap();
+            // The request is behind the second open, not only behind the first.
+            if index < 3 {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+            }
+        }
+        assert_eq!(session.text().as_deref(), Some("2nd"));
+        within_seconds(request).await.unwrap();
     }
 
     #[tokio::test]
