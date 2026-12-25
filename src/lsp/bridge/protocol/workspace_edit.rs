@@ -374,7 +374,7 @@ pub(crate) fn region_host_end(virtual_content: &str, offset: &RegionOffset) -> P
 /// downstream editing a genuinely different real file is a feature, not
 /// corruption), and host-URI file operations (create/rename/delete) are out of
 /// scope here — the transform already rejects *virtual*-URI file ops.
-pub(crate) fn workspace_edit_within_region(
+fn workspace_edit_within_region(
     edit: &WorkspaceEdit,
     host_uri: &Uri,
     offset: &RegionOffset,
@@ -390,11 +390,7 @@ pub(crate) fn workspace_edit_within_region(
 /// reject a downstream range that — via a stale/malformed virtual range —
 /// lands past the region's content end (the closing fence, or the rest of an
 /// inline region's host line), which range translation alone cannot prevent.
-pub(crate) fn text_edit_within_region(
-    e: &TextEdit,
-    offset: &RegionOffset,
-    region_end: Position,
-) -> bool {
+fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Position) -> bool {
     // A REVERSED range (start after end) is malformed; some clients would
     // normalize it by swapping, turning it into an edit the checks below (and
     // the prefix/boundary rules, which assume start <= end) never inspected —
@@ -509,7 +505,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
             touched_lines.push((start.line, end.line, inserts_whole_lines));
             if kept == Kept::CountingOnItsLine {
                 needs_its_line.push(start.line);
-            } else if let Some(bare) = bare_prefix_to_open_with(e, offset, region_end) {
+            } else if let Some(bare) = bare_prefix_to_open_with(e, offset) {
                 empty_first_lines.push((e, bare));
             }
             continue;
@@ -555,17 +551,11 @@ pub(crate) fn place_text_edits_in_region<'a>(
 /// The prefix of the line `e` starts on, without its trailing whitespace, if
 /// `e` turns that line into an empty one by opening with a line break at its
 /// start, and there is such whitespace to leave out.
-fn bare_prefix_to_open_with<'o>(
-    e: &TextEdit,
-    offset: &'o RegionOffset,
-    region_end: Position,
-) -> Option<&'o str> {
+fn bare_prefix_to_open_with<'o>(e: &TextEdit, offset: &'o RegionOffset) -> Option<&'o str> {
     let start = e.range.start;
     let line = start.line.checked_sub(offset.line())?;
     let ahead_of_text = start.character == offset.column_for_line(line);
-    // The line behind the region has no prefix of the region's.
-    let after_region = region_end.character == 0 && start == region_end;
-    if !e.new_text.starts_with(['\n', '\r']) || !ahead_of_text || after_region {
+    if !e.new_text.starts_with(['\n', '\r']) || !ahead_of_text {
         return None;
     }
     let prefixes = offset.line_prefixes()?;
@@ -725,10 +715,8 @@ fn keep_line_prefixes(
     // A short prefix, with text about to stand behind it? When the edit joins
     // lines, the text may be what the range's last line keeps: a short
     // line's is none, any other line's is not known here and counts.
-    let joins_text = lines.len() == 1
-        && end_line != start_line
-        && !after_region(end)
-        && prefixes.of_short_line(end_line).is_none();
+    let joins_text =
+        lines.len() == 1 && end_line != start_line && prefixes.of_short_line(end_line).is_none();
     if own_if_short.is_some() && (!first_text.is_empty() || joins_text) {
         if !at_line_start(start, start_line) {
             return None;
@@ -822,7 +810,7 @@ fn keep_line_prefixes(
 /// would land before the `> `. Callers must REJECT unsafe edits, never clamp —
 /// same contract as [`workspace_edit_within_region`]. Positions ABOVE the
 /// region are this predicate's don't-care (the region bound rejects them).
-pub(crate) fn workspace_edit_preserves_line_prefixes(
+fn workspace_edit_preserves_line_prefixes(
     edit: &WorkspaceEdit,
     host_uri: &Uri,
     offset: &RegionOffset,
@@ -861,7 +849,7 @@ pub(crate) fn workspace_edit_preserves_line_prefixes(
 /// strip or omit the region's per-line host prefixes, or merge content into
 /// the closing fence (the fence-boundary EOL rule) — callers must reject
 /// or drop, never clamp.
-pub(crate) fn text_edit_preserves_line_prefixes(
+fn text_edit_preserves_line_prefixes(
     e: &TextEdit,
     offset: &RegionOffset,
     region_end: Position,

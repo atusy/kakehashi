@@ -170,11 +170,14 @@ fn transform_completion_response_to_host(
     // under the same policy as the host layer.
     let before = list.items.len();
     list.items.retain_mut(|item| {
-        let written = text_edits_as_written(item.additional_text_edits.as_ref(), offset);
+        let enveloped = should_envelope(item.data.as_ref(), server_resolves);
+        let written = enveloped
+            .then(|| text_edits_as_written(item.additional_text_edits.as_ref(), offset))
+            .flatten();
         if !transform_completion_item(item, offset, region_end, request_host_line) {
             return false;
         }
-        if should_envelope(item.data.as_ref(), server_resolves) {
+        if enveloped {
             let written =
                 rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset);
             envelope_item_data(item, envelope_ctx, written);
