@@ -287,9 +287,11 @@ impl ResponseRouter {
         Ok((rx, liveness_epoch))
     }
 
-    /// Note that the command `id` is about to be sent. Call it with the
-    /// `connections` lock held until the command is queued, so that no text gets
-    /// between the two, and [`Self::forget_command`] if it is not sent after all.
+    /// Note that the command `id` is about to be sent. Call it before the command
+    /// is queued: every text on record was queued earlier then. One that is
+    /// queued, but not on record yet, counts as sent behind the command, so an
+    /// edit for it can be refused without need, but none is accepted wrongly.
+    /// Call [`Self::forget_command`] if the command is not sent after all.
     pub(in crate::lsp::bridge) fn record_command(&self, id: RequestId) {
         let mut state = self
             .state
