@@ -428,7 +428,8 @@ pub(super) fn document_change_count(params: &ApplyWorkspaceEditParams) -> (bool,
         Some(DocumentChanges::Edits(edits)) => edits.len(),
         Some(DocumentChanges::Operations(ops)) => ops.len(),
     };
-    (params.edit.changes.is_some(), count)
+    let has_map = params.edit.changes.as_ref();
+    (has_map.is_some_and(|changes| !changes.is_empty()), count)
 }
 
 /// Remove no-op (empty) virtual-document entries so no raw virtual URI ever
@@ -1013,6 +1014,19 @@ mod tests {
             .unwrap();
         assert!(forwarded.edit.document_changes.is_some());
         assert_ne!(document_change_count(&forwarded), sent);
+
+        let mut params = replace_char(&host, Shape::Unversioned, 1, 6);
+        params.edit.changes = Some(Default::default());
+        let sent = document_change_count(&params);
+        let forwarded = translator_for_editor(&host, true)
+            .translate(params, &connection, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            document_change_count(&forwarded),
+            sent,
+            "an empty map changes nothing"
+        );
     }
 
     /// An edit above the block leaves its text as it is, but moves it. Until the
