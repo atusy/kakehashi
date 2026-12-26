@@ -412,15 +412,18 @@ The rule compares texts inside the bridge. It does not cover:
 - **A parser install that changes where a block ends.** It does not make earlier
   requests outdated, so one of them can send the previous extent. The next request
   or edit corrects it.
-- **An edit that is forwarded while a document is being opened.** The forwarding
-  looks up the servers that have the document open or are opening it. At the
-  moment one changes to the other it can miss that server, which then keeps the
-  text it was opened with until the next edit, save or current request.
 - **A block that is removed.** Its `didClose` can come between the text and the
   request.
 - **Other blocks.** A server may still hold old text for a block the request is
   not about.
 - **`workspace/executeCommand`.** It does not say which text it was made for.
+  It waits, for at most a second, until the edits that arrived before it are
+  sent to the servers of the blocks, but not for the servers of the host
+  document, which get them with the next request for it or after a pause in
+  typing. Nor does it wait for a text that the pass could not send, because a
+  language is still being loaded or a queue is full. A text sent behind it may be unknown to it until it is answered, so an
+  unversioned `workspace/applyEdit` for that text is refused in the meantime,
+  unless the block is still at the version it was first opened with.
 - **Resolve requests for code lenses and document links.** An item of an embedded
   block carries a stamp of the block's text, and a resolve is refused when the
   document's block has another text. What the server holds is not compared: after

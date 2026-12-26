@@ -2050,12 +2050,13 @@ impl LanguageServerPool {
             .get_all_connections_for_virtual_uri(virtual_uri)
     }
 
-    pub(super) fn connections_opening_or_opened(
+    pub(super) async fn connections_opening_or_opened(
         &self,
         virtual_uri: &VirtualDocumentUri,
     ) -> Vec<ConnectionKey> {
         self.document_tracker
             .connections_opening_or_opened(virtual_uri)
+            .await
     }
 
     pub(super) fn open_transition_lock(
@@ -2602,6 +2603,38 @@ impl LanguageServerPool {
             .await
     }
 
+    /// See [`DocumentTracker::hold_opened_index_for_test`].
+    #[cfg(test)]
+    pub(crate) fn hold_opened_index_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> impl Sized + '_ {
+        self.document_tracker
+            .hold_opened_index_for_test(virtual_uri)
+    }
+
+    /// See [`Self::latest_virtual_content`].
+    #[cfg(test)]
+    pub(crate) fn latest_virtual_content_for_test(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+    ) -> Option<Arc<str>> {
+        self.latest_virtual_content(host_uri, virtual_uri)
+    }
+
+    /// Whether a `didOpen` of the document is claimed but not yet confirmed.
+    #[cfg(test)]
+    pub(crate) fn is_opening_for_test(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+    ) -> bool {
+        self.document_tracker
+            .open_claim_waiter(virtual_uri, connection_key)
+            .is_some()
+    }
+
     /// Record a virtual document as opened on `connection_key` with `content`,
     /// as a confirmed `didOpen` does.
     #[cfg(test)]
@@ -2619,6 +2652,10 @@ impl LanguageServerPool {
             virtual_uri,
             connection_key,
             content,
+            self.document_tracker
+                .document_version(virtual_uri, connection_key)
+                .await
+                .expect("just registered"),
             generation,
         );
     }
@@ -2926,6 +2963,15 @@ impl LanguageServerPool {
             connection_key: connection_key.clone(),
             armed: true,
         };
+        let Some(version) = self
+            .document_tracker
+            .document_version(virtual_uri, connection_key)
+            .await
+        else {
+            return Err(io::Error::other(
+                "bridge: didOpen claim invalidated before enqueue",
+            ));
+        };
         // The request's token and the forwarded-content cache are read from here
         // on, after the claim, and not before it. A forward pass records its
         // text and then looks for connections that have the document open or
@@ -2964,7 +3010,11 @@ impl LanguageServerPool {
             Err(superseded_request_text(virtual_uri, connection_key))
         } else {
             sender
-                .send_notification(build_didopen_notification(virtual_uri, virtual_content))
+                .send_notification(build_didopen_notification(
+                    virtual_uri,
+                    virtual_content,
+                    version,
+                ))
                 .await
         };
         if let Err(e) = sent {
@@ -3017,6 +3067,7 @@ impl LanguageServerPool {
                     &promotion_virtual_uri,
                     &promotion_connection_key,
                     &opened_content,
+                    version,
                     connection_generation,
                 );
             } else {
@@ -4530,7 +4581,9 @@ impl LanguageServerPool {
 
         // Split connection immediately
         let (writer, reader) = conn.split();
-        let router = Arc::new(ResponseRouter::new());
+        let router = Arc::new(ResponseRouter::with_text_sequence(
+            self.document_tracker.text_sequence(),
+        ));
 
         // Pre-register initialize request ID (=1) BEFORE spawning reader task.
         // This prevents a race condition where fast language servers (e.g., pyright)

@@ -1716,7 +1716,7 @@ mod tests {
         let (service, _socket) = tower_lsp_server::LspService::new(crate::lsp::Kakehashi::new);
         let ingress = service.inner().text_ingress();
         let uri = url::Url::parse(URI).unwrap();
-        ingress.open(&uri, "old".to_string(), None, None);
+        ingress.open(&uri, "old".to_string(), 1, None, None);
         let reader = Arc::new(service.inner().text_ingress());
         let mut gate = IngressOrderGate::build(
             Answering(move || {

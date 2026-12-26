@@ -92,6 +92,7 @@ pub(crate) fn save_on_arrival() -> Option<Slot<SavedText>> {
 enum Queued {
     Change {
         changes: Vec<TextDocumentContentChangeEvent>,
+        version: i32,
         ticket: u64,
         slot: Slot<AppliedEdit>,
     },
@@ -197,6 +198,7 @@ impl TextIngress {
                 let slot = Slot::default();
                 let queued = Queued::Change {
                     changes: params.content_changes,
+                    version: params.text_document.version,
                     ticket,
                     slot: Arc::clone(&slot),
                 };
@@ -253,10 +255,11 @@ impl TextIngress {
         match message {
             Queued::Change {
                 changes,
+                version,
                 ticket,
                 slot,
             } => {
-                if let Some(applied) = self.apply_change(uri, changes, Some(ticket)) {
+                if let Some(applied) = self.apply_change(uri, changes, version, Some(ticket)) {
                     let _ = slot.set(applied);
                 }
             }
@@ -275,13 +278,16 @@ impl TextIngress {
         &self,
         uri: &Url,
         text: String,
+        version: i32,
         language_id: Option<String>,
         ticket: Option<u64>,
     ) -> u64 {
         // Held to the end: a message arriving meanwhile must not get ahead of
         // the queued ones.
         let mut pending = self.pending.0.lock().recover_poison("TextIngress::open");
-        let incarnation = self.documents.insert(uri.clone(), text, language_id, None);
+        let incarnation = self
+            .documents
+            .open(uri.clone(), text, version, language_id, None);
         self.bridge.open_tracker_incarnation(uri, incarnation);
         if let Some(open) = ticket.and_then(|ticket| take_pending(&mut pending, uri, ticket)) {
             for message in open.queued {
@@ -319,6 +325,7 @@ impl TextIngress {
         &self,
         uri: &Url,
         changes: Vec<TextDocumentContentChangeEvent>,
+        version: i32,
         ticket: Option<u64>,
     ) -> Option<AppliedEdit> {
         // Stop both the timer body and any already-registered collection from
@@ -351,7 +358,7 @@ impl TextIngress {
         // the off-ingress reparse can replay them onto the published tree and
         // parse incrementally. A full-text sync (`edits` empty) forbids seeding
         // and parses from scratch (#348).
-        let invalidated = self.documents.apply_edit(uri, text, &edits, || {
+        let invalidated = self.documents.change(uri, text, version, &edits, || {
             // A task still waiting for downstream readiness has not registered
             // its virtual document yet, so closing the documents of removed
             // regions would miss it, and it could open one that no parse will
@@ -464,6 +471,11 @@ mod tests {
             )
         }
 
+        fn client_version(&self) -> Option<i32> {
+            let document = self.ingress.documents.get(&self.uri)?;
+            Some(document.client_version())
+        }
+
         fn text(&self) -> Option<String> {
             let current = self.ingress.current_text(&self.uri)?;
             Some(current.text.to_string())
@@ -481,6 +493,7 @@ mod tests {
     async fn a_change_is_stored_while_another_task_holds_the_document() {
         let mut session = Session::start().await;
         session.open("first").await.unwrap();
+        assert_eq!(session.client_version(), Some(1));
         let lock = session.ingress.documents.side_effect_lock(&session.uri);
         let holder = lock.lock().await;
 
@@ -498,6 +511,7 @@ mod tests {
         edited.unwrap();
         synced.unwrap();
         assert_eq!(session.text().as_deref(), Some("third"), "applied once");
+        assert_eq!(session.client_version(), Some(3));
     }
 
     /// Its handler does not run, so nothing would close the documents of regions
@@ -550,6 +564,7 @@ mod tests {
         reopen.await.unwrap();
         let reopened = session.ingress.current_text(&session.uri).unwrap();
         assert_eq!(&*reopened.text, "second", "stored together with the open");
+        assert_eq!(session.client_version(), Some(2), "of the queued edit");
         assert_ne!(reopened.incarnation, old.incarnation);
         within_seconds(request).await.unwrap();
         edit.await.unwrap();
@@ -609,7 +624,7 @@ mod tests {
         let early = ingress.arrive(&save, 3);
         ingress.arrive(&edit("edited"), 4);
         assert_eq!(saved_text(&early), None);
-        ingress.open(uri, "opened".into(), None, Some(1));
+        ingress.open(uri, "opened".into(), 1, None, Some(1));
         assert_eq!(saved_text(&early).as_deref(), Some("saved early"));
 
         // On an open document.

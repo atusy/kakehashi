@@ -738,6 +738,13 @@ impl Kakehashi {
                     Arc::clone(&self.documents),
                     Arc::clone(&self.language),
                     Arc::clone(&self.bridge),
+                    self.settings_manager
+                        .client_capabilities_lock()
+                        .get()
+                        .and_then(|caps| caps.workspace.as_ref())
+                        .and_then(|w| w.workspace_edit.as_ref())
+                        .and_then(|edit| edit.document_changes)
+                        .unwrap_or(false),
                 ),
             }));
             let inbound_request_registry = self.bridge.pool().inbound_request_registry();
@@ -2003,6 +2010,7 @@ fn spawn_upstream_request(
                 params,
                 connection,
                 connection_generation,
+                text_sequence,
                 reply,
                 cancel,
             } => {
@@ -2037,21 +2045,26 @@ fn spawn_upstream_request(
                 // what `connection` was last sent) is answered `applied:
                 // false` locally with a failureReason, never sent to the
                 // editor. See
-                // `ApplyEditTranslator::translate`.
+                // `ApplyEditTranslator::translate_arrived_at`.
                 // The editor answers `failedChange` as an index into the
                 // FORWARDED documentChanges array; the downstream interprets
                 // it against the array it SENT. Translation can REMOVE no-op
-                // entries (never reorder or insert), so a changed entry count
-                // means the two index spaces diverged and the index must be
-                // dropped rather than relayed misaligned — `applied` and
-                // `failureReason` still relay.
+                // entries or make an array of a `changes` map, so a changed
+                // entry count means the two index spaces diverged and the index
+                // must be dropped rather than relayed misaligned — `applied`
+                // and `failureReason` still relay.
                 let sent_change_count =
                     super::apply_edit_translation::document_change_count(&params);
                 let params = match &translators {
                     Some(translators) => {
                         translators
                             .apply_edit
-                            .translate(params, &connection, connection_generation)
+                            .translate_arrived_at(
+                                params,
+                                &connection,
+                                connection_generation,
+                                text_sequence,
+                            )
                             .await
                     }
                     None => Ok(params),
@@ -4801,6 +4814,7 @@ mod tests {
                 .unwrap(),
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 reply: reply_tx,
                 cancel: forwarded_cancel,
             })
@@ -4879,6 +4893,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "changes": { "file:///x.rs": [] } }
                 }))
@@ -4934,6 +4949,7 @@ mod tests {
                 Arc::new(crate::document::DocumentStore::new()),
                 Arc::new(crate::language::LanguageCoordinator::new()),
                 Arc::new(BridgeCoordinator::new()),
+                false,
             ),
         }));
         let loop_handle = tokio::spawn(upstream_forwarding_loop(
@@ -4971,6 +4987,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "documentChanges": [
                         {
@@ -5007,6 +5024,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 params: serde_json::from_value(serde_json::json!({
                     "edit": { "documentChanges": [real_edit] }
                 }))
@@ -5062,6 +5080,7 @@ mod tests {
                 Arc::new(crate::document::DocumentStore::new()),
                 Arc::new(crate::language::LanguageCoordinator::new()),
                 Arc::new(BridgeCoordinator::new()),
+                false,
             ),
         }));
         let loop_handle = tokio::spawn(upstream_forwarding_loop(
@@ -5084,6 +5103,7 @@ mod tests {
             .send(UpstreamRequest::ApplyEdit {
                 connection: crate::lsp::bridge::ConnectionKey::for_server("test"),
                 connection_generation: 0,
+                text_sequence: 0,
                 // A NON-empty edit against a virtual URI that resolves to no open
                 // document: the translator can't map it, so the loop must reject
                 // it locally. (An empty edit array would be a no-op removed

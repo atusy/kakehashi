@@ -107,6 +107,11 @@ pub struct Document {
     /// carry the `parsed_version` it was computed from and readers can compare
     /// staleness (`parsed_version < content_version`) without any wait.
     content_version: u64,
+    /// The version the client gave `text`, as announced by the `didOpen` or
+    /// `didChange` that brought it. The client counts it as it likes; it is only
+    /// ever handed back, to say which text an edit was made for. Unlike
+    /// `content_version` a reload does not touch it.
+    client_version: i32,
     /// The per-URI snapshot cell (parse-snapshot ADR §2), co-located on the
     /// document so one store lookup yields both the live inputs (incarnation,
     /// `content_version`) and the latest [`ParseSnapshot`] — a single
@@ -159,6 +164,7 @@ impl Document {
             seed_floor: 0,
             incarnation,
             content_version: 0,
+            client_version: 0,
             snapshot_tx: watch::Sender::new(SnapshotSlot::bootstrap(incarnation)),
             version_cancel: crate::cancel::CancelToken::default(),
         }
@@ -173,6 +179,7 @@ impl Document {
             seed_floor: 0,
             incarnation,
             content_version: 0,
+            client_version: 0,
             snapshot_tx: watch::Sender::new(SnapshotSlot::bootstrap(incarnation)),
             version_cancel: crate::cancel::CancelToken::default(),
         }
@@ -276,6 +283,18 @@ impl Document {
     /// [`content_version`](Self::content_version) field).
     pub(crate) fn content_version(&self) -> u64 {
         self.content_version
+    }
+
+    /// The client's own version of the current text (see the
+    /// [`client_version`](Self::client_version) field).
+    pub(crate) fn client_version(&self) -> i32 {
+        self.client_version
+    }
+
+    /// Note the version the client gave the text just stored. The caller holds
+    /// the document's guard across both.
+    pub(super) fn set_client_version(&mut self, version: i32) {
+        self.client_version = version;
     }
 
     /// Clone the cancellation scope bound to this document input version.

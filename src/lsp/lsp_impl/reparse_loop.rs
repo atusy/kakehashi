@@ -122,6 +122,7 @@ impl ReparseLoop {
                 // (which re-anchors region push slots against the now-current
                 // injection geometry).
                 injection.process_injections(&uri, true).await;
+                scheduler.forwarded(&uri);
                 // This gate is the geometry-deferral's retry backstop —
                 // `republish`'s `needs_geometry` is the same shared predicate
                 // (`has_live_region_slots`), so a deferred publish always has

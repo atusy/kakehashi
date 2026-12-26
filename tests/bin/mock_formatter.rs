@@ -226,13 +226,19 @@
 //! - `workspace-folders-static-id-unregister` — like
 //!   `workspace-folders-static-id`, then withdraws that id via
 //!   `client/unregisterCapability` on `initialized` (#1117).
-//! - `edit-until-synced` — advertises two commands. `mock.holds` answers
-//!   whether an open document contains the word `victim`. `mock.edit` replaces
-//!   that word through versioned `workspace/applyEdit` requests computed from
+//! - `edit-until-synced` — advertises four commands. `mock.holds` answers
+//!   whether an open document contains its argument, or `victim` without one.
+//!   `mock.edit` replaces `victim` through versioned `workspace/applyEdit` requests computed from
 //!   the text this server holds: with `stale`, one after another, until a
 //!   `didChange` for the document arrives, then with `fresh` until that edit is
 //!   applied. It covers the time between a host edit and its `didChange`
-//!   without the test having to hit it (#1200).
+//!   without the test having to hit it (#1200). `mock.compute` prepares one
+//!   such edit without sending it, and `mock.send-computed` sends it later and
+//!   answers what became of it: a server that is slow to send its edit. With
+//!   the argument `unversioned`, `mock.compute` prepares a `changes` map. With
+//!   `after-next-change`, `mock.send-computed` first waits for a `didChange` and
+//!   for a `mock.holds` behind it: a command that goes on with the text it
+//!   started from, while the server answers others.
 //!
 //! `--stamp-resolve-process` tags completion/action data and resolved output with
 //! the process ID; `--reject-old-resolve` rejects data from another process.
@@ -263,6 +269,8 @@ fn main() {
     let mut documents: HashMap<String, String> = HashMap::new();
     // `edit-until-synced` mode: the version each held document came with.
     let mut versions: HashMap<String, i64> = HashMap::new();
+    // `edit-until-synced` mode: the edit `mock.compute` prepared.
+    let mut computed_edit = Value::Null;
     // `workspace-folders` mode: every folder URI this server has been told
     // about, via `initialize` params and `workspace/didChangeWorkspaceFolders`.
     let mut workspace_folders: Vec<String> = Vec::new();
@@ -352,7 +360,9 @@ fn main() {
                         "textDocumentSync": 1
                     }),
                     "edit-until-synced" => json!({
-                        "executeCommandProvider": { "commands": ["mock.holds", "mock.edit"] },
+                        "executeCommandProvider": { "commands": [
+                            "mock.holds", "mock.edit", "mock.compute", "mock.send-computed"
+                        ] },
                         "textDocumentSync": 1
                     }),
                     "range-upper" => json!({
@@ -1623,7 +1633,11 @@ fn main() {
                     continue;
                 }
                 if command == "mock.holds" {
-                    let holds = documents.values().any(|text| text.contains("victim"));
+                    let word = message
+                        .pointer("/params/arguments/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("victim");
+                    let holds = documents.values().any(|text| text.contains(word));
                     respond(&mut writer, id, json!(holds));
                     continue;
                 }
@@ -1631,6 +1645,49 @@ fn main() {
                     let refusals =
                         edit_until_synced(&mut reader, &mut writer, &mut documents, &mut versions);
                     respond(&mut writer, id, json!({ "refusals": refusals }));
+                    continue;
+                }
+                if command == "mock.compute" {
+                    let uri = victim_document(&documents);
+                    computed_edit =
+                        victim_edit(&uri, &documents[&uri], versions[&uri], "computed earlier");
+                    if message.pointer("/params/arguments/0") == Some(&json!("unversioned")) {
+                        let edits = computed_edit["edit"]["documentChanges"][0]["edits"].take();
+                        computed_edit = json!({ "edit": { "changes": { uri: edits } } });
+                    }
+                    respond(&mut writer, id, json!(null));
+                    continue;
+                }
+                if command == "mock.send-computed" {
+                    if message.pointer("/params/arguments/0") == Some(&json!("after-next-change")) {
+                        let mut changed_text = false;
+                        loop {
+                            let next = read_message(&mut reader)
+                                .expect("stdin stays open until the document changes");
+                            append_wire_log(next["method"].as_str().unwrap_or_default(), &next);
+                            track_version(&next, &mut versions);
+                            if next["method"] == "textDocument/didChange" {
+                                let changed = &next["params"]["textDocument"]["uri"];
+                                let text = &next["params"]["contentChanges"][0]["text"];
+                                if let (Some(uri), Some(text)) = (changed.as_str(), text.as_str()) {
+                                    documents.insert(uri.to_string(), text.to_string());
+                                }
+                                changed_text = true;
+                            } else if changed_text && next["params"]["command"] == "mock.holds" {
+                                let holds = documents.values().any(|text| text.contains("victim"));
+                                respond(&mut writer, next.get("id").cloned(), json!(holds));
+                                break;
+                            }
+                        }
+                    }
+                    request_with_params(
+                        &mut writer,
+                        json!(6000),
+                        "workspace/applyEdit",
+                        computed_edit.clone(),
+                    );
+                    let answer = read_response(&mut reader, &mut writer, 6000);
+                    respond(&mut writer, id, answer["result"].clone());
                     continue;
                 }
                 if command == "mock.run" {
@@ -2917,6 +2974,34 @@ fn track_version(message: &Value, versions: &mut HashMap<String, i64>) {
     }
 }
 
+/// The held document that contains the word `victim`.
+fn victim_document(documents: &HashMap<String, String>) -> String {
+    documents
+        .iter()
+        .find(|(_, text)| text.contains("victim"))
+        .map(|(uri, _)| uri.clone())
+        .expect("a held document contains `victim`")
+}
+
+/// `workspace/applyEdit` params that replace the word `victim` in `text`.
+fn victim_edit(uri: &str, text: &str, version: i64, new_text: &str) -> Value {
+    let (line, character) = text
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| Some((line, text.find("victim")?)))
+        .expect("the document keeps `victim`");
+    json!({ "edit": { "documentChanges": [{
+        "textDocument": { "uri": uri, "version": version },
+        "edits": [{
+            "range": {
+                "start": { "line": line, "character": character },
+                "end": { "line": line, "character": character + "victim".len() }
+            },
+            "newText": new_text
+        }]
+    }] } })
+}
+
 /// `edit-until-synced`'s `mock.edit`; see the module docs. Returns the
 /// distinct reasons given for refused edits, in order of first appearance.
 fn edit_until_synced<R: BufRead, W: Write>(
@@ -2925,11 +3010,7 @@ fn edit_until_synced<R: BufRead, W: Write>(
     documents: &mut HashMap<String, String>,
     versions: &mut HashMap<String, i64>,
 ) -> Vec<String> {
-    let uri = documents
-        .iter()
-        .find(|(_, text)| text.contains("victim"))
-        .map(|(uri, _)| uri.clone())
-        .expect("a held document contains `victim`");
+    let uri = victim_document(documents);
     let first_version = versions[&uri];
     let mut refusals: Vec<String> = Vec::new();
     for request_id in 6000.. {
@@ -2939,25 +3020,11 @@ fn edit_until_synced<R: BufRead, W: Write>(
         } else {
             "fresh"
         };
-        let (line, character) = documents[&uri]
-            .lines()
-            .enumerate()
-            .find_map(|(line, text)| Some((line, text.find("victim")?)))
-            .expect("the document keeps `victim`");
         request_with_params(
             writer,
             json!(request_id),
             "workspace/applyEdit",
-            json!({ "edit": { "documentChanges": [{
-                "textDocument": { "uri": uri, "version": version },
-                "edits": [{
-                    "range": {
-                        "start": { "line": line, "character": character },
-                        "end": { "line": line, "character": character + "victim".len() }
-                    },
-                    "newText": new_text
-                }]
-            }] } }),
+            victim_edit(&uri, &documents[&uri], version, new_text),
         );
         // Unlike `read_response`, keep the documents current: the didChange
         // this loop waits for arrives between the answers.
