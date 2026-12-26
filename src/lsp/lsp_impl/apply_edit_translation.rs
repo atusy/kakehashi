@@ -46,8 +46,10 @@
 //! any block on that connection. If the user runs a command and does not type,
 //! no text is sent behind it, and its edit goes through. A second edit from the
 //! same command is refused once the first has changed the block, because it
-//! could be for the text from before. A block that has had only one text in the
-//! server's process is exempt: there is no text from before.
+//! could be for the text from before. A block still at the version that the
+//! server's process first opened it with is exempt: there is no text from
+//! before. (One that is back at that text, or was opened again with it, is not
+//! recognized and can be refused without need.)
 //!
 //! What remains unseen: an unversioned edit that the server starts on its own,
 //! or sends after answering the command, and that crosses a `didChange`; and an
