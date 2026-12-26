@@ -227,8 +227,8 @@
 //!   `workspace-folders-static-id`, then withdraws that id via
 //!   `client/unregisterCapability` on `initialized` (#1117).
 //! - `edit-until-synced` — advertises four commands. `mock.holds` answers
-//!   whether an open document contains the word `victim`. `mock.edit` replaces
-//!   that word through versioned `workspace/applyEdit` requests computed from
+//!   whether an open document contains its argument, or `victim` without one.
+//!   `mock.edit` replaces `victim` through versioned `workspace/applyEdit` requests computed from
 //!   the text this server holds: with `stale`, one after another, until a
 //!   `didChange` for the document arrives, then with `fresh` until that edit is
 //!   applied. It covers the time between a host edit and its `didChange`
@@ -1633,7 +1633,11 @@ fn main() {
                     continue;
                 }
                 if command == "mock.holds" {
-                    let holds = documents.values().any(|text| text.contains("victim"));
+                    let word = message
+                        .pointer("/params/arguments/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("victim");
+                    let holds = documents.values().any(|text| text.contains(word));
                     respond(&mut writer, id, json!(holds));
                     continue;
                 }
