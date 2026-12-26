@@ -174,8 +174,10 @@ impl ParseScheduler {
     ///
     /// Waiters go on in the order of their calls, also one that has no loop to
     /// wait for when another has just been released: two commands behind one edit
-    /// must not change places.
+    /// must not change places. So one that has reached its limit waits for those
+    /// before it, too. They reached theirs earlier.
     pub(crate) async fn wait_until_forwarded(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
         let forwarded: Vec<_> = self
             .states
             .iter_mut()
@@ -186,14 +188,16 @@ impl ParseScheduler {
                 forwarded
             })
             .collect();
+        let _first = self.first_waiter.lock().await;
         let all_forwarded = async {
-            let _first = self.first_waiter.lock().await;
             for forwarded in forwarded {
                 // An error, always: nothing is sent, the sender is dropped.
                 let _ = forwarded.await;
             }
         };
-        tokio::time::timeout(limit, all_forwarded).await.is_ok()
+        tokio::time::timeout_at(deadline, all_forwarded)
+            .await
+            .is_ok()
     }
 }
 
@@ -412,7 +416,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn one_who_need_not_wait_does_not_overtake_one_who_did() {
+    async fn nobody_overtakes_one_who_was_released_or_reached_the_limit() {
         let s = ParseScheduler::default();
         let u = uri();
         s.schedule(&u, Some(1));
@@ -427,6 +431,21 @@ mod tests {
         );
         assert!(first.await);
         assert!(second.await);
+
+        s.schedule(&u, Some(2));
+        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        assert!(futures::poll!(&mut first).is_pending());
+        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        assert!(futures::poll!(&mut second).is_pending());
+        tokio::time::advance(LIMIT * 2).await;
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "both have reached the limit, but the first has not gone on yet"
+        );
+        assert!(!first.await);
+        let start = tokio::time::Instant::now();
+        assert!(!second.await);
+        assert_eq!(start.elapsed(), Duration::ZERO, "the limits do not add up");
     }
 
     #[tokio::test(start_paused = true)]
