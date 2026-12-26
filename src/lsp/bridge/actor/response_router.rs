@@ -756,6 +756,10 @@ impl ResponseRouter {
     /// Idempotent: subsequent calls for the same ID return `false`. This is critical
     /// for avoiding double-cleanup races between sender and writer task cleanup
     /// (ls-bridge-message-ordering Appendix A).
+    ///
+    /// The note of a command ([`Self::record_command`]) stays: a write that failed
+    /// halfway may have reached the server. The connection is ending, and the next
+    /// one has a router of its own.
     pub(crate) fn fail_request(&self, id: RequestId, reason: &str) -> bool {
         let mut state = self
             .state
