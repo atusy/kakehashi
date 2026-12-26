@@ -419,14 +419,16 @@ impl ApplyEditTranslator {
 /// after them, so a `failedChange` computed by the editor against the
 /// forwarded array would misindex the downstream's original array. It leaves
 /// the entries of a `documentChanges` array in order and inserts none, so an
-/// unchanged count means the indices still align. A `changes` map, which has no
-/// indices, counts as 0 until [`pin_to_host_version`] makes an array of it.
-pub(super) fn document_change_count(params: &ApplyWorkspaceEditParams) -> usize {
-    match &params.edit.document_changes {
+/// unchanged count means the indices still align, unless
+/// [`pin_to_host_version`] has made a new array of the `changes` map. That is
+/// why the presence of the map is part of the result.
+pub(super) fn document_change_count(params: &ApplyWorkspaceEditParams) -> (bool, usize) {
+    let count = match &params.edit.document_changes {
         None => 0,
         Some(DocumentChanges::Edits(edits)) => edits.len(),
         Some(DocumentChanges::Operations(ops)) => ops.len(),
-    }
+    };
+    (params.edit.changes.is_some(), count)
 }
 
 /// Remove no-op (empty) virtual-document entries so no raw virtual URI ever
@@ -987,6 +989,30 @@ mod tests {
             .collect();
         assert_eq!(uris[0], Some(host));
         assert!(uris[1..].is_sorted(), "the same order each time: {uris:?}");
+    }
+
+    /// The editor's `failedChange` counts in the array that it was sent, which
+    /// must not pass for an index into the one the server sent.
+    #[tokio::test]
+    async fn an_array_made_of_the_map_does_not_count_as_the_one_the_server_sent() {
+        let connection = test_connection();
+        let host = HostWithBlock::new();
+        host.open_on(&connection).await;
+        let mut params = replace_char(&host, Shape::ChangesMap, 1, 6);
+        let empty = json!({ "documentChanges": [{
+            "textDocument": { "uri": host.virtual_uri.to_uri_string(), "version": null },
+            "edits": []
+        }] });
+        let empty: WorkspaceEdit = serde_json::from_value(empty).unwrap();
+        params.edit.document_changes = empty.document_changes;
+        let sent = document_change_count(&params);
+
+        let forwarded = translator_for_editor(&host, true)
+            .translate(params, &connection, 0)
+            .await
+            .unwrap();
+        assert!(forwarded.edit.document_changes.is_some());
+        assert_ne!(document_change_count(&forwarded), sent);
     }
 
     /// An edit above the block leaves its text as it is, but moves it. Until the
