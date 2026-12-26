@@ -23,6 +23,8 @@ struct SchedState {
     parsing: bool,
     /// An edit landed while the loop was parsing; it must reparse again.
     dirty: bool,
+    /// The running pass has [`ParseScheduler::forwarded`] its text.
+    forwarded: bool,
     /// The highest ingress writer ticket the next parse must cover (for the
     /// watermark). The latest scheduled edit wins; a single coalesced parse
     /// covers the whole contiguous run up to here.
@@ -86,6 +88,7 @@ impl ParseScheduler {
                 entry.insert(SchedState {
                     parsing: true,
                     dirty: false,
+                    forwarded: false,
                     ticket,
                     waiters: Vec::new(),
                 });
@@ -103,6 +106,7 @@ impl ParseScheduler {
     pub(crate) fn start_pass(&self, uri: &Url) -> Option<Option<u64>> {
         self.states.get_mut(uri).map(|mut state| {
             state.dirty = false;
+            state.forwarded = false;
             state.ticket
         })
     }
@@ -159,6 +163,7 @@ impl ParseScheduler {
         if let Some(mut state) = self.states.get_mut(uri)
             && !state.dirty
         {
+            state.forwarded = true;
             state.waiters.clear();
         }
     }
@@ -174,6 +179,7 @@ impl ParseScheduler {
         let forwarded: Vec<_> = self
             .states
             .iter_mut()
+            .filter(|state| state.dirty || !state.forwarded)
             .map(|mut state| {
                 let (waiter, forwarded) = tokio::sync::oneshot::channel();
                 state.waiters.push(waiter);
@@ -391,12 +397,18 @@ mod tests {
         s.start_pass(&u);
         // The loop goes on with other work, and with edits that come later.
         s.forwarded(&u);
+        assert!(s.wait_until_forwarded(LIMIT).await, "all are forwarded");
         s.schedule(&u, Some(3));
         for waiting in waiting {
             waiting.await.unwrap();
         }
         assert_eq!(*over.lock().unwrap(), Vec::from_iter(0..20));
         assert_eq!(start.elapsed(), Duration::ZERO);
+
+        assert!(!s.wait_until_forwarded(LIMIT).await, "the last edit is not");
+        assert!(s.finish(&u));
+        s.start_pass(&u);
+        assert!(!s.wait_until_forwarded(LIMIT).await, "it is on its way");
     }
 
     #[tokio::test(start_paused = true)]
