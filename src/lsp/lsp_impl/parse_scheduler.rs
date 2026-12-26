@@ -27,8 +27,7 @@ struct SchedState {
     /// watermark). The latest scheduled edit wins; a single coalesced parse
     /// covers the whole contiguous run up to here.
     ticket: Option<u64>,
-    /// Those that [`ParseScheduler::wait_until_forwarded`], in order of arrival.
-    /// Dropping a sender releases its waiter, so the end of the loop releases
+    /// Those that [`ParseScheduler::wait_until_forwarded`]. Dropping a sender releases its waiter, so the end of the loop releases
     /// them, too, however it ends.
     waiters: Vec<tokio::sync::oneshot::Sender<()>>,
 }
@@ -37,6 +36,9 @@ struct SchedState {
 #[derive(Default)]
 pub(crate) struct ParseScheduler {
     states: DashMap<Url, SchedState>,
+    /// Held by the first of those that [`Self::wait_until_forwarded`]. The lock
+    /// is handed on in the order of arrival.
+    first_waiter: tokio::sync::Mutex<()>,
 }
 
 impl ParseScheduler {
@@ -165,8 +167,9 @@ impl ParseScheduler {
     /// edits scheduled so far, or have ended. Returns `false` if that takes
     /// longer than `limit`, which it can while the user goes on typing.
     ///
-    /// Waiters are released in the order of their calls: two commands behind one
-    /// edit must not change places.
+    /// Waiters go on in the order of their calls, also one that has no loop to
+    /// wait for when another has just been released: two commands behind one edit
+    /// must not change places.
     pub(crate) async fn wait_until_forwarded(&self, limit: Duration) -> bool {
         let forwarded: Vec<_> = self
             .states
@@ -178,6 +181,7 @@ impl ParseScheduler {
             })
             .collect();
         let all_forwarded = async {
+            let _first = self.first_waiter.lock().await;
             for forwarded in forwarded {
                 // An error, always: nothing is sent, the sender is dropped.
                 let _ = forwarded.await;
@@ -393,6 +397,24 @@ mod tests {
         }
         assert_eq!(*over.lock().unwrap(), Vec::from_iter(0..20));
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_who_need_not_wait_does_not_overtake_one_who_did() {
+        let s = ParseScheduler::default();
+        let u = uri();
+        s.schedule(&u, Some(1));
+        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        assert!(futures::poll!(&mut first).is_pending());
+        s.finish(&u);
+
+        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "the first is released, but has not gone on yet"
+        );
+        assert!(first.await);
+        assert!(second.await);
     }
 
     #[tokio::test(start_paused = true)]
