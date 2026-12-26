@@ -184,6 +184,8 @@ impl ParseScheduler {
             .filter(|state| state.dirty || !state.forwarded)
             .map(|mut state| {
                 let (waiter, forwarded) = tokio::sync::oneshot::channel();
+                // Typing on can keep the loop from releasing them for long.
+                state.waiters.retain(|waiter| !waiter.is_closed());
                 state.waiters.push(waiter);
                 forwarded
             })
@@ -468,6 +470,12 @@ mod tests {
 
         assert!(!s.wait_until_forwarded(LIMIT).await);
         assert_eq!(start.elapsed(), LIMIT);
+        assert!(!s.wait_until_forwarded(LIMIT).await);
+        assert_eq!(
+            s.states.get(&u).unwrap().waiters.len(),
+            1,
+            "the next waiter clears away those that gave up"
+        );
     }
 
     #[test]
