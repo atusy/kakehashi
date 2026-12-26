@@ -1406,14 +1406,27 @@ async fn forward_with_cancel(
 }
 
 /// e2e-only fault injection (`KAKEHASHI_E2E_STALL_REOPEN_MS`): hold the respawn
-/// re-open before it enqueues any `didOpen`. Set LONGER than `REOPEN_WAIT` by
+/// re-open before it enqueues any `didOpen`. Held LONGER than `REOPEN_WAIT` by
 /// the ordering e2e, this forces the barrier's contract to be load-bearing —
 /// the first command must be DROPPED (fail soft), never sent ahead of the
 /// didOpen — rather than won by racing. Unset (every other test, and any
 /// production use of an e2e build), this is a no-op. Not compiled into release
 /// builds at all: `cargo build --release` carries no `e2e` feature.
+///
+/// `KAKEHASHI_E2E_HOLD_REOPEN_DIR` holds it without a time limit instead: a file
+/// `held` appears there, and the re-open goes on once the test adds `release`.
+/// See [`e2e_report_reopen`] for how it ends.
 #[cfg(feature = "e2e")]
 async fn e2e_stall_reopen() {
+    if let Some(dir) = std::env::var_os("KAKEHASHI_E2E_HOLD_REOPEN_DIR") {
+        let dir = std::path::Path::new(&dir);
+        if std::fs::write(dir.join("held"), "").is_ok() {
+            while !dir.join("release").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        return;
+    }
     let Ok(ms) = std::env::var("KAKEHASHI_E2E_STALL_REOPEN_MS") else {
         return;
     };
@@ -1421,6 +1434,17 @@ async fn e2e_stall_reopen() {
         return;
     };
     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+/// e2e-only: tell a test that held the re-open whether it brought the connection
+/// up to date, as a file `repaired` or `incomplete`. The wire cannot tell: a
+/// document may be open because of another path.
+#[cfg(feature = "e2e")]
+fn e2e_report_reopen(repaired: bool) {
+    if let Some(dir) = std::env::var_os("KAKEHASHI_E2E_HOLD_REOPEN_DIR") {
+        let outcome = if repaired { "repaired" } else { "incomplete" };
+        let _ = std::fs::write(std::path::Path::new(&dir).join(outcome), "");
+    }
 }
 
 /// The `client/registerCapability` id kakehashi uses for one palette command.
@@ -1898,6 +1922,8 @@ fn spawn_upstream_request(
                     // a later respawn's claim superseded this barrier, and
                     // that respawn owns it now.
                     let _ = done.send(repaired);
+                    #[cfg(feature = "e2e")]
+                    e2e_report_reopen(repaired);
                 });
                 // Bound only how long THIS task waits. The work owns the signal,
                 // so exceeding the budget stops us watching without pretending
