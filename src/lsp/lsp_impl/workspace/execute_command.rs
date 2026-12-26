@@ -32,7 +32,6 @@ impl Kakehashi {
         &self,
         params: ExecuteCommandParams,
     ) -> Result<Option<Value>> {
-        let settings = self.settings_manager.load_settings();
         let upstream_id = crate::lsp::current_upstream_id();
 
         // Subscribe for the client's $/cancelRequest BEFORE the first await:
@@ -69,6 +68,9 @@ impl Kakehashi {
                      {FORWARD_WAIT_LIMIT:?}; sending the command ahead of them"
                 );
             }
+            // Not read before the wait: settings that were replaced meanwhile could
+            // bring back a server that the user has just reconfigured.
+            let settings = self.settings_manager.load_settings();
             pool.dispatch_execute_command(params, &settings, upstream_id)
                 .await
         };
