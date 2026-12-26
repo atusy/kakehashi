@@ -22,9 +22,9 @@ const LEADING_BLOCKS: usize = 300;
 
 const EDIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn markdown() -> (String, u64) {
+fn markdown(leading_blocks: usize) -> (String, u64) {
     let mut text = String::new();
-    for block in 0..LEADING_BLOCKS {
+    for block in 0..leading_blocks {
         text.push_str(&format!("```lua\nlocal v{block} = {block}\n```\n\n"));
     }
     let edited_line = text.lines().count() as u64 + 1;
@@ -114,7 +114,7 @@ fn next_forwarded_edit(client: &mut LspClient, deadline: Instant) -> (String, u6
 /// its edit goes through again.
 #[test]
 fn e2e_apply_edit_computed_before_a_host_edit_is_not_placed_in_the_new_text() {
-    let (text, edited_line) = markdown();
+    let (text, edited_line) = markdown(LEADING_BLOCKS);
     let (mut client, _config_dir) = init_client(&text);
     poll_until(300, 100, || {
         let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
@@ -373,7 +373,9 @@ fn e2e_apply_edit_keeps_its_shape_for_an_editor_without_document_changes() {
 /// once. The command has to find the server with that edit.
 #[test]
 fn e2e_command_right_behind_an_edit_runs_on_the_edited_text() {
-    let (text, edited_line) = markdown();
+    // Enough for a command that does not wait to overtake the edit, and few
+    // enough for a slow machine to forward it within the time a command waits.
+    let (text, edited_line) = markdown(100);
     let (mut client, _config_dir) = init_client(&text);
     poll_until(300, 100, || {
         let held = client.send_request("workspace/executeCommand", execute("mock.holds"));

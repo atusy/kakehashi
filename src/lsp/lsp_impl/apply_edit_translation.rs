@@ -956,7 +956,20 @@ mod tests {
             [json!(null), json!(7), json!(null)]
         );
 
-        // Neovim checks the first entry only, so the host's comes first.
+        let mut map: WorkspaceEdit = serde_json::from_value(json!({
+            "changes": { host: [text_edit(0)], other: [text_edit(0)] }
+        }))
+        .unwrap();
+        pin_to_host_version(&mut map, &host_uri(), 7);
+        assert_eq!(versions(&map), [json!(7), json!(null)]);
+    }
+
+    /// Neovim checks the first entry only, so the host's comes first. The others
+    /// are applied in turn, and which of them come before one that fails must not
+    /// be left to chance.
+    #[test]
+    fn a_converted_map_starts_with_the_host_and_goes_on_in_a_fixed_order() {
+        let host = "file:///project/doc.md";
         let files = ('a'..='k').map(|name| format!("file:///project/{name}.rs"));
         let changes: serde_json::Map<_, _> = files
             .chain([host.to_string()])
@@ -964,9 +977,6 @@ mod tests {
             .collect();
         let mut map: WorkspaceEdit = serde_json::from_value(json!({ "changes": changes })).unwrap();
         pin_to_host_version(&mut map, &host_uri(), 7);
-        let mut expected = vec![json!(null); 12];
-        expected[0] = json!(7);
-        assert_eq!(versions(&map), expected);
         let map = serde_json::to_value(&map).unwrap();
         let uris: Vec<_> = (0..12)
             .map(|index| map["documentChanges"][index]["textDocument"]["uri"].as_str())
