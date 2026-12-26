@@ -412,7 +412,8 @@ if the editor declares `workspace.workspaceEdit.documentChanges`, so that the
 editor can refuse it when you typed while it was on its way. Neovim up to 0.12
 does not declare it by default, although it applies such edits; set
 `capabilities.workspace.workspaceEdit.documentChanges = true` in the client's
-configuration to get this check. When a `window/showDocument` request from a
+configuration to get this check. Even then, it checks only the first file of an
+edit, so an edit that starts with another file is not protected. When a `window/showDocument` request from a
 server without the current text is translated to the host document, its selection
 is dropped.
 
