@@ -175,7 +175,9 @@ impl ParseScheduler {
     /// Waiters go on in the order of their calls, also one that has no loop to
     /// wait for when another has just been released: two commands behind one edit
     /// must not change places. So one that has reached its limit waits for those
-    /// before it, too. They reached theirs earlier.
+    /// before it, too. They reached theirs earlier. The order ends with this wait:
+    /// if the caller waits for something else before it sends, such as a server
+    /// that restarts, that has its own order.
     pub(crate) async fn wait_until_forwarded(&self, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         let forwarded: Vec<_> = self

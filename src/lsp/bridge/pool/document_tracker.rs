@@ -145,8 +145,9 @@ impl SentContent {
         self.version
     }
 
-    /// Whether it is the only text the process has had for the document: a
-    /// document that is opened again goes on counting.
+    /// If so, it is the only text the process has had for the document, because a
+    /// document that is opened again goes on counting. The reverse does not hold:
+    /// a change that could not be queued has used up a version, too.
     pub(crate) fn is_the_first(&self) -> bool {
         self.version == DID_OPEN_VERSION
     }
