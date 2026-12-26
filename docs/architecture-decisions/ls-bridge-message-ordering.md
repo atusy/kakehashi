@@ -420,7 +420,8 @@ The rule compares texts inside the bridge. It does not cover:
   It waits, for at most a second, until the edits that arrived before it are
   sent to the servers of the blocks, but not for the servers of the host
   document, which get them with the next request for it or after a pause in
-  typing. A text sent behind it may be unknown to it until it is answered, so an
+  typing. Nor does it wait for a text that the pass could not send, because a
+  language is still being loaded or a queue is full. A text sent behind it may be unknown to it until it is answered, so an
   unversioned `workspace/applyEdit` for that text is refused in the meantime,
   unless the block is still at the version it was first opened with.
 - **Resolve requests for code lenses and document links.** An item of an embedded
