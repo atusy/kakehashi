@@ -401,9 +401,11 @@ whose document version is not the last one sent to it: its positions refer to
 other text. An edit without a version is refused if the block was changed after
 the server had sent the edit, or while the server had a command unanswered: it
 could be for the text from before. This also happens if a command asks you
-something (lua-language-server does so to add a `require`) and you type before
-you answer; run the command again then. A question that you never answer keeps
-this up for the blocks you change, until the server is restarted.
+something and you type before you answer. lua-language-server asks when you
+accept a completion that adds a `require`; if the line is missing afterwards,
+accept the completion again or use the server's code action. A question that you
+never answer keeps this up for the blocks you change, until the server is
+restarted.
 
 A translated edit names the version your editor gave the text it was placed in,
 if the editor declares `workspace.workspaceEdit.documentChanges`, so that the

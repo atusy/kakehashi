@@ -208,7 +208,7 @@ pub(crate) enum UpstreamRequest {
         connection_generation: u64,
         /// The [`ResponseRouter::edit_text_sequence`] at the arrival of the
         /// request. An edit without a version is taken to be for the text last
-        /// sent only if that text was sent by then.
+        /// sent only if that text was sent by then or is the first one.
         text_sequence: u64,
         reply: oneshot::Sender<tower_lsp_server::ls_types::ApplyWorkspaceEditResponse>,
         cancel: ForwardedRequestCancel,

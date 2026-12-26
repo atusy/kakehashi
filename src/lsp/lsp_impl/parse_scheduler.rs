@@ -147,9 +147,12 @@ impl ParseScheduler {
         self.states.remove(uri);
     }
 
-    /// The current pass has sent the servers the text it parsed. Releases those
-    /// who wait for that, unless an edit came in meanwhile: then the pass may
-    /// have been overtaken and have sent nothing.
+    /// The current pass is done with sending the servers the text it parsed.
+    /// Releases those who wait for that, unless an edit came in meanwhile: then
+    /// the pass may have been overtaken and have sent nothing. It can also have
+    /// sent nothing because a language is still being loaded or a queue is full.
+    /// To wait on would not help then, so who depends on the text has to check
+    /// whether the server has it.
     pub(crate) fn forwarded(&self, uri: &Url) {
         if let Some(mut state) = self.states.get_mut(uri)
             && !state.dirty
