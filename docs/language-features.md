@@ -399,7 +399,7 @@ is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or
 whose document version is not the last one sent to it: its positions refer to
 other text. An edit without a version is refused if the block was changed after
-the server had sent the edit, or while the server had a command unanswered: it
+kakehashi had received the edit, or while the server had a command unanswered: it
 could be for the text from before. This also happens if a command asks you
 something and you type before you answer. lua-language-server asks when you
 accept a completion that adds a `require`; if the line is missing afterwards,
