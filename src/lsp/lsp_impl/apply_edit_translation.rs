@@ -421,15 +421,15 @@ impl ApplyEditTranslator {
 /// the entries of a `documentChanges` array in order and inserts none, so an
 /// unchanged count means the indices still align, unless
 /// [`pin_to_host_version`] has made a new array of the `changes` map. That is
-/// why the presence of the map is part of the result.
+/// why the result also says whether there is a map with edits.
 pub(super) fn document_change_count(params: &ApplyWorkspaceEditParams) -> (bool, usize) {
     let count = match &params.edit.document_changes {
         None => 0,
         Some(DocumentChanges::Edits(edits)) => edits.len(),
         Some(DocumentChanges::Operations(ops)) => ops.len(),
     };
-    let has_map = params.edit.changes.as_ref();
-    (has_map.is_some_and(|changes| !changes.is_empty()), count)
+    let mut map = params.edit.changes.iter().flat_map(|map| map.values());
+    (map.any(|edits| !edits.is_empty()), count)
 }
 
 /// Remove no-op (empty) virtual-document entries so no raw virtual URI ever
@@ -1006,6 +1006,8 @@ mod tests {
         }] });
         let empty: WorkspaceEdit = serde_json::from_value(empty).unwrap();
         params.edit.document_changes = empty.document_changes;
+        let virtual_uri = params.edit.changes.as_ref().unwrap().keys().next();
+        let virtual_uri = virtual_uri.unwrap().clone();
         let sent = document_change_count(&params);
 
         let forwarded = translator_for_editor(&host, true)
@@ -1016,7 +1018,7 @@ mod tests {
         assert_ne!(document_change_count(&forwarded), sent);
 
         let mut params = replace_char(&host, Shape::Unversioned, 1, 6);
-        params.edit.changes = Some(Default::default());
+        params.edit.changes = Some([(virtual_uri, Vec::new())].into());
         let sent = document_change_count(&params);
         let forwarded = translator_for_editor(&host, true)
             .translate(params, &connection, 0)
@@ -1025,7 +1027,7 @@ mod tests {
         assert_eq!(
             document_change_count(&forwarded),
             sent,
-            "an empty map changes nothing"
+            "a map without edits changes nothing"
         );
     }
 
