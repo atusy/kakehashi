@@ -421,17 +421,12 @@ fn a_command_does_not_overtake_the_reopen_of_a_respawned_downstream() {
         hold.wait_until_held();
     }
 
-    // Retry until it goes through: the barrier settles, and a retry then waits
-    // it out and sends AFTER the didOpen.
     hold.release();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while client.send_request("workspace/executeCommand", fire.clone())["result"].is_null() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the command must succeed once the re-open finished"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let response = client.send_request("workspace/executeCommand", fire);
+    assert!(
+        !response["result"].is_null(),
+        "the command must succeed once the re-open finished, got: {response:?}"
+    );
 
     let wire = std::fs::read_to_string(&log).expect("the mock wrote a wire log");
     assert!(

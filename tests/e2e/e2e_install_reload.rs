@@ -275,11 +275,10 @@ fn an_install_does_not_disturb_the_reopen_of_a_respawned_downstream() {
         "the install let a command pass the held re-open"
     );
     hold.release();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while execute(&mut client).is_null() {
-        assert!(Instant::now() < deadline, "the command never went through");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    assert!(
+        !execute(&mut client).is_null(),
+        "the command must succeed once the re-open finished"
+    );
 
     let wire = std::fs::read_to_string(&wire).unwrap();
     let methods: Vec<_> = wire

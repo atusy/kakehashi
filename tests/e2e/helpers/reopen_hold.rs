@@ -32,7 +32,17 @@ impl ReopenHold {
         }
     }
 
+    /// Let the re-open go on, and wait until it has opened every document.
     pub fn release(&self) {
         std::fs::write(self.dir().join("release"), "").expect("release the re-open");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.dir().join("repaired").exists() {
+            assert!(
+                !self.dir().join("incomplete").exists(),
+                "the re-open could not open every document"
+            );
+            assert!(Instant::now() < deadline, "the re-open never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
