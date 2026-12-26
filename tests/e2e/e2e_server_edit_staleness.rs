@@ -396,11 +396,14 @@ fn e2e_command_right_behind_an_edit_runs_on_the_edited_text() {
             }]
         }),
     );
-    let held = client.send_request("workspace/executeCommand", execute("mock.holds"));
+    let held = client.send_request(
+        "workspace/executeCommand",
+        json!({ "command": "mock.holds", "arguments": ["target = other"] }),
+    );
     assert_eq!(
         held["result"],
-        json!(false),
-        "the server still had the text from before the edit"
+        json!(true),
+        "the server does not have the text of the edit yet"
     );
 
     shutdown_client(&mut client);
