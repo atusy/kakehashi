@@ -1179,6 +1179,39 @@ mod tests {
         assert_eq!(warned("one more"), None);
     }
 
+    #[tokio::test]
+    async fn an_open_that_is_not_queued_leaves_no_answer() {
+        let bench = Bench::new().await;
+        let question = bench.ask("a", &peer(), stamp(1)).expect("a peer");
+        question.settle(answered("a"));
+        let prepared = question.now_or_never();
+        let text = RequestText::prepared(as_it_is("a").into(), CancelToken::default(), prepared);
+        let (mut full, _queue) = tokio::sync::mpsc::channel(1);
+        full.try_send(crate::lsp::bridge::actor::OutboundMessage::Untracked(
+            json!({}),
+        ))
+        .expect("room for one");
+        let key = bench.handle.key();
+        bench
+            .pool
+            .ensure_document_holds_request_text(
+                &mut full,
+                &bench.host_uri,
+                &bench.virtual_uri,
+                &text,
+                key,
+            )
+            .await
+            .expect_err("no room for the open");
+        let made_from = bench.pool.peer_directory.push_made_from(
+            &bench.virtual_uri.to_uri_string(),
+            key,
+            bench.pool.document_connection_generation(key),
+            None,
+        );
+        assert_eq!(made_from, Some(None), "as if it had never been sent");
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Step {
         /// The host gets a new text, or the one from before again.

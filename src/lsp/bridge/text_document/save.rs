@@ -457,10 +457,35 @@ mod tests {
         assert!(server.save_overtaken("saved").await);
     }
 
+    /// The text can be the saved one although the peer has not answered for that:
+    /// what differs may be in a gap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_skips_a_block_that_a_peer_prepares() {
+        let server = RecordingServer::holding(&["saved"]).await;
+        server.pool.open_host_incarnation(&server.host_uri, 1).await;
+        let block = crate::lsp::bridge::Block {
+            host_uri: &server.host_uri,
+            host_language: "nix",
+            host_text: "saved",
+            language: server.virtual_uri.language(),
+            region_id: server.virtual_uri.region_id(),
+            virtual_text: "saved",
+            gaps: &[],
+        };
+        let stamp = crate::lsp::bridge::Stamp {
+            incarnation: 1,
+            ..Default::default()
+        };
+        let peer = crate::lsp::bridge::Peer::Missing("peer".to_string());
+        assert!(server.pool.ask_to_prepare(&block, &peer, stamp).is_some());
+        assert!(!server.save_overtaken("saved").await);
+    }
+
     /// A server with one open virtual document that records what it is sent.
     #[cfg(unix)]
     struct RecordingServer {
-        pool: LanguageServerPool,
+        pool: Arc<LanguageServerPool>,
         host_uri: Url,
         virtual_uri: VirtualDocumentUri,
         key: ConnectionKey,
@@ -488,7 +513,7 @@ mod tests {
                 ),
             )
             .await;
-            let pool = LanguageServerPool::new();
+            let pool = Arc::new(LanguageServerPool::new());
             pool.insert_connection(Arc::clone(&handle)).await;
             let host_uri = test_helpers::test_host_uri("overtaken");
             let virtual_uri = VirtualDocumentUri::new(
