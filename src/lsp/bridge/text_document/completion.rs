@@ -78,6 +78,15 @@ impl From<Caret> for CaretFields {
 
 impl Caret {
     fn new(position: Position, offset: &RegionOffset, virtual_content: &str) -> Self {
+        // Most blocks: nothing asks for the rest there, and it takes a pass over
+        // the text on every completion.
+        if offset.left_out_text().is_empty() {
+            return Self {
+                position,
+                word: Some(Range::new(position, position)),
+                text_stamp: 0,
+            };
+        }
         Self {
             position,
             word: offset.word_at(position, virtual_content),
