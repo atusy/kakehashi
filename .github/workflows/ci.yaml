@@ -39,6 +39,7 @@ jobs:
       - run: "cargo test --features e2e --test e2e e2e_reminted_region_close::"
       - run: "cargo test --features e2e --test e2e e2e_request_text::"
       - run: "cargo test --features e2e --test e2e e2e_text_order::"
+      - run: "cargo test --features e2e --test e2e e2e_configuration_pull::"
       # Puts parser files in place under a running server; not tried on Windows.
       - if: runner.os != 'Windows'
         run: "cargo test --features e2e --test e2e e2e_install_reload::"

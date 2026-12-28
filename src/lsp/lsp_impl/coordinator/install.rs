@@ -99,17 +99,23 @@ fn updated_settings_after_install(
     let mut updated_settings = settings.clone();
     let mut updated_raw_settings = raw_settings.clone();
     let data_dir_str = data_dir.to_string_lossy().to_string();
-    if !updated_settings.search_paths.contains(&data_dir_str) {
+    let searched = updated_settings
+        .search_paths
+        .iter()
+        .any(|path| path_clean::clean(path) == path_clean::clean(data_dir));
+    if !searched {
         updated_settings.search_paths.push(data_dir_str.clone());
 
         // Raw settings are re-expanded by everything that reads them — a
-        // `didChangeConfiguration` merges onto this snapshot and converts it
-        // again — so the directory has to be spelled so that expanding it gives
-        // it back. A literal `$` takes the documented escape; a leading `~`
-        // (reachable with a quoted `--data-dir '~/data'`, naming a directory
-        // actually called `~`) is put out of reach of tilde expansion by a `./`
-        // prefix, since the escape does not apply to it. The expanded copy above
-        // keeps the real name either way.
+        // pushed `didChangeConfiguration` merges onto this snapshot and
+        // converts it again (a pull answer instead rebuilds from the retained
+        // layers, which do not hold this directory; see #948) — so the
+        // directory has to be spelled so that expanding it gives it back. A
+        // literal `$` takes the documented escape; a leading `~` (reachable
+        // with a quoted `--data-dir '~/data'`, naming a directory actually
+        // called `~`) is put out of reach of tilde expansion by a `./` prefix,
+        // since the escape does not apply to it. The expanded copy above keeps
+        // the real name either way.
         let mut raw_data_dir = data_dir_str.replace('$', "$$");
         if raw_data_dir.starts_with('~') {
             raw_data_dir.insert_str(0, "./");
@@ -1662,6 +1668,25 @@ mod tests {
             updated_settings.search_paths,
             vec!["/installed".to_string()]
         );
+    }
+
+    /// The gate that admits an install compares cleaned paths. A directory it
+    /// finds must not be appended under another spelling: the settings would
+    /// differ from what the client's layers make, and its next answer would
+    /// reload every document to take the copy out again.
+    #[test]
+    fn reload_after_install_recognizes_the_data_dir_under_another_spelling() {
+        let raw_settings = RawWorkspaceSettings {
+            search_paths: Some(vec!["/installed/".to_string()]),
+            ..Default::default()
+        };
+        let settings = WorkspaceSettings::try_from_settings(&raw_settings, None, |_| None).unwrap();
+
+        let (updated_raw, updated_settings) =
+            updated_settings_after_install(&raw_settings, &settings, Path::new("/installed"));
+
+        assert_eq!(updated_raw.search_paths, raw_settings.search_paths);
+        assert_eq!(updated_settings.search_paths, settings.search_paths);
     }
 
     #[test]

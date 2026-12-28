@@ -5,10 +5,14 @@ use crate::config::unknown_keys::{
     unknown_workspace_setting_keys,
 };
 use serde_json::Value;
-use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams};
+use tower_lsp_server::ls_types::{ConfigurationItem, DidChangeConfigurationParams, Uri};
 
 use crate::config::{RawWorkspaceSettings, WorkspaceSettings, merge_workspace_settings};
+use crate::error::LockResultExt;
+use crate::lsp::settings::SettingsLoadOutcome;
+use crate::lsp::settings_manager::ConfigRoot;
 
+use super::super::client_layers::ClientLayers;
 use super::super::{Kakehashi, ReloadTrigger, lock_settings_reload};
 
 fn settings_payload(settings: Value) -> (Value, Vec<String>) {
@@ -20,7 +24,7 @@ fn settings_payload(settings: Value) -> (Value, Vec<String>) {
         let kakehashi = object
             .remove("kakehashi")
             .expect("kakehashi key should exist after object lookup");
-        if !kakehashi.is_object() {
+        if !kakehashi.is_object() && !carries_no_payload(&kakehashi) {
             return (kakehashi, Vec::new());
         }
 
@@ -70,14 +74,16 @@ fn kakehashi_targeted_payload(object: serde_json::Map<String, Value>) -> serde_j
     Value::Object(object)
 }
 
-/// Whether a pushed `settings` says nothing at all — `null`, or an object with
-/// no keys. Distinct from a payload that mentions only settings kakehashi does
+/// Whether client settings say nothing at all — `null`, or an object with no
+/// keys, which Neovim writes as `[]` when it comes from an empty Lua table.
+/// Distinct from a payload that mentions only settings kakehashi does
 /// not own, which is a statement about other servers and still says nothing
 /// about this one, but which the unknown-key path reports on.
 fn carries_no_payload(settings: &Value) -> bool {
     match settings {
         Value::Null => true,
         Value::Object(object) => object.is_empty(),
+        Value::Array(array) => array.is_empty(),
         _ => false,
     }
 }
@@ -119,43 +125,44 @@ impl Drop for SingleFlightPull<'_> {
     }
 }
 
+/// `uri` with a slash at the end of its path, otherwise as it is spelled.
+///
+/// A root's URI often comes without one, and does not say then that it is a
+/// directory. A client may take such a scope for a file and answer for the
+/// directory around it: eglot 1.12 (Emacs 29) reads the parent's settings.
+fn as_directory(uri: &Uri) -> Uri {
+    if uri.path().as_str().ends_with('/') {
+        return uri.clone();
+    }
+    let text = uri.as_str();
+    let (path, rest) = text.split_at(text.find(['?', '#']).unwrap_or(text.len()));
+    format!("{path}/{rest}")
+        .parse()
+        .unwrap_or_else(|_| uri.clone())
+}
+
 /// How long to wait for the client to answer `workspace/configuration`.
 ///
 /// The await lives in a service future the server joins on, so an answer that
 /// never comes must not be waited for indefinitely. Generous, because the cost
-/// of giving up early is a session running on file settings alone.
+/// of giving up early is a session running on outdated settings.
 const CONFIGURATION_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a client-supplied configuration reached kakehashi.
 ///
-/// Only used to describe it back to the user: the two arrive by different
-/// routes, and a message naming the wrong one sends people looking for a
-/// notification they never sent.
-#[derive(Clone, Copy)]
+/// The two arrive by different routes, and a message naming the wrong one
+/// sends people looking for a notification they never sent. They also retain
+/// differently: a push accumulates, while a pull answer replaces the previous
+/// answer. And a pull remembers the root it was asked at, since its answer
+/// describes that workspace.
 pub(crate) enum ConfigurationIngress {
     /// The client pushed `workspace/didChangeConfiguration`.
     Push,
-    /// kakehashi asked, via `workspace/configuration`.
-    Pull,
-}
-
-impl ConfigurationIngress {
-    fn describe(self) -> &'static str {
-        match self {
-            Self::Push => "workspace/didChangeConfiguration",
-            Self::Pull => "the configuration read from the client",
-        }
-    }
-
-    /// What to say once the layer is in effect. A pull runs at startup for
-    /// every capable client, where "Configuration updated!" would describe an
-    /// event the user did not cause.
-    fn applied_message(self) -> &'static str {
-        match self {
-            Self::Push => "Configuration updated!",
-            Self::Pull => "Applied the configuration read from the client",
-        }
-    }
+    /// kakehashi asked, via `workspace/configuration`, while `asked_at` was
+    /// the selected configuration root.
+    Pull {
+        asked_at: std::sync::Arc<ConfigRoot>,
+    },
 }
 
 impl Kakehashi {
@@ -164,17 +171,13 @@ impl Kakehashi {
     /// Editors that send `didChangeConfiguration` with no usable `settings`
     /// (VS Code most prominently) expect the server to pull instead. The
     /// answer is not a delta and not a snapshot of kakehashi's own state — it
-    /// is the client's configuration, which is one layer among the rest, so it
-    /// is applied exactly as a push of the same section would be. Nothing
-    /// supersedes anything: the layer is appended in arrival order like any
-    /// other (#734).
+    /// is the client's whole configuration for the scope asked. So it replaces
+    /// the previous answer, where a push accumulates (#734), and lands at its
+    /// own arrival.
     ///
-    /// The item carries no `scopeUri`, which asks for the client's global
-    /// settings. kakehashi resolves one effective settings snapshot for the
-    /// whole process, so naming a scope and then applying the answer
-    /// process-wide would silently promote one folder's configuration to
-    /// global. Asking unscoped asks for exactly what the single layer means;
-    /// scoped pull is the separate half of #952.
+    /// The scope is the root the one settings snapshot is resolved for, and
+    /// none when that root is not the client's to answer for (see
+    /// downstream-settings-propagation).
     ///
     /// The answer is trusted as authored: a field written as an empty container
     /// clears the layer below, exactly as the same spelling would in a config
@@ -183,18 +186,19 @@ impl Kakehashi {
     /// worth knowing before registering such a default, and the reason a pull
     /// answer is not merged more leniently than a push.
     ///
-    /// Those global settings are still anchored against the workspace root, as
-    /// a push is. Relative paths in a client's global configuration therefore
-    /// resolve against whichever workspace is open — accepted, because the
-    /// alternative leaves them resolving against the launch directory.
+    /// The answer is anchored against the root it was asked for, as a push is
+    /// against the root in effect. For an unscoped answer that is the launch
+    /// directory, or nothing when there is no root, in which case its relative
+    /// paths stay as written.
     pub(crate) async fn pull_client_configuration(&self) {
         if !self.settings_manager.supports_configuration_pull() {
             return;
         }
 
         // One pull at a time, with a burst collapsed into at most one trailing
-        // pull. Startup pulls, and so does every no-payload notification, so
-        // two can be in flight at once — and since the reload lock is only
+        // pull. Startup pulls, and so do every no-payload notification and
+        // every folder change that moves the root, so two can be in flight at
+        // once — and since the reload lock is only
         // taken once an answer arrives, the older answer could apply last and
         // merge its snapshot over the newer one.
         //
@@ -203,6 +207,15 @@ impl Kakehashi {
         // trigger would lose the change until the next one. A rejected trigger
         // is recorded instead, and whoever holds the claim runs one more pull
         // before letting go.
+        //
+        // The handoff is two separate atomics, not one compare-and-swap, and
+        // that is sound only because neither side awaits in its window: a
+        // failed claim marks `pending` before yielding, and the owner releases
+        // the claim and reads `pending` before yielding. Every caller runs
+        // inside a service future (`initialized`, `didChangeConfiguration`,
+        // `didChangeWorkspaceFolders`), and tower-lsp polls all of those from
+        // one task, so the two windows cannot interleave. Calling this from a
+        // spawned task would break that, and needs a real handoff first.
         loop {
             {
                 let Some(_in_flight) = SingleFlightPull::claim(&self.configuration_pull_in_flight)
@@ -228,12 +241,14 @@ impl Kakehashi {
 
     /// One round trip: ask, and apply whatever comes back.
     async fn pull_client_configuration_once(&self) {
+        let asked_at = self.settings_manager.config_root();
         let items = vec![ConfigurationItem {
-            scope_uri: None,
+            scope_uri: asked_at.scope.as_ref().map(as_directory),
             section: Some("kakehashi".to_string()),
         }];
-        // Bounded by shutdown: this await lives in the `initialized` service
-        // future, which the server joins on, so a client that never answers
+        // Bounded by shutdown: this await lives in a service future —
+        // `initialized`, or the notification that triggered the pull — which
+        // the server joins on, so a client that never answers
         // would keep `serve` from returning after `exit`. The SIGTERM handler
         // rescues that on Unix and nothing does on Windows.
         let answered = match tokio::select! {
@@ -267,19 +282,24 @@ impl Kakehashi {
             }
         };
 
-        // A missing element or `null` is the client saying it cannot provide a
-        // value for this item — no answer, so nothing changes. Anything else is
-        // an answer, including a malformed one: routing it through says so,
-        // where swallowing it would leave the user with a client that is
-        // answering wrongly and a server that looks like it never asked.
+        // `null` or a missing element holds nothing for kakehashi. LSP words
+        // `null` as "can't provide", but Neovim and vscode-languageclient send
+        // it whenever the section is not set, so it is what removing the last
+        // setting looks like. Anything else is a section, including a
+        // malformed one: routing it through says so, where swallowing it would
+        // leave the user with a client that is answering wrongly and a server
+        // that looks like it never asked.
         let section = match answered.into_iter().next() {
-            None | Some(Value::Null) => return,
+            None | Some(Value::Null) => {
+                self.apply_pulled_layer(None, asked_at).await;
+                return;
+            }
             Some(section) => section,
         };
 
         self.apply_client_configuration(
             serde_json::json!({ "kakehashi": section }),
-            ConfigurationIngress::Pull,
+            ConfigurationIngress::Pull { asked_at },
         )
         .await;
     }
@@ -315,7 +335,8 @@ impl Kakehashi {
         // Nudge users off any deprecated key this push carries. Detected from
         // the raw value before parsing collapses the deprecated and canonical
         // spellings; each claim guard shares its once-per-session slot with the
-        // initialize path.
+        // initialize path. Not held back for an answer that turns out to be for
+        // a root the session has left: the editor's settings do hold the key.
         let pushed_deprecated_keys =
             crate::config::deprecation::json_deprecated_keys(&settings_value);
         if pushed_deprecated_keys.root_markers
@@ -361,9 +382,8 @@ impl Kakehashi {
                 ConfigurationIngress::Push => {
                     self.notifier()
                         .log_warning(format!(
-                            "{} rejected configuration update containing unknown or mixed-format \
-                             key(s): {}",
-                            ingress.describe(),
+                            "workspace/didChangeConfiguration rejected configuration update \
+                             containing unknown or mixed-format key(s): {}",
                             format_rejected_keys(&unknown_keys)
                         ))
                         .await;
@@ -374,8 +394,8 @@ impl Kakehashi {
                 // vscode-languageclient's near-universal convention, inside
                 // the very section being pulled. Rejecting the layer over one
                 // of those would make the pull useless for the editors it
-                // exists for; the keys are dropped by parsing instead.
-                ConfigurationIngress::Pull => {
+                // exists for; parsing skips the keys instead.
+                ConfigurationIngress::Pull { .. } => {
                     self.notifier()
                         .log_info(format!(
                             "Ignoring {} in the configuration read from the client",
@@ -386,23 +406,40 @@ impl Kakehashi {
             }
         }
 
-        if settings_value
-            .as_object()
-            .is_some_and(serde_json::Map::is_empty)
-        {
-            return;
-        }
-
-        // Parse the incoming settings.
-        let mut parsed = match serde_json::from_value::<RawWorkspaceSettings>(settings_value) {
-            Ok(settings) => settings,
-            Err(err) => {
-                self.notifier()
-                    .log_warning(format!("Failed to parse client configuration: {}", err))
-                    .await;
-                return;
+        // Nothing for kakehashi: a push that says nothing changes nothing, but
+        // an answer that says nothing withdraws the previous answer.
+        let parsed = if carries_no_payload(&settings_value) {
+            None
+        } else {
+            // Parsing skips the keys just reported as ignored. An answer
+            // holding only those is an empty layer, not nothing: it replaces
+            // the previous answer all the same, and it is what an editor keeps
+            // repeating, so it is when changed parser and query files are
+            // looked for.
+            match serde_json::from_value::<RawWorkspaceSettings>(settings_value) {
+                Ok(settings) => Some(settings),
+                Err(err) => {
+                    self.notifier()
+                        .log_warning(format!("Failed to parse client configuration: {}", err))
+                        .await;
+                    return;
+                }
             }
         };
+        match ingress {
+            ConfigurationIngress::Push => {
+                if let Some(parsed) = parsed {
+                    self.apply_pushed_layer(parsed).await;
+                }
+            }
+            ConfigurationIngress::Pull { asked_at } => {
+                self.apply_pulled_layer(parsed, asked_at).await;
+            }
+        }
+    }
+
+    /// Accumulate a pushed layer over the settings in effect.
+    async fn apply_pushed_layer(&self, mut parsed: RawWorkspaceSettings) {
         // Retain the authored relative paths for a future workspace-root
         // reload; the copy applied below is anchored to the root current now.
         let replay_layer = parsed.clone();
@@ -413,8 +450,7 @@ impl Kakehashi {
         // read below is part of that: `didChangeWorkspaceFolders` stores a new
         // root inside this same transaction, and anchoring against a root read
         // outside it pins this push to a workspace the session may already have
-        // left — permanently, since anchoring yields absolute paths that no
-        // later reload re-bases.
+        // left, until something rebuilds the settings from the layers.
         let reload = lock_settings_reload().await;
 
         // A pushed path is workspace-local, matching `initializationOptions`:
@@ -423,13 +459,13 @@ impl Kakehashi {
         // its own — after the merge below it is indistinguishable from a value
         // that arrived from a config file and was already anchored to that
         // file's directory.
-        let root_path = self.settings_manager.root_path();
+        let config_root = self.settings_manager.config_root();
         // A base that cannot be represented leaves the pushed values as written,
         // which is the pre-#732 meaning; `anchor_settings_paths` warns about it.
         // Not fatal, matching this handler's existing posture of keeping the
         // previous settings in effect rather than taking the session down.
         let _ =
-            crate::config::paths::anchor_settings_paths(&mut parsed, root_path.as_ref().as_deref());
+            crate::config::paths::anchor_settings_paths(&mut parsed, config_root.path.as_deref());
 
         // Checked on the pushed layer, not the merge below: an empty container
         // inherited from a file layer would otherwise be re-announced on every
@@ -457,46 +493,162 @@ impl Kakehashi {
             return;
         };
 
-        match WorkspaceSettings::try_from_settings(
+        let settings = WorkspaceSettings::try_from_settings(
             &merged_ts,
             self.home_dir.as_deref(),
             crate::config::expand::with_kakehashi_defaults(|var| std::env::var(var).ok()),
-        ) {
-            Ok(settings) => {
-                // Remembered under the same reload transaction that publishes
-                // the merged settings, so a concurrent workspace-root change
-                // cannot rebuild the layers from a half-updated override.
-                self.client_settings_overrides
-                    .write()
-                    .expect("client settings overrides lock poisoned")
-                    .push(replay_layer);
-                let warnings = Self::misconfigured_settings_warnings(&settings);
-                self.apply_raw_settings_locked(
-                    &reload,
-                    ReloadTrigger::Configuration,
-                    merged_ts,
-                    settings,
-                )
-                .await;
-                drop(reload);
-                self.warn_on_misconfigured_settings(&warnings).await;
-                self.notifier().log_info(ingress.applied_message()).await;
-            }
+        )
+        .map_err(|errs| errs.to_string());
+        self.commit_client_layers(
+            reload,
+            |layers| layers.append_pushed(replay_layer),
+            merged_ts,
+            settings,
+            ConfigurationIngress::Push,
+        )
+        .await;
+    }
+
+    /// Put a pull answer in place of the previous one and rebuild the
+    /// settings: `parsed` is the client's configuration for the root
+    /// `asked_at`, or `None` for an empty answer.
+    ///
+    /// Rebuilt from the retained layers rather than merged onto the snapshot
+    /// in effect, because the snapshot still holds the previous answer and the
+    /// fold is not associative — no later layer can take its values, or its
+    /// clears, back out.
+    async fn apply_pulled_layer(
+        &self,
+        parsed: Option<RawWorkspaceSettings>,
+        asked_at: std::sync::Arc<ConfigRoot>,
+    ) {
+        // Anchoring, the root it reads, and publication share the reload
+        // transaction, as for a push.
+        let reload = lock_settings_reload().await;
+
+        // Asked for one root and answered after the session moved to another:
+        // the answer describes a workspace no longer selected. The root change
+        // that moved it pulls again for the new scope, so this one is dropped
+        // rather than applied over settings it was never asked for. The
+        // comparison covers the path as well as the scope, since an unscoped
+        // session has no scope to tell its roots apart by. An answer asked for
+        // before the session left this root and came back is not dropped: pulls
+        // run one at a time, so it is newer than any applied for this root.
+        if self.settings_manager.config_root() != asked_at {
+            drop(reload);
+            log::debug!(
+                target: "kakehashi::config",
+                "Discarding a configuration answer read at a root no longer selected: \
+                 {asked_at:?}"
+            );
+            return;
+        }
+
+        let mut layers = self
+            .client_layers
+            .read()
+            .recover_poison("client_layers pull")
+            .clone();
+        if !layers.replace_pulled(parsed) {
+            return;
+        }
+        let base = self
+            .settings_base
+            .read()
+            .recover_poison("settings_base pull")
+            .clone();
+        let SettingsLoadOutcome {
+            raw_settings,
+            settings,
+            ..
+        } = self
+            .recompose_client_layers(base, asked_at.path.as_deref(), layers.to_fold_order())
+            .await;
+        self.commit_client_layers(
+            reload,
+            |current| *current = layers,
+            raw_settings,
+            settings,
+            ConfigurationIngress::Pull { asked_at },
+        )
+        .await;
+    }
+
+    /// Update the retained layers with `retain` and put the settings made from
+    /// them in effect, both under the one `reload` transaction, so the layers
+    /// never describe a snapshot other than the one in effect. Settings that
+    /// are not valid leave both as they were.
+    async fn commit_client_layers(
+        &self,
+        reload: tokio::sync::MutexGuard<'static, ()>,
+        retain: impl FnOnce(&mut ClientLayers),
+        raw_settings: RawWorkspaceSettings,
+        settings: Result<WorkspaceSettings, String>,
+        ingress: ConfigurationIngress,
+    ) {
+        let settings = match settings {
+            Ok(settings) => settings,
             Err(errs) => {
                 drop(reload);
                 let event = crate::lsp::SettingsEvent::error(format!(
                     "Invalid configuration: {errs}. \
-                     This configuration has been discarded; previous settings remain in effect. \
-                     Please correct the invalid settings or remove them from your config.",
+                     This change of the client's settings has been discarded; previous settings \
+                     remain in effect. Please correct the invalid settings there, or in a \
+                     configuration file and restart.",
                 ));
                 self.notifier().log_settings_events(&[event]).await;
+                return;
             }
-        }
+        };
+        retain(
+            &mut self
+                .client_layers
+                .write()
+                .recover_poison("client_layers commit"),
+        );
+        let warnings = Self::misconfigured_settings_warnings(&settings);
+        let outcome = self
+            .apply_raw_settings_locked(
+                &reload,
+                ReloadTrigger::Configuration,
+                raw_settings,
+                settings,
+            )
+            .await;
+        drop(reload);
+        let applied = match ingress {
+            ConfigurationIngress::Push => "Configuration updated!",
+            // Pull-model editors notify on every settings change, most of
+            // them not kakehashi's, so most answers repeat the one in effect.
+            // Whether such an answer still needs a reload was decided above,
+            // where changed parser and query files count too; one that needed
+            // none is not worth repeating the warnings and the message for.
+            ConfigurationIngress::Pull { .. } if !outcome.languages_reloaded => return,
+            // Also runs at startup for every capable client, where
+            // "Configuration updated!" would describe an event the user did
+            // not cause.
+            ConfigurationIngress::Pull { .. } => "Applied the configuration read from the client",
+        };
+        self.warn_on_misconfigured_settings(&warnings).await;
+        self.notifier().log_info(applied).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// The roots of a file system already end in the slash.
+    #[rstest::rstest]
+    #[case("file:///", "file:///")]
+    #[case::empty_path("file://", "file:///")]
+    #[case::empty_path_and_query("file://?q=x/#f/", "file:///?q=x/#f/")]
+    #[case("file:///c:/", "file:///c:/")]
+    #[case("file:///c:", "file:///c:/")]
+    #[case("file:///c%3A/p", "file:///c%3A/p/")]
+    #[case("file://server/share", "file://server/share/")]
+    fn a_directory_uri_ends_its_path_in_one_slash(#[case] uri: &str, #[case] directory: &str) {
+        assert_eq!(as_directory(&uri.parse().unwrap()).as_str(), directory);
+    }
+
     #[test]
     fn single_flight_pull_admits_one_claim_at_a_time() {
         use std::sync::atomic::AtomicBool;
@@ -708,13 +860,27 @@ mod tests {
     #[test]
     fn non_object_kakehashi_wrapper_reaches_parse_error_path() {
         let (payload, unknown_keys) = settings_payload(serde_json::json!({
-            "kakehashi": null,
+            "kakehashi": "a string",
             "autoInstall": false
         }));
 
-        assert_eq!(payload, serde_json::Value::Null);
         assert!(unknown_keys.is_empty());
         assert!(serde_json::from_value::<RawWorkspaceSettings>(payload).is_err());
+    }
+
+    /// A wrapper that says nothing must not hide the settings beside it, which
+    /// have no effect there: the user is told, as next to `{}`.
+    #[rstest::rstest]
+    #[case::null(Value::Null)]
+    #[case::empty_lua_table(serde_json::json!([]))]
+    #[case::empty_object(serde_json::json!({}))]
+    fn settings_beside_an_empty_kakehashi_wrapper_are_reported(#[case] wrapper: Value) {
+        let (_payload, unknown_keys) = settings_payload(serde_json::json!({
+            "kakehashi": wrapper,
+            "autoInstall": false
+        }));
+
+        assert_eq!(unknown_keys, ["autoInstall"]);
     }
 
     #[test]
@@ -742,9 +908,10 @@ mod tests {
     async fn pushed_relative_paths_anchor_to_the_workspace_root() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
-        server
-            .settings_manager
-            .set_root_path(Some(std::path::PathBuf::from("/workspace")));
+        server.settings_manager.set_config_root(ConfigRoot {
+            path: Some(std::path::PathBuf::from("/workspace")),
+            scope: None,
+        });
 
         server
             .did_change_configuration_impl(DidChangeConfigurationParams {
@@ -773,7 +940,9 @@ mod tests {
     async fn pushed_relative_paths_survive_an_unknown_workspace_root() {
         let (service, _socket) = LspService::new(Kakehashi::new);
         let server = service.inner();
-        server.settings_manager.set_root_path(None);
+        server
+            .settings_manager
+            .set_config_root(ConfigRoot::default());
 
         server
             .did_change_configuration_impl(DidChangeConfigurationParams {
