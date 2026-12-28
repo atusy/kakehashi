@@ -30,7 +30,7 @@ use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::{
     dispatch_preferred, dispatch_preferred_with_tokens, mint_region_progress_source,
 };
-use crate::lsp::bridge::{ClientProgressAggregator, ClientProgressDeregisterGuard};
+use crate::lsp::bridge::{ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset};
 use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, parse_host_verbatim};
 use crate::text::PositionMapper;
 
@@ -192,7 +192,8 @@ impl Kakehashi {
                     clipped,
                     resolved.region.line_range.start,
                     &resolved.line_column_offsets,
-                ) else {
+                )
+                .filter(|range| !RegionOffset::of(resolved).has_nothing_in(*range)) else {
                     continue;
                 };
 

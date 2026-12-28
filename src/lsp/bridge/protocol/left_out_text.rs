@@ -8,7 +8,7 @@
 
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
-use super::translation::RegionOffset;
+use super::translation::{RegionOffset, translate_host_range_to_virtual};
 use crate::language::injection::{Beside, LeftOutText};
 
 impl RegionOffset {
@@ -84,6 +84,13 @@ impl RegionOffset {
             .any(|(left_out, place)| {
                 place.end == caret && left_out.width > 0 && left_out.ahead == Some(Beside::Text)
             })
+    }
+
+    /// Whether nothing of the region is in the host's `range`, at most text left
+    /// out of it. A server may format the line around an empty range all the same.
+    pub(crate) fn has_nothing_in(&self, mut range: Range) -> bool {
+        translate_host_range_to_virtual(&mut range, self);
+        range.start == range.end
     }
 
     /// The texts left out of the lines that the host's `range` is on, each with
@@ -221,6 +228,19 @@ mod tests {
             host_after(RECIPE, &edits),
             Err(RegionEditRefusal::TouchesLeftOutText)
         );
+    }
+
+    #[test]
+    fn a_selection_of_text_left_out_alone_has_nothing_of_the_region() {
+        let (_, region) = marked_region("«echo  ‹$(T)›  y»");
+        let offset = RegionOffset::of(&region);
+        let has_nothing_in = |start, end| {
+            offset.has_nothing_in(Range::new(Position::new(0, start), Position::new(0, end)))
+        };
+        assert!(has_nothing_in(6, 10));
+        assert!(has_nothing_in(7, 9));
+        assert!(!has_nothing_in(5, 9));
+        assert!(!has_nothing_in(7, 11));
     }
 
     #[rstest]
