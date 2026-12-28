@@ -36,7 +36,7 @@ use crate::lsp::bridge::RequestText;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tower_lsp_server::ls_types::{InlayHint, InlayHintLabel, Position, Range, Uri};
+use tower_lsp_server::ls_types::{InlayHint, InlayHintLabel, Position, Range, TextEdit, Uri};
 use url::Url;
 
 use super::super::pool::{ConnectionKey, ConnectionState, LanguageServerPool, UpstreamId};
@@ -47,9 +47,9 @@ use tower_lsp_server::ls_types::{
 
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, decode_command, encode_command,
-    response_has_jsonrpc_error, text_edit_safe_in_region, translate_host_position_to_virtual,
-    translate_host_range_to_virtual, translate_virtual_position_to_host,
-    translate_virtual_range_to_host, virtual_uri_to_lsp_uri,
+    place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
+    text_edits_as_written, translate_host_position_to_virtual, translate_host_range_to_virtual,
+    translate_virtual_position_to_host, translate_virtual_range_to_host, virtual_uri_to_lsp_uri,
 };
 use super::completion::EnvelopeOffset;
 use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
@@ -85,6 +85,14 @@ pub(crate) struct InlayHintEnvelope {
     /// a real reference to the host file and must reach it again untouched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) translated_locations: Vec<usize>,
+    /// The hint's `textEdits` as the server wrote them, in virtual
+    /// coordinates — present only when the bridge rewrote them to keep the
+    /// region's line prefixes. The resolve request sends these: a server
+    /// that resolves by filling fields into what it was sent would otherwise
+    /// answer with text it never wrote, which would then be given the
+    /// prefixes a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    written_text_edits: Option<Vec<TextEdit>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -100,11 +108,13 @@ impl InlayHintEnvelope {
 /// What translating a virtual-layer resolve reply back into host coordinates
 /// needs: the virtual URI the request went out under (same-region label
 /// locations come back under it), the editor-facing host URI, and the live
-/// region end for the edit guard.
+/// region: its end for the edit guard, and its offset, which places the
+/// region as the envelope's does but also knows what its line prefixes say.
 struct VirtualResolveTarget {
     virtual_uri: String,
     host_lsp_uri: Uri,
     region_end: Position,
+    offset: RegionOffset,
 }
 
 pub(crate) struct InlayHintDocumentRevision {
@@ -129,6 +139,7 @@ fn envelope_hint_data(
     hint: &mut InlayHint,
     ctx: &InlayHintEnvelopeContext<'_>,
     translated_locations: Vec<usize>,
+    written_text_edits: Option<Vec<TextEdit>>,
 ) {
     let inner = hint.data.take();
     let envelope = InlayHintEnvelope {
@@ -144,6 +155,7 @@ fn envelope_hint_data(
         inner: None,
         host_layer: ctx.host_layer,
         translated_locations,
+        written_text_edits,
     };
     hint.data = Some(wrap_envelope(&envelope, inner));
 }
@@ -195,7 +207,7 @@ pub(crate) fn envelope_host_inlay_hints(
         encode_inlay_hint_commands(hint, connection_key);
         if should_envelope(hint.data.as_ref(), server_resolves) {
             // Host coordinates are forwarded verbatim; nothing is translated.
-            envelope_hint_data(hint, &ctx, Vec::new());
+            envelope_hint_data(hint, &ctx, Vec::new(), None);
         }
     }
 }
@@ -294,7 +306,7 @@ impl LanguageServerPool {
         mut hint: InlayHint,
         settings: &crate::config::settings::WorkspaceSettings,
         upstream_id: Option<UpstreamId>,
-        region_end: Option<Position>,
+        region: Option<(RegionOffset, Position)>,
         read_host: HostResolveReader<'_>,
     ) -> InlayHint {
         let Some(envelope) = strip_inlay_hint_envelope(&mut hint) else {
@@ -317,7 +329,7 @@ impl LanguageServerPool {
             hint,
             envelope,
             upstream_id,
-            region_end,
+            region,
             read_host,
         )
         .await
@@ -329,7 +341,7 @@ impl LanguageServerPool {
         mut hint: InlayHint,
         envelope: InlayHintEnvelope,
         upstream_id: Option<UpstreamId>,
-        region_end: Option<Position>,
+        region: Option<(RegionOffset, Position)>,
         read_host: HostResolveReader<'_>,
     ) -> InlayHint {
         let server_name = &envelope.origin;
@@ -428,7 +440,7 @@ impl LanguageServerPool {
         let virt = if envelope.is_host_layer() {
             None
         } else {
-            let Some(region_end) = region_end else {
+            let Some((offset, region_end)) = region else {
                 re_envelope_hint(&mut hint, &envelope);
                 return hint;
             };
@@ -446,6 +458,7 @@ impl LanguageServerPool {
                 virtual_uri,
                 host_lsp_uri,
                 region_end,
+                offset,
             })
         };
 
@@ -574,16 +587,27 @@ impl LanguageServerPool {
             re_envelope_hint(&mut hint, &envelope);
             return hint;
         };
+        let mut envelope = envelope;
         let reply_translated_locations = match &virt {
-            Some(virt) => transform_inlay_hint_to_host(
-                &mut resolved,
-                &virt.virtual_uri,
-                &virt.host_lsp_uri,
-                &RegionOffset::from(&envelope.offset),
-                virt.region_end,
-                connection_key,
-                "inlayHint/resolve",
-            ),
+            Some(virt) => {
+                let written = text_edits_as_written(resolved.text_edits.as_ref(), &virt.offset);
+                let translated_locations = transform_inlay_hint_to_host(
+                    &mut resolved,
+                    &virt.virtual_uri,
+                    &virt.host_lsp_uri,
+                    &virt.offset,
+                    virt.region_end,
+                    connection_key,
+                    "inlayHint/resolve",
+                );
+                // The record follows the edits the merge below ends up with:
+                // the reply's, or the original ones where it brought none.
+                if resolved.text_edits.is_some() {
+                    envelope.written_text_edits =
+                        rewritten_text_edits(written, resolved.text_edits.as_ref(), &virt.offset);
+                }
+                translated_locations
+            }
             None => {
                 encode_inlay_hint_commands(&mut resolved, connection_key);
                 Vec::new()
@@ -595,7 +619,6 @@ impl LanguageServerPool {
             &envelope.translated_locations,
             &reply_translated_locations,
         );
-        let mut envelope = envelope;
         envelope.translated_locations = translated_locations;
         re_envelope_hint(&mut resolved, &envelope);
         resolved
@@ -604,7 +627,8 @@ impl LanguageServerPool {
 
 /// Reverse a host-coordinate hint into the virtual document it was produced
 /// for, so the resolve request reaches the downstream in the coordinates it
-/// minted: the position and accept edits go back through the region offset,
+/// minted: the position and accept edits go back through the region offset
+/// (edits the bridge rewrote go back as the server wrote them),
 /// and the label locations the envelope records as translated move back
 /// onto the virtual URI. Any other host-document location is a real
 /// reference to the host file (a server that also holds the host document
@@ -618,8 +642,14 @@ fn reverse_hint_into_virtual(
     let offset = RegionOffset::from(&envelope.offset);
     translate_host_position_to_virtual(&mut outgoing.position, &offset);
     if let Some(edits) = &mut outgoing.text_edits {
-        for edit in edits {
-            translate_host_range_to_virtual(&mut edit.range, &offset);
+        if let Some(written) = &envelope.written_text_edits
+            && !edits.is_empty()
+        {
+            edits.clone_from(written);
+        } else {
+            for edit in edits {
+                translate_host_range_to_virtual(&mut edit.range, &offset);
+            }
         }
     }
     let virtual_uri = VirtualDocumentUri::new(
@@ -804,6 +834,7 @@ fn transform_inlay_hint_response_to_host_and_envelope(
     let mut hints: Vec<InlayHint> = serde_json::from_value(result).ok()?;
 
     for hint in &mut hints {
+        let written = text_edits_as_written(hint.text_edits.as_ref(), offset);
         let translated_locations = transform_inlay_hint_to_host(
             hint,
             request_virtual_uri,
@@ -815,7 +846,8 @@ fn transform_inlay_hint_response_to_host_and_envelope(
         );
 
         if should_envelope(hint.data.as_ref(), server_resolves) {
-            envelope_hint_data(hint, envelope_ctx, translated_locations);
+            let written = rewritten_text_edits(written, hint.text_edits.as_ref(), offset);
+            envelope_hint_data(hint, envelope_ctx, translated_locations, written);
         }
     }
 
@@ -837,10 +869,7 @@ fn transform_inlay_hint_to_host(
         for edit in text_edits.iter_mut() {
             translate_virtual_range_to_host(&mut edit.range, offset);
         }
-        if !text_edits
-            .iter()
-            .all(|edit| text_edit_safe_in_region(edit, offset, region_end))
-        {
+        if place_text_edits_in_region(text_edits.iter_mut(), offset, region_end).is_err() {
             log::warn!(
                 target: "kakehashi::bridge",
                 "{method}: dropped a hint's textEdits ({}): an edit is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
@@ -960,6 +989,7 @@ mod tests {
             inner: None,
             host_layer: true,
             translated_locations: Vec::new(),
+            written_text_edits: None,
         };
         let upstream_id = UpstreamId::Number(77);
         let request = {
@@ -1029,6 +1059,7 @@ mod tests {
             inner: None,
             host_layer: true,
             translated_locations: Vec::new(),
+            written_text_edits: None,
         };
         let upstream_id = UpstreamId::Number(77);
         let request = {
@@ -1381,6 +1412,7 @@ mod tests {
                 inner: Some(json!({ "token": 1 })),
                 host_layer: false,
                 translated_locations: Vec::new(),
+                written_text_edits: None,
             };
             let hint: InlayHint = serde_json::from_value(json!({
                 "position": { "line": 1, "character": 1 },
@@ -1394,7 +1426,7 @@ mod tests {
                     hint,
                     &settings,
                     None,
-                    Some(Position::new(2, 0)),
+                    Some((RegionOffset::new(1, 0), Position::new(2, 0))),
                     &|_| None,
                 )
                 .await;
@@ -1593,6 +1625,7 @@ mod tests {
             inner: None,
             host_layer: false,
             translated_locations: vec![0],
+            written_text_edits: None,
         };
         let mut outgoing: InlayHint = serde_json::from_value(json!({
             "position": { "line": 5, "character": 10 },
@@ -1669,6 +1702,7 @@ mod tests {
             inner: None,
             host_layer: false,
             translated_locations: vec![0],
+            written_text_edits: None,
         };
         let mut outgoing: InlayHint = serde_json::from_value(json!({
             "position": { "line": 4, "character": 1 },
@@ -1724,6 +1758,7 @@ mod tests {
             inner: None,
             host_layer: false,
             translated_locations: Vec::new(),
+            written_text_edits: None,
         };
         let mut outgoing: InlayHint = serde_json::from_value(json!({
             "position": { "line": 4, "character": 1 },
@@ -2413,6 +2448,51 @@ mod tests {
             "one unsafe edit drops the WHOLE accept-edit set (it applies atomically): {:?}",
             hints[0].text_edits
         );
+    }
+
+    #[test]
+    fn inlay_hint_text_edits_keep_the_prefix_when_the_offset_knows_it() {
+        // The same accept set, in a region whose offset was built from the
+        // host text: the line the first edit ends on gets its `> ` back.
+        let offset = RegionOffset::with_per_line_offsets(3, vec![2, 2, 0])
+            .with_line_prefixes_for_test("> ", &[]);
+        let region_end = Position {
+            line: 5,
+            character: 0,
+        };
+        let response = json!({
+            "jsonrpc": "2.0", "id": 42,
+            "result": [
+                {
+                    "position": { "line": 1, "character": 4 },
+                    "label": ": number",
+                    "textEdits": [
+                        { "range": { "start": { "line": 0, "character": 0 },
+                                     "end": { "line": 1, "character": 2 } },
+                          "newText": "a\nb" },
+                        { "range": { "start": { "line": 1, "character": 5 },
+                                     "end": { "line": 1, "character": 5 } },
+                          "newText": ": number" }
+                    ]
+                }
+            ]
+        });
+
+        let hints = transform_inlay_hint_response_to_host(
+            response,
+            &make_virtual_uri_string(),
+            &make_host_uri(),
+            &offset,
+            region_end,
+        )
+        .unwrap();
+
+        let edits = hints[0]
+            .text_edits
+            .as_ref()
+            .expect("the accept set is kept");
+        assert_eq!(edits[0].new_text, "a\n> b");
+        assert_eq!(edits[1].new_text, ": number");
     }
 
     #[test]

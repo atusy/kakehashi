@@ -3,7 +3,11 @@
 //! All translation functions use in-place `&mut` mutation and saturating arithmetic
 //! for race-condition safety (stale region data after document edits).
 
+use std::sync::Arc;
+
 use tower_lsp_server::ls_types::{Position, Range};
+
+use super::line_prefixes::{LinePrefixSource, LinePrefixes};
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -20,14 +24,31 @@ use tower_lsp_server::ls_types::{Position, Range};
 /// row where the included ranges end (the closing-fence line). That row's
 /// real prefix is unrecorded; `workspace_edit_preserves_line_prefixes`
 /// derives its boundary semantics from the region end instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// An offset built from a live parse of the host can also tell the TEXT of
+/// those prefixes ([`RegionOffset::with_host_text`]), which is what lets
+/// an edit that adds lines be given them. Two offsets are equal when they
+/// place the region the same way — same line, same columns — whether or not
+/// either knows what the prefixes say: an offset that crossed the wire in a
+/// resolve envelope never does.
+#[derive(Debug, Clone)]
 pub(crate) struct RegionOffset {
     /// The starting line of the injection region in the host document.
     line: u32,
     /// Per-virtual-line column offsets (UTF-16 code units).
     /// Index = virtual line number, value = column offset for that line.
     columns: Vec<u32>,
+    /// Where the text those columns skip is read from.
+    line_prefixes: Option<Arc<LinePrefixSource>>,
 }
+
+impl PartialEq for RegionOffset {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line && self.columns == other.columns
+    }
+}
+
+impl Eq for RegionOffset {}
 
 impl RegionOffset {
     /// Construct a `RegionOffset` with a single column offset (non-blockquote case).
@@ -35,12 +56,54 @@ impl RegionOffset {
         Self {
             line,
             columns: vec![column],
+            line_prefixes: None,
         }
     }
 
     /// Construct a `RegionOffset` with per-line column offsets (blockquote case).
     pub(crate) fn with_per_line_offsets(line: u32, columns: Vec<u32>) -> Self {
-        Self { line, columns }
+        Self {
+            line,
+            columns,
+            line_prefixes: None,
+        }
+    }
+
+    /// The same offset, able to tell what its lines' prefixes say.
+    /// `virtual_content` is the region's text and `byte_range` its content in
+    /// `host_text`.
+    pub(crate) fn with_host_text(
+        mut self,
+        host_text: &Arc<str>,
+        byte_range: std::ops::Range<usize>,
+        virtual_content: impl Into<Arc<str>>,
+    ) -> Self {
+        self.line_prefixes =
+            LinePrefixSource::new(host_text, byte_range, virtual_content, &self.columns)
+                .map(Arc::new);
+        self
+    }
+
+    /// What is known of the region's line prefixes: `None` when this offset
+    /// was built without the host text, or the region's lines show nothing to
+    /// go by ([`LinePrefixes`]).
+    pub(super) fn line_prefixes(&self) -> Option<&LinePrefixes> {
+        self.line_prefixes.as_ref()?.prefixes(&self.columns)
+    }
+
+    /// The same offset with the prefix every line of text has, and the
+    /// shorter ones of its blank lines.
+    #[cfg(test)]
+    pub(crate) fn with_line_prefixes_for_test<'a>(
+        mut self,
+        uniform: impl Into<Option<&'a str>>,
+        short_lines: &[(u32, &str)],
+    ) -> Self {
+        self.line_prefixes = Some(Arc::new(LinePrefixSource::known(LinePrefixes::for_test(
+            uniform,
+            short_lines,
+        ))));
+        self
     }
 
     /// Get the starting line of the injection region.

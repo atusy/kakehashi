@@ -168,15 +168,15 @@ impl ShowDocumentTranslator {
         let sent = self
             .bridge
             .last_sent(virtual_uri, connection, connection_generation)?;
-        let resolved = resolve_region(
+        let live = resolve_region(
             &self.documents,
             &self.language,
             &self.bridge,
             host_url,
             region_id,
         )
-        .filter(|resolved| sent.is_text(&resolved.virtual_content))?;
-        let (offset, _region_end, _contiguous, _language) = resolved_region_geometry(resolved);
+        .filter(|live| sent.is_text(&live.resolved.virtual_content))?;
+        let (offset, _region_end, _contiguous, _language) = resolved_region_geometry(live);
         Some(offset)
     }
 }

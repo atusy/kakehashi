@@ -341,7 +341,7 @@ impl Kakehashi {
             );
             return Ok(hint);
         }
-        let region_end = if envelope.is_host_layer() {
+        let region = if envelope.is_host_layer() {
             None
         } else {
             // `didChange` clears the tree and reparses off-ingress; a resolve
@@ -367,7 +367,7 @@ impl Kakehashi {
                 );
                 return Ok(hint);
             }
-            Some(region_end)
+            Some((offset, region_end))
         };
 
         // Kept for the post-response check; the gates above return `hint`
@@ -380,7 +380,7 @@ impl Kakehashi {
         let sweep_id = upstream_id.clone();
         let read_host = |uri: &url::Url| self.host_resolve_snapshot(uri);
         let dispatch =
-            pool.dispatch_inlay_hint_resolve(hint, &settings, upstream_id, region_end, &read_host);
+            pool.dispatch_inlay_hint_resolve(hint, &settings, upstream_id, region, &read_host);
         let _sweep = crate::lsp::lsp_impl::bridge_context::UpstreamRegistrySweepGuard::new(
             std::sync::Arc::clone(&pool),
             sweep_id,

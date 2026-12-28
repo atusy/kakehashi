@@ -46,7 +46,7 @@ use url::Url;
 
 use super::Kakehashi;
 use super::bridge_context::PositionRequestContext;
-use super::region_offset::resolve_regions_at;
+use super::region_offset::{LiveRegion, resolve_regions_at};
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
@@ -300,7 +300,7 @@ impl CrossRegionMapper {
                 revision,
             );
             for ((virtual_uri, _), resolved) in regions.iter().zip(resolved) {
-                let Some(resolved) = resolved else {
+                let Some(LiveRegion { resolved, .. }) = resolved else {
                     log::debug!(
                         target: LOG_TARGET,
                         "dropped cross-region targets in {virtual_uri:?}: region does not resolve \
