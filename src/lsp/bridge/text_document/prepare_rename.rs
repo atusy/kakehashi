@@ -83,7 +83,12 @@ impl LanguageServerPool {
                 build_prepare_rename_request(virtual_uri, host_position, &offset, request_id)
             },
             |response, ctx| {
-                transform_prepare_rename_response_to_host(response, ctx.offset, region_end)
+                transform_prepare_rename_response_to_host(
+                    response,
+                    host_position,
+                    ctx.offset,
+                    region_end,
+                )
             },
         )
         .await?
@@ -125,6 +130,7 @@ fn build_prepare_rename_request(
 /// Variant 3 has no coordinates to transform.
 fn transform_prepare_rename_response_to_host(
     mut response: serde_json::Value,
+    host_position: Position,
     offset: &RegionOffset,
     region_end: Position,
 ) -> io::Result<Option<PrepareRenameResponse>> {
@@ -158,8 +164,10 @@ fn transform_prepare_rename_response_to_host(
                 return Ok(None);
             }
             // One word to the server, but not in the host: its rename would be
-            // refused.
-            if offset.takes_in_left_out_text(*range) {
+            // refused. Or it is the word on the other side.
+            if offset.takes_in_left_out_text(*range)
+                || !offset.answers_for(host_position, &[*range])
+            {
                 return Ok(None);
             }
         }
@@ -225,6 +233,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(10, 0),
             TEST_REGION_END,
         );
@@ -259,6 +268,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -290,6 +300,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -310,6 +321,7 @@ mod tests {
         let response = json!({"jsonrpc": "2.0", "id": 42, "result": null});
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -329,6 +341,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -341,6 +354,7 @@ mod tests {
         let response = json!({"jsonrpc": "2.0", "id": 42});
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -362,6 +376,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(5, 0),
             TEST_REGION_END,
         );
@@ -382,6 +397,7 @@ mod tests {
 
         let result = transform_prepare_rename_response_to_host(
             response,
+            test_position(),
             &RegionOffset::new(10, 0),
             TEST_REGION_END,
         );
@@ -409,9 +425,14 @@ mod tests {
         ] {
             let response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result});
             assert!(
-                transform_prepare_rename_response_to_host(response, &offset, TEST_REGION_END)
-                    .unwrap()
-                    .is_none()
+                transform_prepare_rename_response_to_host(
+                    response,
+                    test_position(),
+                    &offset,
+                    TEST_REGION_END
+                )
+                .unwrap()
+                .is_none()
             );
         }
     }
@@ -430,14 +451,24 @@ mod tests {
             character: 0,
         };
         assert!(
-            transform_prepare_rename_response_to_host(response(2), &offset, region_end)
-                .unwrap()
-                .is_none()
+            transform_prepare_rename_response_to_host(
+                response(2),
+                test_position(),
+                &offset,
+                region_end
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            transform_prepare_rename_response_to_host(response(1), &offset, region_end)
-                .unwrap()
-                .is_some()
+            transform_prepare_rename_response_to_host(
+                response(1),
+                test_position(),
+                &offset,
+                region_end
+            )
+            .unwrap()
+            .is_some()
         );
     }
 
@@ -457,7 +488,13 @@ mod tests {
             ];
             ranges.map(|result| {
                 let response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result});
-                transform_prepare_rename_response_to_host(response, &offset, region_end).unwrap()
+                transform_prepare_rename_response_to_host(
+                    response,
+                    test_position(),
+                    &offset,
+                    region_end,
+                )
+                .unwrap()
             })
         };
         // Ending at column zero, the host range still takes line 6's `> `.
@@ -473,18 +510,46 @@ mod tests {
     fn a_word_on_both_sides_of_text_left_out_is_not_renameable() {
         let (_, region) = marked_region("«a fo‹$x›o b»");
         let offset = RegionOffset::of(&region);
-        let answer = |start: u32, end: u32| {
+        let answer = |caret: u32, start: u32, end: u32| {
             let range = json!({
                 "start": { "line": 0, "character": start },
                 "end": { "line": 0, "character": end }
             });
             let response = json!({ "jsonrpc": "2.0", "id": 1, "result": range });
-            transform_prepare_rename_response_to_host(response, &offset, TEST_REGION_END).unwrap()
+            transform_prepare_rename_response_to_host(
+                response,
+                Position::new(0, caret),
+                &offset,
+                TEST_REGION_END,
+            )
+            .unwrap()
         };
-        assert_eq!(answer(2, 5), None);
-        let Some(PrepareRenameResponse::Range(range)) = answer(6, 7) else {
+        assert_eq!(answer(2, 2, 5), None);
+        let Some(PrepareRenameResponse::Range(range)) = answer(8, 6, 7) else {
             panic!("`b` can be renamed");
         };
         assert_eq!((range.start.character, range.end.character), (8, 9));
+    }
+
+    #[test]
+    fn a_word_on_the_other_side_of_text_left_out_is_not_the_one_asked_about() {
+        let (_, region) = marked_region("«a ‹$x›foo»");
+        let offset = RegionOffset::of(&region);
+        let is_renameable = |caret: u32| {
+            let response = json!({ "jsonrpc": "2.0", "id": 1, "result": {
+                "start": { "line": 0, "character": 2 },
+                "end": { "line": 0, "character": 5 }
+            } });
+            let caret = Position::new(0, caret);
+            let answer = transform_prepare_rename_response_to_host(
+                response,
+                caret,
+                &offset,
+                TEST_REGION_END,
+            );
+            answer.unwrap().is_some()
+        };
+        assert!(!is_renameable(2));
+        assert!(is_renameable(4));
     }
 }
