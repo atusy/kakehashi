@@ -2086,6 +2086,14 @@ impl LanguageServerPool {
             .get_all_connections_for_virtual_uri(virtual_uri)
     }
 
+    /// Whether the document is open, or claimed by an open. One that gives up
+    /// takes its claim back.
+    pub(super) async fn is_opening_or_opened(&self, doc: &OpenedVirtualDoc) -> bool {
+        let tracker = &self.document_tracker;
+        let version = tracker.document_version(&doc.virtual_uri, &doc.connection_key);
+        version.await.is_some()
+    }
+
     pub(super) async fn connections_opening_or_opened(
         &self,
         virtual_uri: &VirtualDocumentUri,

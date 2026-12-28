@@ -187,7 +187,10 @@ impl LanguageServerPool {
         let handle = self.connection_for_didclose(&doc.connection_key).await;
         let transition = self.open_transition_lock(&doc.virtual_uri, &doc.connection_key);
         let transition_guard = transition.lock().await;
-        if self.document_connection_generation(&doc.connection_key) != doc.connection_generation {
+        // An open that was registered can still have been given up.
+        if !self.is_opening_or_opened(doc).await
+            || self.document_connection_generation(&doc.connection_key) != doc.connection_generation
+        {
             drop(transition_guard);
             self.remove_open_transition_lock_if_unshared(
                 &doc.virtual_uri,

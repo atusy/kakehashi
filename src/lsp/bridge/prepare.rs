@@ -728,11 +728,14 @@ mod tests {
 
     impl Bench {
         async fn new() -> Self {
+            let key = ConnectionKey::for_server("server");
+            Self::with(create_handle_with_key(ConnectionState::Ready, key).await).await
+        }
+
+        async fn with(handle: Arc<ConnectionHandle>) -> Self {
             let pool = Arc::new(LanguageServerPool::new());
             let host_uri = Url::parse("file:///prepare/host.nix").unwrap();
             pool.open_host_incarnation(&host_uri, 1).await;
-            let key = ConnectionKey::for_server("server");
-            let handle = create_handle_with_key(ConnectionState::Ready, key).await;
             pool.insert_connection(Arc::clone(&handle)).await;
             Self {
                 virtual_uri: VirtualDocumentUri::new(&url_to_uri(&host_uri), "bash", REGION),
@@ -1066,6 +1069,44 @@ mod tests {
         taking.await.unwrap();
         assert!(request.await.unwrap().is_err());
         assert!(bench.sent().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_open_that_was_given_up_is_not_closed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wire = dir.path().join("wire");
+        let handle = crate::lsp::bridge::pool::test_helpers::create_handle_with_command(
+            ConnectionState::Ready,
+            ConnectionKey::for_server("server"),
+            vec!["tee".to_string(), wire.to_str().unwrap().to_string()],
+            None,
+        )
+        .await;
+        let bench = Bench::with(handle.0).await;
+        bench.request("a", None, false).await.unwrap();
+        // What is left if the open is rolled back once the failure has taken it.
+        let key = bench.handle.key();
+        bench.pool.untrack_document(&bench.virtual_uri, key).await;
+        let failed = bench.ask("a", &peer(), stamp(2)).unwrap();
+        failed.settle(REFUSED);
+        let forwarded = bench
+            .pool
+            .forward_prepared_block(&bench.host_uri, &injection("a", &failed), &failed)
+            .await;
+        assert_eq!(forwarded, Forwarded::Closed);
+        let next = bench.ask("next", &peer(), stamp(3)).unwrap();
+        next.settle(answered("next"));
+        bench.request("next", Some(&next), false).await.unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let sent = std::fs::read_to_string(&wire).unwrap_or_default();
+                if sent.contains("next_") {
+                    break sent;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert!(!sent.await.unwrap().contains("didClose"));
     }
 
     #[tokio::test]
