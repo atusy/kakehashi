@@ -16,9 +16,8 @@ use url::Url;
 use super::coordinator::{BridgeInjection, ResolvedServerConfig};
 use super::pool::{BlockText, ConnectionHandle, INIT_TIMEOUT_SECS, LanguageServerPool};
 use super::protocol::{
-    Answer, JsonRpcNotification, JsonRpcRequest, PrepareHostTextDocument, PrepareParams,
-    PrepareResult, PrepareTextDocument, RequestId, Segment, VirtualDocumentUri,
-    apply_prepare_result, segments,
+    Answer, JsonRpcNotification, JsonRpcRequest, PrepareResult, RequestId, Segment,
+    VirtualDocumentUri, apply_prepare_result, segments,
 };
 use crate::config::settings::{BridgeServerConfig, VIRTUAL_DOCUMENT_PREPARE_METHOD};
 use crate::error::LockResultExt;
@@ -675,18 +674,15 @@ impl LanguageServerPool {
         let (request_id, response, _settled) = handle
             .register_peer_request()
             .map_err(Failure::unanswered)?;
-        let params = PrepareParams::new(
-            PrepareTextDocument {
-                uri: &uri,
-                language_id: &key.language,
-                version: i32::try_from(stamp.content_version).unwrap_or(i32::MAX),
+        let params = serde_json::json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": key.language,
+                "version": i32::try_from(stamp.content_version).unwrap_or(i32::MAX),
             },
-            PrepareHostTextDocument {
-                uri: host_uri.as_str(),
-                language_id: &key.host_language,
-            },
-            &key.segments,
-        );
+            "hostTextDocument": { "uri": host_uri.as_str(), "languageId": key.host_language },
+            "segments": key.segments,
+        });
         handle
             .send_request(
                 JsonRpcRequest::new(request_id.as_i64(), VIRTUAL_DOCUMENT_PREPARE_METHOD, params),

@@ -30,12 +30,15 @@ pub(crate) enum SegmentKind {
 }
 
 /// One segment of a virtual document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Segment {
+    #[serde(rename = "type")]
     kind: SegmentKind,
     /// Byte range in the virtual document.
+    #[serde(skip)]
     virtual_range: Range<usize>,
     /// The virtual text for content, the host's own for a gap.
+    #[serde(rename = "content")]
     text: String,
 }
 
@@ -68,56 +71,6 @@ pub(crate) fn segments(virtual_text: &str, host_text: &str, gaps: &[VirtualGap])
 // =============================================================================
 // Wire types
 // =============================================================================
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PrepareTextDocument<'a> {
-    pub(crate) uri: &'a str,
-    pub(crate) language_id: &'a str,
-    pub(crate) version: i32,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PrepareHostTextDocument<'a> {
-    pub(crate) uri: &'a str,
-    pub(crate) language_id: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-struct WireSegment<'a> {
-    #[serde(rename = "type")]
-    kind: SegmentKind,
-    content: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct PrepareParams<'a> {
-    text_document: PrepareTextDocument<'a>,
-    host_text_document: PrepareHostTextDocument<'a>,
-    segments: Vec<WireSegment<'a>>,
-}
-
-impl<'a> PrepareParams<'a> {
-    pub(crate) fn new(
-        text_document: PrepareTextDocument<'a>,
-        host_text_document: PrepareHostTextDocument<'a>,
-        segments: &'a [Segment],
-    ) -> Self {
-        Self {
-            text_document,
-            host_text_document,
-            segments: segments
-                .iter()
-                .map(|segment| WireSegment {
-                    kind: segment.kind,
-                    content: &segment.text,
-                })
-                .collect(),
-        }
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -1443,31 +1396,15 @@ mod tests {
     }
 
     #[test]
-    fn params_serialize_segments_in_order() {
+    fn segments_go_on_the_wire_in_order() {
         let (_, layout) = interpolated();
-        let params = PrepareParams::new(
-            PrepareTextDocument {
-                uri: "file:///virtual.py",
-                language_id: "python",
-                version: 3,
-            },
-            PrepareHostTextDocument {
-                uri: "file:///host.nix",
-                language_id: "nix",
-            },
-            &layout.segments,
-        );
         assert_eq!(
-            serde_json::to_value(params).unwrap(),
-            json!({
-                "textDocument": {"uri": "file:///virtual.py", "languageId": "python", "version": 3},
-                "hostTextDocument": {"uri": "file:///host.nix", "languageId": "nix"},
-                "segments": [
-                    {"type": "content", "content": "x = "},
-                    {"type": "gap", "content": "${a}"},
-                    {"type": "content", "content": "\nprint(x)\n"}
-                ]
-            })
+            serde_json::to_value(&layout.segments).unwrap(),
+            json!([
+                {"type": "content", "content": "x = "},
+                {"type": "gap", "content": "${a}"},
+                {"type": "content", "content": "\nprint(x)\n"}
+            ])
         );
     }
 
