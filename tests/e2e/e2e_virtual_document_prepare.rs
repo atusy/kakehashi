@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 const URI: &str = "file:///prepare/default.nix";
 
+const PREPARE: &str = "kakehashi/virtualDocument/prepare";
+
 /// `buildPhase` is a shell script with a gap: `${pkgs.hello}` belongs to Nix.
 const NIX: &str = "{\n  buildPhase = ''\n    x=${pkgs.hello}/bin; a\n    b\n  '';\n}\n";
 
@@ -49,8 +51,7 @@ impl Setup {
         let mock = env!("CARGO_BIN_EXE_mock-lsp-formatter");
         let mut aggregation = json!({ "_": { "priorities": ["echo"] } });
         if !self.prepare_priorities.is_null() {
-            aggregation["kakehashi/virtualDocument/prepare"] =
-                json!({ "priorities": self.prepare_priorities });
+            aggregation[PREPARE] = json!({ "priorities": self.prepare_priorities });
         }
         let mut builder = LspClient::builder()
             .env(
@@ -114,6 +115,13 @@ fn at(client: &mut LspClient, method: &str, line: u32, character: u32) -> Value 
     )
 }
 
+/// An empty answer, and not an error.
+fn assert_nothing(response: &Value, of: &str) {
+    assert!(response.get("error").is_none(), "{of}: {response}");
+    let result = &response["result"];
+    assert!(result.is_null() || *result == json!([]), "{of}: {response}");
+}
+
 /// Hover until the servers are up.
 fn first_hover(client: &mut LspClient, line: u32, character: u32) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -171,7 +179,7 @@ fn a_position_in_a_gap_or_a_removed_indent_asks_nobody() {
     first_hover(&mut client, 3, 4);
     for (line, character) in [(2, 10), (3, 1)] {
         let hover = at(&mut client, "textDocument/hover", line, character);
-        assert_eq!(hover["result"], Value::Null, "at {line}:{character}");
+        assert_nothing(&hover, &format!("{line}:{character}"));
     }
 }
 
@@ -228,12 +236,19 @@ fn without_a_named_peer_or_the_experiment_the_block_goes_out_as_it_is() {
             ..Setup::default()
         },
     ] {
-        let mut client = setup.start();
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("wire.log");
+        let mut client = Setup {
+            wire_log: Some(log.clone()),
+            ..setup
+        }
+        .start();
         open(&mut client, NIX);
         let hover = first_hover(&mut client, 2, 21);
         let text = hover["contents"].as_str().expect("the text");
         assert!(text.contains("    b\n"), "{text:?}");
         assert!(!text.contains("_____"), "{text:?}");
+        assert_eq!(on_the_wire(&log, PREPARE), [""; 0]);
     }
 }
 
@@ -251,19 +266,24 @@ fn on_the_wire(log: &std::path::Path, method: &str) -> Vec<String> {
 #[test]
 fn requests_that_lead_to_edits_do_not_reach_a_server() {
     let dir = tempfile::TempDir::new().unwrap();
-    let log = dir.path().join("wire.log");
-    let mut client = Setup {
-        echo: "all-methods",
-        wire_log: Some(log.clone()),
-        ..Setup::default()
-    }
-    .start();
-    open(&mut client, NIX);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while on_the_wire(&log, "textDocument/hover").is_empty() {
-        assert!(Instant::now() < deadline, "the server never came up");
-        at(&mut client, "textDocument/hover", 3, 4);
-    }
+    // Without a gap they do, so the server and the settings are not the reason.
+    let texts = [NIX.replace("${pkgs.hello}", "y"), NIX.to_string()];
+    let [mut open_block, mut prepared_block] = [0, 1].map(|index: usize| {
+        let log = dir.path().join(format!("{index}.log"));
+        let mut client = Setup {
+            echo: "all-methods",
+            wire_log: Some(log.clone()),
+            ..Setup::default()
+        }
+        .start();
+        open(&mut client, &texts[index]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while on_the_wire(&log, "textDocument/hover").is_empty() {
+            assert!(Instant::now() < deadline, "the server never came up");
+            at(&mut client, "textDocument/hover", 3, 4);
+        }
+        (client, log)
+    });
 
     let document = json!({ "uri": URI });
     let here = json!({ "line": 3, "character": 5 });
@@ -304,12 +324,13 @@ fn requests_that_lead_to_edits_do_not_reach_a_server() {
     ] {
         let mut params = params;
         params["textDocument"] = document.clone();
+        let (client, log) = &mut open_block;
+        client.send_request(method, params.clone());
+        assert!(!on_the_wire(log, method).is_empty(), "{method}");
+        let (client, log) = &mut prepared_block;
         let response = client.send_request(method, params);
-        assert!(
-            response["result"].is_null() || response["result"] == json!([]),
-            "{method}: {response}"
-        );
-        assert_eq!(on_the_wire(&log, method), [""; 0], "{method}");
+        assert_nothing(&response, method);
+        assert_eq!(on_the_wire(log, method), [""; 0], "{method}");
     }
 }
 
@@ -346,6 +367,7 @@ fn a_lens_and_a_link_of_a_prepared_block_stay_unresolved() {
         // The item itself is placed.
         assert_eq!(item["range"]["start"], json!({ "line": 2, "character": 4 }));
         let resolved = client.send_request(resolve, item.clone());
+        assert!(resolved["result"].is_object(), "{mode}: {resolved}");
         assert!(resolved["result"][lazy].is_null(), "{mode}: {resolved}");
     }
 }
@@ -382,7 +404,7 @@ fn hierarchies_of_a_prepared_block_have_a_root_but_no_calls_or_types() {
         assert_eq!(item["range"]["start"], json!({ "line": 2, "character": 4 }));
         for follow_up in follow_ups {
             let response = client.send_request(follow_up, json!({ "item": item }));
-            assert_eq!(response["result"], Value::Null, "{follow_up}");
+            assert_nothing(&response, follow_up);
         }
     }
 }
@@ -461,6 +483,7 @@ fn typing_keeps_the_virtual_document_and_sends_only_changes() {
     .start();
     open(&mut client, NIX);
     first_hover(&mut client, 3, 4);
+    let opened = on_the_wire(&log, "textDocument/didOpen");
     for (version, typed) in ["be", "bed", "bed "].iter().enumerate() {
         change(
             &mut client,
@@ -474,7 +497,7 @@ fn typing_keeps_the_virtual_document_and_sends_only_changes() {
         );
     }
     assert_eq!(on_the_wire(&log, "textDocument/didClose"), [""; 0]);
-    let opened = on_the_wire(&log, "textDocument/didOpen");
+    assert_eq!(on_the_wire(&log, "textDocument/didOpen"), opened);
     let changed = on_the_wire(&log, "textDocument/didChange");
     assert!(!changed.is_empty());
     assert!(
@@ -495,8 +518,7 @@ fn a_block_the_peer_cannot_prepare_is_closed_until_an_edit() {
 
     change(&mut client, 2, &NIX.replace("    b", "    FAIL"));
     published(&mut client, |items| items.is_empty());
-    let hover = at(&mut client, "textDocument/hover", 3, 4);
-    assert_eq!(hover["result"], Value::Null);
+    assert_nothing(&at(&mut client, "textDocument/hover", 3, 4), "hover");
 
     change(&mut client, 3, NIX);
     let items = published(&mut client, |items| !items.is_empty());
@@ -524,7 +546,7 @@ fn a_warning_says_why_a_block_reaches_no_server() {
             "{peer}"
         );
         let hover = at(&mut client, "textDocument/hover", 3, 4);
-        assert_eq!(hover["result"], Value::Null, "{peer}");
+        assert_nothing(&hover, peer);
     }
 }
 
@@ -589,11 +611,11 @@ fn an_edit_elsewhere_starts_a_peer_again_that_died_over_the_block() {
     let dying = NIX.replace("    b", "    DIE");
     change(&mut client, 2, &dying);
     published(&mut client, |items| items.is_empty());
-    let asked = on_the_wire(&log, "kakehashi/virtualDocument/prepare").len();
+    let asked = on_the_wire(&log, PREPARE).len();
 
     change(&mut client, 3, &format!("# above\n{dying}"));
     let deadline = Instant::now() + Duration::from_secs(30);
-    while on_the_wire(&log, "kakehashi/virtualDocument/prepare").len() == asked {
+    while on_the_wire(&log, PREPARE).len() == asked {
         assert!(Instant::now() < deadline, "the peer is not asked again");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -671,10 +693,7 @@ fn a_definition_in_its_own_prepared_block_is_placed_and_one_in_another_is_left_o
     let go = definition(3, 5);
     assert_eq!(go.get(0).unwrap_or(&go)["range"]["start"]["line"], 2);
     let foreign = at(&mut client, "textDocument/definition", 7, 5);
-    assert!(
-        foreign["result"].is_null() || foreign["result"] == json!([]),
-        "{foreign}"
-    );
+    assert_nothing(&foreign, "definition");
 }
 
 #[test]
@@ -688,12 +707,24 @@ fn a_save_that_an_edit_overtook_is_not_sent() {
     .start();
     open(&mut client, NIX);
     first_hover(&mut client, 3, 4);
+    let asked = on_the_wire(&log, PREPARE).len();
     change(&mut client, 2, &NIX.replace("    b", "    SLOW"));
     save(&mut client);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while on_the_wire(&log, PREPARE).len() == asked {
+        assert!(Instant::now() < deadline, "the peer is not asked");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     change(&mut client, 3, &NIX.replace("    b", "    c"));
     let hover = first_hover(&mut client, 3, 4);
     assert_eq!(hover["contents"], PREPARED.replace("b\n", "c\n"));
     assert_eq!(on_the_wire(&log, "textDocument/didSave"), [""; 0]);
+    // The peer need not go on with the text before.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while on_the_wire(&log, "$/cancelRequest").is_empty() {
+        assert!(Instant::now() < deadline, "the peer is not told");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -711,38 +742,30 @@ fn a_request_behind_an_edit_waits_for_the_peer() {
     );
 }
 
+/// Nobody asks the server anything, so only the pass for the new settings can
+/// bring it the text.
 #[test]
 fn naming_the_peer_later_prepares_the_open_block_and_unnaming_it_restores_it() {
     let mut client = Setup {
+        echo: "echo-document-push",
         prepare_priorities: json!([]),
         ..Setup::default()
     }
     .start();
     open(&mut client, NIX);
-    let as_it_is = first_hover(&mut client, 3, 4);
-    assert_ne!(as_it_is["contents"], PREPARED);
-
-    let mut name = |priorities: Value, expected: &Value| {
+    let as_it_is = published(&mut client, |items| !items.is_empty())[0]["message"].clone();
+    assert_ne!(as_it_is, PREPARED);
+    for (priorities, expected) in [(json!(["peer"]), json!(PREPARED)), (json!([]), as_it_is)] {
         client.send_notification(
             "workspace/didChangeConfiguration",
             json!({ "settings": { "kakehashi": { "languages": { "nix": { "bridge": { "bash": {
-                "aggregation": {
-                    "kakehashi/virtualDocument/prepare": { "priorities": priorities }
-                }
+                "aggregation": { (PREPARE): { "priorities": priorities } }
             } } } } } } }),
         );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let hover = first_hover(&mut client, 3, 4);
-            if hover["contents"] == *expected {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{hover}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    };
-    name(json!(["peer"]), &json!(PREPARED));
-    name(json!([]), &as_it_is["contents"]);
+        published(&mut client, |items| {
+            items.iter().any(|item| item["message"] == expected)
+        });
+    }
 }
 
 /// The item came while the block had no gap, and could be resolved then.
@@ -798,6 +821,8 @@ fn an_item_from_before_the_block_got_a_gap_stays_unresolved() {
         };
         let resolved = client.send_request(resolve, item.clone());
         assert!(!resolved["result"][lazy].is_null(), "{mode}: {resolved}");
+        // Its edits are still open, so nobody may prepare it.
+        assert_eq!(on_the_wire(&log, PREPARE), [""; 0], "{mode}");
 
         let typed = json!({ "range": range((2, 6), (2, 7)), "text": "${pkgs.hello}" });
         client.send_notification(
@@ -807,7 +832,7 @@ fn an_item_from_before_the_block_got_a_gap_stays_unresolved() {
                 "contentChanges": [typed]
             }),
         );
-        while on_the_wire(&log, "kakehashi/virtualDocument/prepare").is_empty() {
+        while on_the_wire(&log, PREPARE).is_empty() {
             assert!(Instant::now() < deadline, "{mode}: the edit never came");
             std::thread::sleep(Duration::from_millis(20));
         }

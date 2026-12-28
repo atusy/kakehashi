@@ -43,13 +43,12 @@
 //! - `all-methods` — advertises the requests whose answers are, or lead to,
 //!   edits. What it answers does not matter: a test reads from the wire log
 //!   which of them reached it.
-//! - `prepare-peer` — advertises
-//!   `experimental.kakehashi.virtualDocumentPrepare` and answers
+//! - `prepare-peer` — answers
 //!   `kakehashi/virtualDocument/prepare`: content dedented by its common
 //!   indentation, blank lines at the document's edges deleted, every gap
 //!   replaced by `MOCK_PREPARE_PLACEHOLDER` (default `--`). A document whose
 //!   content holds `FAIL` gets an error; one holding `SLOW` is answered
-//!   after two seconds, one holding `PAUSE` after 300 ms. The first one
+//!   after two seconds, one holding `PAUSE` after 100 ms. The first one
 //!   holding `HANG` gets no answer, and at one holding `DIE` the peer exits.
 //! - `definition` — advertises `definitionProvider` + `hoverProvider`;
 //!   answers definition with a fixed Location that **echoes the requested
@@ -435,7 +434,6 @@ fn main() {
                     }),
                     "prepare-peer" => json!({
                         "textDocumentSync": { "openClose": true, "change": 1 },
-                        "experimental": { "kakehashi": { "virtualDocumentPrepare": true } },
                     }),
                     "echo-document-push" | "echo-document-push-changes" => json!({
                         "hoverProvider": true,
@@ -3188,7 +3186,7 @@ fn main() {
                 if holds("HANG") && !std::mem::replace(&mut has_hung, true) {
                     continue;
                 }
-                for (word, millis) in [("SLOW", 2000), ("PAUSE", 300)] {
+                for (word, millis) in [("SLOW", 2000), ("PAUSE", 100)] {
                     if holds(word) {
                         std::thread::sleep(std::time::Duration::from_millis(millis));
                     }

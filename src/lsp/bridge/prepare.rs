@@ -1065,6 +1065,23 @@ mod tests {
         assert!(bench.holds("b", Some(&new)));
     }
 
+    /// The gap grew, and what stands for it did not.
+    #[tokio::test]
+    async fn another_answer_with_the_same_text_is_recorded_and_not_sent() {
+        let bench = Bench::new().await;
+        let old = bench.ask("a", &peer(), stamp(1)).unwrap();
+        old.settle(answered("a"));
+        bench.request("a", Some(&old), false).await.unwrap();
+        let version = bench.sent().unwrap().version();
+        let new = bench.ask("b", &peer(), stamp(2)).unwrap();
+        let grown = answer_for_test("a      ", 1..7, "${xyz}", "_");
+        new.settle(State::Ready(Some(grown)));
+        assert_eq!(bench.pass("b", Some(&new)).await, Forwarded::Done);
+        assert!(bench.holds("b", Some(&new)));
+        assert!(!bench.holds("a", Some(&old)));
+        assert_eq!(bench.sent().unwrap().version(), version);
+    }
+
     #[tokio::test]
     async fn a_push_from_a_replaced_process_is_placed_nowhere_if_blocks_were_prepared() {
         let bench = Bench::new().await;
@@ -1174,8 +1191,8 @@ mod tests {
         Read(bool),
         /// One of the readers asks.
         Ask(usize),
-        /// The peer answers one of them, or fails.
-        Answer(usize, bool),
+        /// The peer answers one of them, or fails, with or without an answer.
+        Answer(usize, Option<bool>),
         /// One of them sends its text, as a request or as the edit pass.
         Send(usize, bool),
         /// The last three at once, by one of them.
@@ -1190,8 +1207,8 @@ mod tests {
             1 => Just(Step::Forget),
             3 => any::<bool>().prop_map(Step::Read),
             4 => any::<usize>().prop_map(Step::Ask),
-            4 => (any::<usize>(), prop::bool::weighted(0.8))
-                .prop_map(|(who, ok)| Step::Answer(who, ok)),
+            4 => (any::<usize>(), prop::sample::select(&[None, None, None, Some(true), Some(false)]))
+                .prop_map(|(who, failure)| Step::Answer(who, failure)),
             6 => (any::<usize>(), any::<bool>()).prop_map(|(who, pass)| Step::Send(who, pass)),
             6 => (any::<usize>(), any::<bool>()).prop_map(|(who, pass)| Step::Through(who, pass)),
         ]
@@ -1223,7 +1240,7 @@ mod tests {
             Step::Through(who, pass) => {
                 vec![
                     Step::Ask(who),
-                    Step::Answer(who, true),
+                    Step::Answer(who, None),
                     Step::Send(who, pass),
                 ]
             }
@@ -1276,14 +1293,13 @@ mod tests {
                         reader.asked = Some(asked);
                     }
                 }
-                Step::Answer(who, answers) => {
+                Step::Answer(who, failure) => {
                     if let Some(reader) = pick(who).map(|who| &readers[who])
                         && let Some(Some(question)) = &reader.asked
                     {
-                        question.settle(if answers {
-                            answered(&reader.word)
-                        } else {
-                            REFUSED
+                        question.settle(match failure {
+                            None => answered(&reader.word),
+                            Some(unanswered) => State::Failed { unanswered },
                         });
                     }
                 }

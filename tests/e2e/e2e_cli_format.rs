@@ -905,7 +905,11 @@ fn e2e_excludes_filters_directory_walk() {
 
 #[test]
 fn e2e_format_leaves_a_block_with_a_gap_alone_though_a_peer_prepares_it() {
-    let nix = "{\n  buildPhase = ''\n    echo ${a} b\n  '';\n}\n";
+    // The other one shows that the server is there and formats. Scripts of phases
+    // would all be one block.
+    let nix = "{\n  buildPhase = ''\n    echo ${a} b\n  '';\n  \
+               x = /* bash */ ''\n    echo c\n  '';\n}\n";
+    let formatted = nix.replace("echo c", "ECHO C");
     for strategy in ["preferred", "concatenated"] {
         let ws = workspace_with(&[("default.nix", nix)]);
         std::fs::write(
@@ -941,6 +945,6 @@ languages = ["bash"]
             .expect("spawn kakehashi format");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{strategy}: {stderr}");
-        assert_eq!(read(ws.path(), "default.nix"), nix, "{strategy}");
+        assert_eq!(read(ws.path(), "default.nix"), formatted, "{strategy}");
     }
 }
