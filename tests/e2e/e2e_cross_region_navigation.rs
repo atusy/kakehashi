@@ -233,10 +233,9 @@ fn e2e_cross_region_target_outside_its_region_is_dropped() {
     shutdown_client(&mut client);
 }
 
-/// The first chunk opens with a header line, so an edit can change which
-/// line `greet` sits on without touching the chunk's first byte (that would
-/// reopen the virtual document instead of sending the `didChange` that
-/// releases the mock's parked reply).
+/// The first chunk opens with a header line, so an edit inside the chunk can
+/// change which line `greet` sits on, and the server gets the `didChange` that
+/// releases the mock's parked reply.
 const MARKDOWN_WITH_HEADER: &str =
     "# T\n\n```lua\n-- header\nfunction greet() end\n```\n\ntext\n\n```lua\ngreet()\n```\n";
 
@@ -344,8 +343,7 @@ fn e2e_dropped_cross_region_answer_does_not_mask_the_next_server() {
 const OTHER_URI: &str = "file:///test_cross_region_other.md";
 
 /// Another host whose chunk defines `greet` on its second line, so an edit
-/// inside the chunk moves the definition without touching the chunk's
-/// first byte (the region keeps its identity).
+/// inside the chunk moves the definition and the region keeps its identity.
 const OTHER_MARKDOWN: &str = "# B\n\n```lua\n-- header\nfunction greet() end\n```\n";
 
 /// An answer computed before ANOTHER host was edited describes content the

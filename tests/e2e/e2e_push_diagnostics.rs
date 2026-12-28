@@ -2391,8 +2391,8 @@ fn wait_for_wire_count(wire_log: &std::path::Path, method: &str, count: usize) -
 ///
 /// No `didChange` is sent: the `diagnostics-push` mock clears on every
 /// `didChange`, which would clear the diagnostic without any retraction, and
-/// an edit touching the region's first byte would reopen it anyway. The only
-/// trigger here is the configuration change itself.
+/// an edit replacing the whole block would reopen it anyway. The only trigger
+/// here is the configuration change itself.
 #[test]
 fn e2e_disabling_a_bridged_language_retracts_its_open_virtual_documents() {
     let wire_dir = tempfile::TempDir::new().expect("wire log dir");
@@ -2562,8 +2562,8 @@ fn respawn_reopen_with_disable(disable: bool) {
         )
         .expect("the mock's pushed diagnostic should reach the editor");
 
-    // A content edit inside the region (its first byte untouched) crashes
-    // the mock; the crash eviction clears the host.
+    // A content edit inside the region crashes the mock; the crash eviction
+    // clears the host.
     client.send_notification(
         "textDocument/didChange",
         json!({

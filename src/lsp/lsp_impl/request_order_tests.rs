@@ -776,7 +776,9 @@ mod block_saves {
     /// arrives meanwhile is stored at once, but no server got it yet.
     #[rstest::rstest]
     #[case::changes_the_block("x = unsaved", ("didChange", "x = unsaved"))]
-    #[case::replaces_the_block("unsaved", ("didClose", ""))]
+    // Nothing in common with the saved text: a full-text edit that keeps some of
+    // the block need not close its document.
+    #[case::replaces_the_block("f()", ("didClose", ""))]
     // On one thread, nothing else can use the connections while the save tries them.
     #[tokio::test]
     async fn a_save_behind_a_waiting_forwarding_is_not_lost_to_the_next_edit(

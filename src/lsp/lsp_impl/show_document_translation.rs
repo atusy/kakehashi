@@ -279,9 +279,18 @@ mod tests {
     }
 
     /// Between the parse of a host edit and its `didChange`, a selection is
-    /// computed for the old text and would cover the wrong characters.
+    /// computed for the old text and would cover the wrong characters, wherever
+    /// in the block the host edit was.
+    #[rstest::rstest]
+    #[case::inside(8..9, "", 5)]
+    #[case::first_byte_deleted(7..8, "", 5)]
+    #[case::text_added_at_the_start(7..7, "zz", 8)]
     #[tokio::test]
-    async fn drops_the_selection_until_the_server_was_sent_the_current_text() {
+    async fn drops_the_selection_until_the_server_was_sent_the_current_text(
+        #[case] range: std::ops::Range<usize>,
+        #[case] replacement: &str,
+        #[case] x_after: u32,
+    ) {
         let connection = test_connection();
         let mut host = HostWithBlock::new();
         host.open_on(&connection).await;
@@ -290,14 +299,13 @@ mod tests {
             Some(Position::new(1, 6))
         );
 
-        // `local x` becomes `lcal x`.
-        host.edit(8..9, "");
+        host.edit(range, replacement);
         assert_eq!(show_char(&host, &connection, 6).await, None);
 
         assert_eq!(host.forward_to(&connection).await, Some(2));
         assert_eq!(
-            show_char(&host, &connection, 5).await,
-            Some(Position::new(1, 5))
+            show_char(&host, &connection, x_after).await,
+            Some(Position::new(1, x_after))
         );
     }
 

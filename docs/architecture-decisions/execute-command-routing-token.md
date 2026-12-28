@@ -140,10 +140,9 @@ not opened. Two things restore the ordering:
 The claim is reversible: a handshake that dies after claiming re-arms the key,
 so the next replacement still learns it owes a re-open.
 
-This is sound across intervening edits because region ids are position-keyed
-and shifted by edits rather than re-minted (lazy-node-identity-tracking), so a
-region keeps its identity across the edits that happen while a connection is
-being replaced.
+This is sound across intervening edits because a region keeps its id through
+them (lazy-node-identity-tracking). Where that document's rules end the id
+instead, the block's document opens under a new one.
 
 Repair then benefits every request path, not just `workspace/executeCommand`,
 and the routing token no longer has to name a document.

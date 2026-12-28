@@ -44,6 +44,8 @@ The question is: how do we assign stable identifiers to Tree-sitter nodes that s
 
 ### Invalidation Strategy: START-Priority
 
+This is the rule for node IDs. Bridge regions deviate from it, see [below](#bridge-regions-the-tree-decides).
+
 The key insight is that a node's **identity** is primarily tied to its **START boundary**. The START position defines "where this node begins" and is the primary anchor for identity. The END boundary can shift as contents change.
 
 **Coordinate requirement**: `edit.start`/`edit.old_end` and `node.start` must be in the **same old-tree coordinate system** (e.g., Tree-sitter byte offsets). When edits originate in a different coordinate system (e.g., LSP positions), they must be converted before applying this rule.
@@ -73,6 +75,34 @@ All "KEEP" cases preserve the node's ULID. Position/size adjustments are applied
 **Position sync requirement**: When identities are preserved, the node's positional data must be re-synchronized with the **new tree** rather than reusing stale old-tree coordinates.
 
 This matches AST semantics: a `fenced_code_block` remains the "same" block when you edit its contents, because the opening ``` marker (START) defines the block's identity.
+
+### Bridge Regions: the Tree Decides
+
+An injection region's ID keys the virtual document a downstream server holds. A new ID means that the server gets a `didClose` and a `didOpen` and analyzes the text from scratch, so typing in a block must not cost its ID. The START rule is too strict for that: text typed at the first column of a code block changes the block's text, not which block it is.
+
+An edit alone does not say whether text put at an edge belongs to the region. For region keys, the edit therefore only moves the range, and widens it where it leaves an edge open: text inserted at either edge is included, but not text that replaced something next to the block, and a START that was replaced moves to the start of the edit. The tree can still have the region elsewhere, for example up to the next fence after the closing one was deleted. The ID ends there only if one edit covered the whole region, or all but its last byte, because what is there now is another text, or if several regions of one kind and layer land on the same range.
+
+The parse pass then knows every region of the new tree. Its batch (`OtherNamedLayers::Retire`) pairs regions with tracked keys of the same kind and layer:
+
+1. by exact key;
+2. otherwise a region and a key that both lack a partner, if they overlap each other and no other region, and if the block lost no text at either edge. Every region counts as another one, whatever its kind and language and also if it has a partner. Text is lost if more than whitespace lies between an edge of the region and that of its key.
+
+START plays no part here. It can move although the block is the same one: a new line behind the opening fence, or a first line deleted in a list or a comment. And it can stay although the text is another block's: when a block is pasted at the first byte of another one, the first part has the old START, while the old text is in the last.
+
+A block that lost text at an edge may have been split, or its opener or closer may have moved. The bridge moves cached diagnostics along with the ID, and those of the lost part would then be shown on text they are not about, or twice. The other part need not be a region at once: while a split is typed, the rest is prose for a few keys. Closing the fence of a new block looks the same, so this opens the block anew once. So does adding or deleting the first line of a block in a quote, where a `> ` stays in front.
+
+Everything else gets a new ID, and every region key outside the batch is dropped, so keys do not pile up as false candidates. The batch is refused before it changes anything if an edit or a close came after the pass began, if the pass belongs to an older lifetime of the document, or if a reload began or finished after the pass did. A pass that begins and ends while the queries are being swapped is not refused. It can end IDs that the new query would have kept, but it cannot pass one on to other text, and the reload has the documents it affects parsed again.
+
+A batch from outside the parse pass (`OtherNamedLayers::Keep`) need not name every region. It uses exact keys only, and neither passes an ID on nor drops one.
+
+**A kept ID does not vouch for text.** An answer computed for the old text can arrive after any edit, also one in the middle of a block, where the ID was always kept. A kept ID refuses no such answer. What can refuse it is a check of the block's text, the document version or the host revision. These have no such check, and an edit at the edge of a block now meets them like one in its middle always did:
+
+- An unversioned edit, or the selection of a `window/showDocument`, that the server computed for the old text, but that arrives after the new text was sent. It cannot be told from a current one, even if the server has read the new text by then.
+- Arguments of a command can carry positions, which only the server understands.
+- A completion item from an older list is resolved with the range it had then, as long as the block starts at the same place.
+- Pushed diagnostics are shown until the server's next push, moved along with the block. A server that checks only on open and save pushes at the next save.
+
+Node IDs that clients hold (node-reference-protocol) follow the START rule only.
 
 ### Node Uniqueness Key
 
@@ -244,6 +274,7 @@ More text
 
 - **Memory efficient**: Only requested nodes are tracked (O(k) where k = tracked nodes)
 - **Container stability**: Parent nodes retain ID when contents change
+- **Continuity while typing**: A bridge region keeps its virtual document through most edits at its edges
 - **Correct invalidation**: Nodes whose START lies inside the old edit range are explicitly removed
 - **Clean node lifecycle**: node-ID entries die with `Document` on `didClose`;
   only the bounded-per-URI lifecycle marker described above remains
@@ -254,9 +285,15 @@ More text
 - **Lookup table rebuild**: After edit, reverse lookup must be rebuilt
 - **Nested nodes**: Multiple nodes at same position require the `(start, end, kind, layer)` tuple for uniqueness (see [Node Uniqueness Key](#node-uniqueness-key))
 - **Injection restructuring churn**: a changed language, depth, or included-range geometry that no longer matches the shifted tree scope makes held IDs resolve to `null`; clients re-acquire them. Edits at a scope boundary also retire its interior IDs.
-- **START edits invalidate**: Editing a code block's opening delimiter invalidates its ID
+- **START edits invalidate**: Editing a code block's opening delimiter invalidates the ID of its node
 - **START shifts outside range**: Nodes whose START shifts due to earlier edits are preserved
-- **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone, and a lookup after the reparse matches only a node at exactly that key. An insert exactly at a node's END leaves the key unchanged while the reparsed node grows (a line added above a closing code fence), and a whole-document replacement is adjusted from a reconstructed text diff that knows nothing of the new tree. Such a node is minted under a new ID; the old pair stays until `didClose` and is named by no edit. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
+- **Identity is a prediction the tree can overrule**: a key is adjusted from the edit alone, and a lookup after the reparse matches only a node at exactly that key. A node id whose node the tree has elsewhere stays tracked until `didClose` but resolves to nothing. A bridge region that the batch cannot pair gets a new ID, and no edit names the old one. Whatever holds a resource per ID must therefore ask the current tree which IDs exist rather than wait to be told one ended: the bridge closes the virtual documents of regions its injection pass no longer finds
+- **Splitting or joining blocks ends their IDs**: typing the closing fence of a new block does this once, because the unclosed block had run into the text behind it
+- **Little text can be all of a block**: deleting the only character of a line that is a whole block ends the ID, and so does undoing the first text put into a blank block
+- **Text inserted directly behind a block can end its ID**: the key includes that text. If the tree has it outside the block, it looks like text the block lost
+- **Regions pair by position, not content**: a block whose text is replaced by several edits, or nearly all of it by one, keeps its ID. A last line break of one byte does not count, because selecting the lines of a block leaves it out. An indent in front of the closer, or a CRLF, does count. Its server receives the new text as a change of the document
+- **A refused batch can cost an ID**: a request then resolves the regions by exact key. If text was put at an edge of a block and the tree has it outside, that mints a new ID before a pass can pair the old one
+- **A closed document can return under its ID**: a document also closes while its region keeps the key, because the bridge was turned off for its language, the host's injection query is gone, or the batch that would have dropped the key was refused. When the region comes back, its document opens under the same URI with versions that start over, so a versioned edit from before the close passes the version check. Ending the ID would not be enough, because a region can return without any edit; the versions would have to continue
 - **Injection region reordering**: When code blocks are inserted or deleted above tracked injection regions, those regions' container nodes are preserved (START unchanged), but their ordinal position changes. Systems relying on positional region IDs (e.g., `region-0`, `region-1`) must handle URI changes via close/reopen cycles
 
 ### Neutral
@@ -302,8 +339,8 @@ Invalidate any node whose range overlaps with the edit range.
 | **Assignment** | Lazy (on-demand) |
 | **Identifier** | ULID |
 | **Uniqueness key** | `(start_byte, end_byte, kind, layer)` |
-| **Invalidation** | START-priority boundary-based |
+| **Invalidation** | START-priority boundary-based; bridge regions: decided by the tree |
 | **Storage** | Per-document |
 | **Indexing** | Bidirectional (`PositionKey ↔ Ulid`) |
-| **Core rule** | `node.start ∉ [edit.start, edit.old_end)` → identity preserved |
+| **Core rule** | `node.start ∉ [edit.start, edit.old_end)` → node identity preserved |
 | **Invalidate vs not-found** | Indistinguishable by design (no tombstone) |

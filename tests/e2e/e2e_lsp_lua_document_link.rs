@@ -1037,8 +1037,7 @@ fn e2e_virtual_document_link_stays_unresolved_after_an_equal_length_edit_of_its_
     let (mut client, _config_dir, link) =
         open_block_with_link("document-link-slow-resolve", Some(event_dir.path()));
 
-    // Not the block's first byte: an edit there gives the block a new id,
-    // which refuses the link by itself.
+    // The block keeps its id, so only the text stamp can refuse the link.
     replace_one_character(&mut client, 3, 10, "2");
     // Listing again waits for the reparse, so the old link is not refused
     // merely because the parse is late, and shows that the block kept its id.
