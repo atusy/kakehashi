@@ -53,10 +53,10 @@ pub(crate) fn region_replacement(
 ///
 /// - **When the number of lines stays the same**, each line keeps the prefix
 ///   of the one it replaces. But a blank line's prefix may be a shorter one,
-///   where prefixes are left out of every line: text that lands there,
-///   whitespace included, takes that of an added line.
-///   Where that is not known, the blank line's own will do if every line of
-///   text has the same, or if only whitespace landed there.
+///   where prefixes are left out of every line. Unless it begins with the one
+///   all lines of text have, text that lands there, whitespace included, takes
+///   that of an added line. Where that is not known, the blank line's own will
+///   do if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
 ///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
 /// - **An empty line** takes its prefix without trailing whitespace, but for
@@ -105,15 +105,15 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
         let replaced = region.lines.get(index).filter(|_| same_count || index == 0);
         let prefix = replaced
             .filter(|old| {
-                !region.has_line_prefixes || !old.is_blank() || line.is_empty() || line == old.text
+                !region.has_line_prefixes
+                    || !old.is_blank()
+                    || line.is_empty()
+                    || line == old.text
+                    || shared.is_some_and(|prefix| old.prefix.starts_with(prefix))
             })
             .map(|old| old.prefix)
             .or(added)
-            .or_else(|| {
-                replaced
-                    .map(|old| old.prefix)
-                    .filter(|prefix| is_blank(line) || shared == Some(prefix))
-            })?;
+            .or_else(|| replaced.filter(|_| is_blank(line)).map(|old| old.prefix))?;
         // Behind the last line comes whatever the host has there.
         Some(if line.is_empty() && index + 1 < new_lines.len() {
             prefix.trim_end()
@@ -379,6 +379,16 @@ b"
 // b
 "
             )
+        );
+    }
+
+    /// Markdown reads the space as the marker's, so without it the text would
+    /// lose its first one.
+    #[test]
+    fn text_on_a_blank_line_keeps_a_prefix_longer_than_that_of_the_others() {
+        assert_eq!(
+            fence_after(">```lua\n>a\n> \n>b\n>```\n", "a\n  x\nb\n").as_deref(),
+            Some(">```lua\n>a\n>   x\n>b\n>```\n")
         );
     }
 
