@@ -549,6 +549,32 @@ fn a_peer_that_died_is_started_again_for_the_next_edit() {
     assert_eq!(items[0]["message"], PREPARED.replace("b\n", "c\n"));
 }
 
+/// Nobody has answered for the block, so an edit elsewhere asks about it again.
+#[test]
+fn an_edit_elsewhere_starts_a_peer_again_that_died_over_the_block() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let log = dir.path().join("wire.log");
+    let mut client = Setup {
+        echo: "echo-document-push",
+        wire_log: Some(log.clone()),
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    published(&mut client, |items| !items.is_empty());
+    let dying = NIX.replace("    b", "    DIE");
+    change(&mut client, 2, &dying);
+    published(&mut client, |items| items.is_empty());
+    let asked = on_the_wire(&log, "kakehashi/virtualDocument/prepare").len();
+
+    change(&mut client, 3, &format!("# above\n{dying}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while on_the_wire(&log, "kakehashi/virtualDocument/prepare").len() == asked {
+        assert!(Instant::now() < deadline, "the peer is not asked again");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_pushed_diagnostic_stays_over_an_edit_its_server_has_nothing_to_say_about() {
     let mut client = Setup {

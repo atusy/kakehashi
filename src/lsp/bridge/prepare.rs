@@ -337,7 +337,8 @@ impl Drop for Unanswered<'_> {
             serde_json::json!({ "id": request.as_i64() }),
         );
         if self.handle.send_notification(cancel) != super::pool::NotificationSendResult::Queued {
-            log::warn!(
+            // The connection may be lost, which is reported as the failure.
+            log::debug!(
                 target: "kakehashi::bridge::prepare",
                 "{}: could not queue the cancellation of prepare request {}",
                 self.handle.key(),
@@ -629,7 +630,11 @@ impl LanguageServerPool {
             )
             .await
             .map_err(Failure::unanswered)?;
-        let (request_id, response) = handle.register_request().map_err(Failure::unanswered)?;
+        // As a peer request, so that a connection that is lost is told apart from
+        // an error the peer answers with.
+        let (request_id, response, _settled) = handle
+            .register_peer_request()
+            .map_err(Failure::unanswered)?;
         let mut unanswered = Unanswered {
             handle: &handle,
             request: None,
