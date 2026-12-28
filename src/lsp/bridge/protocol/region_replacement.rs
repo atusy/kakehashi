@@ -43,7 +43,10 @@ pub(crate) fn region_replacement(
         return Ok(None);
     }
     lines
-        .and_then(|lines| replace_lines(&lines, region.region.line_range.start, &text))
+        .and_then(|lines| {
+            let added = lines.added_line_prefix();
+            replace_lines(&lines, region.region.line_range.start, &text, added)
+        })
         .map(Some)
         .ok_or(RegionEditRefusal::BreaksLinePrefixes)
 }
@@ -58,7 +61,7 @@ pub(crate) fn region_replacement(
 ///   that of an added line. Where that is not known, the blank line's own will
 ///   do if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
-///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
+///   takes the prefix of an added line, `added`.
 /// - **An empty line** takes its prefix without trailing whitespace, but for
 ///   the last one: the host's text goes on behind it.
 /// - **The first line** has its prefix in the host already, ahead of the
@@ -69,7 +72,12 @@ pub(crate) fn region_replacement(
 /// lines are removed that have the host's own text ahead of them, or when the
 /// host's line behind the region, such as a closing fence, would move
 /// up onto a line of text.
-fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Option<TextEdit> {
+fn replace_lines(
+    region: &RegionLines<'_>,
+    first_line: u32,
+    text: &str,
+    added: Option<&str>,
+) -> Option<TextEdit> {
     let (first, last) = (region.lines.first()?, region.lines.last()?);
     let new_lines: Vec<_> = lsp_lines(text).collect();
     // An emptied region takes its first prefix along, so the host's line moves
@@ -94,7 +102,6 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     if !same_count && region.has_line_prefixes && !region.has_container_prefixes() {
         return None;
     }
-    let added = region.added_line_prefix();
     let shared = region.shared_prefix();
     let prefix_of = |index: usize, line: &str| {
         if index + 1 == new_lines.len() && is_blank(line) && line == last.text {
