@@ -230,10 +230,9 @@ impl<'a> RegionLines<'a> {
     /// - Where every line has a column of its own, the one all lines of text
     ///   have. `None` when there is no line of text, they do not agree, or
     ///   the host has text of its own ahead of a line.
-    /// - Where only the first line starts inside one of the host's, an empty
-    ///   one: what is ahead of it is a delimiter's line, or the later lines
-    ///   have no prefix. A region with one line of text behind markers and
-    ///   indentation has no later line to show that, and gives those.
+    /// - Where only the first line starts inside one of the host's, what is
+    ///   ahead of it if that is markers and indentation, and otherwise an
+    ///   empty one: it is a delimiter's line.
     ///
     /// Always `None` when the host has text of its own behind the last line.
     pub(super) fn added_line_prefix(&self) -> Option<&'a str> {
@@ -251,27 +250,11 @@ impl<'a> RegionLines<'a> {
             return None;
         }
         let first = self.lines[0].prefix;
-        let is_a_prefix =
-            is_container_prefix(first) && self.lines[1..].iter().all(RegionLine::is_blank);
-        Some(if is_a_prefix { first } else { "" })
-    }
-
-    /// The first line's prefix, where the other lines of text have it in their
-    /// own text: nothing is left out of a nested region whose query includes
-    /// the prefixes, such as an HTML block in a list item.
-    pub(super) fn prefix_in_text(&self) -> Option<&'a str> {
-        let first = self.lines[0].prefix;
-        let mut others = self.lines[1..]
-            .iter()
-            .filter(|line| !line.is_blank())
-            .peekable();
-        (!self.has_line_prefixes
-            && !first.is_empty()
-            && is_container_prefix(first)
-            && self.ends_behind_a_prefix()
-            && others.peek().is_some()
-            && others.all(|line| line.text.starts_with(first)))
-        .then_some(first)
+        Some(if is_container_prefix(first) {
+            first
+        } else {
+            ""
+        })
     }
 
     /// Whether nothing but container markers and indentation stands ahead of

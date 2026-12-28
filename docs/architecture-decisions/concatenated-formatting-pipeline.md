@@ -187,13 +187,16 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
 
    A region of which only the first line starts inside a host line (one column
    offset) has no prefix on the others. The text ahead of it is a delimiter's
-   line, which is not repeated — unless it is made of markers and indentation and
-   no later line holds text: that is a nested fence of one line which nothing
-   closes, or a recipe of one line behind its tab, and it is their prefix. A query can also include the prefixes in a nested
-   region (an HTML block in a list item). The formatters then see the
-   container's indentation on every line but the first, as if it were the text's
-   own, and take it away with the rest. Where any line of text lost it, every line
-   after the first gets it back.
+   line, which is not repeated — unless it is made of markers and indentation: a
+   nested fence of one line which nothing closes, say, or a recipe behind its tab.
+
+   **Known limit:** a query can include the prefixes in a nested region (an HTML
+   block in a list item). The formatters then see the container's indentation on
+   every line but the first, as if it were the text's own, and may take it away.
+   Lines are added behind the first one's prefix, but where the line count stays
+   the same they are written as formatted, and can leave the container. The result
+   does not tell which lines lost the indentation and which never had it to lose
+   (the content of a `<pre>`), so it cannot be put back afterwards.
 
 5. **Range formatting stays on `preferred`.** Although `textDocument/rangeFormatting`
    shares this aggregation config (it resolves `strategy`/`priorities` under the

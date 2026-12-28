@@ -58,9 +58,6 @@ pub(crate) fn region_replacement(
 ///   text has the same, or if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
 ///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
-/// - **Where the lines had the prefix in their own text**
-///   ([`RegionLines::prefix_in_text`]) and the formatters took it from any of
-///   them, as part of the indentation, all but the first get it back.
 /// - **An empty line** takes its prefix without trailing whitespace.
 /// - **The first line** has its prefix in the host already, ahead of the
 ///   range, however many lines follow. The range is drawn out over it where the
@@ -84,11 +81,6 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     }
     let same_count = new_lines.len() == region.lines.len();
     let added = region.added_line_prefix();
-    let taken_from_text = region.prefix_in_text().filter(|prefix| {
-        new_lines[1..]
-            .iter()
-            .any(|(line, _)| !is_blank(line) && !line.starts_with(prefix))
-    });
     let every_text_line_has = |prefix: &str| {
         region
             .lines
@@ -101,12 +93,9 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
             return Some(last.prefix);
         }
         let replaced = region.lines.get(index).filter(|_| same_count || index == 0);
-        let prefix = taken_from_text
-            .or_else(|| {
-                replaced
-                    .filter(|old| !old.is_blank() || line.is_empty() || line == old.text)
-                    .map(|old| old.prefix)
-            })
+        let prefix = replaced
+            .filter(|old| !old.is_blank() || line.is_empty() || line == old.text)
+            .map(|old| old.prefix)
             .or(added)
             .or_else(|| {
                 replaced
@@ -499,42 +488,23 @@ c
         assert_eq!(region_replacement(&host, &region, formatted), Ok(None));
     }
 
-    /// The later lines of a Make recipe have their tab in the region's text.
+    /// A query can include the prefixes in the region, as Markdown's does for
+    /// an HTML block in a list item. The later lines then have none left out.
     #[test]
-    fn a_region_whose_later_lines_have_no_prefix_is_given_none() {
+    fn a_region_behind_indentation_alone_repeats_it_on_added_lines() {
         assert_eq!(
-            plain_after("a:\n\t«x; \\\n\ty»\n", "x; \\\n\ty; \\\n\tz").as_deref(),
-            Some("a:\n\tx; \\\n\ty; \\\n\tz\n")
+            plain_after(
+                "- a\n\n  «<b>\n  <i>x</i>\n  </b>\n»- c\n",
+                "<b>\n  <i>\n    x\n  </i>\n</b>\n"
+            )
+            .as_deref(),
+            Some("- a\n\n  <b>\n    <i>\n      x\n    </i>\n  </b>\n- c\n")
         );
-    }
-
-    /// An HTML block in a list item, from a query that includes the item's
-    /// indentation in the region.
-    #[rstest]
-    #[case::more_lines(
-        "- «<b>\n  <i>x</i>\n  </b>\n»- c\n",
-        "<b>\n  <i>\n    x\n  </i>\n\n</b>\n",
-        "- <b>\n    <i>\n      x\n    </i>\n\n  </b>\n- c\n"
-    )]
-    #[case::same_number_of_lines(
-        "- «<b>\n    <i/>\n  </b>\n»- c\n",
-        "<b>\n  <i />\n</b>\n",
-        "- <b>\n    <i />\n  </b>\n- c\n"
-    )]
-    #[case::kept_by_the_formatter(
-        "- «<b>\n  <i/>\n  </b>\n»- c\n",
-        "<b>\n    <i/>\n  </b>\n",
-        "- <b>\n    <i/>\n  </b>\n- c\n"
-    )]
-    fn a_prefix_taken_from_the_regions_own_text_is_put_back(
-        #[case] marked: &str,
-        #[case] formatted: &str,
-        #[case] expected: &str,
-    ) {
-        // The first line stands behind the item's indentation, not its marker.
-        let indented = |text: &str| text.replacen("- <b>", "- a\n\n  <b>", 1);
-        let marked = marked.replacen("- «", "- a\n\n  «", 1);
-        assert_eq!(plain_after(&marked, formatted), Some(indented(expected)));
+        // The later lines of a Make recipe that keep their number.
+        assert_eq!(
+            plain_after("a:\n\t«x; \\\n\ty»\n", "z; \\\n\ty").as_deref(),
+            Some("a:\n\tz; \\\n\ty\n")
+        );
     }
 
     #[test]
