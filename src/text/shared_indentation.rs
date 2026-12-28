@@ -409,6 +409,11 @@ fn keep_ignored_code(
     };
 
     let mut ignored = Vec::new();
+    let mut row_budget = ROW_BUDGET;
+    let mut spend = |steps| {
+        row_budget = usize::checked_sub(row_budget, steps).ok_or(IndentationLost::MayBeIgnored)?;
+        Ok(())
+    };
     let mut next = 0;
     while next < lines.len() {
         if !is_as_before[next] {
@@ -418,7 +423,7 @@ fn keep_ignored_code(
         // The lines of a run were in a row before as well.
         let first = next;
         let first_before = &occurrences[lines[first].text.trim_end()];
-        tokens.spend(first_before.len())?;
+        spend(first_before.len())?;
         let mut last_before = first_before.clone();
         next += 1;
         while next < lines.len()
@@ -426,7 +431,7 @@ fn keep_ignored_code(
                 || is_blank(lines[next].text)
                 || tokens_left_alone.binary_search(&next).is_ok())
         {
-            tokens.spend(last_before.len())?;
+            spend(last_before.len())?;
             let line_now = lines[next].text.trim_end();
             last_before.retain_mut(|line| {
                 *line += 1;
@@ -509,6 +514,11 @@ enum TokenBefore {
 /// worth. Thousands of comments that all changed take as many whole searches.
 const SEARCH_BUDGET: usize = 1 << 30;
 
+/// How many lines to compare for the runs of one text that were in a row before:
+/// much less than a second's worth. Thousands of lines that are all the same
+/// can each be any of the others.
+const ROW_BUDGET: usize = 1 << 24;
+
 /// Looks tokens up in an original text. Line breaks and blanks at a line's end
 /// make no difference.
 struct TokensBefore {
@@ -525,12 +535,6 @@ impl TokensBefore {
             cursor: 0,
             budget: SEARCH_BUDGET,
         }
-    }
-
-    fn spend(&mut self, steps: usize) -> Result<(), IndentationLost> {
-        let budget = self.budget.checked_sub(steps);
-        self.budget = budget.ok_or(IndentationLost::MayBeIgnored)?;
-        Ok(())
     }
 
     /// `None` when the budget is spent.
@@ -1123,6 +1127,19 @@ mod tests {
     ) {
         assert_eq!(
             restored_script(original, formatted),
+            Err(IndentationLost::MayBeIgnored)
+        );
+    }
+
+    /// Each line can be any of the others.
+    #[test]
+    fn thousands_of_ignored_lines_that_are_the_same_are_not_compared_for_long() {
+        let ones = "      1,\n".repeat(50_000);
+        assert_eq!(
+            restored_script(
+                &format!("\n    // ignore\n    a = [\n{ones}    ];\n    b( );\n"),
+                &format!("\n// ignore\na = [\n{ones}    ];\nb();\n"),
+            ),
             Err(IndentationLost::MayBeIgnored)
         );
     }
