@@ -635,6 +635,41 @@ mod tests {
         );
     }
 
+    /// Every line of text stands right behind the marker, and so does an added
+    /// one.
+    #[rstest::rstest]
+    #[case::added_line("x\n", ">x\n>\n")]
+    #[case::text_on_the_blank_line("x", ">x\n")]
+    #[case::added_empty_line("\n", ">\n>\n")]
+    fn text_behind_a_bare_marker_every_line_has_is_left_as_written(
+        #[case] new_text: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            insert_at_line(
+                tree_sitter_md::LANGUAGE.into(),
+                FENCE_QUERY,
+                ">```lua\n>a\n>\n>b\n>```\n",
+                1,
+                new_text
+            ),
+            Some(format!(">```lua\n>a\n{expected}>b\n>```\n"))
+        );
+    }
+
+    /// The accepted limit of writing text right behind a bare marker: Markdown
+    /// counts the first space or tab there as the marker's.
+    #[test]
+    fn an_indented_line_behind_a_bare_marker_reads_back_one_column_short() {
+        for (written, read) in [("  x", " x"), ("\t\tx", "\tx")] {
+            let host = format!(">```lua\n>a\n>{written}\n>```\n");
+            assert_eq!(
+                discover(&tree_sitter_md::LANGUAGE.into(), &host, FENCE_QUERY).virtual_content,
+                format!("a\n{read}\n")
+            );
+        }
+    }
+
     /// Lines without a prefix that are no blank lines of a container: a lazy
     /// continuation line, and lines of a string or an array whose excluded
     /// children stand where a prefix would. Text put there is the server's,

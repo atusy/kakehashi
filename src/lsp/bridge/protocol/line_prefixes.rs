@@ -17,9 +17,9 @@ use crate::text::lsp_lines;
 pub(super) struct LinePrefixes {
     /// The prefix an added line takes; `None` when it is not known.
     uniform: Option<Box<str>>,
-    /// The blank lines behind a bare `>`, and the empty ones behind a prefix
-    /// that begins with none of those of the lines of text, by virtual line,
-    /// ascending.
+    /// The blank lines behind a bare `>` that is not `uniform`, and the empty
+    /// ones behind a prefix that begins with none of those of the lines of
+    /// text, by virtual line, ascending.
     short_lines: Vec<(u32, Box<str>)>,
     /// The blank lines that lack nothing, having whitespace of the region's
     /// own, but are indented otherwise than `uniform`; ascending as well.
@@ -28,19 +28,21 @@ pub(super) struct LinePrefixes {
 
 impl LinePrefixes {
     /// The prefix a line added to the region takes: that of every line of
-    /// text. `None` when there is no such line or they do not agree on one,
-    /// when it is a bare marker — a container would take the first space of an
-    /// added line for its marker's — and when a lone CR ends a line of the
-    /// region or the one ahead of it, which an added LF could join into one
-    /// line break.
+    /// text. `None` when there is no such line or they do not agree on one, and
+    /// when a lone CR ends a line of the region or the one ahead of it, which
+    /// an added LF could join into one line break.
+    ///
+    /// It may be a bare marker (`>a`). Whether the host then reads the first
+    /// space of an added line as the marker's, as Markdown does, is not known
+    /// here: the line is written as the server has it, and may lose that space.
     pub(super) fn uniform(&self) -> Option<&str> {
         self.uniform.as_deref()
     }
 
     /// The prefix the host has on `virtual_line`, when that is a blank line
     /// and text put there would lack something of the prefix the lines of
-    /// text have (a list item's empty line, other indentation), or lose a
-    /// first space of its own (a blockquote's bare `>`).
+    /// text have (a list item's empty line, other indentation, a bare `>`
+    /// among lines behind `> `).
     pub(super) fn of_short_line(&self, virtual_line: u32) -> Option<&str> {
         prefix_of(&self.short_lines, virtual_line)
     }
@@ -137,9 +139,7 @@ impl LinePrefixes {
 
         let mut distinct = text_prefixes.iter().copied();
         let uniform = match (distinct.next(), distinct.next()) {
-            (Some(prefix), None) if prefix.ends_with(char::is_whitespace) && !has_lone_cr => {
-                Some(prefix)
-            }
+            (Some(prefix), None) if !has_lone_cr => Some(prefix),
             _ => None,
         };
         // Looked up by the beginnings of `own`: a region can have as many
@@ -154,8 +154,10 @@ impl LinePrefixes {
         for (line, own, is_empty) in blank_lines {
             // Whitespace of the region's own is only left where the containers
             // have all of their prefix: such a line lacks nothing, however it
-            // is indented.
-            if own.ends_with('>') || is_empty && !begins_with_one(own) {
+            // is indented. A bare marker is all of it only where every line of
+            // text has the same one.
+            let is_bare_marker = own.ends_with('>') && uniform != Some(own);
+            if is_bare_marker || is_empty && !begins_with_one(own) {
                 short_lines.push((line, own.into()));
             } else if !is_empty && uniform.is_some_and(|uniform| uniform != own) {
                 other_lines.push((line, own.into()));
@@ -322,6 +324,20 @@ mod tests {
             Some(LinePrefixes::for_test(None, &[(1, ">")]))
         );
         assert_eq!(read("> a\n  b\n", 2..8, "a\nb\n", &[2, 2, 0]), None);
+    }
+
+    #[test]
+    fn a_bare_marker_all_lines_of_text_share_is_their_prefix() {
+        // A blank line with the same marker lacks nothing.
+        assert_eq!(
+            read(">a\n>\n>b\n", 1..8, "a\n\nb\n", &[1, 1, 1, 0]),
+            Some(LinePrefixes::for_test(">", &[]))
+        );
+        // One whose marker is indented differently does.
+        assert_eq!(
+            read(">a\n >\n>b\n", 1..9, "a\n\nb\n", &[1, 2, 1, 0]),
+            Some(LinePrefixes::for_test(">", &[(1, " >")]))
+        );
     }
 
     #[test]

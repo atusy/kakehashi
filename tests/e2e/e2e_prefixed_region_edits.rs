@@ -221,6 +221,19 @@ fn formatting_that_writes_on_a_blank_line_keeps_the_text_in_its_container() {
 }
 
 #[test]
+fn formatting_behind_bare_markers_writes_what_the_server_wrote() {
+    assert_eq!(
+        formatted(">```lua\n>local x = 1\n>```\n"),
+        ">```lua\n>local x = 1\n>-- mock-marker\n>```\n"
+    );
+    // Four spaces, of which Markdown counts the first as the marker's.
+    assert_eq!(
+        formatted_by("fill-blank", ">```lua\n>def f():\n>\n>x\n>```\n"),
+        ">```lua\n>def f():\n>    pass\n>x\n>```\n"
+    );
+}
+
+#[test]
 fn a_resolved_code_action_that_adds_a_line_to_a_blockquoted_fence_quotes_that_line() {
     let capabilities = json!({ "textDocument": { "codeAction": {
         "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } },

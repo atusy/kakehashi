@@ -573,8 +573,8 @@ fn bare_prefix_to_open_with<'o>(e: &TextEdit, offset: &'o RegionOffset) -> Optio
 /// behind a short prefix ([`LinePrefixes::of_short_line`]). That check
 /// knows widths only and lets such an edit pass, but behind a blank line's
 /// prefix the text stands outside the region's container (a list item leaves
-/// its blank lines without indentation) or loses a column of its own (a
-/// blockquote's bare `>` takes the first space for its marker's). Wherever on
+/// its blank lines without indentation) or loses a column of its own (a bare
+/// `>` among lines behind `> ` takes the first space for theirs). Wherever on
 /// that line the edit starts: a position past a line's end is its end.
 ///
 /// Whitespace counts as text here: written there, it would be read as the
@@ -2226,26 +2226,26 @@ mod tests {
     }
 
     #[test]
-    fn placing_adds_no_line_behind_a_bare_marker() {
-        // The code stands right behind the marker, which would take the first
-        // space of an added line, or of text on a blank one, for its own.
+    fn placing_writes_text_right_behind_a_bare_marker_all_lines_share() {
+        // The code stands right behind the marker, and so does what an edit
+        // adds, as the server wrote it: no space is put between.
         let region = prefixed_region(">", &[(">", "a"), (">", ""), ("> ", "")], true);
-        for edit in [
-            text_edit((0, 0), (0, 0), "  x\n"),
-            text_edit((0, 1), (0, 1), "\nx"),
-            text_edit((1, 0), (1, 0), "  x"),
+        for (edit, expected) in [
+            (text_edit((0, 0), (0, 0), "x\n"), ">x\n>a\n>\n> \n"),
+            (text_edit((0, 0), (0, 0), "  x\n"), ">  x\n>a\n>\n> \n"),
+            (text_edit((0, 1), (0, 1), "\n\nx"), ">a\n>\n>x\n>\n> \n"),
+            (text_edit((1, 0), (1, 0), "x"), ">a\n>x\n> \n"),
+            (text_edit((1, 0), (1, 0), "  x\ny"), ">a\n>  x\n>y\n> \n"),
+            (text_edit((0, 0), (3, 0), "x\ny\n"), ">x\n>y\n"),
+            // This blank line has a space of its own ahead of the text.
+            (text_edit((2, 0), (2, 0), "  x"), ">a\n>\n>   x\n"),
         ] {
             assert_eq!(
                 host_after(&region, std::slice::from_ref(&edit)),
-                None,
+                Some(format!(">```lua\n{expected}>```\n")),
                 "{edit:?}"
             );
         }
-        // Here the marker already has its space.
-        assert_eq!(
-            host_after(&region, &[text_edit((2, 0), (2, 0), "  x")]).as_deref(),
-            Some(">```lua\n>a\n>\n>   x\n>```\n")
-        );
     }
 
     #[test]
@@ -2876,7 +2876,8 @@ mod tests {
         //! markdown grammar: applying the placed edits to the host and
         //! reading the fence's content back gives what applying the same
         //! edits to the virtual document gives — with the document around
-        //! the fence untouched.
+        //! the fence untouched. The one exception is the space or tab a line
+        //! written right behind a bare marker loses to it.
 
         use super::*;
         use crate::language::injection::InjectionResolver;
@@ -2917,10 +2918,18 @@ mod tests {
             blank: &'static [&'static str],
         }
 
+        /// Markdown reads a space or tab behind this prefix as the marker's.
+        const BARE_MARKER: &str = ">";
+
         const CONTAINERS: &[Container] = &[
             Container {
                 above: "",
                 prefix: "> ",
+                blank: &[">", "> ", ">\t", " >", ">  ", " >  ", ">\t\t"],
+            },
+            Container {
+                above: "",
+                prefix: BARE_MARKER,
                 blank: &[">", "> ", ">\t", " >", ">  ", " >  ", ">\t\t"],
             },
             Container {
@@ -2954,7 +2963,8 @@ mod tests {
         /// line in the container's n-th form.
         type Line = Result<&'static str, usize>;
 
-        /// A nested fence with at least one line.
+        /// A nested fence with at least one line. Behind a bare marker no line
+        /// of text is indented: it would have another prefix than the rest.
         fn document() -> impl Strategy<Value = (Container, Vec<Line>)> {
             let line = prop_oneof![
                 3 => prop_oneof![
@@ -2971,6 +2981,29 @@ mod tests {
                 proptest::sample::select(CONTAINERS),
                 proptest::collection::vec(line, 1..6),
             )
+                .prop_map(|(container, mut lines)| {
+                    if container.prefix == BARE_MARKER {
+                        for line in lines.iter_mut().flatten() {
+                            *line = line.trim_start();
+                        }
+                    }
+                    (container, lines)
+                })
+        }
+
+        /// `text`, the lines of a fence that `host` has from `first_line` on, as
+        /// Markdown reads it back: a line written right behind a bare marker
+        /// loses the space or tab it opens with.
+        fn read_behind_bare_markers(text: &str, host: &str, first_line: usize) -> String {
+            let host_lines = crate::text::lsp_lines(host).skip(first_line);
+            crate::text::lsp_lines(text)
+                .zip(host_lines)
+                .flat_map(|((line, line_break), (host_line, _))| {
+                    let loses_one = line.starts_with([' ', '\t'])
+                        && host_line.strip_prefix(BARE_MARKER) == Some(line);
+                    [&line[usize::from(loses_one)..], line_break]
+                })
+                .collect()
         }
 
         fn host_of(container: &Container, lines: &[Line], line_break: &str) -> String {
@@ -3103,8 +3136,12 @@ mod tests {
                     place_text_edits_in_region(&mut host_edits, &offset, region_end).is_ok()
                 );
 
-                let expected = apply(&virtual_content, &virtual_edits);
+                let mut expected = apply(&virtual_content, &virtual_edits);
                 let edited_host = apply(&host, &host_edits);
+                if container.prefix == BARE_MARKER {
+                    let first_line = resolved.region.line_range.start as usize;
+                    expected = read_behind_bare_markers(&expected, &edited_host, first_line);
+                }
                 // A fence left without a line has no content to resolve.
                 let read_back = resolve(&edited_host)
                     .map(|resolved| resolved.virtual_content)
@@ -3131,7 +3168,8 @@ mod tests {
 
     mod untouched {
         //! What the prefix check accepted before any text was placed is
-        //! relayed as it was, unless it puts text on a blank line.
+        //! relayed as it was, unless it puts text on a blank line that lacks
+        //! something of the prefix the lines of text have.
 
         use super::*;
         use proptest::prelude::*;
@@ -3198,7 +3236,7 @@ mod tests {
             })]
 
             #[test]
-            fn accepted_edits_off_blank_lines_come_out_as_they_were(
+            fn accepted_edits_off_short_lines_come_out_as_they_were(
                 Rows { uniform, rows, closed } in rows(),
                 drawn in proptest::collection::vec(
                     (any::<prop::sample::Index>(), any::<prop::sample::Index>(), new_text()),
@@ -3236,14 +3274,15 @@ mod tests {
                     })
                     .filter(|edit| text_edit_safe_in_region(edit, &region.offset, region.region_end))
                     .filter(|edit| {
-                        let on_a_blank_line = rows
+                        let no_text = rows.iter().all(|(_, content)| content.is_empty());
+                        let on_a_short_line = rows
                             .get(edit.range.start.line as usize - 1)
                             // The line behind the region is one where nothing
                             // but it shows the container.
-                            .map_or(rows.iter().all(|(_, content)| content.is_empty()), |row| {
-                                row.1.is_empty()
+                            .map_or(no_text, |(prefix, content)| {
+                                content.is_empty() && (no_text || !prefix.starts_with(uniform))
                             });
-                        !on_a_blank_line || edit.new_text.trim_matches(['\r', '\n']).is_empty()
+                        !on_a_short_line || edit.new_text.trim_matches(['\r', '\n']).is_empty()
                     })
                     .collect();
                 prop_assume!(!edits.is_empty());
