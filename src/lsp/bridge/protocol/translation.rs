@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tower_lsp_server::ls_types::{Position, Range};
 
 use super::line_prefixes::{LinePrefixSource, LinePrefixes, host_line_ahead};
+use crate::language::BlockGrammar;
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -43,6 +44,8 @@ pub(crate) struct RegionOffset {
     /// What the host has on the region's first line ahead of it, when that is
     /// the only line that starts inside one of the host's.
     ahead: Option<Arc<str>>,
+    /// The grammar of the region's own language.
+    grammar: Option<BlockGrammar>,
 }
 
 impl PartialEq for RegionOffset {
@@ -61,6 +64,7 @@ impl RegionOffset {
             columns: vec![column],
             line_prefixes: None,
             ahead: None,
+            grammar: None,
         }
     }
 
@@ -71,6 +75,7 @@ impl RegionOffset {
             columns,
             line_prefixes: None,
             ahead: None,
+            grammar: None,
         }
     }
 
@@ -99,11 +104,21 @@ impl RegionOffset {
         self
     }
 
+    /// The same offset, able to ask the grammar of the region's language.
+    pub(crate) fn with_grammar(mut self, grammar: BlockGrammar) -> Self {
+        self.grammar = Some(grammar);
+        self
+    }
+
     /// The host's text ahead of a region of which only the first line starts
     /// inside a host line. Empty for every other region, and where the host
     /// text is not known.
     pub(crate) fn ahead(&self) -> &str {
         self.ahead.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn grammar(&self) -> Option<&BlockGrammar> {
+        self.grammar.as_ref()
     }
 
     /// What is known of the region's line prefixes: `None` when this offset

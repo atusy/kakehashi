@@ -9,8 +9,25 @@
 //! an indentation there is the text's own, and the formatter's to remove.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use super::lsp_lines;
+
+/// The token that blanks at a line's start are text of, such as a string that
+/// goes on over the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndentationOwner {
+    /// Where the token is in the text, or the part of it the blanks are in.
+    pub(crate) bytes: Range<usize>,
+    /// Whether the grammar lets the token stand anywhere, as it does comments.
+    pub(crate) is_extra: bool,
+}
+
+/// Finds the owners of the indentations in the given ranges, in text order and
+/// each at a line's start. An indentation between two tokens has none. `None`
+/// when that is not known, for want of the text's grammar or of time.
+pub(crate) type IndentationOwners<'a> =
+    &'a dyn Fn(&str, &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>>;
 
 /// Why a formatted text cannot be given its indentation back safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +55,10 @@ impl std::fmt::Display for IndentationLost {
             Self::TextFinished => {
                 "lines that were left alone end with one of them once more (an indented heredoc?)"
             }
-            Self::MayBeUntouched => "a line may be part of a string that the formatter left alone",
+            Self::MayBeUntouched => {
+                "a line may be part of a string that the formatter left alone (without a parser \
+                 for the language, or when parsing takes too long, that is not known)"
+            }
         })
     }
 }
@@ -60,7 +80,8 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 ///
 /// - **When every line still has it**, nothing was taken off.
 /// - **Otherwise** the formatter laid the text out from a column of its own,
-///   and every line is moved from there.
+///   and every line is moved from there. A line that belongs to a token it left
+///   alone, such as the rest of a string, was not laid out and stays.
 /// - **The first line** is the delimiter's: YAML's `|-` leaves the `-` in the
 ///   region, and a comment there needs its space.
 ///
@@ -69,8 +90,8 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 /// - text of the first line that changed;
 /// - a first line of text that was among the least indented and is not any
 ///   more: it can set the indentation of the block;
-/// - a line on a column of before: it may be the rest of a string, which a
-///   formatter leaves alone, or code that was indented;
+/// - a line on a column of before, when neither the grammar nor the token it
+///   belongs to tells whether it was left alone;
 /// - lines left alone of which one comes again behind them. The formatter then
 ///   took the text for unfinished: the end of a heredoc is no end to it when
 ///   indented, and it writes another one.
@@ -78,6 +99,7 @@ pub(crate) fn restore_shared_indentation(
     original: &str,
     ahead: &str,
     formatted: &str,
+    owners: IndentationOwners<'_>,
 ) -> Result<String, IndentationLost> {
     let Some(shared) = shared_indentation(original, ahead) else {
         return Ok(formatted.to_string());
@@ -93,14 +115,18 @@ pub(crate) fn restore_shared_indentation(
     if is_blank_text(formatted) {
         return Ok(formatted.to_string());
     }
-    let mut later: Vec<_> = lsp_lines(formatted)
-        .skip(1)
-        .map(|(text, line_break)| Line {
+    let mut later = Vec::new();
+    let mut start = first.len() + first_break.len();
+    for (text, line_break) in lsp_lines(formatted).skip(1) {
+        let indentation = start..start + indentation_of(text).len();
+        start += text.len() + line_break.len();
+        later.push(Line {
             text,
             line_break,
+            indentation,
             moves: !is_blank(text),
-        })
-        .collect();
+        });
+    }
     if later
         .iter()
         .any(|line| line.moves && !line.text.starts_with(shared))
@@ -108,9 +134,7 @@ pub(crate) fn restore_shared_indentation(
         if repeats_a_line_left_alone(original, formatted, shared) {
             return Err(IndentationLost::TextFinished);
         }
-        if may_be_untouched(original, shared, &later) {
-            return Err(IndentationLost::MayBeUntouched);
-        }
+        keep_untouched_tokens(original, formatted, shared, &mut later, owners)?;
     } else {
         later.iter_mut().for_each(|line| line.moves = false);
     }
@@ -149,22 +173,197 @@ pub(crate) fn restore_shared_indentation(
 struct Line<'a> {
     text: &'a str,
     line_break: &'a str,
+    /// Where its indentation is in the formatted text.
+    indentation: Range<usize>,
     /// Whether it is given the shared indentation.
     moves: bool,
 }
 
-/// Whether one of the `lines` has the `shared` indentation still and may have
-/// been left alone. What the formatter laid out anew can be on a column of
-/// before by chance, but not on another one if it left the line alone.
-fn may_be_untouched(original: &str, shared: &str, lines: &[Line<'_>]) -> bool {
+/// Leave the `lines` where they are that a token owns which the formatter left
+/// alone: they have their indentation still.
+///
+/// A token that is in `original` as it stands was left alone, but for one that
+/// opens a line on the very column it had there: it may have been moved as a
+/// whole. Comments are, by most formatters. For any other token, and for one
+/// whose text changed, nothing tells about a line on a column of before.
+fn keep_untouched_tokens(
+    original: &str,
+    formatted: &str,
+    shared: &str,
+    lines: &mut [Line<'_>],
+    owners: IndentationOwners<'_>,
+) -> Result<(), IndentationLost> {
+    let candidates: Vec<usize> = (0..lines.len())
+        .filter(|&index| lines[index].moves && lines[index].text.starts_with(shared))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let indentations: Vec<_> = candidates
+        .iter()
+        .map(|&index| lines[index].indentation.clone())
+        .collect();
+    // What the formatter laid out anew can be on a column of before by chance,
+    // but not on another one if it left the line alone.
     let columns_before: HashSet<_> = lsp_lines(original)
         .skip(1)
         .map(|(line, _)| indentation_of(line))
         .collect();
+    let is_on_an_old_column =
+        |index: usize| columns_before.contains(indentation_of(lines[index].text));
+
+    let Some(owners) = owners(formatted, &indentations) else {
+        return if candidates.iter().any(|&index| is_on_an_old_column(index)) {
+            Err(IndentationLost::MayBeUntouched)
+        } else {
+            Ok(())
+        };
+    };
+    let joints_before = line_joints(original);
+    let after: Vec<_> = lsp_lines(formatted).map(|(text, _)| text).collect();
+    let mut left_alone = Vec::new();
+    let mut tokens = TokensBefore::new(original);
+    let mut last: Option<(Range<usize>, TokenBefore)> = None;
+    for (index, owner) in candidates.into_iter().zip(owners) {
+        let Some(owner) = owner else { continue };
+        let before = match &last {
+            Some((bytes, before)) if *bytes == owner.bytes => *before,
+            _ => tokens
+                .find(formatted, &owner.bytes, shared)
+                .ok_or(IndentationLost::MayBeUntouched)?,
+        };
+        last = Some((owner.bytes, before));
+        match before {
+            TokenBefore::Same => left_alone.push(index),
+            // `lines` begins with the second line of the text.
+            TokenBefore::Blank
+                if joints_before.contains(&joint(after[index], after[index + 1])) =>
+            {
+                left_alone.push(index);
+            }
+            TokenBefore::SameColumn | TokenBefore::Changed | TokenBefore::Blank
+                if !owner.is_extra && is_on_an_old_column(index) =>
+            {
+                return Err(IndentationLost::MayBeUntouched);
+            }
+            TokenBefore::SameColumn | TokenBefore::Changed | TokenBefore::Blank => {}
+        }
+    }
+    for index in left_alone {
+        lines[index].moves = false;
+    }
+    Ok(())
+}
+
+/// How a token of a formatted text was in the original.
+#[derive(Clone, Copy)]
+enum TokenBefore {
+    /// It was there as it is.
+    Same,
+    /// So it was, and it opened a line on the column where it opens one now.
+    SameColumn,
+    /// It is not there.
+    Changed,
+    /// It has nothing but blanks to know it by.
+    Blank,
+}
+
+/// How many bytes to go through for the tokens of one text: about a second's
+/// worth. Thousands of comments that all changed take as many whole searches.
+const SEARCH_BUDGET: usize = 1 << 30;
+
+/// Looks tokens up in an original text. Line breaks and blanks at a line's end
+/// make no difference.
+struct TokensBefore {
+    original: String,
+    /// Where the last token was: the next one is likely behind it.
+    cursor: usize,
+    budget: usize,
+}
+
+impl TokensBefore {
+    fn new(original: &str) -> Self {
+        Self {
+            original: comparable(original),
+            cursor: 0,
+            budget: SEARCH_BUDGET,
+        }
+    }
+
+    /// `None` when the budget is spent.
+    fn find(&mut self, formatted: &str, bytes: &Range<usize>, shared: &str) -> Option<TokenBefore> {
+        let mut token = comparable(&formatted[bytes.clone()]);
+        if token.trim().is_empty() {
+            return Some(TokenBefore::Blank);
+        }
+        let line_start = formatted[..bytes.start]
+            .rfind(['\n', '\r'])
+            .map_or(0, |line_break| line_break + 1);
+        let ahead = &formatted[line_start..bytes.start];
+        if ahead.is_empty() && bytes.start > 0 && token.starts_with([' ', '\t']) {
+            // It has the line's indentation in it, all of which counts.
+            token.insert(0, '\n');
+        }
+        let found = match self.original[self.cursor..].find(&token) {
+            Some(at) => {
+                self.budget = self.budget.checked_sub(at)?;
+                self.cursor + at
+            }
+            None => {
+                self.budget = self.budget.checked_sub(self.original.len())?;
+                match self.original.find(&token) {
+                    Some(at) => at,
+                    None => return Some(TokenBefore::Changed),
+                }
+            }
+        };
+        // The same token can come again.
+        self.cursor = found + token.chars().next().map_or(0, char::len_utf8);
+        let opens_a_line = !ahead.is_empty() && is_blank(ahead) && ahead.starts_with(shared);
+        let is_on_its_column = self.original[..found]
+            .strip_suffix(ahead)
+            .is_some_and(|before| before.ends_with('\n'));
+        Some(if opens_a_line && is_on_its_column {
+            TokenBefore::SameColumn
+        } else {
+            TokenBefore::Same
+        })
+    }
+}
+
+/// `text` with LF line breaks and no blanks ahead of them.
+fn comparable(text: &str) -> String {
+    let mut comparable = String::with_capacity(text.len());
+    for (line, line_break) in lsp_lines(text) {
+        if line_break.is_empty() {
+            comparable.push_str(line);
+        } else {
+            comparable.push_str(line.trim_end_matches([' ', '\t']));
+            comparable.push('\n');
+        }
+    }
+    comparable
+}
+
+/// The last character of a line, and the indentation of the next one with the
+/// first character behind it.
+type Joint<'a> = (Option<char>, &'a str, Option<char>);
+
+fn joint<'a>(ahead: &str, line: &'a str) -> Joint<'a> {
+    (
+        ahead.trim_end().chars().next_back(),
+        indentation_of(line),
+        line.trim_start().chars().next(),
+    )
+}
+
+/// The places where a line of `text` goes on from the one ahead of it.
+fn line_joints(text: &str) -> HashSet<Joint<'_>> {
+    let lines: Vec<_> = lsp_lines(text).map(|(line, _)| line).collect();
     lines
-        .iter()
-        .filter(|line| line.moves && line.text.starts_with(shared))
-        .any(|line| columns_before.contains(indentation_of(line.text)))
+        .windows(2)
+        .map(|pair| joint(pair[0], pair[1]))
+        .collect()
 }
 
 /// Whether `formatted` has a line with the `shared` indentation still, and
@@ -251,10 +450,35 @@ fn is_blank_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use rstest::rstest;
 
+    /// Without a grammar.
+    fn unknown(_: &str, _: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+        None
+    }
+
+    /// Strings between `"` go on over lines, as do comments between `#`;
+    /// nothing else does.
+    fn strings(text: &str, indentations: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+        let owner = |indentation: &Range<usize>| {
+            ['"', '#'].into_iter().find_map(|sign| {
+                let signs: Vec<_> = text.match_indices(sign).map(|(at, _)| at).collect();
+                signs
+                    .chunks(2)
+                    .map(|pair| pair[0]..pair.get(1).map_or(text.len(), |end| end + 1))
+                    .find(|token| token.contains(&indentation.start))
+                    .map(|bytes| IndentationOwner {
+                        bytes,
+                        is_extra: sign == '#',
+                    })
+            })
+        };
+        Some(indentations.iter().map(owner).collect())
+    }
+
     fn restored(original: &str, ahead: &str, formatted: &str) -> Option<String> {
-        restore_shared_indentation(original, ahead, formatted).ok()
+        restore_shared_indentation(original, ahead, formatted, &strings).ok()
     }
 
     #[rstest]
@@ -282,6 +506,7 @@ mod tests {
     #[case::taken_off("\n    a\n    b\n", "\na\n  b\n", "\n    a\n      b\n")]
     #[case::kept("\n    a\n    b\n", "\n    a\n      b\n", "\n    a\n      b\n")]
     #[case::blank_lines("\n  a\n\n  b\n", "\na\n\n\nb\n", "\n  a\n\n\n  b\n")]
+    #[case::taken_off_in_part("\n    a\n    b\n", "\n  a\n    b\n", "\n    a\n      b\n")]
     #[case::written_otherwise("\n\ta\n\tb\n", "\n    a\n        b\n", "\n\ta\n\t    b\n")]
     #[case::tabs_inside("\n  a\n  b\n", "\na\n\tb\n", "\n  a\n  \tb\n")]
     #[case::crlf("\r\n  a\r\n  b\r\n", "\r\na\r\nb\r\n", "\r\n  a\r\n  b\r\n")]
@@ -297,7 +522,84 @@ mod tests {
         );
     }
 
-    /// A line on a column of before may have been laid out or left alone.
+    #[rstest]
+    #[case::left_alone(
+        "\n    x  = \"a\n    b\"\n",
+        "\nx = \"a\n    b\"\n",
+        "\n    x = \"a\n    b\"\n"
+    )]
+    #[case::left_alone_and_deeper(
+        "\n  x \"a\n      b\n  \"\n",
+        "\nx \"a\n      b\n  \"\n",
+        "\n  x \"a\n      b\n  \"\n"
+    )]
+    // One level of the formatter's is as wide as the shared indentation.
+    #[case::laid_out_onto_its_old_column(
+        "\n    if\n    y\n    fi\n",
+        "\nif\n    y\nfi\n",
+        "\n    if\n        y\n    fi\n"
+    )]
+    // The token's lines were moved as well.
+    #[case::a_changed_token("\n  \"a\n  b\"\n", "\n\"a\nb\"\n", "\n  \"a\n  b\"\n")]
+    #[case::code_behind_the_token(
+        "\n    a \"\n    \"  | b\n",
+        "\na \"\n    \" | b\n",
+        "\n    a \"\n    \" | b\n"
+    )]
+    #[case::a_changed_token_laid_out_anew(
+        "\n    \"a\n          b\"\n    c\n",
+        "\n\"a\n      b\"\nc\n",
+        "\n    \"a\n          b\"\n    c\n"
+    )]
+    #[case::a_comment_laid_out_onto_its_old_column(
+        "\n  a\n    #b\n     c#\n",
+        "\na\n    #b\n     c#\n",
+        "\n  a\n      #b\n       c#\n"
+    )]
+    #[case::the_same_comment_twice(
+        "\n  a  #b\n     c#\n    #b\n     c#\n",
+        "\na #b\n     c#\n    #b\n     c#\n",
+        "\n  a #b\n     c#\n      #b\n       c#\n"
+    )]
+    #[case::not_ascii("\n  a  \"é\n  é\"\n", "\na \"é\n  é\"\n", "\n  a \"é\n  é\"\n")]
+    #[case::a_comment_left_alone(
+        "\n    #a  \n    b#\n    c\n",
+        "\n#a\n    b#\nc\n",
+        "\n    #a\n    b#\n    c\n"
+    )]
+    #[case::lone_cr("\r  \"a\r  b\"\r", "\n\"a\n  b\"\n", "\r  \"a\n  b\"\n")]
+    #[case::other_line_breaks("\r\n  \"a\r\n  b\"\r\n", "\n\"a\n  b\"\n", "\r\n  \"a\n  b\"\n")]
+    fn a_line_of_a_token_left_alone_stays(
+        #[case] original: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            restored(original, "x: |", formatted).as_deref(),
+            Some(expected)
+        );
+    }
+
+    /// The grammar tells that the line is a token's, but not what the formatter
+    /// did to that.
+    #[rstest]
+    #[case::changed_around_the_indentation("\n    a  \"b\n    `c`\"\n", "\na \"b\n    $(c)\"\n")]
+    #[case::changed_around_the_line_break(
+        "\n    a  \"`b`\n    `c`\"\n",
+        "\na \"$(b)\n    $(c)\"\n"
+    )]
+    #[case::changed_ahead_of_the_line("\n    a  \"b\n    c\"\n", "\na \"x\n    c\"\n")]
+    #[case::changed_behind_the_token_too("\n    a  \"b\n    c\"\n", "\na \"x\n    c\";\n")]
+    #[case::on_its_old_column("\n  a\n    \"b\n    c\"\n", "\na\n    \"b\n    c\"\n")]
+    fn a_line_of_a_token_that_may_have_been_moved_is_refused(
+        #[case] original: &str,
+        #[case] formatted: &str,
+    ) {
+        assert_eq!(restored(original, "x: |", formatted), None);
+    }
+
+    /// Without the grammar, a line that is as it was may have been laid out or
+    /// left alone.
     #[rstest]
     #[case::left_alone("\n    x  \"a\n    b\"\n", "\nx \"a\n    b\"\n", None)]
     #[case::other_quotes(
@@ -315,12 +617,13 @@ mod tests {
         "\nif\n    y\nfi\n",
         Some("\n  if\n      y\n  fi\n")
     )]
-    fn a_line_that_may_have_been_left_alone_is_refused(
+    fn a_line_that_may_have_been_left_alone_needs_the_grammar(
         #[case] original: &str,
         #[case] formatted: &str,
         #[case] expected: Option<&str>,
     ) {
-        assert_eq!(restored(original, "x: |", formatted).as_deref(), expected);
+        let restored = restore_shared_indentation(original, "x: |", formatted, &unknown);
+        assert_eq!(restored.ok().as_deref(), expected);
     }
 
     #[rstest]
@@ -342,6 +645,10 @@ mod tests {
     #[test]
     fn a_first_line_deeper_than_the_others_is_refused() {
         assert_eq!(restored("\n  a\n  b\n", "x: |", "\n  a\nb\n"), None);
+        assert_eq!(
+            restored("\n    a\n  b\n", "''", "\n  a\nb\n").as_deref(),
+            Some("\n    a\n  b\n")
+        );
     }
 
     /// Indented, the end of a heredoc does not end it: shfmt writes another.
@@ -405,5 +712,55 @@ mod tests {
             repeats_a_line_left_alone(original, formatted, "  "),
             refused
         );
+        assert_eq!(restored(original, "x: |", formatted).is_none(), refused);
+    }
+
+    /// A block's lines: how deep each is behind the shared indentation, and
+    /// its text, or `None` for a blank line. The first is the least indented.
+    fn block() -> impl Strategy<Value = Vec<Option<(usize, String)>>> {
+        let line = proptest::option::weighted(0.8, (0_usize..5, "[a-c]{1,2}( [a-c]){0,2}"));
+        ("[a-c]", proptest::collection::vec(line, 0..8)).prop_map(|(first, lines)| {
+            let mut block = vec![Some((0, first))];
+            block.extend(lines);
+            block
+        })
+    }
+
+    fn written(lines: &[Option<(usize, String)>], shared: &str) -> String {
+        let line = |line: &Option<(usize, String)>| match line {
+            Some((depth, text)) => format!("\n{shared}{}{text}", " ".repeat(*depth)),
+            None => "\n".to_string(),
+        };
+        lines.iter().map(line).collect()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Whatever a formatter dedents a block by and however it indents the
+        /// lines anew, the block has its indentation, the lines have the
+        /// formatter's behind it, and doing it again changes nothing.
+        #[test]
+        fn a_block_laid_out_anew_keeps_its_indentation(
+            lines in block(),
+            depths in proptest::collection::vec(0_usize..9, 9),
+            (shared, left) in "[ ]{1,8}|\t{1,2}"
+                .prop_flat_map(|shared| { let width = shared.len(); (Just(shared), 0..width) }),
+        ) {
+            let mut laid_out = lines.clone();
+            for (line, depth) in laid_out.iter_mut().skip(1).zip(depths) {
+                if let Some((old, _)) = line {
+                    *old = depth;
+                }
+            }
+            let original = written(&lines, &shared);
+            let formatted = written(&laid_out, &shared[..left]);
+            let expected = written(&laid_out, &shared);
+            prop_assert_eq!(restored(&original, "x: |", &formatted), Some(expected.clone()));
+            prop_assert_eq!(restored(&expected, "x: |", &formatted), Some(expected));
+        }
     }
 }

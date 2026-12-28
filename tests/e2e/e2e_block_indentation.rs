@@ -39,13 +39,30 @@ jobs:
       - run: echo done
 ";
 
-fn start(mode: &str, strategy: &str) -> (LspClient, tempfile::TempDir) {
+const STRING: &str = "a: |\n    x  = [[\n    y]]\n    if x then\n    y()\n    end\n    z  = 1\n";
+const STRING_FORMATTED: &str =
+    "a: |\n    x = [[\n    y]]\n    if x then\n        y()\n    end\n    z = 1\n";
+
+/// An injection query of the test's own, for a language with a grammar in the
+/// test data. kakehashi asks it which lines a string goes on in.
+const LUA_QUERY: &str = r#"
+((block_scalar) @injection.content
+  (#set! injection.language "lua")
+  (#offset! @injection.content 0 1 0 0))
+"#;
+
+fn start(mode: &str, strategy: &str, language: &str) -> (LspClient, tempfile::TempDir) {
     let config_dir = tempfile::TempDir::new().expect("temp dir");
     let config_path = config_dir.path().join("block_indentation.toml");
-    let config = format!(
-        "[languages.yaml.bridge.bash.aggregation.\"textDocument/formatting\"]\n\
+    let mut config = String::new();
+    if language == "lua" {
+        std::fs::write(config_dir.path().join("injections.scm"), LUA_QUERY).expect("write query");
+        config.push_str("[languages.yaml]\nqueries = [{ path = \"./injections.scm\" }]\n");
+    }
+    config.push_str(&format!(
+        "[languages.yaml.bridge.{language}.aggregation.\"textDocument/formatting\"]\n\
          strategy = \"{strategy}\"\npriorities = [\"mock\"]\n"
-    );
+    ));
     std::fs::write(&config_path, config).expect("write config");
 
     let mut client = LspClient::builder()
@@ -62,7 +79,7 @@ fn start(mode: &str, strategy: &str) -> (LspClient, tempfile::TempDir) {
             "initializationOptions": { "languageServers": {
                 "mock": {
                     "cmd": [env!("CARGO_BIN_EXE_mock-lsp-formatter"), mode],
-                    "languages": ["bash"]
+                    "languages": [language]
                 }
             }}
         }),
@@ -146,7 +163,7 @@ fn apply(text: &str, edits: &[Value]) -> String {
 #[case::an_edit_by_line("reindent-by-line", "preferred")]
 #[case::an_edit_by_line_in_the_pipeline("reindent-by-line", "concatenated")]
 fn e2e_a_formatted_yaml_block_keeps_its_indentation(#[case] mode: &str, #[case] strategy: &str) {
-    let (mut client, _config_dir) = start(mode, strategy);
+    let (mut client, _config_dir) = start(mode, strategy, "bash");
     open(&mut client, WORKFLOW);
     let after = edited(&mut client, "textDocument/formatting", &json!({}), WORKFLOW);
     assert_eq!(after, WORKFLOW_FORMATTED);
@@ -159,6 +176,23 @@ fn e2e_a_formatted_yaml_block_keeps_its_indentation(#[case] mode: &str, #[case] 
         edited(&mut client, "textDocument/formatting", &json!({}), &again),
         after,
         "a second run changes nothing else"
+    );
+    shutdown_client(&mut client);
+}
+
+/// Four columns are both the block's indentation and one level of the
+/// formatter's: only the block's grammar tells that `echo` was indented and
+/// that the string's line was left alone.
+#[rstest]
+#[case::preferred("reindent", "preferred")]
+#[case::by_line("reindent-by-line", "preferred")]
+#[case::pipeline("reindent", "concatenated")]
+fn e2e_a_line_of_a_string_stays_where_it_is(#[case] mode: &str, #[case] strategy: &str) {
+    let (mut client, _config_dir) = start(mode, strategy, "lua");
+    open(&mut client, STRING);
+    assert_eq!(
+        edited(&mut client, "textDocument/formatting", &json!({}), STRING),
+        STRING_FORMATTED
     );
     shutdown_client(&mut client);
 }

@@ -243,7 +243,12 @@ fn keep_shared_indentation(
     }
     let applied =
         AppliedEdits::new(virtual_content, &edits).ok_or(IndentationLost::EditsOverlap)?;
-    let restored = restore_shared_indentation(virtual_content, ahead, &applied.formatted)?;
+    let restored = restore_shared_indentation(
+        virtual_content,
+        ahead,
+        &applied.formatted,
+        &|text, indentations| offset.grammar()?.indentation_owners(text, indentations),
+    )?;
     let leaves_the_first_line =
         |edit: &TextEdit| edit.range.start.line == 0 && edit.range.end.line > 0;
     if restored == applied.formatted && !edits.iter().any(leaves_the_first_line) {

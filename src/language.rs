@@ -1,3 +1,4 @@
+mod block_grammar;
 pub(crate) mod config_store;
 pub(crate) mod coordinator;
 pub(crate) mod events;
@@ -18,6 +19,7 @@ pub(crate) mod query_predicates;
 pub(crate) mod query_store;
 pub(crate) mod registry;
 
+pub(crate) use block_grammar::BlockGrammar;
 pub(crate) use coordinator::LanguageCoordinator;
 pub(crate) use events::{LanguageEvent, LanguageLogLevel};
 pub(crate) use parser_pool::DocumentParserPool;

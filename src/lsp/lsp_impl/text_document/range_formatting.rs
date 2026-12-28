@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{DocumentRangeFormattingParams, NumberOrString, Range, TextEdit};
 
+use crate::language::BlockGrammar;
 use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::{
     dispatch_preferred, dispatch_preferred_with_tokens, mint_region_progress_source,
@@ -281,10 +282,13 @@ impl Kakehashi {
                 let pool = Arc::clone(&pool);
                 let options = options.clone();
                 let region_cancel_rx = cancel_state.derive_receiver();
+                let grammar =
+                    BlockGrammar::new(&self.language, &region_ctx.resolved.injection_language);
 
                 outer_join_set.spawn(async move {
                     let send = move |t: crate::lsp::aggregation::server::FanOutTask| {
                         let options = options.clone();
+                        let offset = t.offset.clone().with_grammar(grammar.clone());
                         async move {
                             // The covering path may issue BOTH a formatting and
                             // a rangeFormatting request; capture the per-task
@@ -307,7 +311,7 @@ impl Kakehashi {
                                         &t.uri,
                                         &t.injection_language,
                                         &t.region_id,
-                                        t.offset.clone(),
+                                        offset.clone(),
                                         &t.virtual_content,
                                         options.clone(),
                                         t.upstream_id.clone(),
@@ -327,7 +331,7 @@ impl Kakehashi {
                                     &t.uri,
                                     &t.injection_language,
                                     &t.region_id,
-                                    t.offset,
+                                    offset,
                                     &t.virtual_content,
                                     clipped_host_range,
                                     options,
