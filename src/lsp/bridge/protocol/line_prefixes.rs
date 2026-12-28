@@ -55,76 +55,35 @@ impl LinePrefixes {
         prefix_of(&self.other_lines, virtual_line)
     }
 
-    /// Read the prefixes of the region `virtual_content` was taken from:
-    /// `byte_range` of `host_text`, whose lines start `columns` wide (UTF-16)
-    /// into the host's.
-    ///
-    /// Every line of the region must be the host's own line behind its
-    /// prefix, character for character, and nothing but a prefix may follow
-    /// the last one inside `byte_range` (a closing fence's). A child excluded
-    /// in the middle of a line, or a host text the region was not read from,
-    /// fails that: the excluded text is then no line prefix, and a line added
-    /// next to it may tear it from what it belongs to. That answers `None`,
-    /// as does a line behind any other text — a comment leader or an escape a
-    /// query left out, a delimiter the region opens after. Every line having
-    /// the same one says nothing either: in a string whose lines all open
-    /// with an excluded `\t`, the escape is text of each line.
+    /// The prefixes of a region, or `None` when its lines show nothing to go
+    /// by: the region cannot be read ([`RegionLines::read`]), or has text of
+    /// the host's own ahead of any line or behind the last one — a comment
+    /// leader or an escape a query left out, a delimiter the region opens
+    /// after. A line added next to it may tear it from what it belongs to.
+    /// Every line having the same one says nothing either: in a string whose
+    /// lines all open with an excluded `\t`, the escape is text of each line.
     fn read(
         host_text: &str,
         byte_range: Range<usize>,
         virtual_content: &str,
         columns: &[u32],
     ) -> Option<Self> {
-        let host_line_start = host_text
-            .get(..byte_range.start)?
-            .rfind(['\n', '\r'])
-            .map_or(0, |line_break| line_break + 1);
-        let mut has_lone_cr = host_text[..host_line_start].ends_with('\r');
-        let mut host_lines = lsp_lines(&host_text[host_line_start..]);
-        let mut at = host_line_start;
+        let region = RegionLines::read(host_text, byte_range, virtual_content, columns)?;
+        if !region.stands_behind_containers() {
+            return None;
+        }
         let mut text_prefixes: HashSet<&str> = HashSet::new();
         // By line: its prefix, and whether it has nothing behind it.
         let mut blank_lines: Vec<(u32, &str, bool)> = Vec::new();
-        for (line, (text, line_break)) in (0u32..).zip(lsp_lines(virtual_content)) {
-            let column = columns.get(line as usize).copied().unwrap_or(0);
-            let is_last = line_break.is_empty();
-            if is_last && text.is_empty() && column == 0 {
-                // The region ends with a line break. The host's line behind
-                // it is not a line of the region — but with no line of text
-                // ahead of it, its column is all there is to keep a text
-                // from being put at its start.
-                if text_prefixes.is_empty() {
-                    blank_lines.push((line, "", true));
-                }
-                break;
+        for (line, region_line) in (0u32..).zip(&region.lines) {
+            if !region_line.is_blank() {
+                text_prefixes.insert(region_line.prefix);
+            } else if text_prefixes.is_empty() || !region_line.is_behind_the_region() {
+                // The host's line behind the region is not a line of it — but
+                // with no line of text ahead of it, its column is all there is
+                // to keep a text from being put at its start.
+                blank_lines.push((line, region_line.prefix, region_line.text.is_empty()));
             }
-            let (host_line, host_break) = host_lines.next()?;
-            let (prefix, rest) = split_at_column(host_line, column)?;
-            let is_the_hosts = if is_last {
-                rest.starts_with(text)
-            } else {
-                rest == text && host_break == line_break
-            };
-            if !is_the_hosts || !is_container_prefix(prefix) {
-                return None;
-            }
-            has_lone_cr |= line_break == "\r";
-            if text.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
-                blank_lines.push((line, prefix, text.is_empty()));
-            } else {
-                text_prefixes.insert(prefix);
-            }
-            at += prefix.len() + text.len() + line_break.len();
-        }
-        // Empty, unless the region's last line break is followed by the
-        // prefix of the host's next line.
-        let behind = host_text.get(at..byte_range.end)?;
-        if !(behind.is_empty()
-            || virtual_content.ends_with(['\n', '\r'])
-                && is_container_prefix(behind)
-                && !behind.contains(['\n', '\r']))
-        {
-            return None;
         }
         // A line of text with nothing ahead of it is in no container: nothing
         // says that a blank line lacks something either.
@@ -133,17 +92,13 @@ impl LinePrefixes {
         }
         // Without a line of text, any prefix there is shows the container.
         if text_prefixes.is_empty()
-            && behind.is_empty()
+            && region.behind.is_empty()
             && blank_lines.iter().all(|(_, prefix, _)| prefix.is_empty())
         {
             return None;
         }
 
-        let mut distinct = text_prefixes.iter().copied();
-        let uniform = match (distinct.next(), distinct.next()) {
-            (Some(prefix), None) if !has_lone_cr => Some(prefix),
-            _ => None,
-        };
+        let uniform = region.added_line_prefix().filter(|_| !region.has_lone_cr);
         // Looked up by the beginnings of `own`: a region can have as many
         // prefixes as lines.
         let begins_with_one = |own: &str| {
@@ -185,6 +140,176 @@ impl LinePrefixes {
                 .collect(),
             other_lines: Vec::new(),
         }
+    }
+}
+
+/// The lines of an injection region, each with the host text ahead of it.
+#[derive(Debug)]
+pub(super) struct RegionLines<'a> {
+    /// At least one, as a text has.
+    pub(super) lines: Vec<RegionLine<'a>>,
+    /// The rest of the host's text inside the region's range, behind the last
+    /// line: a closing fence's prefix, or text a query left out.
+    behind: &'a str,
+    /// Whether a lone CR ends a line of the region or the one ahead of it.
+    has_lone_cr: bool,
+    /// Whether every line has a column of its own. Otherwise only the first
+    /// one starts inside a line of the host's.
+    pub(super) has_line_prefixes: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct RegionLine<'a> {
+    pub(super) prefix: &'a str,
+    pub(super) text: &'a str,
+    line_break: &'a str,
+}
+
+impl<'a> RegionLines<'a> {
+    /// Read the lines of the region `virtual_content` was taken from:
+    /// `byte_range` of `host_text`, whose lines start `columns` wide (UTF-16)
+    /// into the host's.
+    ///
+    /// Every line of the region must be the host's own line behind its
+    /// prefix, character for character. A child excluded in the middle of a
+    /// line, or a host text the region was not read from, fails that and
+    /// answers `None`: the excluded text is then no line prefix.
+    pub(super) fn read(
+        host_text: &'a str,
+        byte_range: Range<usize>,
+        virtual_content: &'a str,
+        columns: &[u32],
+    ) -> Option<Self> {
+        let host_line_start = host_text
+            .get(..byte_range.start)?
+            .rfind(['\n', '\r'])
+            .map_or(0, |line_break| line_break + 1);
+        let mut has_lone_cr = host_text[..host_line_start].ends_with('\r');
+        let mut host_lines = lsp_lines(&host_text[host_line_start..]);
+        let mut at = host_line_start;
+        let mut lines = Vec::new();
+        for (text, line_break) in lsp_lines(virtual_content) {
+            let column = columns.get(lines.len()).copied().unwrap_or(0);
+            let is_last = line_break.is_empty();
+            let (host_line, host_break) = host_lines.next()?;
+            let (prefix, rest) = split_at_column(host_line, column)?;
+            let is_the_hosts = if is_last {
+                rest.starts_with(text)
+            } else {
+                rest == text && host_break == line_break
+            };
+            if !is_the_hosts {
+                return None;
+            }
+            has_lone_cr |= line_break == "\r";
+            at += prefix.len() + text.len() + line_break.len();
+            lines.push(RegionLine {
+                prefix,
+                text,
+                line_break,
+            });
+        }
+        Some(Self {
+            lines,
+            behind: host_text.get(at..byte_range.end)?,
+            has_lone_cr,
+            has_line_prefixes: columns.len() > 1,
+        })
+    }
+
+    /// Whether the region opens in the middle of a host line, after a
+    /// delimiter (a Nix `''`): its leading line break is then the host's
+    /// layout. A nested fence of one line that nothing closes has one column
+    /// as well, but opens at a line's start behind its prefix.
+    pub(super) fn open_after_a_delimiter(&self) -> bool {
+        !self.has_line_prefixes && !self.open_behind_a_prefix()
+    }
+
+    /// Whether what is ahead of the first line is a prefix, made of markers
+    /// and indentation. A region with one column that opens with a line break
+    /// is behind a delimiter whatever it looks like: the `>` that ends a tag
+    /// can be on a line of its own.
+    pub(super) fn open_behind_a_prefix(&self) -> bool {
+        let first = &self.lines[0];
+        is_container_prefix(first.prefix)
+            && (self.has_line_prefixes || first.prefix.is_empty() || !first.is_blank())
+    }
+
+    /// The prefix a line added to the region takes.
+    ///
+    /// - Where every line has a column of its own, the one all lines of text
+    ///   have. `None` when there is no line of text, they do not agree, or
+    ///   the host has text of its own ahead of a line.
+    /// - Where only the first line starts inside one of the host's, what is
+    ///   ahead of it if that is a prefix ([`Self::open_behind_a_prefix`]),
+    ///   and otherwise an empty one: it is a delimiter's line.
+    ///
+    /// Always `None` when the host has text of its own behind the last line.
+    pub(super) fn added_line_prefix(&self) -> Option<&'a str> {
+        if self.has_line_prefixes {
+            return self
+                .shared_prefix()
+                .filter(|_| self.stands_behind_containers());
+        }
+        if !self.ends_behind_a_prefix() {
+            return None;
+        }
+        Some(if self.open_behind_a_prefix() {
+            self.lines[0].prefix
+        } else {
+            ""
+        })
+    }
+
+    /// What the host has ahead of every line of text, of whatever kind, or
+    /// `None` when that differs or there is no line of text.
+    pub(super) fn shared_prefix(&self) -> Option<&'a str> {
+        let mut prefixes = self
+            .lines
+            .iter()
+            .filter(|line| !line.is_blank())
+            .map(|line| line.prefix);
+        let prefix = prefixes.next()?;
+        prefixes.all(|other| other == prefix).then_some(prefix)
+    }
+
+    /// Whether nothing but container markers and indentation stands ahead of
+    /// the region's lines and behind its last one.
+    fn stands_behind_containers(&self) -> bool {
+        self.has_container_prefixes() && self.ends_behind_a_prefix()
+    }
+
+    /// Whether nothing but container markers and indentation stands ahead of
+    /// the region's lines.
+    pub(super) fn has_container_prefixes(&self) -> bool {
+        self.lines
+            .iter()
+            .all(|line| is_container_prefix(line.prefix))
+    }
+
+    /// Whether the region's range holds nothing behind its last line, unless
+    /// that is the prefix of the host's next line behind a line break.
+    fn ends_behind_a_prefix(&self) -> bool {
+        let ends_with_a_line_break = matches!(
+            self.lines.as_slice(),
+            [_, .., last] if last.text.is_empty()
+        );
+        self.behind.is_empty()
+            || ends_with_a_line_break
+                && is_container_prefix(self.behind)
+                && !self.behind.contains(['\n', '\r'])
+    }
+}
+
+impl RegionLine<'_> {
+    pub(super) fn is_blank(&self) -> bool {
+        is_blank(self.text)
+    }
+
+    /// Whether this is not a line of the region, but the host's next one: the
+    /// region ends with a line break, and with it where that line starts.
+    fn is_behind_the_region(&self) -> bool {
+        self.line_break.is_empty() && self.text.is_empty() && self.prefix.is_empty()
     }
 }
 
@@ -260,8 +385,13 @@ fn split_at_column(line: &str, column: u32) -> Option<(&str, &str)> {
     Some(line.split_at(line.len() - chars.as_str().len()))
 }
 
+/// Whether nothing but spaces and tabs is on `line`.
+pub(super) fn is_blank(line: &str) -> bool {
+    line.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
 /// Whether `text` is made of container markers and indentation alone.
-pub(crate) fn is_container_prefix(text: &str) -> bool {
+pub(super) fn is_container_prefix(text: &str) -> bool {
     text.chars().all(|c| c == '>' || c.is_whitespace())
 }
 

@@ -138,31 +138,74 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
 
 4. **Region full-replacement output.** After the last server, the pipeline emits
    a **single `TextEdit` that replaces the entire region** with the final text
-   (range = whole virtual document, translated to host coordinates via the region
-   offset). It does **not** attempt to compute a minimal diff. This keeps the LSP
-   output trivially non-overlapping and avoids needing a text-edit-composition or
-   diff utility. Because the replacement spans multiple lines, the host
+   (range = whole virtual document, translated to host coordinates). It does
+   **not** attempt to compute a minimal diff. This keeps the LSP output trivially
+   non-overlapping and avoids needing a text-edit-composition or diff utility.
+   Because the replacement spans multiple lines, the host
    translation
    **must re-apply the region's host prefix/indentation to every output line** —
    not just the first line's offset. The virtual `newText` starts
    at column 0 of the embedded language, so emitting it verbatim would strip those
-   prefixes and corrupt blockquoted/indented injections. (The per-edit path
-   of `preferred` formatting gives each edit its line prefixes by a rule of
-   its own, language-server-bridge-request-strategies "Line prefixes in
-   edits"; the pipeline has one whole-region text to prefix instead.)
-   The host prefix is tracked **per line** (`RegionOffset::columns`) and
-   can differ line to line (e.g. nested blockquote levels). When the formatter
-   preserves the line count, each output line takes its original per-line offset
-   (a 1:1 mapping). When the formatter changes the line count, new lines have no
-   original counterpart and — since the pipeline computes no diff/alignment — the
-   **region's common prefix** is applied to them — the longest leading host
-   prefix shared by every line of the region (its lines' LCP, equivalently the
-   narrowest per-line `RegionOffset` column). This is exact for the usual
-   uniform-prefix injection (single-level indentation, or a uniform `> `) and is a
-   documented limitation for the rare region whose per-line prefixes genuinely
-   differ across a line-count change. On **empty** output lines the prefix's
-   trailing whitespace is trimmed (emit `>` not `> `, and leave a space-only prefix
-   off entirely) so the pipeline does not introduce trailing-whitespace violations.
+   prefixes and corrupt blockquoted/indented injections.
+
+   What a line prefix is, and that a region is made of the host's own lines
+   behind their prefixes, is read as for every other edit
+   (language-server-bridge-request-strategies "Line prefixes in edits"). A
+   region that is not — a query left out something in the middle of a line, such
+   as a Make recipe's `$(T)` — is left unformatted, for the replacement would
+   overwrite that text. Text left out ahead of every line or behind the last one
+   stays where it is, but the number of lines must stay the same — or become one,
+   where the text is behind. Ahead of the first line alone it is a delimiter's
+   line, and lines are added after it.
+   How the prefixes are put back is the pipeline's own, because every line of the
+   result is known here and an edit of a server's own tells only its part:
+
+   - **The line count is unchanged**: each line keeps the prefix of the line it
+     replaces, whether or not the region's lines have the same one. But a list
+     item leaves its blank lines without indentation, and a blockquote may write
+     `>` for `> `. So where prefixes are left out of every line, text that lands
+     on a blank line takes the prefix of an added line instead, unless the blank
+     line's own begins with the one all lines of text share. Where they do not
+     share one, the region is left unformatted; whitespace landing there is no
+     reason for that.
+   - **The line count changed**: the pipeline computes no diff/alignment, so
+     nothing tells which lines were added. Every line takes the prefix of an added
+     line: the one all lines of text share, made of `>` markers and indentation
+     only. Where they do not share one, the region is left unformatted, unless
+     the result has one line of content and the first one held text: its prefix
+     is in the host. Their longest common beginning would be shorter than what
+     some of them have, and can end the container: lines behind `> ` and ` > `
+     have no beginning in common.
+   - **An empty line** takes its prefix without trailing whitespace (`>`, or
+     nothing in a list item), so the pipeline does not introduce
+     trailing-whitespace violations. The last line keeps it whole where the
+     region ends in the middle of a host line: the host's text follows.
+   - **The first line** has its prefix in the host already, ahead of the replaced
+     range. The range is drawn out over it only where the line needs another one:
+     text on a blank line behind a shorter prefix, an empty line, or nothing left
+     of the region, where the prefix would end up ahead of the closing fence's.
+
+   A result that would pull the host's line behind the region up onto a line of
+   text leaves the region unformatted too. That is whitespace alone without a
+   final line break and what followed it, ahead of a closing fence. And it is
+   nothing at all where only the first line has host text ahead of it, or where
+   that is other text than markers and indentation: code would move into the
+   comment that a region was read from.
+
+   A region of which only the first line starts inside a host line (one column
+   offset) has no prefix on the others. The text ahead of it is a delimiter's
+   line, which is not repeated — unless it is made of markers and indentation: a
+   nested fence of one line which nothing closes, say, or a recipe behind its tab.
+   A region that opens with a line break is behind a delimiter even then: a tag
+   can end with a `>` on a line of its own.
+
+   **Known limit:** a query can include the prefixes in a nested region (an HTML
+   block in a list item). The formatters then see the container's indentation on
+   every line but the first, as if it were the text's own, and may take it away.
+   Lines are added behind the first one's prefix, but where the line count stays
+   the same they are written as formatted, and can leave the container. The result
+   does not tell which lines lost the indentation and which never had it to lose
+   (the content of a `<pre>`), so it cannot be put back afterwards.
 
 5. **Range formatting stays on `preferred`.** Although `textDocument/rangeFormatting`
    shares this aggregation config (it resolves `strategy`/`priorities` under the
@@ -185,10 +228,11 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    aborts the pipeline or discards earlier successful steps. The emitted edit
    therefore reflects whatever steps succeeded, degrading to a no-op edit only
    when every server failed or the text is unchanged; it never falls back to
-   throwing away formatting already produced. This mirrors the partial-results
-   philosophy of ls-bridge-server-pool-coordination (return what succeeded rather
-   than fail the whole request). Each step's deadline is the **remaining** share
-   of the overall pipeline budget (`overall − elapsed`), not a fixed per-step
+   throwing away formatting already produced. (One exception is not a failure of a
+   server: a result that cannot be put back into the host, point 4.) This mirrors
+   the partial-results philosophy of ls-bridge-server-pool-coordination (return
+   what succeeded rather than fail the whole request). Each step's deadline is
+   the **remaining** share of the overall pipeline budget (`overall − elapsed`), not a fixed per-step
    timeout, so a slow early step cannot let the cumulative latency overrun the
    client's request timeout — it just exhausts the budget and the rest are
    skipped. Below a small floor (e.g. < 50 ms remaining) the pipeline skips the
@@ -379,9 +423,8 @@ slices (issue #340) closed the rest:
 - capability-based full → `rangeFormatting` fallback (Decision point 3.2),
   including keeping a capable server's `null` ("already formatted",
   `Some(vec![])`) distinct from a missing provider;
-- per-line host prefix re-application on multi-line output, with the region
-  LCP on line-count changes and trailing-whitespace trimming on empty lines
-  (Decision point 4);
+- per-line host prefix re-application on multi-line output, with trailing
+  whitespace trimmed on empty lines (Decision point 4);
 - the per-step remaining-budget timeout (5s whole-pipeline bound, the
   explicit per-request aggregation timeout from
   ls-bridge-server-pool-coordination) with best-effort `$/cancelRequest`

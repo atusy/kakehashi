@@ -51,7 +51,7 @@ use crate::lsp::aggregation::server::{
 };
 use crate::lsp::bridge::{
     ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, RequestText,
-    ResolvedServerConfig, UpstreamId, VirtualDocumentUri, translate_virtual_range_to_host,
+    ResolvedServerConfig, UpstreamId, VirtualDocumentUri, region_replacement,
 };
 use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
 use crate::lsp::lsp_impl::text_document::{
@@ -305,12 +305,6 @@ impl Kakehashi {
         // Outer JoinSet: one task per injection region, all in parallel
         let mut outer_join_set: JoinSet<Option<Vec<TextEdit>>> = JoinSet::new();
 
-        // Shared host-text position mapper for prefix extraction, built at
-        // most once per request: constructing it is O(document size), so
-        // rebuilding per region would make many-region documents quadratic.
-        // Lazy because only concatenated-plan regions need it.
-        let mut host_mapper: Option<crate::text::PositionMapper> = None;
-
         // Shared client progress: a formatting request fans out over several
         // injection regions, so the preferred-branch regions share ONE
         // aggregator + ONE teardown guard. The aggregator's winner rule shows
@@ -423,23 +417,7 @@ impl Kakehashi {
                 );
             }
             let pipeline = match pipeline {
-                RegionFormatPlan::Concatenated(servers) => {
-                    // Capture the region's per-line host prefixes now, while
-                    // the host snapshot is at hand: the pipeline's whole-region
-                    // replacement must re-apply them to its multi-line output
-                    // (Decision point 4, `reapply_host_line_prefixes`).
-                    let virtual_line_count = lsp_line_count(&region_ctx.resolved.virtual_content);
-                    let mapper = host_mapper
-                        .get_or_insert_with(|| crate::text::PositionMapper::new(snapshot.text()));
-                    let host_line_prefixes = extract_host_line_prefixes(
-                        mapper,
-                        snapshot.text(),
-                        region_ctx.resolved.region.line_range.start,
-                        &region_ctx.resolved.line_column_offsets,
-                        virtual_line_count,
-                    );
-                    Some((servers, host_line_prefixes))
-                }
+                RegionFormatPlan::Concatenated(servers) => Some(servers),
                 RegionFormatPlan::Preferred => None,
                 RegionFormatPlan::Skip | RegionFormatPlan::Disabled => unreachable!(),
             };
@@ -465,13 +443,12 @@ impl Kakehashi {
             let request_error_sink = cancel_state.request_error_sink.clone();
 
             outer_join_set.spawn(async move {
-                if let Some((servers, host_line_prefixes)) = pipeline {
+                if let Some(servers) = pipeline {
                     dispatch_concatenated_formatting(
                         &region_ctx,
                         pool.clone(),
                         options,
                         servers,
-                        host_line_prefixes,
                         region_cancel_rx,
                         request_error_sink,
                     )
@@ -926,7 +903,8 @@ async fn dispatch_preferred_formatting(
 /// content — each server formats the previous server's output — then collapses
 /// the final text into a single host-coordinate region-replacement edit. When
 /// the final text is byte-identical to the region's original content (no step
-/// changed anything, or the changes round-tripped), contributes no edit.
+/// changed anything, or the changes round-tripped), or cannot be put back into
+/// the host ([`region_replacement`]), contributes no edit.
 ///
 /// Each step targets a unique scratch virtual document ([`scratch_region_id`]),
 /// so the bridge always sends a fresh `didOpen` carrying the current
@@ -972,23 +950,10 @@ async fn dispatch_concatenated_formatting(
     // The effective (configured, deduped, order-preserving) priority list,
     // computed by the caller — which also gates entry on it being non-empty.
     server_names: Vec<String>,
-    // Per-line host prefixes of the region (caller extracts them from the
-    // host snapshot), re-applied to the final multi-line output (Decision
-    // point 4, `reapply_host_line_prefixes`).
-    host_line_prefixes: Vec<String>,
     cancel_rx: Option<CancelReceiver>,
     request_error_sink: RequestErrorSink,
 ) -> Option<Vec<TextEdit>> {
-    let offset = RegionOffset::with_per_line_offsets(
-        region_ctx.resolved.region.line_range.start,
-        region_ctx.resolved.line_column_offsets.clone(),
-    );
     let original_virtual = region_ctx.resolved.virtual_content.clone();
-    // Precompute the host replacement range now, while we still hold
-    // `original_virtual`, so it can be moved into the pipeline below without a
-    // second clone. An unresolvable end position means we emit no edit (bounded
-    // -range safety) — so bail before doing any downstream work.
-    let replacement_range = region_replacement_range(&original_virtual, &offset)?;
     let injection_language = region_ctx.resolved.injection_language.clone();
     let region_id = region_ctx.resolved.region.region_id.clone();
     let uri = region_ctx.uri.clone();
@@ -1214,7 +1179,7 @@ async fn dispatch_concatenated_formatting(
                     // coordinates, but the pipeline applies them to the *virtual*
                     // accumulated text, so request a fresh virtual-coordinate
                     // result by passing the zero offset for the response transform.
-                    // The region offset is only re-applied once, when the final
+                    // The host's prefixes are only put back once, when the final
                     // text is collapsed into the host replacement edit below.
                     //
                     // Per-step host-transform interaction: `send_formatting_request`
@@ -1226,9 +1191,8 @@ async fn dispatch_concatenated_formatting(
                     // step's own current text, those edits come back already
                     // EOF-clamped and host-translated by a zero offset — i.e. still
                     // in virtual coordinates relative to `current_text` — so applying
-                    // them to the virtual accumulated text is correct. The single
-                    // real region-offset translation happens once in the precomputed
-                    // `region_replacement_range`.
+                    // them to the virtual accumulated text is correct. The host's
+                    // coordinates come in once, in `region_replacement`.
                     // (`apply_text_edits` does its own clamping as a general safety
                     // net, independent of this transform.)
                     let send_result = if step_request == PipelineStepRequest::Full {
@@ -1253,10 +1217,8 @@ async fn dispatch_concatenated_formatting(
                         // WholeRegionRange (Skip already returned above): the
                         // range-only server formats the entire region, expressed
                         // as a range over the step's current text. With the zero
-                        // offset, host and virtual coordinates coincide, so the
-                        // whole-region replacement range doubles as the request
-                        // range.
-                        match region_replacement_range(&current_text, &RegionOffset::new(0, 0)) {
+                        // offset, host and virtual coordinates coincide.
+                        match whole_text_range(&current_text) {
                             Some(whole_region) => {
                                 pool.send_range_formatting_request(
                                     &server_name,
@@ -1396,16 +1358,21 @@ async fn dispatch_concatenated_formatting(
         return None;
     }
 
-    let final_text = pipeline_region_text(
-        &region_ctx.resolved.virtual_content,
-        &final_text?,
-        &offset,
-        &host_line_prefixes,
-    )?;
-    Some(vec![TextEdit {
-        range: replacement_range,
-        new_text: final_text,
-    }])
+    match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text?) {
+        Ok(edit) => edit.map(|edit| vec![edit]),
+        Err(_) => {
+            log::warn!(
+                target: "kakehashi::formatting",
+                "dropped the concatenated formatting of the {} region at line {} of {}: \
+                 a line needs a host prefix that is not known, or host text beside or \
+                 behind the region would be overwritten or moved",
+                escape_terminal_controls(&region_ctx.resolved.injection_language),
+                region_ctx.resolved.region.line_range.start + 1,
+                region_ctx.uri,
+            );
+            None
+        }
+    }
 }
 
 /// A scratch virtual document opened during a concatenated-formatting run that
@@ -1609,271 +1576,15 @@ fn scratch_region_id(region_id: &str, run: usize, step: usize) -> String {
     format!("{region_id}{marker}{run}-{step}")
 }
 
-/// Compute the host-coordinate `Range` that the concatenated pipeline's single
-/// whole-region replacement edit spans.
-///
-/// The range covers the whole *original* virtual document (`(0,0)` through the
-/// end of `original_virtual`), translated to host coordinates via the region
-/// [`RegionOffset`]. Emitting one whole-region edit keeps the LSP output
-/// trivially non-overlapping (concatenated-formatting-pipeline Decision point 4).
-///
-/// Returns `None` when the virtual end position cannot be resolved, rather than
-/// fabricating an unbounded range. `byte_to_position` should always succeed for
-/// the document's own length, but if it ever returns `None` (a mapper bug or
-/// corrupt content), emitting a `u32::MAX`/`u32::MAX` range would translate into
-/// a host edit spanning essentially the whole file — silently corrupting it. We
-/// emit no edit for that region instead, which is the safe degradation.
-///
-/// The replacement's `new_text` is built by [`reapply_host_line_prefixes`],
-/// which restores the host prefix on every continuation line (Decision
-/// point 4); this function only provides the range.
-fn region_replacement_range(original_virtual: &str, offset: &RegionOffset) -> Option<Range> {
-    // Virtual end position = the position one past the last byte (EOF), derived
-    // via the shared PositionMapper from `original_virtual.len()` so line-ending
-    // handling (incl. `\r\n`) and UTF-16 column math stay consistent with the rest
-    // of the codebase. Computed from the original virtual text *before* it is
-    // moved into the pipeline, so the pipeline takes ownership without a second
-    // clone.
-    let end = crate::text::PositionMapper::new(original_virtual)
-        .byte_to_position(original_virtual.len())?;
-
-    let mut range = Range {
-        start: Position {
-            line: 0,
-            character: 0,
-        },
+/// The range of all of `text`: from its start to the position past its last
+/// character. `None` when that position cannot be resolved, which it always
+/// can for a valid text: a made-up end would span more than the text.
+fn whole_text_range(text: &str) -> Option<Range> {
+    let end = crate::text::PositionMapper::new(text).byte_to_position(text.len())?;
+    Some(Range {
+        start: Position::default(),
         end,
-    };
-    translate_virtual_range_to_host(&mut range, offset);
-    Some(range)
-}
-
-/// Extract the host-text prefix of every line of an injection region.
-///
-/// `prefixes[i]` is the host text that precedes the region's content on
-/// virtual line `i` — the blockquote `> ` markers and/or indentation that the
-/// injection extraction stripped. `line_column_offsets` carries the UTF-16
-/// column where content starts on each line (`ResolvedInjection`
-/// semantics: a single-entry list means only line 0 is offset; missing
-/// entries default to column 0, i.e. no prefix).
-///
-/// An unresolvable position (stale offsets racing a host edit) degrades to an
-/// empty prefix for that line rather than failing the whole region — the same
-/// saturating posture the position translation code takes.
-///
-/// `mapper` must be built over the same `host_text`; the caller shares one
-/// mapper across all regions of a request, since constructing it is
-/// O(document size).
-fn extract_host_line_prefixes(
-    mapper: &crate::text::PositionMapper,
-    host_text: &str,
-    region_start_line: u32,
-    line_column_offsets: &[u32],
-    virtual_line_count: usize,
-) -> Vec<String> {
-    (0..virtual_line_count)
-        .map(|i| {
-            let column = line_column_offsets.get(i).copied().unwrap_or(0);
-            if column == 0 {
-                return String::new();
-            }
-            let Some(line) = u32::try_from(i)
-                .ok()
-                .and_then(|i| region_start_line.checked_add(i))
-            else {
-                return String::new();
-            };
-            let start = mapper.position_to_byte(Position { line, character: 0 });
-            let end = mapper.position_to_byte(Position {
-                line,
-                character: column,
-            });
-            // `get` instead of indexing: the offsets come from the same
-            // snapshot so they always land on char boundaries, but if that
-            // invariant were ever violated, degrading to "no prefix" beats
-            // both a panic and a fabricated misaligned prefix.
-            match (start, end) {
-                (Some(start), Some(end)) if start <= end => host_text
-                    .get(start..end)
-                    .map(str::to_string)
-                    .unwrap_or_default(),
-                _ => String::new(),
-            }
-        })
-        .collect()
-}
-
-/// The host text replacing the region after the concatenated pipeline
-/// formatted `original_virtual` into `final_text`, or `None` when the region
-/// is left as it was.
-fn pipeline_region_text(
-    original_virtual: &str,
-    final_text: &str,
-    offset: &RegionOffset,
-    host_line_prefixes: &[String],
-) -> Option<String> {
-    // A region opening mid-line, after a delimiter on its first line (a Nix
-    // `''`), has its leading line break as layout and no line prefix: the
-    // host text before it is the delimiter's line. One column offset is also
-    // the shape of a blockquoted or list-item fence ending at EOF, which
-    // opens at a line start behind its prefix; a line prefix is made of
-    // container markers and indentation only, a delimiter's line is not.
-    let opens_after_a_delimiter = offset.opens_mid_line()
-        && host_line_prefixes
-            .first()
-            .is_some_and(|text| !crate::lsp::bridge::is_container_prefix(text));
-    // Each step keeps the edge layout of its own text, but formats with a zero
-    // offset, which reads as a region opening at a line start: only the
-    // region tells whether its leading line break is layout.
-    let final_text = crate::text::edge_layout::restore_edge_layout(
-        original_virtual,
-        final_text,
-        opens_after_a_delimiter,
-    );
-    // The steps may have changed only what the restore just put back.
-    if final_text == original_virtual {
-        return None;
-    }
-    // Continuation lines must not take a delimiter's line as their prefix
-    // once the line count changes.
-    let host_line_prefixes = if opens_after_a_delimiter {
-        let mut prefixes = host_line_prefixes.to_vec();
-        if let Some(first) = prefixes.first_mut() {
-            first.clear();
-        }
-        std::borrow::Cow::Owned(prefixes)
-    } else {
-        std::borrow::Cow::Borrowed(host_line_prefixes)
-    };
-    // Decision point 4: the virtual output starts at column 0 of the embedded
-    // language, so every continuation line must re-gain its host prefix before
-    // the whole-region replacement is emitted.
-    Some(reapply_host_line_prefixes(&final_text, &host_line_prefixes))
-}
-
-/// Re-apply the region's host per-line prefixes to the pipeline's final text
-/// (concatenated-formatting-pipeline Decision point 4).
-///
-/// The whole-region replacement range starts *after* the first line's host
-/// prefix, but every later line of `new_text` lands at host column 0 — so
-/// without this step a blockquoted/indented injection loses its `> ` markers
-/// or indentation on every continuation line.
-///
-/// - **Line count preserved** (output lines == region lines): each output
-///   line `i` re-gains its own original prefix `host_line_prefixes[i]` — a
-///   1:1 mapping, exact even when prefixes differ per line (nested
-///   blockquotes).
-/// - **Line count changed**: the pipeline computes no diff/alignment, so
-///   every continuation line takes the region's longest common prefix — exact
-///   for the usual uniform-prefix region, a documented limitation otherwise.
-///   The LCP excludes trailing empty-prefix entries: a region whose content
-///   ends with `\n` carries a synthetic final line bucket whose host prefix
-///   belongs to the line *after* the replacement range, and including its
-///   empty prefix would collapse the LCP to `""` for uniformly prefixed
-///   blockquotes. Symmetrically, a trailing **empty** output line stays
-///   unprefixed — it abuts the host's own prefix at the region end.
-/// - **Empty output lines** get the prefix with trailing whitespace trimmed
-///   (`>` not `> `; a space-only prefix is left off entirely) so the pipeline
-///   introduces no trailing-whitespace violations.
-fn reapply_host_line_prefixes(final_text: &str, host_line_prefixes: &[String]) -> String {
-    let lines: Vec<_> = crate::text::lsp_lines(final_text).collect();
-    if lines.len() <= 1 {
-        // Single-line output sits entirely after the first line's host prefix.
-        return final_text.to_string();
-    }
-
-    let line_count_preserved = lines.len() == host_line_prefixes.len();
-    let lcp = if line_count_preserved {
-        ""
-    } else {
-        // A region whose content ends with '\n' carries a trailing
-        // empty-prefix entry for the synthetic line bucket after the final
-        // newline; that host line's own prefix sits OUTSIDE the replacement
-        // range (the range ends at its column 0). Including it would
-        // collapse the LCP to "" for a uniformly prefixed blockquote, so the
-        // LCP is computed over the content lines' prefixes only.
-        let mut content_prefixes = host_line_prefixes;
-        while let [rest @ .., last] = content_prefixes {
-            if !last.is_empty() {
-                break;
-            }
-            content_prefixes = rest;
-        }
-        longest_common_prefix(content_prefixes)
-    };
-
-    // Reserve for the prefixes being prepended too (slight over-reserve when
-    // empty lines get a trimmed prefix), so the string never reallocates.
-    let added_len = if line_count_preserved {
-        host_line_prefixes.iter().skip(1).map(String::len).sum()
-    } else {
-        (lines.len() - 1) * lcp.len()
-    };
-    let mut out = String::with_capacity(final_text.len() + added_len);
-    for (i, &(line, line_end)) in lines.iter().enumerate() {
-        if i > 0 {
-            let line_is_empty = line.is_empty();
-            let prefix = if line_count_preserved {
-                host_line_prefixes[i].as_str()
-            } else if line_is_empty && i == lines.len() - 1 {
-                // The trailing empty output line sits at the region end, where
-                // the host's own prefix (e.g. the closing fence's "> ") follows
-                // immediately outside the replacement range — prefixing it here
-                // would double the marker.
-                ""
-            } else {
-                lcp
-            };
-            // Empty output lines take the prefix with trailing whitespace
-            // trimmed so the pipeline introduces no trailing-whitespace
-            // violations.
-            if line_is_empty {
-                out.push_str(prefix.trim_end());
-            } else {
-                out.push_str(prefix);
-            }
-        }
-        out.push_str(line);
-        out.push_str(line_end);
-    }
-    out
-}
-
-/// The number of LSP lines in `text` (1 for empty text): one more than its
-/// line ends, as [`crate::text::lsp_lines`] splits them, counted without collecting.
-fn lsp_line_count(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    1 + bytes
-        .iter()
-        .enumerate()
-        .filter(|&(index, &byte)| {
-            byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
-        })
-        .count()
-}
-
-/// Longest common prefix of all strings, on char boundaries. Empty input or
-/// any empty string yields the empty prefix. Returns a slice of the first
-/// string (the prefix is by definition a substring of it), so no allocation.
-fn longest_common_prefix(strings: &[String]) -> &str {
-    let mut iter = strings.iter();
-    let Some(first) = iter.next() else {
-        return "";
-    };
-    let mut prefix = first.as_str();
-    for s in iter {
-        let common_len = prefix
-            .chars()
-            .zip(s.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(a, _)| a.len_utf8())
-            .sum();
-        prefix = &prefix[..common_len];
-        if prefix.is_empty() {
-            break;
-        }
-    }
-    prefix
+    })
 }
 
 /// Sort `edits` in place by `range.start` (line, then character).
@@ -2652,348 +2363,13 @@ mod tests {
         );
     }
 
-    // ==========================================================================
-    // reapply_host_line_prefixes / extract_host_line_prefixes
-    // (concatenated-formatting-pipeline Decision point 4: multi-line output
-    // must re-gain the host prefix per line)
-    // ==========================================================================
-
-    /// The host prefixes of a Nix `''` string of `lines` lines opening at
-    /// `  a = /* json */ ''`: the delimiter's line, then none.
-    fn nix_prefixes(lines: usize) -> Vec<String> {
-        let mut prefixes = vec![String::new(); lines];
-        prefixes[0] = "  a = /* json */ ''".to_string();
-        prefixes
-    }
-
     #[test]
-    fn pipeline_keeps_the_leading_line_break_of_a_region_opening_mid_line() {
-        // Steps format with a zero offset, which reads as a line start, so a
-        // Nix `''` string's leading line break comes back stripped.
-        let original = "\n    {\n    }\n  ";
-
-        let text = pipeline_region_text(
-            original,
-            "{\n}\n  ",
-            &RegionOffset::new(1, 19),
-            &nix_prefixes(4),
-        );
-
-        assert_eq!(text.as_deref(), Some("\n{\n}\n  "));
-    }
-
-    #[test]
-    fn pipeline_emits_nothing_when_only_the_layout_changed() {
-        // The steps stripped a Nix `''` string's leading line break and
-        // nothing else; once restored, the region is as it was.
-        let original = "\n    {}\n  ";
-
-        let text = pipeline_region_text(
-            original,
-            "    {}\n  ",
-            &RegionOffset::new(1, 19),
-            &nix_prefixes(3),
-        );
-
-        assert_eq!(text, None);
-    }
-
-    #[test]
-    fn pipeline_prefixes_no_line_with_the_opening_delimiter_line() {
-        // The text before a Nix `''` string on its first line is no line
-        // prefix: once the line count changes, it must not repeat on every
-        // continuation line.
-        let original = "\n    {\"a\":1}\n  ";
-        let prefixes = [
-            "  a = /* json */ ''".to_string(),
-            String::new(),
-            String::new(),
-        ];
-
-        let text = pipeline_region_text(
-            original,
-            "{\n    \"a\": 1\n}\n  ",
-            &RegionOffset::new(1, 19),
-            &prefixes,
-        );
-
-        assert_eq!(text.as_deref(), Some("\n{\n    \"a\": 1\n}\n  "));
-    }
-
-    #[test]
-    fn pipeline_prefixes_the_lines_a_one_line_blockquoted_fence_grows() {
-        // A blockquoted fence with one content line has no continuation line
-        // to take the `> ` prefix from: its first line's prefix is the one.
-        let prefixes = ["> ".to_string(), String::new()];
-
-        let text = pipeline_region_text(
-            "{\"a\":1}\n",
-            "{\n    \"a\": 1\n}\n",
-            &RegionOffset::with_per_line_offsets(3, vec![2, 0]),
-            &prefixes,
-        );
-
-        assert_eq!(text.as_deref(), Some("{\n>     \"a\": 1\n> }\n"));
-    }
-
-    #[test]
-    fn pipeline_prefixes_the_lines_a_blockquoted_fence_at_eof_grows() {
-        // A blockquoted fence ending at EOF without a line break parses with
-        // no excluded children: one column offset, like a region opening
-        // mid-line. With one line, its first line's text is still its prefix.
-        let text = pipeline_region_text(
-            "{\"a\":1}",
-            "{\n    \"a\": 1\n}",
-            &RegionOffset::with_per_line_offsets(3, vec![2]),
-            &["> ".to_string()],
-        );
-
-        assert_eq!(text.as_deref(), Some("{\n>     \"a\": 1\n> }"));
-
-        // Ending with a line break adds only the synthetic line after it.
-        let text = pipeline_region_text(
-            "{\"a\":1}\n",
-            "{\n    \"a\": 1\n}\n",
-            &RegionOffset::with_per_line_offsets(3, vec![2]),
-            &["> ".to_string(), String::new()],
-        );
-
-        assert_eq!(text.as_deref(), Some("{\n>     \"a\": 1\n> }\n"));
-    }
-
-    #[test]
-    fn pipeline_keeps_the_indentation_of_a_list_fence_at_eof() {
-        // A list-item fence at EOF with trailing blank lines: one column
-        // offset, its first line's indentation its prefix.
-        let text = pipeline_region_text(
-            "{\"a\":1}\n\n",
-            "{\n    \"a\": 1\n}\n\n",
-            &RegionOffset::with_per_line_offsets(1, vec![2]),
-            &["  ".to_string(), String::new(), String::new()],
-        );
-
-        assert_eq!(text.as_deref(), Some("{\n      \"a\": 1\n  }\n\n"));
-    }
-
-    #[test]
-    fn pipeline_prefixes_no_line_of_a_one_line_script_it_grows() {
-        // A Nix string with one script line, which shfmt splits: the text
-        // before the string is the delimiter's line, not a prefix.
-        let text = pipeline_region_text(
-            "\n    if x; then y; fi\n  ",
-            "if x; then\n  y\nfi\n",
-            &RegionOffset::new(1, 19),
-            &[
-                "  b = /* bash */ ''".to_string(),
-                String::new(),
-                String::new(),
-            ],
-        );
-
-        assert_eq!(text.as_deref(), Some("\nif x; then\n  y\nfi\n  "));
-    }
-
-    #[test]
-    fn pipeline_prefixes_no_line_of_a_one_line_string_it_grows() {
-        // An inline Nix string grown to several lines: one column offset, as
-        // a fence at EOF has, but the text before it is a delimiter's line.
-        let text = pipeline_region_text(
-            "{\"a\":1}",
-            "{\n  \"a\": 1\n}",
-            &RegionOffset::new(0, 19),
-            &["  d = /* json */ ''".to_string()],
-        );
-
-        assert_eq!(text.as_deref(), Some("{\n  \"a\": 1\n}"));
-    }
-
-    #[test]
-    fn pipeline_keeps_a_blank_line_added_to_a_blockquoted_fence_at_eof() {
-        // One column offset, as a region opening mid-line has, but its
-        // content opens at a line start: the blank line is content.
-        let text = pipeline_region_text(
-            "x",
-            "\nx",
-            &RegionOffset::with_per_line_offsets(3, vec![2]),
-            &["> ".to_string()],
-        );
-
-        assert_eq!(text.as_deref(), Some("\n> x"));
-    }
-
-    #[test]
-    fn pipeline_lets_a_fence_lose_its_leading_blank_line() {
-        let text = pipeline_region_text("\nx\n", "x\n", &RegionOffset::new(1, 0), &[]);
-
-        assert_eq!(text.as_deref(), Some("x\n"));
-    }
-
-    #[test]
-    fn reapply_uses_per_line_prefixes_when_line_count_is_preserved() {
-        // 3 output lines, 3 region lines: 1:1 mapping. The first line needs no
-        // prefix (the replacement range starts after its host prefix); each
-        // later line re-gains its own original prefix.
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), "> ".to_string()];
+    fn whole_text_range_ends_behind_the_last_character() {
         assert_eq!(
-            reapply_host_line_prefixes("a\nb\nc", &prefixes),
-            "a\n> b\n> c"
+            whole_text_range("line1\nline2"),
+            Some(Range::new(Position::default(), Position::new(1, 5)))
         );
-    }
-
-    #[rstest::rstest]
-    #[case::lf("a\nb\n", "a\n> b\n")]
-    #[case::crlf("a\r\nb\r\n", "a\r\n> b\r\n")]
-    #[case::lone_cr("a\rb\n", "a\r> b\n")]
-    fn reapply_maps_prefixes_to_lsp_lines(#[case] final_text: &str, #[case] expected: &str) {
-        // The prefixes are indexed by LSP line, where a lone CR ends a line
-        // too, so the output must be split the same way to keep the mapping.
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), String::new()];
-        assert_eq!(reapply_host_line_prefixes(final_text, &prefixes), expected);
-    }
-
-    #[test]
-    fn host_line_prefix_count_follows_lsp_lines() {
-        assert_eq!(lsp_line_count("a\rb\r\nc\n"), 4);
-    }
-
-    #[test]
-    fn reapply_handles_per_line_prefixes_that_differ() {
-        // Nested blockquote: line prefixes differ per line and must be applied
-        // per line (not the first line's prefix everywhere).
-        let prefixes = vec!["> ".to_string(), "> > ".to_string(), "> ".to_string()];
-        assert_eq!(
-            reapply_host_line_prefixes("a\nb\nc", &prefixes),
-            "a\n> > b\n> c"
-        );
-    }
-
-    #[test]
-    fn reapply_uses_region_lcp_when_line_count_changes() {
-        // Formatter changed the line count (2 output lines, 3 region lines):
-        // there is no diff/alignment, so every continuation line takes the
-        // region's longest common prefix (ADR point 4).
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), "> ".to_string()];
-        assert_eq!(reapply_host_line_prefixes("a\nb", &prefixes), "a\n> b");
-        // Non-uniform prefixes: the LCP is the shared "> ".
-        let prefixes = vec!["> ".to_string(), "> > ".to_string(), "> ".to_string()];
-        assert_eq!(
-            reapply_host_line_prefixes("a\nb\nc\nd", &prefixes),
-            "a\n> b\n> c\n> d"
-        );
-    }
-
-    #[test]
-    fn reapply_lcp_ignores_trailing_synthetic_empty_prefix() {
-        // A blockquote region whose content ends with '\n' carries a trailing
-        // empty-prefix entry for the synthetic line after the final newline
-        // (its host prefix belongs to the closing-fence line, OUTSIDE the
-        // replacement range). The LCP must be computed over the content
-        // lines' prefixes only — otherwise it collapses to "" and a uniformly
-        // "> "-prefixed blockquote loses every marker on a line-count change.
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), String::new()];
-        // 4 output lines vs 3 region lines → LCP path. The trailing empty
-        // output line sits at the region end and must stay unprefixed (the
-        // host's own "> " follows it).
-        assert_eq!(
-            reapply_host_line_prefixes("a\nb\nc\n", &prefixes),
-            "a\n> b\n> c\n"
-        );
-    }
-
-    #[test]
-    fn reapply_lcp_keeps_trailing_empty_output_line_unprefixed() {
-        // Even with a uniformly non-empty prefix list, a trailing empty
-        // output line abuts the host's own prefix on the region's end line —
-        // prefixing it would double the marker (">> ```").
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), String::new()];
-        assert_eq!(reapply_host_line_prefixes("a\n", &prefixes), "a\n");
-    }
-
-    #[test]
-    fn reapply_trims_trailing_whitespace_on_empty_output_lines() {
-        // ADR point 4: an empty output line must not gain trailing whitespace —
-        // emit ">" (not "> "), and leave a space-only prefix off entirely.
-        let prefixes = vec!["> ".to_string(), "> ".to_string(), "> ".to_string()];
-        assert_eq!(reapply_host_line_prefixes("a\n\nb", &prefixes), "a\n>\n> b");
-        let prefixes = vec!["  ".to_string(), "  ".to_string(), "  ".to_string()];
-        assert_eq!(reapply_host_line_prefixes("a\n\nb", &prefixes), "a\n\n  b");
-    }
-
-    #[test]
-    fn reapply_leaves_single_line_output_verbatim() {
-        // A single-line output sits entirely after the first line's host
-        // prefix; nothing to re-apply.
-        let prefixes = vec!["> ".to_string()];
-        assert_eq!(reapply_host_line_prefixes("a", &prefixes), "a");
-    }
-
-    #[test]
-    fn reapply_is_identity_for_unprefixed_regions() {
-        // The common fenced-code-block case: every continuation line starts at
-        // host column 0, so the output passes through unchanged — both for
-        // preserved and changed line counts.
-        let prefixes = vec![String::new(), String::new()];
-        assert_eq!(reapply_host_line_prefixes("a\nb", &prefixes), "a\nb");
-        assert_eq!(reapply_host_line_prefixes("a\nb\nc", &prefixes), "a\nb\nc");
-    }
-
-    #[test]
-    fn extract_prefixes_reads_blockquote_markers_from_host_lines() {
-        // Region: python inside a blockquote, host lines 1..=2, content starts
-        // at column 2 on each line ("> " prefix).
-        let host = "before\n> x = 1\n> y = 2\nafter\n";
-        let mapper = crate::text::PositionMapper::new(host);
-        let prefixes = extract_host_line_prefixes(&mapper, host, 1, &[2, 2], 2);
-        assert_eq!(prefixes, vec!["> ".to_string(), "> ".to_string()]);
-    }
-
-    #[test]
-    fn extract_prefixes_defaults_missing_offsets_to_column_zero() {
-        // Non-blockquote regions carry a single-entry offset list (line 0
-        // only); continuation lines have no prefix.
-        let host = "# Doc\ncode line 0\ncode line 1\n";
-        let mapper = crate::text::PositionMapper::new(host);
-        let prefixes = extract_host_line_prefixes(&mapper, host, 1, &[0], 2);
-        assert_eq!(prefixes, vec![String::new(), String::new()]);
-    }
-
-    #[test]
-    fn extract_prefixes_handles_utf16_columns() {
-        // Offsets are UTF-16 code units; a multibyte prefix must slice on the
-        // correct byte boundary.
-        let host = "héllo→x = 1\n";
-        // "héllo→" is 6 UTF-16 code units (é and → are 1 each).
-        let mapper = crate::text::PositionMapper::new(host);
-        let prefixes = extract_host_line_prefixes(&mapper, host, 0, &[6], 1);
-        assert_eq!(prefixes, vec!["héllo→".to_string()]);
-    }
-
-    // ==========================================================================
-    // region_replacement_range (review: unbounded-range fallback)
-    // ==========================================================================
-
-    #[test]
-    fn region_replacement_range_resolves_end_for_valid_text() {
-        // For any valid UTF-8 region the end position is resolvable, so we get a
-        // bounded replacement range — never the old u32::MAX/u32::MAX fallback.
-        let offset = RegionOffset::new(0, 0);
-        let range = region_replacement_range("line1\nline2", &offset)
-            .expect("end position must resolve for valid text");
-        // End is the position just past the last byte: line 1, char 5 ("line2").
-        assert_eq!(range.end.line, 1);
-        assert_eq!(range.end.character, 5);
-        // Crucially, the range is bounded (no fabricated u32::MAX).
-        assert_ne!(range.end.line, u32::MAX);
-        assert_ne!(range.end.character, u32::MAX);
-    }
-
-    #[test]
-    fn region_replacement_range_handles_empty_region() {
-        // Empty region → end at (0,0), still a bounded Some(range).
-        let offset = RegionOffset::new(0, 0);
-        let range = region_replacement_range("", &offset).expect("empty region must still resolve");
-        assert_eq!(range.end.line, 0);
-        assert_eq!(range.end.character, 0);
+        assert_eq!(whole_text_range(""), Some(Range::default()));
     }
 
     #[test]

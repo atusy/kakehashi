@@ -242,8 +242,7 @@ An edit that adds, joins or removes lines there is rewritten to keep it. Each
 line it adds starts with that prefix; a line added empty usually gets it
 without its trailing whitespace (`>`, or nothing in a list item). Text put on
 one of the block's blank lines that has only that shorter prefix gets the rest
-of it. (Under the `concatenated` server strategy it does not where the line
-count stays the same: every line then keeps the prefix it had.)
+of it.
 
 A response whose edits would still corrupt the host document around the
 embedded block (escape the region, write onto the closing fence's line, or
@@ -253,6 +252,12 @@ lose content. Prefixes can be restored when the block's lines of text share one
 made of `>` markers and indentation. They cannot when all lines are blank, or
 when a line ends in a lone CR. The same rules cover range and on-type
 formatting.
+
+The `concatenated` server strategy replaces the block as a whole, so it can do
+with less: a line that ends in a lone CR is no obstacle. Neither are different
+prefixes as long as the number of lines stays the same, for each line then keeps
+the prefix it had. Only text put on a blank line of such a block is still an
+obstacle: the prefix it needs is not known.
 
 A block written right behind its marker (`>a` rather than `> a`) has the
 prefix `>`, and added lines are written the same way. Markdown counts the first

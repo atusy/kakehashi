@@ -20,9 +20,9 @@
 //! dropped WHOLE — a formatter answer is one atomic diff, so applying only
 //! its safe edits could duplicate or lose content. Unprefixed regions are
 //! exempt from the prefix rules but still subject to region containment and
-//! the fence-boundary EOL rule. (The lsp_impl concatenated pipeline has one
-//! whole-region text instead of edits, and re-applies prefixes to it by its
-//! own `reapply_host_line_prefixes`.)
+//! the fence-boundary EOL rule. (The concatenated pipeline has one
+//! whole-region text instead of edits, which `region_replacement` puts behind
+//! the prefixes.)
 
 use std::io;
 
