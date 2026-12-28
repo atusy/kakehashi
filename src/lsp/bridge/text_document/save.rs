@@ -207,6 +207,10 @@ impl LanguageServerPool {
         for region in saved_regions {
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &region.language, &region.region_id);
+            // What the peer makes of the saved text may not be in yet.
+            if self.prepare_slot(host_uri, &virtual_uri).is_some() {
+                continue;
+            }
             // Held over the check and the send, so that the connection is not
             // replaced in between.
             let Some(connections) = self.try_connections() else {
