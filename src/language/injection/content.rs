@@ -72,14 +72,14 @@ pub(crate) struct LeftOutText {
 }
 
 /// Whether some editor counts `character` as part of a word. What that is
-/// differs by editor and language, so `-` and `$` are taken along, and all
-/// that is not ASCII, such as a combining mark, but for whitespace.
+/// differs by editor and language (`-`, `.`, `/` or a combining mark can be), so
+/// only whitespace, brackets and a few separators are taken to end one.
 pub(crate) fn may_be_in_word(character: char) -> bool {
-    if character.is_ascii() {
-        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '$')
-    } else {
-        !character.is_whitespace()
-    }
+    !character.is_whitespace()
+        && !matches!(
+            character,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | ',' | ';'
+        )
 }
 
 type LeftOutFields = (u32, u32, u32, Option<Beside>, Option<Beside>, bool);
