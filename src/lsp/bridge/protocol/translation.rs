@@ -253,6 +253,23 @@ pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &Region
     translate_to_side(&mut range.end, offset, end_side);
 }
 
+/// The same for the range of an item and the `selection` in it, such as the name
+/// in a declaration. The two can end at one text left out and yet come to stand
+/// on different sides of it. LSP asks for the selection to be inside the range,
+/// so it is drawn back into it.
+pub(crate) fn translate_virtual_ranges_to_host(
+    range: &mut Range,
+    selection: &mut Range,
+    offset: &RegionOffset,
+) {
+    translate_virtual_range_to_host(range, offset);
+    translate_virtual_range_to_host(selection, offset);
+    if !offset.left_out.is_empty() && range.start <= range.end {
+        selection.start = selection.start.clamp(range.start, range.end);
+        selection.end = selection.end.clamp(range.start, range.end);
+    }
+}
+
 // =============================================================================
 // Host -> Virtual (request direction)
 // =============================================================================
@@ -401,6 +418,20 @@ mod tests {
         assert_eq!(host_text(2, 4), "cd");
         assert_eq!(host_text(0, 4), "ab$(T)cd");
         assert_eq!(host_text(4, 4), "");
+    }
+
+    /// As of a class whose name is an expansion: there is none to the server.
+    #[test]
+    fn a_selection_stays_inside_the_range_it_is_of() {
+        let (_, region) = marked_region("«class ‹$x›\ny»");
+        let mut range = Range::new(Position::new(0, 0), Position::new(0, 6));
+        let mut selection = Range::new(Position::new(0, 6), Position::new(0, 6));
+        translate_virtual_ranges_to_host(&mut range, &mut selection, &RegionOffset::of(&region));
+        assert_eq!(range, Range::new(Position::new(0, 0), Position::new(0, 6)));
+        assert_eq!(
+            selection,
+            Range::new(Position::new(0, 6), Position::new(0, 6))
+        );
     }
 
     #[test]

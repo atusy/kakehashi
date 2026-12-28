@@ -9,7 +9,9 @@
 //! definition/type_definition/implementation/declaration and references.
 
 use super::jsonrpc::response_has_jsonrpc_error;
-use super::translation::{RegionOffset, translate_virtual_range_to_host};
+use super::translation::{
+    RegionOffset, translate_virtual_range_to_host, translate_virtual_ranges_to_host,
+};
 use super::virtual_uri::VirtualDocumentUri;
 use tower_lsp_server::ls_types::{Location, LocationLink, Uri};
 
@@ -187,8 +189,11 @@ fn transform_location_link_for_goto(
     // Case 2: Same virtual URI as request → use request's context
     if uri_str == request_virtual_uri {
         link.target_uri = host_uri.clone();
-        translate_virtual_range_to_host(&mut link.target_range, offset);
-        translate_virtual_range_to_host(&mut link.target_selection_range, offset);
+        translate_virtual_ranges_to_host(
+            &mut link.target_range,
+            &mut link.target_selection_range,
+            offset,
+        );
         return link;
     }
 

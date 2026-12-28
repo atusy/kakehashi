@@ -25,7 +25,7 @@ use super::super::pool::{
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, response_has_jsonrpc_error,
     translate_host_position_to_virtual, translate_host_range_to_virtual,
-    translate_virtual_range_to_host, virtual_uri_to_lsp_uri,
+    translate_virtual_range_to_host, translate_virtual_ranges_to_host, virtual_uri_to_lsp_uri,
 };
 use super::completion::EnvelopeOffset;
 use crate::lsp::bridge::actor::RouterCleanupGuard;
@@ -646,8 +646,11 @@ fn transform_call_hierarchy_incoming_response_to_host(
                     return None;
                 }
                 call.from.uri = host_uri.clone();
-                translate_virtual_range_to_host(&mut call.from.range, &offset);
-                translate_virtual_range_to_host(&mut call.from.selection_range, &offset);
+                translate_virtual_ranges_to_host(
+                    &mut call.from.range,
+                    &mut call.from.selection_range,
+                    &offset,
+                );
                 for range in &mut call.from_ranges {
                     translate_virtual_range_to_host(range, &offset);
                 }
@@ -704,8 +707,11 @@ fn transform_call_hierarchy_outgoing_response_to_host(
                     return None;
                 }
                 call.to.uri = host_uri.clone();
-                translate_virtual_range_to_host(&mut call.to.range, &offset);
-                translate_virtual_range_to_host(&mut call.to.selection_range, &offset);
+                translate_virtual_ranges_to_host(
+                    &mut call.to.range,
+                    &mut call.to.selection_range,
+                    &offset,
+                );
                 true
             } else {
                 false
@@ -777,8 +783,11 @@ fn transform_call_hierarchy_prepare_response_to_host(
                     return None;
                 }
                 item.uri = host_uri.clone();
-                translate_virtual_range_to_host(&mut item.range, offset);
-                translate_virtual_range_to_host(&mut item.selection_range, offset);
+                translate_virtual_ranges_to_host(
+                    &mut item.range,
+                    &mut item.selection_range,
+                    offset,
+                );
                 true
             } else {
                 false
