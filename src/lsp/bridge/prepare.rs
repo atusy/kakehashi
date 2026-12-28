@@ -1072,11 +1072,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_push_from_a_replaced_process_is_placed_nowhere() {
+    async fn a_push_from_a_replaced_process_is_placed_nowhere_if_blocks_were_prepared() {
         let bench = Bench::new().await;
-        let question = bench.ask("a", &peer(), stamp(1)).unwrap();
-        question.settle(answered("a"));
-        bench.request("a", Some(&question), false).await.unwrap();
         let key = bench.handle.key();
         let generation = bench.pool.document_connection_generation(key);
         let uri = bench.virtual_uri.to_uri_string();
@@ -1086,9 +1083,22 @@ mod tests {
                 .peer_directory
                 .push_made_from(&uri, key, generation, None)
         };
+        bench.pool.replace_process_for_test(key).await;
+        assert_eq!(made_from(), Some(None), "as without a peer");
+
+        let generation = bench.pool.document_connection_generation(key);
+        let made_from = || {
+            bench
+                .pool
+                .peer_directory
+                .push_made_from(&uri, key, generation, None)
+        };
+        let question = bench.ask("a", &peer(), stamp(1)).unwrap();
+        question.settle(answered("a"));
+        bench.request("a", Some(&question), false).await.unwrap();
         assert!(made_from().is_some_and(|answer| answer.is_some()));
         bench.pool.replace_process_for_test(key).await;
-        assert!(made_from().is_none());
+        assert_eq!(made_from(), None);
     }
 
     #[tokio::test]

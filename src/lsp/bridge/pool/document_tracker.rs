@@ -916,7 +916,7 @@ impl DocumentTracker {
     }
 
     /// See [`SentAnswers::made_from`]. `None` as well if the push comes from a
-    /// process that has been replaced.
+    /// process that has been replaced: what it was sent is forgotten.
     pub(in crate::lsp::bridge) fn push_made_from(
         &self,
         virtual_uri: &str,
@@ -924,6 +924,9 @@ impl DocumentTracker {
         connection_generation: u64,
         version: Option<i32>,
     ) -> Option<Option<Arc<Answer>>> {
+        if !self.sent_answers.knows(connection_key) {
+            return Some(None);
+        }
         let made_from = self
             .sent_answers
             .made_from(connection_key, virtual_uri, version);

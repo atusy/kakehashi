@@ -75,11 +75,14 @@ impl SentAnswers {
         };
         let version = version.unwrap_or(i32::MAX);
         let index = history.iter().rposition(|(from, _)| *from <= version)?;
-        if version != i32::MAX {
-            history.drain(..index);
-            return history.front().map(|(_, answer)| answer.clone());
-        }
-        history.back().map(|(_, answer)| answer.clone())
+        history.drain(..index);
+        history.front().map(|(_, answer)| answer.clone())
+    }
+
+    /// Whether a prepared text was ever sent on the connection, be it by a process
+    /// that has been replaced since.
+    pub(super) fn knows(&self, connection: &ConnectionKey) -> bool {
+        self.lock().contains_key(connection)
     }
 
     /// Pushes for a closed document are late ones, and are dropped.
@@ -94,7 +97,9 @@ impl SentAnswers {
     }
 
     pub(super) fn purge(&self, connection: &ConnectionKey) {
-        self.lock().remove(connection);
+        if let Some(documents) = self.lock().get_mut(connection) {
+            documents.clear();
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ConnectionKey, HashMap<String, History>>> {
