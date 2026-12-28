@@ -168,6 +168,8 @@ count as not contiguous, which closes the methods that bring edits; formatting s
 so in the log. **Known limits:**
 
 - Positions behind that line break are still wrong for the methods that only read.
+- A range that a server ends behind the end of its line, where the host has such text
+  at that end, takes the text in: a diagnostic is then underlined too far.
 - A formatter that trims whitespace next to the text has its whole answer refused,
   though the rest of it may be sound.
 - An edit of whole lines ahead of one that such text opens is refused, for that

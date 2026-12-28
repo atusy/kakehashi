@@ -319,9 +319,15 @@ either. Formatting a selection of nothing but such text does nothing.
 The same rules hold for the edits of renames, code actions, completions, inlay
 hints and color presentations, and for those a server sends by itself: the unsafe
 edit, action or item is refused as described there. The edits of a rename or an
-action must also come in one array. Only a completion's own insertion is let in
-right at such a text, on the side the caret is on. A name with such text inside it
-cannot be renamed.
+action must also come in one array. A name with such text inside it cannot be
+renamed, nor one on the other side of the text from the cursor.
+
+Only a completion's own insertion is let in right at such a text, on the side the
+cursor is on. An item for which the server gives no range is left out when the word
+at the cursor may go on into the text, since editors differ in what they replace
+then. If the block changed since the list was made, as it does while you type, an
+item still gets its description from the server but no further edits, such as an
+import.
 
 #### Host text on lines a formatter adds
 
