@@ -171,4 +171,7 @@ and to `workspace/applyEdit`.
   only after an edit or a save.
 - If new settings change an answer that servers already have, those that no request
   asks get the new one with the next edit.
+- The peer is asked before the block's routing is known
+  ([bridge-routing-protocol](bridge-routing-protocol.md)). The first question about
+  a block can therefore reach the peer's instance for another workspace folder.
 - The closed methods are to be opened one by one, once edits are translated.
