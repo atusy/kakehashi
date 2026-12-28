@@ -23,6 +23,8 @@ mod lifecycle;
 mod line_prefixes;
 #[cfg(test)]
 mod nested_fence;
+#[cfg_attr(not(test), expect(dead_code, reason = "used once blocks are prepared"))]
+mod prepare;
 mod region_replacement;
 mod request;
 mod request_id;
