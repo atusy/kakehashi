@@ -58,7 +58,8 @@ pub(crate) fn region_replacement(
 ///   text has the same, or if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
 ///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
-/// - **An empty line** takes its prefix without trailing whitespace.
+/// - **An empty line** takes its prefix without trailing whitespace, but for
+///   the last one: the host's text goes on behind it.
 /// - **The first line** has its prefix in the host already, ahead of the
 ///   range, however many lines follow. The range is drawn out over it where the
 ///   line needs another one.
@@ -110,7 +111,8 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
                     .map(|old| old.prefix)
                     .filter(|prefix| is_blank(line) || every_text_line_has(prefix))
             })?;
-        Some(if line.is_empty() {
+        // Behind the last line comes whatever the host has there.
+        Some(if line.is_empty() && index + 1 < new_lines.len() {
             prefix.trim_end()
         } else {
             prefix
@@ -555,6 +557,15 @@ c
         assert_eq!(replaced(&host, &region, "x\ny; "), None);
         let (host, region) = marked_region("«a\nb $x»\n", "a\nb ", &[0, 0]);
         assert_eq!(replaced(&host, &region, "a\nb\nc "), None);
+    }
+
+    #[test]
+    fn host_text_behind_an_emptied_region_keeps_the_prefix() {
+        let (host, region) = marked_region("a:\n\t«x  y; $(T)»\n", "x  y; ", &[1]);
+        assert_eq!(
+            replaced(&host, &region, "").as_deref(),
+            Some("a:\n\t$(T)\n")
+        );
     }
 
     #[test]

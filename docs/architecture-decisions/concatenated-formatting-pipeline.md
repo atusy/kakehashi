@@ -175,7 +175,8 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
      can end the container: lines behind `> ` and ` > ` have no beginning in common.
    - **An empty line** takes its prefix without trailing whitespace (`>`, or
      nothing in a list item), so the pipeline does not introduce
-     trailing-whitespace violations.
+     trailing-whitespace violations. The last line keeps it whole where the
+     region ends in the middle of a host line: the host's text follows.
    - **The first line** has its prefix in the host already, ahead of the replaced
      range. The range is drawn out over it only where the line needs another one:
      text on a blank line behind a shorter prefix, an empty line, or nothing left
