@@ -55,15 +55,14 @@ pub(crate) fn region_replacement(
 /// out of it: none of it inside a line or ahead of the first one, which the
 /// range would take in; what is behind the last line still beside the same kind
 /// of character; and a later line that opens with it unchanged and in its
-/// place, for nothing tells whether another one there is what became of it. A
-/// region that is emptied has nothing left to be kept apart from.
+/// place, for nothing tells whether another one there is what became of it.
 fn keeps_left_out_text(region: &ResolvedInjection, text: &str) -> bool {
     let old_lines: Vec<_> = lsp_lines(&region.virtual_content).collect();
     let new_lines: Vec<_> = lsp_lines(text).collect();
     let same_count = new_lines.len() == old_lines.len();
     region.left_out.iter().all(|left_out| {
         if left_out.width == 0 {
-            return text.is_empty() || Beside::is_kept(left_out.ahead, text.chars().next_back());
+            return Beside::is_kept(left_out.ahead, text.chars().next_back());
         }
         let line = left_out.line as usize;
         let opens_a_later_line = left_out.character == 0 && line > 0;

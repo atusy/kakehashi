@@ -474,6 +474,20 @@ mod tests {
         kinds
     }
 
+    #[rstest]
+    #[case::the_space_ahead_of_it("cmd« foo ‹$(T)›»", "")]
+    #[case::the_text_ahead_of_it("x «foo‹$(T)›»", "")]
+    fn a_region_with_text_left_out_behind_it_is_not_emptied(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+    ) {
+        let (host, region) = marked_region(marked);
+        assert_eq!(
+            region_replacement(&host, &region, formatted),
+            Err(RegionEditRefusal::TouchesLeftOutText)
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1000))]
 
@@ -538,14 +552,11 @@ mod tests {
             prop_assume!(region.contiguous && !text.is_empty());
             let formatted = apply_text_edits(text, &edits_of(text, cuts));
             if let Ok(Some(edit)) = region_replacement(&host, &region, &formatted) {
-                let is_emptied = edit.new_text.is_empty();
                 let trim_lines = |text: &str| text.replace("\u{2003}\r", "\r").replace("\u{2003}\n", "\n");
                 let after = trim_lines(&apply_text_edits(&host, &[edit]));
                 let host = trim_lines(&host);
                 prop_assert_eq!(left_out(&after), left_out(&host));
-                if !is_emptied {
-                    prop_assert_eq!(neighbours(&after), neighbours(&host));
-                }
+                prop_assert_eq!(neighbours(&after), neighbours(&host));
             }
         }
     }
