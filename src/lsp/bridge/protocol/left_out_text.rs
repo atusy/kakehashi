@@ -60,6 +60,14 @@ impl RegionOffset {
             && ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
     }
 
+    /// Whether the server's `range` has text on both sides of one left out.
+    pub(crate) fn has_left_out_text_inside(&self, range: Range) -> bool {
+        self.left_out_text().iter().any(|left_out| {
+            let place = Position::new(left_out.line, left_out.character);
+            left_out.width > 0 && range.start < place && place < range.end
+        })
+    }
+
     /// Whether the host-translated `range` has text on both sides of one left
     /// out of the region: what the server took for one word, say.
     pub(crate) fn takes_in_left_out_text(&self, range: Range) -> bool {

@@ -647,6 +647,13 @@ fn transform_formatting_style_response(
         return Ok(Vec::new());
     }
 
+    // Keeping the edges can make one small edit of an answer that replaces all
+    // the text. It lands on one side of a text left out inside, but which one
+    // that is comes from comparing the texts, not from the formatter.
+    let guesses_side = keep_edges
+        && edits
+            .iter()
+            .any(|edit| offset.has_left_out_text_inside(edit.range));
     if keep_edges {
         edits = keep_edge_layout(edits, virtual_content, offset);
     }
@@ -690,7 +697,9 @@ fn transform_formatting_style_response(
     // the document is left untouched, like the null "already formatted"
     // answer). All-zero regions (plain fences) skip the prefix rules but are
     // still containment- and fence-boundary-checked.
-    if place_text_edits_in_region(&mut edits, offset, region_end).is_err() {
+    if (guesses_side && !edits.is_empty())
+        || place_text_edits_in_region(&mut edits, offset, region_end).is_err()
+    {
         warn!(
             target: "kakehashi::bridge",
             "Dropped a formatting response ({} edit(s)): an edit is unsafe for the \
@@ -708,8 +717,41 @@ fn transform_formatting_style_response(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
+    use crate::lsp::bridge::protocol::region_host_end;
+    use crate::text::edit::apply_text_edits;
     use rstest::rstest;
     use serde_json::json;
+
+    /// The first text is all of the region's; its last line break is an edge.
+    #[rstest]
+    #[case::one_space_less("«echo  ‹$(T)›  y»", "echo   y\n", None)]
+    #[case::nothing_but_the_edge("«echo  ‹$(T)›  y»", "echo    y\n", None)]
+    #[case::all_of_it_behind("«‹$(CC)› -c  x»", " -c x\n", Some("$(CC) -c x"))]
+    #[case::all_of_it_ahead("«echo   a‹$(T)›»", "echo a\n", Some("echo a$(T)"))]
+    fn a_whole_text_answer_is_applied_only_where_its_side_is_known(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (host, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let edits = transform_formatting_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 9, "character": 0 }
+                },
+                "newText": formatted
+            }] }),
+            &offset,
+            &region.virtual_content,
+            region_host_end(&region.virtual_content, &offset),
+        )
+        .unwrap();
+        let after = (!edits.is_empty()).then(|| apply_text_edits(&host, &edits));
+        assert_eq!(after.as_deref(), expected);
+    }
 
     #[test]
     fn transform_drops_the_whole_response_when_any_edit_breaks_prefixes() {
