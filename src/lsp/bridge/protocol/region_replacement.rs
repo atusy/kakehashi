@@ -57,14 +57,18 @@ pub(crate) fn region_replacement(
 ///   and where whole lines are removed up to the region's end.
 ///
 /// `None` when a line needs the prefix of an added line and there is none, or
-/// when a text without a final line break would pull up the host's line behind
-/// the region, such as a closing fence.
+/// when the host's line behind the region, such as a closing fence, would move
+/// up onto a line of text.
 fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Option<TextEdit> {
     let (first, last) = (region.lines.first()?, region.lines.last()?);
     let new_lines: Vec<_> = lsp_lines(text).collect();
+    // An emptied region takes its first prefix along, so the host's line moves
+    // to where that began. Text of another kind ahead of the region stays, and
+    // may be a comment leader that takes in whatever follows it.
+    let is_emptied = text.is_empty() && last.text.is_empty();
     if last.text.is_empty()
-        && region.lines.len() > 1
-        && !(text.is_empty() || text.ends_with(['\n', '\r']))
+        && !text.ends_with(['\n', '\r'])
+        && !(is_emptied && is_container_prefix(first.prefix))
     {
         return None;
     }
@@ -88,11 +92,8 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     };
 
     let first_needs_another = is_container_prefix(first.prefix)
-        && if text.is_empty() {
-            region.lines.len() > 1 && last.text.is_empty()
-        } else {
-            region.has_line_prefixes && first.is_blank() && !is_blank(new_lines[0].0)
-        };
+        && (is_emptied
+            || region.has_line_prefixes && first.is_blank() && !is_blank(new_lines[0].0));
     let mut new_text =
         String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
     let mut start = utf16_len(first.prefix);
@@ -301,6 +302,18 @@ mod tests {
     fn a_closing_fence_stays_on_its_own_line() {
         assert_eq!(fence_after("> ```lua\n> a\n> ```\n", " "), None);
         assert_eq!(fence_after("> ```lua\n> a\n> ```\n", "\n "), None);
+    }
+
+    /// The line behind the region would move up behind the text ahead of it,
+    /// here code into a comment.
+    #[test]
+    fn a_region_behind_other_host_text_is_not_emptied() {
+        assert_eq!(plain_after("/// «a\n»fn f() {}\n", ""), None);
+        assert_eq!(plain_after("x([[«a\n»]])\n", ""), None);
+        assert_eq!(
+            plain_after("x([[«a»]])\n", "").as_deref(),
+            Some("x([[]])\n")
+        );
     }
 
     /// Nothing is excluded from a nested fence of one line that nothing
