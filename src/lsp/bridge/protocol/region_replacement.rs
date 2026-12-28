@@ -201,6 +201,7 @@ mod tests {
             virtual_content: virtual_content.to_string(),
             line_column_offsets: columns.to_vec(),
             contiguous: true,
+            gaps: Default::default(),
         };
         (host, region)
     }
