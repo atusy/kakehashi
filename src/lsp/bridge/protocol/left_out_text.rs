@@ -128,6 +128,26 @@ impl RegionOffset {
         (!parted).then_some(Range::new(start, caret))
     }
 
+    /// Whether what may be the rest of a word behind the host's `caret` goes on
+    /// up to a text left out. An editor that replaces whole words then takes
+    /// that text in.
+    pub(crate) fn may_replace_behind(&self, caret: Position, virtual_content: &str) -> bool {
+        let mut position = caret;
+        translate_host_position_to_virtual(&mut position, self);
+        let Some((left_out, _)) = self
+            .left_out_near(Range::new(caret, caret))
+            .find(|(_, place)| caret <= place.start)
+        else {
+            return false;
+        };
+        let line = lsp_lines(virtual_content).nth(position.line as usize);
+        let line = line.map_or("", |(line, _)| line);
+        let rest = split_at_column(line, position.character).map_or("", |(_, rest)| rest);
+        let width = left_out.character.saturating_sub(position.character);
+        let up_to_it = split_at_column(rest, width).map_or(rest, |(up_to_it, _)| up_to_it);
+        up_to_it.chars().all(may_be_in_word)
+    }
+
     /// Whether nothing of the region is in the host's `range`, at most text left
     /// out of it. A server may format the line around an empty range all the same.
     pub(crate) fn has_nothing_in(&self, mut range: Range) -> bool {

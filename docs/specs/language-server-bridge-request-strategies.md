@@ -146,7 +146,8 @@ to the caret's, whatever then stands beside the text, for the user chose it, and
 stays there when the item is resolved. An item whose range takes the text in, or
 is not around the caret, is dropped. So is one without a range where the word ahead
 of the caret is another one to the editor than to the server, as behind `$x`: the
-editor would replace its own.
+editor would replace its own. Right ahead of such text it is given one, for some
+editors replace the rest of the word behind the caret as well.
 
 This holds for all edits in the region: the formatting family, the additional
 edits of a completion, the edits of an inlay hint or a color presentation, and
