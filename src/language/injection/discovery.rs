@@ -1305,8 +1305,6 @@ impl InjectionResolver {
         let mut gaps = GapLog::new(cfg!(test) || crate::experimental::enabled());
         let (virtual_content, line_column_offsets) =
             build_combined_virtual_content(text, group_start..group_end, &included, &mut gaps);
-        // What keeps edits away from blocks with gaps asks only for `contiguous`.
-        debug_assert!(gaps.visible.is_empty() || !contiguous);
 
         let mut combined_region = first_cacheable.clone();
         combined_region.byte_range.end = group_end;
@@ -1324,7 +1322,14 @@ impl InjectionResolver {
             virtual_content,
             line_column_offsets,
             contiguous,
-            gaps: gaps.visible.into(),
+            // What keeps edits away from blocks with gaps asks only for
+            // `contiguous`. A contiguous block can still have a blank for a CR
+            // whose LF is outside.
+            gaps: if contiguous {
+                Default::default()
+            } else {
+                gaps.visible.into()
+            },
         })
     }
 
@@ -3137,6 +3142,43 @@ mod tests {
         assert_eq!(resolved.region.byte_range, active.content_node.byte_range());
         assert!(!resolved.virtual_content.is_empty());
         assert!(resolved.contiguous);
+    }
+
+    /// The document has a blank for the CR, whose LF is outside.
+    #[test]
+    fn a_block_that_ends_inside_a_crlf_is_contiguous_and_has_no_gap() {
+        let mut parser = Parser::new();
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        parser.set_language(&language).expect("set md language");
+        let text = "```sh\r\nab\r\n```\r\n";
+        let tree = parser.parse(text, None).expect("a tree");
+        let content = Query::new(
+            &language,
+            r#"((code_fence_content) @injection.content
+                 (#set! injection.language "sh")
+                 (#offset! @injection.content 0 0 0 -1)
+                 (#set! injection.combined))"#,
+        )
+        .expect("valid query");
+        let captures = collect_all_injections(&tree.root_node(), text, Some(&content)).unwrap();
+        // Two captures that touch, or overlap, make a combined document.
+        let resolved = InjectionResolver::build_combined_injection(
+            &test_coordinator(),
+            Some((
+                &NodeTracker::new(),
+                &test_uri("cut_crlf"),
+                0,
+                &LoneCarriageReturns::new(text),
+            )),
+            &[&captures[0], &captures[0]],
+            None,
+            text,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.virtual_content, "ab ");
+        assert!(resolved.contiguous);
+        assert!(resolved.gaps.is_empty());
     }
 
     #[test]
