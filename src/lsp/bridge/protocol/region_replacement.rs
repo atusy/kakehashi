@@ -65,8 +65,9 @@ pub(crate) fn region_replacement(
 ///   range, however many lines follow. The range is drawn out over it where the
 ///   line needs another one.
 ///
-/// `None` when a line needs the prefix of an added line and there is none, or
-/// when the host's line behind the region, such as a closing fence, would move
+/// `None` when a line needs the prefix of an added line and there is none, when
+/// lines are removed that have the host's own text ahead of them, or when the
+/// host's line behind the region, such as a closing fence, would move
 /// up onto a line of text.
 fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Option<TextEdit> {
     let (first, last) = (region.lines.first()?, region.lines.last()?);
@@ -89,6 +90,10 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
         return None;
     }
     let same_count = new_lines.len() == region.lines.len();
+    // Removing a line would take the host's own text ahead of it along.
+    if !same_count && region.has_line_prefixes && !region.stands_behind_containers() {
+        return None;
+    }
     let added = region.added_line_prefix();
     let shared = region.shared_prefix();
     let prefix_of = |index: usize, line: &str| {
@@ -577,7 +582,7 @@ c
     }
 
     #[test]
-    fn text_other_than_container_markers_is_kept_but_never_added() {
+    fn text_other_than_container_markers_is_kept_but_never_added_or_removed() {
         // Comment leaders a query left out.
         let (host, region) = marked_region("// «a\n// b»\n", "a\nb", &[3, 3]);
         assert_eq!(
@@ -585,6 +590,9 @@ c
             Some("// A\n// B\n")
         );
         assert_eq!(replaced(&host, &region, "a\nx\nb"), None);
+        // An expansion ahead of a line would go with it.
+        let (host, region) = marked_region("«a\n$(T)b»\n", "a\nb", &[0, 4]);
+        assert_eq!(replaced(&host, &region, "ab"), None);
     }
 
     #[test]
