@@ -19,7 +19,8 @@ is knowledge about the document format, so the injection query declares it with
 `injection.combined`. Replace intervening host text with whitespace to preserve
 positions. Withhold edits from joined documents with gaps
 between their regions, because an edit across a gap could overwrite host text
-that the server never saw.
+that the server never saw. What stands for the gaps can be left to a peer, see
+[virtual-document-prepare-protocol](virtual-document-prepare-protocol.md).
 
 **Proposed:** joining could also be configured per pair of host and injection
 language, since Python is an example in Markdown but part of a program in Org
@@ -42,3 +43,5 @@ documents, while files need cleanup and expose content.
 - [language-server-bridge](language-server-bridge.md)
 - [language-server-bridge-request-strategies](language-server-bridge-request-strategies.md)
 - [lazy-node-identity-tracking](lazy-node-identity-tracking.md)
+- [virtual-document-prepare-protocol](virtual-document-prepare-protocol.md) — a
+  peer rewrites a block before servers see it
