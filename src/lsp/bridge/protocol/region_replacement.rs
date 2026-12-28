@@ -72,10 +72,9 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     // An emptied region takes its first prefix along, so the host's line moves
     // to where that began. Text of another kind ahead of the region stays, and
     // may be a comment leader that takes in whatever follows it.
-    let is_emptied = text.is_empty() && last.text.is_empty();
     if last.text.is_empty()
         && !text.ends_with(['\n', '\r'])
-        && !(is_emptied && region.open_behind_a_prefix())
+        && !(text.is_empty() && region.open_behind_a_prefix())
     {
         return None;
     }
@@ -112,7 +111,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     let mut new_text =
         String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
     let mut start = utf16_len(first.prefix);
-    if region.open_behind_a_prefix() && (region.has_line_prefixes || is_emptied) {
+    if region.open_behind_a_prefix() {
         let prefix = prefix_of(0, new_lines[0].0)?;
         if prefix != first.prefix {
             start = 0;
@@ -441,7 +440,7 @@ c
     #[rstest]
     #[case::quote("> ```lua\n> a", "a\nx", "> ```lua\n> a\n> x")]
     #[case::quote_with_a_line_break("> ```lua\n> a\n", "a\nx\n", "> ```lua\n> a\n> x\n")]
-    #[case::a_blank_line_added_first("> ```lua\n> a", "\na", "> ```lua\n> \n> a")]
+    #[case::a_blank_line_added_first("> ```lua\n> a", "\na", "> ```lua\n>\n> a")]
     #[case::list_with_a_blank_line("- ```lua\n  a\n\n", "a\nx\n\n", "- ```lua\n  a\n  x\n\n")]
     #[case::two_lines("> ```lua\n> a\n> b", "a\nx\nb", "> ```lua\n> a\n> x\n> b")]
     fn a_fence_at_the_end_of_the_document_keeps_its_prefix(
