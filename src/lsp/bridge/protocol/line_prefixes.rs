@@ -376,7 +376,7 @@ fn prefix_of(lines: &[(u32, Box<str>)], virtual_line: u32) -> Option<&str> {
 
 /// `line` split behind its first `column` UTF-16 code units, or `None` when
 /// it has fewer or the column is inside a character.
-fn split_at_column(line: &str, column: u32) -> Option<(&str, &str)> {
+pub(super) fn split_at_column(line: &str, column: u32) -> Option<(&str, &str)> {
     let mut left = column as usize;
     let mut chars = line.chars();
     while left > 0 {

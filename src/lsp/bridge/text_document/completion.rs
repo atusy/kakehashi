@@ -31,6 +31,24 @@ use super::super::protocol::{
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
+/// Where a completion is asked for, in the host.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Caret {
+    position: Position,
+    /// Whether the word ahead of it is another one to the editor than to the
+    /// server ([`RegionOffset::parts_word_at`]).
+    parts_word: bool,
+}
+
+impl Caret {
+    fn new(position: Position, offset: &RegionOffset, virtual_content: &str) -> Self {
+        Self {
+            position,
+            parts_word: offset.parts_word_at(position, virtual_content),
+        }
+    }
+}
+
 impl LanguageServerPool {
     /// Send a completion request and wait for the response.
     ///
@@ -91,7 +109,11 @@ impl LanguageServerPool {
                     response,
                     ctx.offset,
                     region_end,
-                    Some(host_position),
+                    Some(Caret::new(
+                        host_position,
+                        ctx.offset,
+                        &virtual_content.text_arc(),
+                    )),
                     origin.has_capability("completionItem/resolve"),
                     &EnvelopeContext {
                         server_name,
@@ -138,7 +160,7 @@ fn transform_completion_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
     region_end: Position,
-    caret: Option<Position>,
+    caret: Option<Caret>,
     server_resolves: bool,
     envelope_ctx: &EnvelopeContext<'_>,
 ) -> Option<CompletionList> {
@@ -229,7 +251,7 @@ pub(super) fn transform_completion_item(
     item: &mut CompletionItem,
     offset: &RegionOffset,
     region_end: Position,
-    caret: Option<Position>,
+    caret: Option<Caret>,
 ) -> bool {
     // A multi-line insertion is unsafe only where its INSERTION POINT's
     // neighborhood is prefixed — a mixed region (single-element `[n]` offsets:
@@ -257,12 +279,13 @@ pub(super) fn transform_completion_item(
         snippet && prefixed_at_insertion(host_line) && snippet_contains_variable(text)
     };
 
+    let position = caret.map(|caret| caret.position);
     // Transform text_edit if present
     if let Some(ref mut text_edit) = item.text_edit {
         match text_edit {
             CompletionTextEdit::Edit(edit) => {
                 translate_virtual_range_to_host(&mut edit.range, offset);
-                if !offset.settle_at_caret(&mut edit.range, caret)
+                if !offset.settle_at_caret(&mut edit.range, position)
                     || !insertion_safe_in_region(edit, offset, region_end)
                     || snippet_unsafe(&edit.new_text, Some(edit.range.start.line))
                 {
@@ -272,8 +295,8 @@ pub(super) fn transform_completion_item(
             CompletionTextEdit::InsertAndReplace(edit) => {
                 translate_virtual_range_to_host(&mut edit.insert, offset);
                 translate_virtual_range_to_host(&mut edit.replace, offset);
-                if !offset.settle_at_caret(&mut edit.insert, caret)
-                    || !offset.settle_at_caret(&mut edit.replace, caret)
+                if !offset.settle_at_caret(&mut edit.insert, position)
+                    || !offset.settle_at_caret(&mut edit.replace, position)
                 {
                     return false;
                 }
@@ -309,12 +332,12 @@ pub(super) fn transform_completion_item(
     // reject signal. All-zero (plain fenced) regions take multi-line
     // insertions safely and stay exempt.
     if item.text_edit.is_none() {
-        // The server completes a word that the client does not have ahead of
-        // the caret.
-        if caret.is_some_and(|caret| offset.parts_from_word_ahead(caret)) {
+        // The client replaces the word it sees ahead of the caret, which would
+        // take in text left out or leave a part of the server's word standing.
+        if caret.is_some_and(|caret| caret.parts_word) {
             return false;
         }
-        let caret_line = caret.map(|caret| caret.line);
+        let caret_line = position.map(|position| position.line);
         let effective = item.insert_text.as_deref().unwrap_or(&item.label);
         if (effective.contains('\n') || effective.contains('\r'))
             && prefixed_at_insertion(caret_line)
@@ -767,7 +790,7 @@ mod tests {
             response,
             offset,
             region_end,
-            request_host_line.map(|line| Position::new(line, 0)),
+            request_host_line.map(|line| Caret::new(Position::new(line, 0), offset, "")),
             server_resolves,
             &EnvelopeContext {
                 server_name: "lua-ls",
@@ -2235,7 +2258,11 @@ mod tests {
             &mut item,
             &offset,
             region_end,
-            Some(Position::new(0, caret)),
+            Some(Caret::new(
+                Position::new(0, caret),
+                &offset,
+                &region.virtual_content,
+            )),
         ) {
             return None;
         }
@@ -2282,8 +2309,14 @@ mod tests {
     #[case::a_word_around_it("«fo‹$x›o¦ b»", completing(0, 3, "foobar"), None)]
     #[case::a_word_after_the_caret("«a ¦‹$x›foo»", completing(2, 5, "foobar"), None)]
     #[case::no_range("«a fo¦‹$x› b»", json!({ "label": "o" }), Some("a foo$x b"))]
-    #[case::no_range_behind_a_blank("«a ‹$x›¦ b»", json!({ "label": "o" }), Some("a $xo b"))]
-    #[case::no_range_behind_a_word("«fo‹$x›¦ b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_behind_no_word("«a ‹$(x)›¦ b»", json!({ "label": "o" }), Some("a $(x)o b"))]
+    #[case::no_range_nor_a_word("«(‹$(x)›/¦»", json!({ "label": "o" }), Some("($(x)/o"))]
+    // The editor's word ahead of the caret is `$x` or `$xfo`.
+    #[case::no_range_behind_one("«a ‹$x›¦ b»", json!({ "label": "o" }), None)]
+    #[case::no_range_in_a_longer_one("«a ‹$x›fo¦ b»", json!({ "label": "foo" }), None)]
+    // The server's is `fo`.
+    #[case::no_range_in_a_shorter_one("«f‹$(x)›o¦ b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_behind_a_word("«fo‹$(x)›¦ b»", json!({ "label": "foo" }), None)]
     fn the_caret_tells_the_side_of_text_left_out(
         #[case] marked: &str,
         #[case] item: serde_json::Value,
@@ -2345,7 +2378,11 @@ mod tests {
             response,
             &offset,
             region_end,
-            Some(Position::new(1, 6)),
+            Some(Caret::new(
+                Position::new(1, 6),
+                &offset,
+                &region.virtual_content,
+            )),
             true,
             &EnvelopeContext {
                 server_name: "server",
@@ -2363,7 +2400,7 @@ mod tests {
             let data = item.data.as_ref().unwrap();
             data["kakehashi"]["offset"]["left_out"].clone()
         };
-        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b"]]));
+        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b", true]]));
         assert_eq!(left_out(&list.items[1]), json!(null));
         let envelope = extract_envelope(&list.items[0]).unwrap();
         assert_eq!(envelope.offset.left_out, region.left_out[1..2]);

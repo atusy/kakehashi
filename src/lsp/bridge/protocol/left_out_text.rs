@@ -10,8 +10,12 @@
 
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
-use super::translation::{RegionOffset, translate_host_range_to_virtual};
-use crate::language::injection::{Beside, LeftOutText};
+use super::line_prefixes::split_at_column;
+use super::translation::{
+    RegionOffset, translate_host_position_to_virtual, translate_host_range_to_virtual,
+};
+use crate::language::injection::{Beside, LeftOutText, may_be_in_word};
+use crate::text::lsp_lines;
 
 impl RegionOffset {
     /// Whether the host-translated `e` leaves every text left out of the region
@@ -79,13 +83,27 @@ impl RegionOffset {
                 .all(|(_, place)| range.end <= place.start || place.end <= range.start)
     }
 
-    /// Whether the `caret` is right behind a text left out that the server does
-    /// not know to stand between it and a word.
-    pub(crate) fn parts_from_word_ahead(&self, caret: Position) -> bool {
-        self.left_out_near(Range::new(caret, caret))
-            .any(|(left_out, place)| {
-                place.end == caret && left_out.width > 0 && left_out.ahead == Some(Beside::Text)
-            })
+    /// Whether the word ahead of the host's `caret` is another one to an editor
+    /// than to the server, which has `virtual_content`: a text left out is
+    /// inside or right ahead of it. The editor replaces its own.
+    pub(crate) fn parts_word_at(&self, caret: Position, virtual_content: &str) -> bool {
+        let Some((left_out, _)) = self
+            .left_out_near(Range::new(caret, caret))
+            .filter(|(left_out, place)| left_out.width > 0 && place.end <= caret)
+            .last()
+        else {
+            return false;
+        };
+        let mut position = caret;
+        translate_host_position_to_virtual(&mut position, self);
+        let line = lsp_lines(virtual_content).nth(position.line as usize);
+        let line = line.map_or("", |(line, _)| line);
+        let up_to = |character| split_at_column(line, character).map_or(line, |(ahead, _)| ahead);
+        let ahead = up_to(left_out.character);
+        up_to(position.character)[ahead.len()..]
+            .chars()
+            .all(may_be_in_word)
+            && (left_out.ends_in_word || ahead.ends_with(may_be_in_word))
     }
 
     /// Whether nothing of the region is in the host's `range`, at most text left

@@ -22,7 +22,7 @@ pub(crate) const MAX_INJECTION_DEPTH: usize = 10;
 
 pub(crate) use content::{
     Beside, LeftOutText, NATIVE_PARSE_BUDGET, byte_to_point, byte_to_point_anchored,
-    parse_with_deadline, parse_with_deadline_cancellable, parse_with_ranges,
+    may_be_in_word, parse_with_deadline, parse_with_deadline_cancellable, parse_with_ranges,
 };
 #[cfg(test)]
 pub(crate) use discovery::assert_discovery_matches_reference;

@@ -66,18 +66,28 @@ pub(crate) struct LeftOutText {
     pub(crate) ahead: Option<Beside>,
     /// The same for what comes right behind it.
     pub(crate) behind: Option<Beside>,
+    /// Whether an editor may take its last character for a part of the word
+    /// that the text behind it opens with.
+    pub(crate) ends_in_word: bool,
 }
 
-type LeftOutFields = (u32, u32, u32, Option<Beside>, Option<Beside>);
+/// Whether some editor counts `character` as part of a word. What that is
+/// differs by editor and language, so `-` and `$` are taken along.
+pub(crate) fn may_be_in_word(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '$')
+}
+
+type LeftOutFields = (u32, u32, u32, Option<Beside>, Option<Beside>, bool);
 
 impl From<LeftOutFields> for LeftOutText {
-    fn from((line, character, width, ahead, behind): LeftOutFields) -> Self {
+    fn from((line, character, width, ahead, behind, ends_in_word): LeftOutFields) -> Self {
         Self {
             line,
             character,
             width,
             ahead,
             behind,
+            ends_in_word,
         }
     }
 }
@@ -90,6 +100,7 @@ impl From<LeftOutText> for LeftOutFields {
             text.width,
             text.ahead,
             text.behind,
+            text.ends_in_word,
         )
     }
 }
@@ -233,6 +244,7 @@ pub(super) fn compute_region_layout(
                 width: left_out.encode_utf16().count() as u32,
                 ahead: Beside::next_to(left_out.chars().next(), ahead),
                 behind: Beside::next_to(left_out.chars().next_back(), behind),
+                ends_in_word: left_out.ends_with(may_be_in_word),
             });
         }
         covered_until = byte_range.start.saturating_add(range.end_byte);
@@ -261,6 +273,7 @@ pub(super) fn compute_region_layout(
             width: 0,
             ahead: Beside::next_to(left_out.chars().next(), ahead.chars().next_back()),
             behind: None,
+            ends_in_word: false,
         });
     }
     if offsets.is_empty() {
@@ -836,6 +849,14 @@ mod tests {
             width,
             ahead,
             behind,
+            ends_in_word: false,
+        }
+    }
+
+    fn ending_in_word(left_out: LeftOutText) -> LeftOutText {
+        LeftOutText {
+            ends_in_word: true,
+            ..left_out
         }
     }
 
@@ -855,7 +876,7 @@ mod tests {
     #[case::two_on_one_line_the_first_of_two_children(
         "«a‹é𠮷›‹$›b‹$(T)› c»", &[0],
         vec![
-            left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)]),
+            ending_in_word(left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])),
             left_out(0, 2, 4, [Some(Beside::Text), Some(Beside::Blank)]),
         ]
     )]
@@ -870,13 +891,13 @@ mod tests {
     )]
     #[case::closing_a_line(
         "«a ‹$x›\nb»\n", &[0, 0],
-        vec![left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::LineBreak)])]
+        vec![ending_in_word(left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::LineBreak)]))]
     )]
     #[case::behind_a_quote_marker(
         "> «a ‹$x› b\n‹> ›c ‹$y› d\n»> \n", &[2, 2, 0],
         vec![
-            left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)]),
-            left_out(1, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)]),
+            ending_in_word(left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)])),
+            ending_in_word(left_out(1, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)])),
         ]
     )]
     // Whitespace of its own keeps it apart from the text beside it, but not
