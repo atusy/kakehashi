@@ -48,7 +48,8 @@ impl LanguageServerPool {
     /// Forward `textDocument/willSave` to every open virtual document of
     /// `host_uri`, on each live server that advertises `willSave` (#357). The
     /// host `reason` is forwarded verbatim; only the URI is rewritten to the
-    /// virtual document the downstream server knows.
+    /// virtual document the downstream server knows. It is not held back while a
+    /// peer prepares a block, unlike `didSave`: it names no text and no place.
     pub(crate) async fn forward_will_save_to_virtual_docs(
         &self,
         host_uri: &Url,
