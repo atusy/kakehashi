@@ -1360,12 +1360,10 @@ async fn dispatch_concatenated_formatting(
 
     match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text?) {
         Ok(edit) => edit.map(|edit| vec![edit]),
-        Err(_) => {
+        Err(reason) => {
             log::warn!(
                 target: "kakehashi::formatting",
-                "dropped the concatenated formatting of the {} region at line {} of {}: \
-                 a line needs a host prefix that is not known, or host text beside or \
-                 behind the region would be overwritten or moved",
+                "dropped the concatenated formatting of the {} region at line {} of {}: {reason}",
                 escape_terminal_controls(&region_ctx.resolved.injection_language),
                 region_ctx.resolved.region.line_range.start + 1,
                 region_ctx.uri,

@@ -9,9 +9,28 @@
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
 use super::line_prefixes::{RegionLines, is_blank};
-use super::workspace_edit::RegionEditRefusal;
 use crate::language::injection::ResolvedInjection;
-use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
+use crate::text::edge_layout::restore_edge_layout;
+use crate::text::lsp_lines;
+
+/// Why a region cannot be replaced as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionReplacementRefusal {
+    /// A line needs a prefix that is not known, or host text beside or behind
+    /// the region would be overwritten or moved.
+    OverwritesHostText,
+}
+
+impl std::fmt::Display for RegionReplacementRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OverwritesHostText => f.write_str(
+                "a line needs a host prefix that is not known, or host text beside or behind \
+                 the region would be overwritten or moved",
+            ),
+        }
+    }
+}
 
 /// The edit of `host_text` that gives `region` the text `formatted`, with the
 /// region's edge layout kept and every line behind its host prefix. `None`
@@ -25,7 +44,7 @@ pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,
     formatted: &str,
-) -> Result<Option<TextEdit>, RegionEditRefusal> {
+) -> Result<Option<TextEdit>, RegionReplacementRefusal> {
     let original = region.virtual_content.as_str();
     let lines = RegionLines::read(
         host_text,
@@ -48,7 +67,7 @@ pub(crate) fn region_replacement(
             replace_lines(&lines, region.region.line_range.start, &text, added)
         })
         .map(Some)
-        .ok_or(RegionEditRefusal::BreaksLinePrefixes)
+        .ok_or(RegionReplacementRefusal::OverwritesHostText)
 }
 
 /// The edit that puts `text` in the place of all of `region`, whose first line
