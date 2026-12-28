@@ -3057,10 +3057,13 @@ fn cross_region_locations(
 /// The lines of `text` as a shell formatter lays them out: without the
 /// indentation they share, four columns between `then` and `fi` or `end`, one space
 /// between words. A line that starts inside `[[ ]]` or `" "` is the string's,
-/// and stays as it is.
+/// and stays as it is. So does what follows `-- ignore`, up to a closing `}`,
+/// but for the indentation of its first line.
 fn reindented(text: &str) -> Vec<String> {
     let mut depth = 0_usize;
     let mut in_string = false;
+    let mut is_told_to_ignore = false;
+    let mut in_ignored = false;
     text.split('\n')
         .map(|line| {
             let starts_in_string = in_string;
@@ -3069,7 +3072,16 @@ fn reindented(text: &str) -> Vec<String> {
             if starts_in_string {
                 return line.to_string();
             }
+            if in_ignored {
+                in_ignored = line.trim() != "}";
+                return line.to_string();
+            }
+            if std::mem::take(&mut is_told_to_ignore) {
+                in_ignored = line.ends_with('{');
+                return line.trim_start().to_string();
+            }
             let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            is_told_to_ignore = words == "-- ignore";
             if words == "fi" || words == "end" {
                 depth = depth.saturating_sub(1);
             }

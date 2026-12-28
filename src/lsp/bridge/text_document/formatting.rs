@@ -1720,6 +1720,25 @@ mod tests {
         );
     }
 
+    /// No layout has it deeper than the statements around it, so the server
+    /// left it alone, though all it answered is one edit.
+    #[test]
+    fn a_line_left_alone_within_an_edit_of_the_whole_text_stays() {
+        let grammar =
+            crate::language::BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
+        assert_eq!(
+            format_marked(
+                "<s>«\n    a( 1);\n    b();\n    c( 1);»\n</s>\n",
+                |response, offset, text, end| {
+                    let offset = offset.clone().with_grammar(grammar.clone());
+                    transform_on_type_formatting_response_to_host(response, &offset, text, end)
+                },
+                json!([edit_of(((0, 0), (3, 10)), "\na(1);\n    b();\nc(1);")])
+            ),
+            "<s>\n    a(1);\n    b();\n    c(1);\n</s>\n"
+        );
+    }
+
     /// What is typed on a blank line, or put there, is in the block.
     #[rstest]
     #[case::text("", "x", "    x")]

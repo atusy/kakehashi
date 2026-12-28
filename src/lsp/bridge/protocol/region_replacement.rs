@@ -208,13 +208,14 @@ mod tests {
     use super::*;
     use crate::language::injection::CacheableInjectionRegion;
     use crate::text::edit::apply_text_edits;
-    use crate::text::shared_indentation::LineSyntax;
+    use crate::text::shared_indentation::{LinePlace, LineSyntax};
     use rstest::rstest;
 
     /// A grammar by which no token goes on over a line.
-    fn no_tokens(_: &str, indentations: &[std::ops::Range<usize>]) -> Option<LineSyntax> {
+    fn no_tokens(text: &str, indentations: &[std::ops::Range<usize>]) -> Option<LineSyntax> {
         Some(LineSyntax {
             owners: vec![None; indentations.len()],
+            places: vec![LinePlace::default(); lsp_lines(text).count()],
         })
     }
 

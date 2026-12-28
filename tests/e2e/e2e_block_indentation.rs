@@ -197,6 +197,34 @@ fn e2e_a_line_of_a_string_stays_where_it_is(#[case] mode: &str, #[case] strategy
     shutdown_client(&mut client);
 }
 
+/// The later lines of what the formatter ignores come back with the block's
+/// indentation, which must not be put ahead of them once more on every run.
+#[rstest]
+#[case::preferred("reindent", "preferred")]
+#[case::by_line("reindent-by-line", "preferred")]
+#[case::pipeline("reindent", "concatenated")]
+fn e2e_code_the_formatter_ignores_stays_where_it_is(#[case] mode: &str, #[case] strategy: &str) {
+    let text = "a: |\n    x  = 1\n    -- ignore\n    m  = {\n      1,  0,\n    }\n    y  = 2\n";
+    let formatted = text.replace("x  =", "x =").replace("y  =", "y =");
+    let (mut client, _config_dir) = start(mode, strategy, "lua");
+    open(&mut client, text);
+    assert_eq!(
+        edited(&mut client, "textDocument/formatting", &json!({}), text),
+        formatted
+    );
+
+    // Again, with a line that shows that there was an answer.
+    close(&mut client);
+    let again = formatted.replace("y =", "y  =");
+    open(&mut client, &again);
+    assert_eq!(
+        edited(&mut client, "textDocument/formatting", &json!({}), &again),
+        formatted,
+        "a second run changes nothing else"
+    );
+    shutdown_client(&mut client);
+}
+
 /// The answer writes `y()` as it stands, or leaves it out: it is the grammar
 /// again that tells it from the string's line.
 #[rstest]
