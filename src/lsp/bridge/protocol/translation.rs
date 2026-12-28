@@ -179,6 +179,16 @@ impl RegionOffset {
             .take_while(move |left_out| left_out.line == virtual_line)
     }
 
+    /// The width of the host text left out ahead of `virtual_line`'s first
+    /// character. The line's column has it in.
+    fn width_left_out_ahead_of(&self, virtual_line: u32) -> u32 {
+        self.left_out
+            .binary_search_by_key(&(virtual_line, 0), |left_out| {
+                (left_out.line, left_out.character)
+            })
+            .map_or(0, |index| self.left_out[index].width)
+    }
+
     /// The host column of `character` on `virtual_line`: on the given `side` of
     /// the text left out there, if any.
     pub(crate) fn host_character(&self, virtual_line: u32, character: u32, side: Side) -> u32 {
@@ -242,16 +252,22 @@ pub(crate) fn translate_to_side(pos: &mut Position, offset: &RegionOffset, side:
 /// Translate a virtual range to host coordinates.
 ///
 /// Applies position translation to both start and end. A range that only
-/// touches host text left out does not take it in, but for text that opens the
-/// line at whose start the range ends.
+/// touches host text left out does not take it in, also not where it ends at
+/// the start of a line that such text opens.
 pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &RegionOffset) {
     let end_side = if range.start == range.end {
         Side::Behind
     } else {
         Side::Ahead
     };
+    let opening_width = if end_side == Side::Ahead && range.end.character == 0 {
+        offset.width_left_out_ahead_of(range.end.line)
+    } else {
+        0
+    };
     translate_to_side(&mut range.start, offset, Side::Behind);
     translate_to_side(&mut range.end, offset, end_side);
+    range.end.character = range.end.character.saturating_sub(opening_width);
 }
 
 /// The same for the range of an item and the `selection` in it, such as the name
@@ -426,6 +442,21 @@ mod tests {
     }
 
     /// As of a class whose name is an expansion: there is none to the server.
+    #[test]
+    fn a_range_of_whole_lines_ends_ahead_of_text_that_opens_the_next() {
+        let (_, region) = marked_region("«a\n‹$(T)›b\nc»");
+        let offset = RegionOffset::of(&region);
+        let translated = |start: (u32, u32), end: (u32, u32)| {
+            let mut range =
+                Range::new(Position::new(start.0, start.1), Position::new(end.0, end.1));
+            translate_virtual_range_to_host(&mut range, &offset);
+            (range.start.line, range.start.character)..(range.end.line, range.end.character)
+        };
+        assert_eq!(translated((0, 0), (1, 0)), (0, 0)..(1, 0));
+        assert_eq!(translated((1, 0), (1, 0)), (1, 4)..(1, 4));
+        assert_eq!(translated((1, 0), (2, 0)), (1, 4)..(2, 0));
+    }
+
     #[test]
     fn a_selection_stays_inside_the_range_it_is_of() {
         let (_, region) = marked_region("«class ‹$x›\ny»");
