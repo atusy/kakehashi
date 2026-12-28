@@ -263,10 +263,11 @@ pub(super) fn compute_region_layout(
         }
     }
     // What is left out behind the region's last text. Behind a line break it
-    // is what the host has ahead of the line that follows, such as the prefix
-    // of a closing fence.
+    // can be what leads up to the line that follows, such as the prefix of a
+    // closing fence.
     let left_out = clamped_slice(host_text, covered_until..byte_range.end);
-    if !layout.skips_lines && character > 0 && !left_out.is_empty() {
+    if !layout.skips_lines && !left_out.is_empty() && !(character == 0 && is_line_prefix(left_out))
+    {
         let ahead = clamped_slice(host_text, byte_range.start..covered_until);
         layout.left_out.push(LeftOutText {
             line: line as u32,
@@ -945,6 +946,17 @@ mod tests {
             region.left_out,
             [left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])]
         );
+    }
+
+    #[test]
+    fn text_left_out_on_a_last_line_of_its_own_is_told_of() {
+        let (_, region) = marked_region("«a\n‹$x›»");
+        assert_eq!(
+            region.left_out,
+            [left_out(1, 0, 0, [Some(Beside::LineBreak), None])]
+        );
+        let (_, region) = marked_region("> «a\n‹> ›»");
+        assert_eq!(region.left_out, []);
     }
 
     #[test]
