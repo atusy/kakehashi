@@ -806,10 +806,15 @@ fn a_pushed_diagnostic_moves_with_an_edit_that_leaves_the_prepared_text_alone() 
         "textDocument/publishDiagnostics",
         deadline.saturating_duration_since(Instant::now()),
     ) {
-        for item in params["diagnostics"].as_array().unwrap() {
+        let items = params["diagnostics"].as_array().unwrap();
+        assert!(!items.is_empty());
+        for item in items {
             assert_eq!(item["range"], moved);
         }
     }
+    // Quiet because nothing moved, not because nothing happened.
+    let hover = first_hover(&mut client, 4, 5);
+    assert!(hover["contents"].as_str().unwrap().contains("SLOW"));
 }
 
 #[test]
