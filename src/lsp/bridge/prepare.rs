@@ -140,6 +140,16 @@ impl Question {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_for_test() -> Arc<Self> {
+        Self::new(None, State::Pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refused_for_test() -> Arc<Self> {
+        Self::new(None, State::Failed { unanswered: false })
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         matches!(*self.state.borrow(), State::Pending)
     }
@@ -585,6 +595,15 @@ impl LanguageServerPool {
                     .get(region_id)
                     .is_some_and(|slot| Arc::ptr_eq(&slot.question, question))
             })
+    }
+
+    /// How many blocks of the host have no text for servers.
+    pub(crate) fn unprepared_blocks(&self, host_uri: &Url) -> usize {
+        self.host_virtual_contents(host_uri).map_or(0, |host| {
+            let slots = host.slots();
+            let questions = slots.by_region.values().map(|slot| &slot.question);
+            questions.filter(|question| question.has_failed()).count()
+        })
     }
 
     /// The answer that servers get the block's text from now, if it is in.

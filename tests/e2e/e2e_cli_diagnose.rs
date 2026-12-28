@@ -747,7 +747,7 @@ fn e2e_diagnose_counts_a_block_the_peer_cannot_prepare_as_a_failure() {
     let stderr = stderr_of(&output);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(
-        stderr.contains("default.nix: 1 downstream diagnostic operation(s) failed"),
+        stderr.contains("default.nix: 1 code block(s) could not be prepared"),
         "{stderr}"
     );
 }

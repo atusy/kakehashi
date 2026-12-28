@@ -166,7 +166,11 @@ async fn prepared_region<T>(
                 ctx.resolved.region.region_id,
                 ctx.uri
             );
-            FanInResult::NoResult { errors: 1 }
+            // A block that its peer has refused has nothing to say, and no server
+            // failed on it. The refusal itself has been reported.
+            FanInResult::NoResult {
+                errors: usize::from(!question.has_failed()),
+            }
         }),
     }
 }
@@ -277,8 +281,8 @@ pub(crate) async fn dispatch_concatenated<T, F, Fut>(
     mut cancel_rx: Option<CancelReceiver>,
     log_target: Option<&str>,
     // Counts panicking tasks even on partial-success `Done`, so a panicking
-    // server still drives CLI exit 2 (#506), and a region without a text. The caller still counts I/O
-    // failures in-task; only panics feed this.
+    // server still drives CLI exit 2 (#506), and regions whose peer did not answer
+    // in time. The caller still counts I/O failures in-task.
     panic_sink: Option<&std::sync::atomic::AtomicUsize>,
 ) -> FanInResult<Vec<T>>
 where
@@ -414,6 +418,38 @@ mod tests {
             max_fan_out: None,
             client_progress_token: token,
         }
+    }
+
+    /// A request about a block that waits for its peer.
+    fn ctx_with_question(question: Arc<crate::lsp::bridge::Question>) -> DocumentRequestContext {
+        DocumentRequestContext {
+            question: Some(question),
+            ..ctx_with_token(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_region_the_peer_refused_is_empty_and_one_it_is_late_for_an_error() {
+        use crate::lsp::bridge::Question;
+        for (question, expected) in [
+            (Question::refused_for_test(), 0),
+            (Question::pending_for_test(), 1),
+        ] {
+            let ctx = ctx_with_question(question);
+            let started = tokio::time::Instant::now();
+            let result = prepared_region::<()>(&ctx, &mut None).await;
+            assert!(matches!(result, Err(FanInResult::NoResult { errors }) if errors == expected));
+            assert_eq!(started.elapsed().as_secs(), 5 * expected as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_for_the_peer_can_be_cancelled() {
+        let ctx = ctx_with_question(crate::lsp::bridge::Question::pending_for_test());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        cancel.send(()).unwrap();
+        let result = prepared_region::<()>(&ctx, &mut Some(cancelled)).await;
+        assert!(matches!(result, Err(FanInResult::Cancelled)));
     }
 
     #[tokio::test]
