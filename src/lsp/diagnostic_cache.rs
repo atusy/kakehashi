@@ -1153,6 +1153,24 @@ impl DiagnosticAggregator {
         (snapshot, revision)
     }
 
+    /// Place the diagnostics of prepared blocks by the present answers from now on,
+    /// where those have the text the diagnostics were made for. The next answer can
+    /// have another text, and they would go back to where they were before.
+    pub(crate) fn adopt_answers(&self, host: &Url, regions: &HashMap<String, RegionOffset>) {
+        let mut cache = self.lock();
+        for (source, servers) in cache.get_mut(host).into_iter().flatten() {
+            let DiagnosticSource::Region(region_id) = source else {
+                continue;
+            };
+            let Some(offset) = regions.get(region_id) else {
+                continue;
+            };
+            for slot in servers.values_mut().filter(|slot| slot.answer.is_some()) {
+                slot.answer = offset.for_text_of(slot.answer.take()).answer().cloned();
+            }
+        }
+    }
+
     /// Whether `host` has a cached `Region` push slot with **non-empty** diagnostics
     /// — i.e. a downstream diagnostic held in *virtual* coordinates that re-anchors
     /// against the region's current offset at publish time. Used to decide whether a

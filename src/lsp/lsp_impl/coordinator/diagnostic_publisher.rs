@@ -1261,6 +1261,7 @@ impl DiagnosticPublisher {
                     // Only now is each region's injection language known: gate
                     // the region pushes on the allowlist before the merge.
                     self.filter_excluded_region_slots(&settings, &mut snapshot, &geometry, pushed);
+                    self.aggregator.adopt_answers(host, &geometry.offsets);
                     geometry.offsets
                 }
                 // The document is open but has no parse snapshot: `did_change`

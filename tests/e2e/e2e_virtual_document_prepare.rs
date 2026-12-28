@@ -665,6 +665,25 @@ fn a_pushed_diagnostic_moves_with_an_edit_that_leaves_the_prepared_text_alone() 
     published(&mut client, |items| {
         items.iter().any(|item| item["range"] == moved)
     });
+
+    // It does not go back when the text changes as well, for which the peer takes
+    // two seconds.
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": URI, "version": 3 },
+            "contentChanges": [{ "range": range((4, 4), (4, 5)), "text": "SLOW" }]
+        }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Some(params) = client.wait_for_notification(
+        "textDocument/publishDiagnostics",
+        deadline.saturating_duration_since(Instant::now()),
+    ) {
+        for item in params["diagnostics"].as_array().unwrap() {
+            assert_eq!(item["range"], moved);
+        }
+    }
 }
 
 #[test]

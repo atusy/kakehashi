@@ -98,6 +98,10 @@ impl RegionOffset {
         }
     }
 
+    pub(crate) fn answer(&self) -> Option<&Arc<Answer>> {
+        self.answer.as_ref()
+    }
+
     pub(crate) fn is_prepared(&self) -> bool {
         self.answer.is_some()
     }
