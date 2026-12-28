@@ -37,13 +37,13 @@ pub(super) fn resolve(host: &str) -> Option<ResolvedInjection> {
 pub(super) struct Container {
     pub(super) above: &'static str,
     pub(super) prefix: &'static str,
-    pub(super) blank: &'static [&'static str],
+    blank: &'static [&'static str],
 }
 
 /// Markdown reads a space or tab behind this prefix as the marker's.
 pub(super) const BARE_MARKER: &str = ">";
 
-pub(super) const CONTAINERS: &[Container] = &[
+const CONTAINERS: &[Container] = &[
     Container {
         above: "",
         prefix: "> ",
