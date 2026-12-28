@@ -22,8 +22,8 @@ use tower_lsp_server::ls_types::RenameParams;
 
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
-    build_text_document_position_params, response_has_jsonrpc_error, strip_bridge_local_versions,
-    transform_workspace_edit_into_region, workspace_edit_has_effect,
+    build_text_document_position_params, renames_at, response_has_jsonrpc_error,
+    strip_bridge_local_versions, transform_workspace_edit_into_region, workspace_edit_has_effect,
 };
 
 impl LanguageServerPool {
@@ -82,13 +82,21 @@ impl LanguageServerPool {
                 )
             },
             |response, ctx| {
-                transform_workspace_edit_response_to_host_bounded(
+                let edit = transform_workspace_edit_response_to_host_bounded(
                     response,
                     &ctx.virtual_uri_string,
                     ctx.host_uri_lsp,
                     ctx.offset,
                     region_end,
-                )
+                )?;
+                if !renames_at(&edit, ctx.host_uri_lsp, host_position, ctx.offset) {
+                    log::warn!(
+                        target: "kakehashi::bridge",
+                        "textDocument/rename: dropped an edit of a name that the caret is not at, behind or ahead of host text left out of the injection region"
+                    );
+                    return None;
+                }
+                Some(edit)
             },
         )
         .await
@@ -186,6 +194,7 @@ fn transform_workspace_edit_response_to_host_bounded(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
     use tower_lsp_server::ls_types::{DocumentChanges, OneOf};
@@ -1010,5 +1019,25 @@ mod tests {
         .expect("the added line gets its prefix");
 
         assert_eq!(edit.changes.unwrap()[&host_uri][0].new_text, "new\n> name");
+    }
+
+    #[test]
+    fn a_rename_is_for_the_side_of_left_out_text_that_the_caret_is_on() {
+        let (_, region) = marked_region("«a ‹$x›foo»");
+        let offset = RegionOffset::of(&region);
+        let virtual_uri = make_virtual_uri_string();
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "changes": { &virtual_uri: [{
+            "range": {
+                "start": { "line": 0, "character": 2 },
+                "end": { "line": 0, "character": 5 }
+            },
+            "newText": "bar"
+        }] } } });
+        let host_uri = make_host_uri();
+        let edit =
+            transform_workspace_edit_response_to_host(response, &virtual_uri, &host_uri, &offset)
+                .unwrap();
+        assert!(!renames_at(&edit, &host_uri, Position::new(0, 2), &offset));
+        assert!(renames_at(&edit, &host_uri, Position::new(0, 4), &offset));
     }
 }

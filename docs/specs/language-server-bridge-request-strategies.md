@@ -153,7 +153,9 @@ This holds for all edits in the region: the formatting family, the additional
 edits of a completion, the edits of an inlay hint or a color presentation, and
 `WorkspaceEdit`s, whether the server addressed them to the block or to the host. A
 `prepareRename` or `linkedEditingRange` range with the text inside it is no
-answer, for one name to the server is not one in the host. The `concatenated`
+answer, for one name to the server is not one in the host. Nor are these, or a
+rename, if the caret is at none of the ranges: the server then took the name on the
+other side of the text. The `concatenated`
 pipeline replaces a region as a whole, so it can only spare text that opens a
 later line which comes out unchanged and in its place, or is behind the last one
 ([output](concatenated-formatting-pipeline.md#output)). A selection that has nothing of the region in

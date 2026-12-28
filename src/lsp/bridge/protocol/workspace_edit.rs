@@ -142,6 +142,22 @@ pub(crate) fn transform_workspace_edit_into_region(
     refusal.map_or(Ok(()), Err)
 }
 
+/// Whether the `edit` that a rename brought is about the name at the host's
+/// `caret` ([`RegionOffset::answers_for`]). It is in host coordinates by now.
+pub(crate) fn renames_at(
+    edit: &WorkspaceEdit,
+    host_uri: &Uri,
+    caret: Position,
+    offset: &RegionOffset,
+) -> bool {
+    let mut ranges = Vec::new();
+    host_uri_text_edits_all(edit, host_uri, |e| {
+        ranges.push(e.range);
+        true
+    });
+    offset.answers_for(caret, &ranges)
+}
+
 /// How many arrays of text edits `edit` holds for the document the `uris`
 /// name. An empty array holds none.
 fn arrays_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> usize {
