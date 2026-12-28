@@ -616,6 +616,20 @@ impl EnvelopeOffset {
             left_out,
         }
     }
+
+    /// Whether what was at `caret` in the host still is by the `live` offset.
+    /// The server's text can be the same while that left out ahead of the caret
+    /// is not.
+    pub(super) fn still_holds_at(&self, caret: Caret, live: &RegionOffset) -> bool {
+        let line = caret.position.line.saturating_sub(self.line);
+        let on_line = |left_out: &[LeftOutText]| -> Vec<_> {
+            let on_it = left_out.iter().filter(|left_out| left_out.line == line);
+            on_it.cloned().collect()
+        };
+        self.line == live.line()
+            && RegionOffset::from(self).column_for_line(line) == live.column_for_line(line)
+            && on_line(&self.left_out) == on_line(live.left_out_text())
+    }
 }
 
 impl From<&EnvelopeOffset> for RegionOffset {
@@ -665,7 +679,7 @@ pub(super) fn envelope_item_data(
     let inner = item.data.take();
     // An answer can have thousands of items, and the offset only leads the
     // item's own ranges back to the server's.
-    let left_out = left_out_near_item(item, ctx.offset);
+    let left_out = left_out_near_item(item, ctx.offset, caret);
     let offset = EnvelopeOffset::with_left_out_text(ctx.offset, left_out);
     let envelope = KakehashiEnvelope {
         origin: ctx.server_name.to_string(),
@@ -683,9 +697,13 @@ pub(super) fn envelope_item_data(
     item.data = Some(wrap_envelope(&envelope, inner));
 }
 
-/// The texts left out of the lines that the edits of the host-translated `item`
-/// are on.
-fn left_out_near_item(item: &CompletionItem, offset: &RegionOffset) -> Vec<LeftOutText> {
+/// The texts left out of the lines that the `caret` and the edits of the
+/// host-translated `item` are on.
+fn left_out_near_item(
+    item: &CompletionItem,
+    offset: &RegionOffset,
+    caret: Option<Caret>,
+) -> Vec<LeftOutText> {
     let [insert, replace] = match &item.text_edit {
         None => [None, None],
         Some(CompletionTextEdit::Edit(edit)) => [Some(edit.range), None],
@@ -695,7 +713,8 @@ fn left_out_near_item(item: &CompletionItem, offset: &RegionOffset) -> Vec<LeftO
     let ranges = insert
         .into_iter()
         .chain(replace)
-        .chain(additional.map(|edit| edit.range));
+        .chain(additional.map(|edit| edit.range))
+        .chain(caret.map(|caret| Range::new(caret.position, caret.position)));
     let lines: Vec<_> = ranges
         .map(|range| range.start.line..=range.end.line)
         .collect();
@@ -2491,6 +2510,27 @@ mod tests {
         assert_eq!(resolved.text_edit, served.text_edit);
     }
 
+    /// Its text is the same to the server in all of them.
+    #[rstest]
+    #[case::the_same("«a ‹$x› b ‹$y› c»", true)]
+    #[case::a_change_behind("«a ‹$x› b ‹$y› c\n‹$z›»", true)]
+    #[case::a_wider_text_ahead("«a ‹$xxx› b ‹$y› c»", false)]
+    #[case::a_new_text_ahead("«‹$z›a ‹$x› b ‹$y› c»", false)]
+    #[case::another_line("\n«a ‹$x› b ‹$y› c»", false)]
+    #[case::another_column("  «a ‹$x› b ‹$y› c»", false)]
+    fn a_caret_is_good_only_while_its_line_is_as_it_was(
+        #[case] live: &str,
+        #[case] expected: bool,
+    ) {
+        for item in [json!({ "label": "x" }), completing(3, 4, "x")] {
+            let served = served("«a ‹$x› b ‹$y› c»", 6, item);
+            let envelope = extract_envelope(&served).unwrap();
+            let live = RegionOffset::of(&marked_region(live).1);
+            let caret = envelope.caret.expect("is remembered");
+            assert_eq!(envelope.offset.still_holds_at(caret, &live), expected);
+        }
+    }
+
     #[test]
     fn a_resolved_replacement_on_the_other_side_of_text_left_out_is_refused() {
         let marked = "«a ‹$x›foo»";
@@ -2565,8 +2605,10 @@ mod tests {
             let data = item.data.as_ref().unwrap();
             data["kakehashi"]["offset"]["left_out"].clone()
         };
-        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b", true]]));
-        assert_eq!(left_out(&list.items[1]), json!(null));
+        // The one without edits still has that beside the caret.
+        for item in &list.items {
+            assert_eq!(left_out(item), json!([[1, 2, 2, "b", "b", true]]));
+        }
         let envelope = extract_envelope(&list.items[0]).unwrap();
         assert_eq!(envelope.offset.left_out, region.left_out[1..2]);
     }

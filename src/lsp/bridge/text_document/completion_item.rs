@@ -339,6 +339,16 @@ impl LanguageServerPool {
             return Ok(item);
         };
 
+        // Where the caret is by now is not known, and so neither on which side
+        // of a text left out the answer belongs.
+        let is_caret_lost = envelope
+            .caret
+            .is_some_and(|caret| !envelope.offset.still_holds_at(caret, &offset));
+        if is_caret_lost {
+            re_envelope_item(&mut item, &envelope);
+            return Ok(item);
+        }
+
         // The original host-coordinate `item` is kept untouched for the
         // fail-soft returns below; the outgoing clone carries virtual ranges.
         // Its ranges were produced under the ENVELOPE's offset, so that is

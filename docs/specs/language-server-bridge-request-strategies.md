@@ -143,7 +143,8 @@ came with, when
 
 A completion's own insertion is the exception: the caret tells the side. It goes
 to the caret's, whatever then stands beside the text, for the user chose it, and
-stays there when the item is resolved. An item whose range takes the text in, or
+stays there when the item is resolved; if the caret's line has moved or changed in
+the host by then, the item is served as it was. An item whose range takes the text in, or
 is not around the caret, is dropped. So is one without a range where the word around
 the caret may have such text in it, as right behind `$x` or ahead of it: the editor
 would replace its own word, and some replace the part behind the caret as well.
@@ -169,6 +170,8 @@ so in the log. **Known limits:**
   though the rest of it may be sound.
 - An edit of whole lines ahead of one that such text opens is refused, for that
   text is a width ahead of the line's own, as a prefix is.
+- An edit addressed to the host is known by the exact URI. Under another spelling of
+  it (`%4D` for `M`) it passes for one of another file, in every region.
 - A `workspace/applyEdit` that names no virtual document is relayed as it comes,
   so an edit of the host's text by a server is not checked there.
 
