@@ -17,7 +17,9 @@ use crate::config::settings::BridgeServerConfig;
 use crate::language::injection::LeftOutText;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
-use tower_lsp_server::ls_types::{CompletionItem, CompletionList, Position, TextEdit};
+use tower_lsp_server::ls_types::{
+    CompletionItem, CompletionList, CompletionTextEdit, Position, TextEdit,
+};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
@@ -258,7 +260,7 @@ pub(super) fn transform_completion_item(
     // Transform text_edit if present
     if let Some(ref mut text_edit) = item.text_edit {
         match text_edit {
-            tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit) => {
+            CompletionTextEdit::Edit(edit) => {
                 translate_virtual_range_to_host(&mut edit.range, offset);
                 if !offset.settle_at_caret(&mut edit.range, caret)
                     || !insertion_safe_in_region(edit, offset, region_end)
@@ -267,7 +269,7 @@ pub(super) fn transform_completion_item(
                     return false;
                 }
             }
-            tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(edit) => {
+            CompletionTextEdit::InsertAndReplace(edit) => {
                 translate_virtual_range_to_host(&mut edit.insert, offset);
                 translate_virtual_range_to_host(&mut edit.replace, offset);
                 if !offset.settle_at_caret(&mut edit.insert, caret)
@@ -539,11 +541,18 @@ pub(crate) struct EnvelopeOffset {
 
 impl From<&RegionOffset> for EnvelopeOffset {
     fn from(o: &RegionOffset) -> Self {
+        Self::with_left_out_text(o, o.left_out_text().to_vec())
+    }
+}
+
+impl EnvelopeOffset {
+    /// `o` with `left_out`, a part of its own, for the text left out.
+    fn with_left_out_text(o: &RegionOffset, left_out: Vec<LeftOutText>) -> Self {
         Self {
             line: o.line(),
             column: o.column_for_line(0),
             line_column_offsets: Some(o.columns().to_vec()),
-            left_out: o.left_out_text().to_vec(),
+            left_out,
         }
     }
 }
@@ -591,6 +600,10 @@ pub(crate) fn envelope_item_data(
     written: Option<Vec<TextEdit>>,
 ) {
     let inner = item.data.take();
+    // An answer can have thousands of items, and the offset only leads the
+    // item's own ranges back to the server's.
+    let left_out = left_out_near_item(item, ctx.offset);
+    let offset = EnvelopeOffset::with_left_out_text(ctx.offset, left_out);
     let envelope = KakehashiEnvelope {
         origin: ctx.server_name.to_string(),
         injection_language: ctx.injection_language.to_string(),
@@ -598,12 +611,39 @@ pub(crate) fn envelope_item_data(
         host_uri: ctx.host_uri.to_string(),
         region_id: ctx.region_id.to_string(),
         inner: None,
-        offset: EnvelopeOffset::from(ctx.offset),
+        offset,
         region_end: ctx.region_end.map(|end| (end.line, end.character)),
         written_additional_text_edits: written,
         host_layer: ctx.host_layer,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
+}
+
+/// The texts left out of the lines that the edits of the host-translated `item`
+/// are on.
+fn left_out_near_item(item: &CompletionItem, offset: &RegionOffset) -> Vec<LeftOutText> {
+    let [insert, replace] = match &item.text_edit {
+        None => [None, None],
+        Some(CompletionTextEdit::Edit(edit)) => [Some(edit.range), None],
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => [Some(edit.insert), Some(edit.replace)],
+    };
+    let additional = item.additional_text_edits.iter().flatten();
+    let ranges = insert
+        .into_iter()
+        .chain(replace)
+        .chain(additional.map(|edit| edit.range));
+    let lines: Vec<_> = ranges
+        .map(|range| range.start.line..=range.end.line)
+        .collect();
+    offset
+        .left_out_text()
+        .iter()
+        .filter(|left_out| {
+            let line = offset.line().saturating_add(left_out.line);
+            lines.iter().any(|lines| lines.contains(&line))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Apply the HOST-layer completion policy to a host response (#958): envelope
@@ -702,7 +742,6 @@ mod tests {
     use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
-    use tower_lsp_server::ls_types::CompletionTextEdit;
 
     /// Run the virt transform for a NON-resolving origin, the shape most
     /// coordinate tests want: ranges translate, `data` passes through bare.
@@ -789,9 +828,7 @@ mod tests {
             "a non-resolving origin's payload must pass through untouched: the resolve \
              would only fail soft back to it, so the envelope is pure wire weight"
         );
-        let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit)) =
-            &bare.items[0].text_edit
-        else {
+        let Some(CompletionTextEdit::Edit(edit)) = &bare.items[0].text_edit else {
             panic!("the bare item keeps its edit");
         };
         assert_eq!(
@@ -890,8 +927,7 @@ mod tests {
         // First item should have transformed range
         let item = &list.items[0];
         assert_eq!(item.label, "print");
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) = item.text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = item.text_edit {
             assert_eq!(edit.range.start.line, 4); // 1 + 3 = 4
             assert_eq!(edit.range.end.line, 4);
         } else {
@@ -949,9 +985,7 @@ mod tests {
         assert!(!list.is_incomplete);
         assert_eq!(list.items.len(), 1);
 
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 5); // 0 + 5 = 5
             assert_eq!(edit.range.end.line, 5);
         } else {
@@ -996,9 +1030,7 @@ mod tests {
         let list = transformed.unwrap();
 
         let item = &list.items[0];
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(ref edit)) =
-            item.text_edit
-        {
+        if let Some(CompletionTextEdit::InsertAndReplace(ref edit)) = item.text_edit {
             // Insert range transformed: line 2 + 10 = 12
             assert_eq!(edit.insert.start.line, 12);
             assert_eq!(edit.insert.end.line, 12);
@@ -1081,9 +1113,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 10); // 0 + 10
             assert_eq!(edit.range.start.character, 6); // 2 + 4 (first line)
             assert_eq!(edit.range.end.line, 10);
@@ -1122,9 +1152,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 11); // 1 + 10
             assert_eq!(edit.range.start.character, 2); // unchanged
             assert_eq!(edit.range.end.line, 11);
@@ -1167,9 +1195,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::InsertAndReplace(ref edit)) = list.items[0].text_edit {
             // Insert range: line 0→5, char +7
             assert_eq!(edit.insert.start.line, 5);
             assert_eq!(edit.insert.start.character, 10); // 3 + 7
@@ -1292,9 +1318,7 @@ mod tests {
         // Array format is normalized to CompletionList with isIncomplete=false
         assert!(!list.is_incomplete);
 
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, u32::MAX);
             assert_eq!(edit.range.end.line, u32::MAX);
         } else {
@@ -2305,5 +2329,43 @@ mod tests {
         assert!(!resolved(2, 2));
         assert!(resolved(0, 1));
         assert!(resolved(3, 4));
+    }
+
+    #[test]
+    fn an_envelope_has_only_the_text_left_out_of_the_items_lines() {
+        let (_, region) = marked_region("«a ‹$x› b\nc ‹$y› d\ne ‹$z› f»");
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item = completing(3, 4, "bar");
+        for end in ["start", "end"] {
+            item["textEdit"]["range"][end]["line"] = json!(1);
+        }
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [item, { "label": "e" }] });
+        let list = transform_completion_response_to_host(
+            response,
+            &offset,
+            region_end,
+            Some(Position::new(1, 6)),
+            true,
+            &EnvelopeContext {
+                server_name: "server",
+                injection_language: "test",
+                incarnation: Some(1),
+                host_uri: "file:///test",
+                region_id: "region",
+                offset: &offset,
+                region_end: Some(region_end),
+                host_layer: false,
+            },
+        )
+        .unwrap();
+        let left_out = |item: &CompletionItem| {
+            let data = item.data.as_ref().unwrap();
+            data["kakehashi"]["offset"]["left_out"].clone()
+        };
+        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b"]]));
+        assert_eq!(left_out(&list.items[1]), json!(null));
+        let envelope = extract_envelope(&list.items[0]).unwrap();
+        assert_eq!(envelope.offset.left_out, region.left_out[1..2]);
     }
 }

@@ -46,7 +46,11 @@ pub(crate) fn extract_clean_content(
 /// Text left out ahead of a line's own, where the line begins, is a line prefix
 /// and none of these if it is made of container markers and indentation, or
 /// ends with a space (`// `). The line's column offset says how wide it is.
+///
+/// Written out without the names of the fields: the envelopes that carry it to
+/// the client and back repeat it for every item of an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LeftOutFields", into = "LeftOutFields")]
 pub(crate) struct LeftOutText {
     /// The line of the region it is on. It never holds a line break itself.
     pub(crate) line: u32,
@@ -63,12 +67,41 @@ pub(crate) struct LeftOutText {
     pub(crate) behind: Option<Beside>,
 }
 
+type LeftOutFields = (u32, u32, u32, Option<Beside>, Option<Beside>);
+
+impl From<LeftOutFields> for LeftOutText {
+    fn from((line, character, width, ahead, behind): LeftOutFields) -> Self {
+        Self {
+            line,
+            character,
+            width,
+            ahead,
+            behind,
+        }
+    }
+}
+
+impl From<LeftOutText> for LeftOutFields {
+    fn from(text: LeftOutText) -> Self {
+        (
+            text.line,
+            text.character,
+            text.width,
+            text.ahead,
+            text.behind,
+        )
+    }
+}
+
 /// The kinds of character that can stand beside a [`LeftOutText`]. One turning
 /// into another changes what the host reads there (`-c $(T)`, `-c$(T)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Beside {
+    #[serde(rename = "b")]
     Blank,
+    #[serde(rename = "l")]
     LineBreak,
+    #[serde(rename = "t")]
     Text,
 }
 
