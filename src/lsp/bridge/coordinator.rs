@@ -400,6 +400,79 @@ impl BridgeCoordinator {
         Arc::clone(&self.pool)
     }
 
+    /// See [`LanguageServerPool::ask_to_prepare`]. `languages` is the generation
+    /// from before the block was read from the snapshot of that version. The peer
+    /// is the first server named for [`VIRTUAL_DOCUMENT_PREPARE_METHOD`] that
+    /// serves the language.
+    ///
+    /// [`VIRTUAL_DOCUMENT_PREPARE_METHOD`]: crate::config::settings::VIRTUAL_DOCUMENT_PREPARE_METHOD
+    #[expect(dead_code, reason = "used once blocks are prepared")]
+    pub(crate) fn ask_to_prepare(
+        &self,
+        settings: &crate::lsp::settings_manager::SettingsSnapshot,
+        block: &super::Block<'_>,
+        incarnation: u64,
+        content_version: u64,
+        languages: u64,
+    ) -> Option<Arc<super::Question>> {
+        if !(cfg!(test) || crate::experimental::enabled()) {
+            return None;
+        }
+        let peer = if block.gaps.is_empty() {
+            super::Peer::Nobody
+        } else {
+            self.peer_that_prepares(&settings.settings, block.host_language, block.language)
+        };
+        let stamp = super::Stamp {
+            incarnation,
+            content_version,
+            settings: settings.generation,
+            languages,
+        };
+        self.pool.ask_to_prepare(block, &peer, stamp)
+    }
+
+    fn peer_that_prepares(
+        &self,
+        settings: &Arc<WorkspaceSettings>,
+        host_language: &str,
+        language: &str,
+    ) -> super::Peer {
+        let named = settings
+            .resolve_host_language_settings(host_language)
+            .and_then(|host| host.bridge.as_ref())
+            .and_then(|bridge| {
+                resolve_with_wildcard(
+                    bridge,
+                    language,
+                    crate::config::merge_bridge_language_configs,
+                )
+            })
+            .map(|bridge| bridge.prepare_peers())
+            .unwrap_or_default();
+        if named.is_empty() {
+            return super::Peer::Nobody;
+        }
+        let serving = self.cached_configs_for_injection_language(settings, host_language, language);
+        let mut missing = None;
+        for name in named {
+            if let Some(server) = serving.iter().find(|server| server.server_name == name) {
+                return super::Peer::Server(server.clone());
+            }
+            let startable = resolve_with_wildcard(
+                &settings.language_servers,
+                &name,
+                merge_bridge_server_configs,
+            )
+            .is_some_and(|config| config.is_spawnable());
+            if !startable || !settings.language_servers.contains_key(&name) {
+                missing.get_or_insert(name);
+            }
+        }
+        // The others serve other languages, so nobody was meant for this one.
+        missing.map_or(super::Peer::Nobody, super::Peer::Missing)
+    }
+
     /// `server_name`'s resolved config under `settings`, when that server could
     /// still be started: configured, enabled, with a command. A crashed server
     /// that settings no longer name — or name but disable — must not be

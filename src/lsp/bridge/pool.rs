@@ -203,6 +203,7 @@ use super::actor::{
     UpstreamNotification, UpstreamRequest, spawn_reader_task_for_server,
 };
 use super::connection::AsyncBridgeConnection;
+use super::prepare::Slots;
 use super::request_text::RequestText;
 
 /// Upstream request ID carrying both numeric and string variants, since LSP
@@ -386,6 +387,22 @@ pub(crate) struct HostVirtualContents {
     /// Explicit aliases keep their existing canonical request behavior.
     promoted_language: Option<HostLanguageAdmission>,
     contents: DashMap<String, DashMap<String, Arc<str>>>,
+    /// The blocks a peer prepares, by region.
+    prepare_slots: std::sync::Mutex<Slots>,
+}
+
+impl HostVirtualContents {
+    pub(in crate::lsp::bridge) fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.prepare_slots
+            .lock()
+            .recover_poison("HostVirtualContents::slots")
+    }
+
+    pub(in crate::lsp::bridge) fn forget_content(&self, language: &str, region_id: &str) {
+        if let Some(regions) = self.contents.get(language) {
+            regions.remove(region_id);
+        }
+    }
 }
 
 pub(crate) struct HostLanguageAdmission {
@@ -474,6 +491,8 @@ pub struct LanguageServerPool {
     shutting_down: AtomicBool,
     /// Document tracking for virtual documents (versions, host mappings, opened state)
     document_tracker: Arc<DocumentTracker>,
+    /// The peers of which a failure has been reported and no answer has come since.
+    pub(super) failed_peers: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Serializes didOpen enqueue/promotion, rollback, and didClose per exact
     /// downstream document so wire order matches tracker state transitions.
     open_transition_locks: Arc<OpenTransitionLocks>,
@@ -648,6 +667,7 @@ impl LanguageServerPool {
             )),
             shutting_down: AtomicBool::new(false),
             document_tracker,
+            failed_peers: std::sync::Mutex::default(),
             open_transition_locks: Arc::new(DashMap::new()),
             host_lifecycle_locks: DashMap::new(),
             latest_virtual_contents: DashMap::new(),
@@ -3180,6 +3200,13 @@ impl LanguageServerPool {
             })
     }
 
+    pub(in crate::lsp::bridge) fn host_virtual_contents(
+        &self,
+        host_uri: &Url,
+    ) -> Option<dashmap::mapref::one::Ref<'_, Url, HostVirtualContents>> {
+        self.latest_virtual_contents.get(host_uri)
+    }
+
     pub(crate) fn current_host_incarnation(&self, host_uri: &Url) -> Option<u64> {
         self.latest_virtual_contents
             .get(host_uri)
@@ -3216,6 +3243,7 @@ impl LanguageServerPool {
                 incarnation,
                 promoted_language: None,
                 contents: DashMap::new(),
+                prepare_slots: std::sync::Mutex::default(),
             },
         );
     }
@@ -3246,6 +3274,8 @@ impl LanguageServerPool {
                 regions.retain(|region_id, _| !invalidated.contains(region_id));
                 !regions.is_empty()
             });
+            host.slots()
+                .retain(|region_id| !invalidated.contains(region_id));
         }
     }
 
@@ -3262,6 +3292,8 @@ impl LanguageServerPool {
                 regions.retain(|region_id, _| live_regions.contains(region_id.as_str()));
                 !regions.is_empty()
             });
+            host.slots()
+                .retain(|region_id| live_regions.contains(region_id));
         }
     }
 

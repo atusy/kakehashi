@@ -956,7 +956,6 @@ pub(crate) struct ResolvedInjection {
     /// in order. Empty for an isolated region, for a combined one that strips
     /// host text only before a line's first injected character, and with
     /// experimental features off, where nothing asks for it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once blocks are prepared"))]
     pub gaps: std::sync::Arc<[VirtualGap]>,
 }
 

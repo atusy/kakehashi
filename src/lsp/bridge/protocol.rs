@@ -40,8 +40,7 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
-#[cfg(test)]
-pub(crate) use prepare::answer_for_test;
+pub(crate) use prepare::*;
 pub(crate) use region_replacement::region_replacement;
 pub(crate) use request::*;
 pub(crate) use request_id::RequestId;
