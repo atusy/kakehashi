@@ -3008,6 +3008,10 @@ fn scripted_answer(method: &str, message: &Value) -> Option<Value> {
             "additionalTextEdits": edits,
         }, {
             "label": "lazy",
+            "textEdit": {
+                "range": { "start": message["params"]["position"], "end": message["params"]["position"] },
+                "newText": "lazy",
+            },
             "data": "additionalTextEdits",
         }]),
         "completionItem/resolve" | "inlayHint/resolve" => {

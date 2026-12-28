@@ -142,8 +142,11 @@ came with, when
   was never checked.
 
 A completion's own insertion is the exception: the caret tells the side. It goes
-to the caret's, whatever then stands beside the text, for the user chose it. An
-item whose range takes the text in, or is not around the caret, is dropped.
+to the caret's, whatever then stands beside the text, for the user chose it, and
+stays there when the item is resolved. An item whose range takes the text in, or
+is not around the caret, is dropped. So is one without a range where the word ahead
+of the caret is another one to the editor than to the server, as behind `$x`: the
+editor would replace its own.
 
 This holds for all edits in the region: the formatting family, the additional
 edits of a completion, the edits of an inlay hint or a color presentation, and
@@ -164,6 +167,8 @@ so in the log. **Known limits:**
 - Positions behind that line break are still wrong for the methods that only read.
 - A formatter that trims whitespace next to the text has its whole answer refused,
   though the rest of it may be sound.
+- An edit of whole lines ahead of one that such text opens is refused, for that
+  text is a width ahead of the line's own, as a prefix is.
 - A `workspace/applyEdit` that names no virtual document is relayed as it comes,
   so an edit of the host's text by a server is not checked there.
 

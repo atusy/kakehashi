@@ -225,6 +225,20 @@ fn an_edit_ahead_of_the_text_left_out_is_applied() {
     assert_all_give(&json!([edit(0, 4, "ls")]), 4, Some("ls  `T`  y  z\n"));
 }
 
+/// The lazy item inserts at the caret, a place with two sides when the item is
+/// resolved. Its other edits are lost if that is refused then.
+#[test]
+fn a_completion_right_at_the_text_left_out_keeps_its_edits_when_resolved() {
+    for caret in [6, 9] {
+        let (hosts, _) = host_after(HOST, &json!([edit(0, 4, "ls")]), caret);
+        let lazy = CARRIERS
+            .iter()
+            .position(|carrier| (carrier.0, carrier.1) == ("textDocument/completion", "lazy"))
+            .expect("is a carrier");
+        assert_eq!(hosts[lazy].as_deref(), Some("ls  `T`  y  z\n"), "{caret}");
+    }
+}
+
 /// Its lines are not the server's, so not even an edit ahead of it is asked for.
 #[test]
 fn a_block_with_a_line_break_in_the_text_left_out_brings_no_edits_and_says_so() {

@@ -47,6 +47,24 @@ impl Caret {
             parts_word: offset.parts_word_at(position, virtual_content),
         }
     }
+
+    /// The caret that the `served` item was asked for at, if the `resolved` one
+    /// needs it: where both only insert, the place in the served one tells on
+    /// which side of a text left out that was.
+    pub(super) fn of_served(served: &CompletionItem, resolved: &CompletionItem) -> Option<Self> {
+        let insertion = |item: &CompletionItem| {
+            let range = match item.text_edit.as_ref()? {
+                CompletionTextEdit::Edit(edit) => edit.range,
+                CompletionTextEdit::InsertAndReplace(edit) => edit.insert,
+            };
+            (range.start == range.end).then_some(range.start)
+        };
+        insertion(resolved)?;
+        insertion(served).map(|position| Self {
+            position,
+            parts_word: false,
+        })
+    }
 }
 
 impl LanguageServerPool {
@@ -244,7 +262,7 @@ fn transform_completion_response_to_host(
 /// that breaks a line stays unsafe.
 ///
 /// `caret` is the host position of the request, or `None` for an item that is
-/// resolved later. It tells on which side of a text left out of the line the
+/// resolved later and does not show it ([`Caret::of_served`]). It tells on which side of a text left out of the line the
 /// primary insertion belongs; what then stands beside that text is the user's
 /// own doing, as if typed there.
 pub(super) fn transform_completion_item(
@@ -2349,8 +2367,34 @@ mod tests {
         );
     }
 
-    /// Resolving has no caret: an insertion that could be on either side is not
-    /// served anew.
+    #[rstest]
+    #[case::ahead(2)]
+    #[case::behind(4)]
+    fn a_resolved_insertion_stays_on_its_side_of_text_left_out(#[case] caret: u32) {
+        let (_, region) = marked_region("«a ‹$x› b»");
+        let offset = RegionOffset::of(&region);
+        let region_end = Position::new(0, 6);
+        let written: CompletionItem = serde_json::from_value(completing(2, 2, "foo")).unwrap();
+        let caret = Caret::new(Position::new(0, caret), &offset, &region.virtual_content);
+        let mut served = written.clone();
+        assert!(transform_completion_item(
+            &mut served,
+            &offset,
+            region_end,
+            Some(caret)
+        ));
+        let mut resolved = written;
+        let caret = Caret::of_served(&served, &resolved);
+        assert!(transform_completion_item(
+            &mut resolved,
+            &offset,
+            region_end,
+            caret
+        ));
+        assert_eq!(resolved.text_edit, served.text_edit);
+    }
+
+    /// Without one an insertion could be on either side.
     #[test]
     fn an_insertion_at_text_left_out_needs_a_caret() {
         let (_, region) = marked_region("«a ‹$x› b»");

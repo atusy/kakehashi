@@ -32,7 +32,7 @@ use super::super::protocol::{
     text_edits_as_written, translate_host_range_to_virtual,
 };
 use super::completion::{
-    EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
+    Caret, EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
     transform_completion_item,
 };
 use super::did_open::LifecycleCleanup;
@@ -355,7 +355,8 @@ impl LanguageServerPool {
             Some(mut resolved) => {
                 let written =
                     text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);
-                if transform_completion_item(&mut resolved, &offset, region_end, None) {
+                let caret = Caret::of_served(&item, &resolved);
+                if transform_completion_item(&mut resolved, &offset, region_end, caret) {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
                     // must use that same geometry rather than the producer's
