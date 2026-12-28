@@ -719,17 +719,14 @@ impl InjectionCoordinator {
                     if pending.is_empty() {
                         underway.take();
                     }
-                    // The text of a block's servers can stay the same over an edit
-                    // while its places in the host move. They then have nothing new
-                    // to push.
-                    this.publisher.publish_for_late_answers(&uri).await;
+                    this.publisher.publish_for_answers(&uri).await;
                 }
             });
         }
-        if any_answered && self.diagnostics.has_region_slots(uri) {
+        if any_answered {
             let publisher = self.publisher.clone();
             let uri = uri.clone();
-            tokio::spawn(async move { publisher.republish(&uri).await });
+            tokio::spawn(async move { publisher.publish_for_answers(&uri).await });
         }
         synchronized
     }

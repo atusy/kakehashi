@@ -84,6 +84,8 @@ pub(crate) use protocol::RegionEditRefusal;
 pub(crate) use protocol::RegionOffset;
 pub(crate) use protocol::RequestId;
 pub(crate) use protocol::VirtualDocumentUri;
+#[cfg(test)]
+pub(crate) use protocol::answer_for_test;
 pub(crate) use protocol::decode_command;
 pub(crate) use protocol::host_position_within_region_bounds;
 pub(crate) use protocol::location_link_to_location;

@@ -1127,13 +1127,14 @@ impl DiagnosticPublisher {
         self.request_pull_diagnostic_refresh(false);
     }
 
-    /// Publish again after a peer has answered for blocks of the host. An editor
-    /// that pulls may have done so for the edit before that, and knows of no reason
-    /// to pull again. As in [`Self::publish_retraction`], the outcome does not tell:
-    /// the debounced pull may have published the change first.
-    pub(crate) async fn publish_for_late_answers(&self, host: &Url) {
+    /// Publish again after a peer has answered for blocks of the host. The text of
+    /// a block's servers can stay the same over an edit while its places in the host
+    /// move, so that they have nothing new to push. An editor that pulls may have
+    /// done so for the edit before the answer.
+    pub(crate) async fn publish_for_answers(&self, host: &Url) {
         if self.aggregator.has_region_slots(host) {
-            self.publish_retraction(host, true).await;
+            self.republish(host).await;
+            self.request_pull_diagnostic_refresh(false);
         }
     }
 
@@ -1271,7 +1272,10 @@ impl DiagnosticPublisher {
                     // Only now is each region's injection language known: gate
                     // the region pushes on the allowlist before the merge.
                     self.filter_excluded_region_slots(&settings, &mut snapshot, &geometry, pushed);
-                    self.aggregator.adopt_answers(host, &geometry.offsets);
+                    if self.aggregator.adopt_answers(host, &geometry.offsets) {
+                        // Here, as any republish may be the first with the answer.
+                        self.bump_current_if_open(host);
+                    }
                     geometry.offsets
                 }
                 // The document is open but has no parse snapshot: `did_change`

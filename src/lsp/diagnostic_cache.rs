@@ -1155,20 +1155,27 @@ impl DiagnosticAggregator {
 
     /// Place the diagnostics of prepared blocks by the present answers from now on,
     /// where those have the text the diagnostics were made for. The next answer can
-    /// have another text, and they would go back to where they were before.
-    pub(crate) fn adopt_answers(&self, host: &Url, regions: &HashMap<String, RegionOffset>) {
+    /// have another text, and they would go back to where they were before. Returns
+    /// whether any may have moved.
+    pub(crate) fn adopt_answers(
+        &self,
+        host: &Url,
+        regions: &HashMap<String, RegionOffset>,
+    ) -> bool {
+        let mut moved = false;
         let mut cache = self.lock();
         for (source, servers) in cache.get_mut(host).into_iter().flatten() {
-            let DiagnosticSource::Region(region_id) = source else {
-                continue;
-            };
-            let Some(offset) = regions.get(region_id) else {
-                continue;
-            };
             for slot in servers.values_mut().filter(|slot| slot.answer.is_some()) {
-                slot.answer = offset.for_text_of(slot.answer.take()).answer().cloned();
+                if let DiagnosticSource::Region(region_id) = source
+                    && let Some(offset) = regions.get(region_id)
+                {
+                    let answer = offset.for_text_of(slot.answer.clone()).answer().cloned();
+                    moved |= !slot.diagnostics.is_empty() && answer != slot.answer;
+                    slot.answer = answer;
+                }
             }
         }
+        moved
     }
 
     /// Whether `host` has a cached `Region` push slot with **non-empty** diagnostics
@@ -4812,6 +4819,31 @@ mod tests {
             "a known lifetime must not re-key an unidentified debt into being \
              clearable"
         );
+    }
+
+    #[test]
+    fn only_an_answer_that_places_the_same_text_anew_moves_diagnostics() {
+        let answer = |gap: &str, placeholder| {
+            let text = format!("a{gap}b");
+            let gap = 1..1 + gap.len();
+            crate::lsp::bridge::answer_for_test(&text, gap, "${x}", placeholder)
+        };
+        let moves = |diagnostics, next| {
+            let agg = DiagnosticAggregator::new();
+            let source = DiagnosticSource::Region("r".to_string());
+            let first = Some(answer("    ", "_"));
+            agg.record_prepared(&host(), source, "s".into(), None, diagnostics, first);
+            let offset = RegionOffset::new(0, 0).with_answer(Some(next));
+            let regions = HashMap::from([("r".to_string(), offset)]);
+            let moved = agg.adopt_answers(&host(), &regions);
+            assert!(!agg.adopt_answers(&host(), &regions), "adopted once");
+            moved
+        };
+        let shown = || vec![Diagnostic::default()];
+        assert!(moves(shown(), answer("     ", "_")));
+        assert!(!moves(shown(), answer("    ", "_")), "the same places");
+        assert!(!moves(shown(), answer("     ", "__")), "another text");
+        assert!(!moves(Vec::new(), answer("     ", "_")), "nothing to move");
     }
 
     #[test]
