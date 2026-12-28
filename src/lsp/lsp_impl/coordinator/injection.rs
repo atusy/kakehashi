@@ -2,6 +2,7 @@ use crate::text::terminal::escape_terminal_controls;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use url::Url;
 
 use crate::document::DocumentStore;
@@ -578,17 +579,16 @@ impl InjectionCoordinator {
                 .evict_source(uri, &DiagnosticSource::Region(region_id));
         }
 
-        let synchronized = if forward_did_change {
-            let synchronized = self
+        let mut synchronized = !forward_did_change
+            || self
                 .bridge
                 .forward_didchange_to_opened_docs(uri, incarnation, &injections)
                 .await;
-            self.forward_prepared_blocks(uri, &host_language, content_version, &injections)
-                .await
-                && synchronized
-        } else {
-            true
-        };
+        // Also in a pass for an open: a question can be replaced while its peer
+        // starts, and the eager opens below only give up on it.
+        synchronized &= self
+            .forward_prepared_blocks(uri, &host_language, content_version, &injections)
+            .await;
 
         let languages: HashSet<String> =
             injections.iter().map(|inj| inj.language.clone()).collect();
@@ -663,6 +663,7 @@ impl InjectionCoordinator {
     ) -> bool {
         let mut synchronized = true;
         let mut any_answered = false;
+        let mut pending = FuturesUnordered::new();
         for injection in injections {
             let Some(question) = &injection.question else {
                 continue;
@@ -675,17 +676,36 @@ impl InjectionCoordinator {
                 Arc::clone(question),
             );
             if question.is_pending() {
-                let underway = self.bridge.pool_arc().prepared_block_underway();
-                let republish = self.republish_moved_diagnostics(uri);
-                tokio::spawn(async move {
-                    block.await;
-                    drop(underway);
-                    republish.await;
+                let question = Arc::clone(question);
+                let this = self.clone();
+                let uri = uri.clone();
+                pending.push(async move {
+                    let _ = question.prepared().await;
+                    // The pass for an edit follows the question by itself.
+                    let current = this.documents.get(&uri).map(|doc| doc.content_version());
+                    if current == Some(content_version) {
+                        block.await;
+                    }
                 });
             } else {
                 synchronized &= block.await;
                 any_answered = true;
             }
+        }
+        if !pending.is_empty() {
+            let mut underway = Some(self.bridge.pool_arc().prepared_block_underway());
+            let this = self.clone();
+            let uri = uri.clone();
+            tokio::spawn(async move {
+                while pending.next().await.is_some() {
+                    // The peer often answers for many blocks at once.
+                    while pending.next().now_or_never().flatten().is_some() {}
+                    if pending.is_empty() {
+                        underway.take();
+                    }
+                    this.republish_moved_diagnostics(&uri).await;
+                }
+            });
         }
         if any_answered {
             tokio::spawn(self.republish_moved_diagnostics(uri));
@@ -727,10 +747,12 @@ impl InjectionCoordinator {
                     // By an edit, whose own pass follows, or by a request that
                     // found other settings or languages. That sends the text
                     // only to the servers it asks.
-                    let revision = this.document_revision(&uri);
-                    if let Some(revision) =
-                        revision.filter(|revision| revision.content_version == content_version)
-                    {
+                    // The servers may have been closed for a failure when an edit
+                    // found them open, so its pass has not opened them.
+                    let revision = this.document_revision(&uri).filter(|revision| {
+                        revision.content_version == content_version || question.has_failed()
+                    });
+                    if let Some(revision) = revision {
                         this.retry_injection_pass_when_settled(
                             &uri,
                             &host_language,
@@ -3357,25 +3379,28 @@ mod tests {
             .finish_reload();
     }
 
-    /// Without an edit nothing else asks again about a block whose question came
-    /// too late, so the pass that asked it has to be run again.
-    #[tokio::test]
-    async fn a_pass_that_asks_a_peer_too_late_has_not_looked() {
-        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
-        let server = service.inner();
+    /// A Rust host with one block of two strings, and so with a gap, that the
+    /// server `peer` prepares. It never answers.
+    async fn host_with_a_peer(server: &crate::lsp::lsp_impl::Kakehashi, text: &str) -> (Url, u64) {
         let rust = serde_json::from_value(serde_json::json!({
             "bridge": { "html": { "aggregation": {
                 "kakehashi/virtualDocument/prepare": { "priorities": ["peer"] }
             } } }
         }))
         .expect("settings");
+        let peer = crate::config::settings::BridgeServerConfig {
+            cmd: Some(vec!["sh".into(), "-c".into(), "cat > /dev/null".into()]),
+            languages: Some(vec!["html".into()]),
+            ..Default::default()
+        };
         let settings = crate::config::WorkspaceSettings {
+            auto_install: false,
             languages: std::collections::HashMap::from([("rust".to_string(), rust)]),
+            language_servers: std::collections::HashMap::from([("peer".to_string(), peer)]),
             ..Default::default()
         };
         server.settings_manager.apply_settings(settings);
         let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-        // One block of both strings, with a gap in between.
         let query = tree_sitter::Query::new(
             &language,
             r#"((string_content) @injection.content
@@ -3390,11 +3415,10 @@ mod tests {
             .language
             .language_registry_for_parallel()
             .register("rust".to_string(), language.clone());
-        let text = r#"fn main() { let pair = ("<div>", "</div>"); }"#;
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&language).expect("set language");
         let tree = parser.parse(text, None).expect("parse rust");
-        let uri = Url::parse("file:///too_late.rs").unwrap();
+        let uri = Url::parse("file:///with_a_peer.rs").unwrap();
         let incarnation =
             server
                 .documents
@@ -3403,8 +3427,46 @@ mod tests {
             .documents
             .update_document(uri.clone(), text.to_string(), None);
         publish_test_snapshot(server, &uri, text, tree, "rust");
-        let pool = server.bridge.pool_arc();
+        let pool = server.bridge.pool();
         pool.open_host_incarnation(&uri, incarnation).await;
+        (uri, incarnation)
+    }
+
+    /// Settings or a query can change while the peer starts, and a request then
+    /// asks anew. Only a pass opens the block on the servers that request leaves
+    /// out.
+    #[tokio::test]
+    async fn an_open_whose_question_was_replaced_is_run_again() {
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let text = r#"fn main() { let pair = ("<div>", "</div>"); }"#;
+        let (uri, incarnation) = host_with_a_peer(server, text).await;
+        let pool = server.bridge.pool();
+        let injection = server.injection_coordinator();
+        injection.process_injections(&uri, false).await;
+        assert_eq!(pool.pending_blocks(&uri), 1);
+
+        // Drops the question, as another one would.
+        pool.open_host_incarnation(&uri, incarnation).await;
+        assert_eq!(pool.pending_blocks(&uri), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while pool.pending_blocks(&uri) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the block is asked about again");
+    }
+
+    /// Without an edit nothing else asks again about a block whose question came
+    /// too late, so the pass that asked it has to be run again.
+    #[tokio::test]
+    async fn a_pass_that_asks_a_peer_too_late_has_not_looked() {
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let text = r#"fn main() { let pair = ("<div>", "</div>"); }"#;
+        let (uri, incarnation) = host_with_a_peer(server, text).await;
+        let pool = server.bridge.pool();
         let content_version = server.documents.get(&uri).unwrap().content_version();
         let languages = server.cache.semantic_token_generation();
         let ask_about_another_block = |languages| {

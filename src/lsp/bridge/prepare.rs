@@ -606,6 +606,15 @@ impl LanguageServerPool {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_blocks(&self, host_uri: &Url) -> usize {
+        self.host_virtual_contents(host_uri).map_or(0, |host| {
+            let slots = host.slots();
+            let questions = slots.by_region.values().map(|slot| &slot.question);
+            questions.filter(|question| question.is_pending()).count()
+        })
+    }
+
     /// How many blocks of the host have no text for servers.
     pub(crate) fn unprepared_blocks(&self, host_uri: &Url) -> usize {
         self.host_virtual_contents(host_uri).map_or(0, |host| {
