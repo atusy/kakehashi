@@ -122,8 +122,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
         })
     };
 
-    let mut new_text =
-        String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
+    let mut new_text = String::with_capacity(text.len());
     let mut start = utf16_len(first.prefix);
     if region.open_behind_a_prefix() {
         let prefix = prefix_of(0, new_lines[0].0)?;
