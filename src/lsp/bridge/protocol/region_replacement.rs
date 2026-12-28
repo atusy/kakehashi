@@ -13,7 +13,7 @@ use crate::language::injection::ResolvedInjection;
 use crate::text::edge_layout::restore_edge_layout;
 use crate::text::lsp_lines;
 use crate::text::shared_indentation::{
-    IndentationLost, IndentationOwners, restore_shared_indentation,
+    IndentationLost, IndentationOwners, restore_shared_indentation, shared_indentation,
 };
 
 /// Why a region cannot be replaced as a whole.
@@ -77,7 +77,10 @@ pub(crate) fn region_replacement(
     }
     lines
         .and_then(|lines| {
-            let added = lines.added_line_prefix();
+            let added = lines.added_line_prefix().map(|prefix| {
+                // An indentation that the lines share is in their text.
+                shared_indentation(original, ahead).map_or(prefix, |_| "")
+            });
             replace_lines(&lines, region.region.line_range.start, &text, added)
         })
         .map(Some)
@@ -589,6 +592,20 @@ c
             Some("<script\n  defer\n>\na;\nb;\n</script>\n")
         );
         assert_eq!(plain_after(host, ""), None);
+    }
+
+    /// The lines have the item's indentation in their text already.
+    #[test]
+    fn a_line_added_behind_indentation_has_it_once() {
+        let (host, region) = marked_region(
+            "- a\n\n  «<b>\n    <i>\n  </b>»\n",
+            "<b>\n    <i>\n  </b>",
+            &[2],
+        );
+        assert_eq!(
+            replaced(&host, &region, "<b>\n  <i>\n  <u>\n</b>").as_deref(),
+            Some("- a\n\n  <b>\n    <i>\n    <u>\n  </b>\n")
+        );
     }
 
     /// Behind the item's own, the indentation of a fence's text is the code's.

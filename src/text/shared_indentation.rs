@@ -64,13 +64,19 @@ impl std::fmt::Display for IndentationLost {
 }
 
 /// The spaces and tabs that all lines of text of `region` begin with, but for
-/// the first one, which goes on behind `ahead` on a line of the host's. `None`
-/// when they share none, or when only blanks are `ahead`.
+/// the first one, which goes on behind `ahead` on a line of the host's. Where
+/// `ahead` is indentation, that line counts as well, `ahead` included. `None`
+/// when they share none, or when the region opens at a line's start.
 pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a str> {
-    if is_blank(ahead) {
+    if ahead.is_empty() {
         return None;
     }
     let shared = common_indentation(later_lines(region))?;
+    let shared = if is_blank(ahead) {
+        &shared[..common_len(shared, ahead)]
+    } else {
+        shared
+    };
     (!shared.is_empty()).then_some(shared)
 }
 
@@ -82,8 +88,8 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 /// - **Otherwise** the formatter laid the text out from a column of its own,
 ///   and every line is moved from there. A line that belongs to a token it left
 ///   alone, such as the rest of a string, was not laid out and stays.
-/// - **The first line** is the delimiter's: YAML's `|-` leaves the `-` in the
-///   region, and a comment there needs its space.
+/// - **The first line** behind a delimiter is the delimiter's: YAML's `|-`
+///   leaves the `-` in the region, and a comment there needs its space.
 ///
 /// Refused, because the host could read the block otherwise:
 ///
@@ -107,9 +113,10 @@ pub(crate) fn restore_shared_indentation(
     if formatted == original {
         return Ok(formatted.to_string());
     }
+    let behind_a_delimiter = !is_blank(ahead);
     let (original_first, original_break) = first_line(original);
     let (first, first_break) = first_line(formatted);
-    if first.trim() != original_first.trim() {
+    if behind_a_delimiter && first.trim() != original_first.trim() {
         return Err(IndentationLost::DelimiterLineChanged);
     }
     if is_blank_text(formatted) {
@@ -141,17 +148,26 @@ pub(crate) fn restore_shared_indentation(
 
     // Where a formatter keeps some indentation of its own on all lines, such
     // as tabs for the spaces, that takes the place of the shared one.
-    let from = common_indentation(later.iter().filter(|line| line.moves).map(|line| line.text))
-        .unwrap_or_default();
+    let from = if behind_a_delimiter {
+        common_indentation(later.iter().filter(|line| line.moves).map(|line| line.text))
+            .unwrap_or_default()
+    } else {
+        ""
+    };
     let moved = later.iter().filter(|line| line.moves).count();
     let mut restored = String::with_capacity(formatted.len() + moved * shared.len());
-    restored.push_str(original_first);
-    // Its line break is the host's as well.
-    restored.push_str(if first_break.is_empty() {
-        ""
+    if behind_a_delimiter {
+        restored.push_str(original_first);
+        // Its line break is the host's as well.
+        restored.push_str(if first_break.is_empty() {
+            ""
+        } else {
+            original_break
+        });
     } else {
-        original_break
-    });
+        restored.push_str(first);
+        restored.push_str(first_break);
+    }
     for line in &later {
         if line.moves {
             restored.push_str(shared);
@@ -163,7 +179,9 @@ pub(crate) fn restore_shared_indentation(
     }
 
     let keeps_the_block = later_lines(&restored).all(|line| line.starts_with(shared))
-        && (!opens_least_indented(original) || opens_least_indented(&restored));
+        && (!behind_a_delimiter
+            || !opens_least_indented(original)
+            || opens_least_indented(&restored));
     keeps_the_block
         .then_some(restored)
         .ok_or(IndentationLost::FirstLineDeeper)
@@ -487,7 +505,8 @@ mod tests {
     #[case::text_behind_the_delimiter("-\n  a\n", "x: |", Some("  "))]
     #[case::closing_line("\n    a\n  ", "''", Some("    "))]
     #[case::less_than_the_first("\n    a\n  b\n", "''", Some("  "))]
-    #[case::behind_indentation("<b>\n    <i>\n  </b>", "  ", None)]
+    #[case::behind_indentation("<b>\n    <i>\n  </b>", "  ", Some("  "))]
+    #[case::less_than_ahead("<b>\n </b>", "  ", Some(" "))]
     // A fence at column 0: the indentation is the code's own.
     #[case::at_a_line_start("    a\n    b\n", "", None)]
     #[case::none("\n  a\nb\n", "[[", None)]
@@ -639,6 +658,25 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(restored(original, "x: |", formatted).as_deref(), expected);
+    }
+
+    /// Behind indentation the first line is one of the text's.
+    #[rstest]
+    #[case::taken_off(
+        "<b>\n  <i>x</i>\n  </b>",
+        "<b>\n  <i>x</i>\n</b>",
+        "<b>\n    <i>x</i>\n  </b>"
+    )]
+    #[case::changed("<b >\n  </b>", "<b>\n</b>", "<b>\n  </b>")]
+    fn a_first_line_behind_indentation_is_laid_out(
+        #[case] original: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            restored(original, "  ", formatted).as_deref(),
+            Some(expected)
+        );
     }
 
     /// A block scalar takes its indentation from its first line.
