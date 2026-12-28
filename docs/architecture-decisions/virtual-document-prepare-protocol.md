@@ -95,7 +95,8 @@ type VirtualDocumentPrepareResult = {
 Positions, ranges and diagnostics are translated from the prepared text to the
 host. The start of what replaces a gap is the gap's start, and its end the gap's
 end. A position of the editor inside a gap or in deleted text has no place in the
-prepared text, and gets an empty answer.
+prepared text, and gets an empty answer. In a block that the peer leaves as it is,
+the blanks of a gap are text like any other, as without a peer.
 
 What would become an edit is closed: a block with gaps is not contiguous, and
 the bridge already offers none of those methods there (see
