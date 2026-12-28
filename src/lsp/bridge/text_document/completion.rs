@@ -2337,7 +2337,8 @@ mod tests {
     /// between the start of the item's range, or of the word, and the caret.
     fn accepted_at_caret(marked: &str, item: serde_json::Value) -> Option<String> {
         let unmarked = marked.replace(['«', '‹', '›', '»'], "");
-        let caret = unmarked.find('¦').expect("marks the caret") as u32;
+        let (ahead, _) = unmarked.split_once('¦').expect("marks the caret");
+        let caret = ahead.encode_utf16().count() as u32;
         let (host, region) = marked_region(&marked.replace('¦', ""));
         let offset = RegionOffset::of(&region);
         let region_end = region_host_end(&region.virtual_content, &offset);
@@ -2402,6 +2403,7 @@ mod tests {
     #[case::a_word_on_the_other_side("«fo‹$x›¦ b»", completing(0, 2, "foobar"), None)]
     #[case::a_word_around_it("«fo‹$x›o¦ b»", completing(0, 3, "foobar"), None)]
     #[case::a_word_after_the_caret("«a ¦‹$x›foo»", completing(2, 5, "foobar"), None)]
+    #[case::a_combining_mark_ahead_of_the_caret("«a ‹$x›cafe\u{301}¦»", json!({ "label": "x" }), None)]
     #[case::no_range("«a fo¦ ‹$x› b»", json!({ "label": "o" }), Some("a foo $x b"))]
     // The editor's word around the caret may be `fo$x` or `foo$x`.
     #[case::no_range_ahead_of_one("«a fo¦‹$x› b»", json!({ "label": "foo" }), None)]
