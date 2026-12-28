@@ -32,7 +32,7 @@ use super::super::protocol::{
     text_edits_as_written, translate_host_range_to_virtual,
 };
 use super::completion::{
-    Caret, EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
+    EnvelopeContext, KakehashiEnvelope, envelope_item_data, strip_envelope,
     transform_completion_item,
 };
 use super::did_open::LifecycleCleanup;
@@ -355,8 +355,7 @@ impl LanguageServerPool {
             Some(mut resolved) => {
                 let written =
                     text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);
-                let caret = Caret::of_served(&item, &resolved);
-                if transform_completion_item(&mut resolved, &offset, region_end, caret) {
+                if transform_completion_item(&mut resolved, &offset, region_end, envelope.caret) {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
                     // must use that same geometry rather than the producer's
@@ -656,7 +655,8 @@ fn re_envelope_item(item: &mut CompletionItem, envelope: &KakehashiEnvelope) {
         // must still take the host path on the client's NEXT resolve of it.
         host_layer: envelope.host_layer,
     };
-    envelope_item_data(item, &ctx, envelope.written_additional_text_edits.clone());
+    let written = envelope.written_additional_text_edits.clone();
+    envelope_item_data(item, &ctx, written, envelope.caret);
 }
 
 #[cfg(test)]
@@ -685,6 +685,7 @@ mod tests {
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
+            caret: None,
             host_layer: false,
         }
     }
@@ -1084,6 +1085,7 @@ mod tests {
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
+            caret: None,
             host_layer: false,
         };
         let mut item = CompletionItem {

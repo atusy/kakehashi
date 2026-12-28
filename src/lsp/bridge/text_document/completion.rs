@@ -32,11 +32,33 @@ use super::super::protocol::{
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
 /// Where a completion is asked for, in the host.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CaretFields", into = "CaretFields")]
 pub(super) struct Caret {
     position: Position,
     /// What an item without a range replaces ([`RegionOffset::word_at`]).
     word: Option<Range>,
+}
+
+/// The line, the character and that at which the word starts: an envelope
+/// repeats them for every item.
+type CaretFields = (u32, u32, Option<u32>);
+
+impl From<CaretFields> for Caret {
+    fn from((line, character, word_start): CaretFields) -> Self {
+        let position = Position { line, character };
+        Self {
+            position,
+            word: word_start.map(|start| Range::new(Position::new(line, start), position)),
+        }
+    }
+}
+
+impl From<Caret> for CaretFields {
+    fn from(Caret { position, word }: Caret) -> Self {
+        let word_start = word.map(|word| word.start.character);
+        (position.line, position.character, word_start)
+    }
 }
 
 impl Caret {
@@ -45,24 +67,6 @@ impl Caret {
             position,
             word: offset.word_at(position, virtual_content),
         }
-    }
-
-    /// The caret that the `served` item was asked for at, if the `resolved` one
-    /// needs it: where both only insert, the place in the served one tells on
-    /// which side of a text left out that was.
-    pub(super) fn of_served(served: &CompletionItem, resolved: &CompletionItem) -> Option<Self> {
-        let insertion = |item: &CompletionItem| {
-            let range = match item.text_edit.as_ref()? {
-                CompletionTextEdit::Edit(edit) => edit.range,
-                CompletionTextEdit::InsertAndReplace(edit) => edit.insert,
-            };
-            (range.start == range.end).then_some(range.start)
-        };
-        insertion(resolved)?;
-        insertion(served).map(|position| Self {
-            position,
-            word: None,
-        })
     }
 }
 
@@ -207,6 +211,7 @@ fn transform_completion_response_to_host(
         list
     };
 
+    let remembered = caret.filter(|_| !offset.left_out_text().is_empty());
     // Transform all items in the list (dropping any whose primary edit is
     // unsafe for the injection region), then envelope for resolve routing
     // under the same policy as the host layer.
@@ -222,7 +227,7 @@ fn transform_completion_response_to_host(
         if enveloped {
             let written =
                 rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset);
-            envelope_item_data(item, envelope_ctx, written);
+            envelope_item_data(item, envelope_ctx, written, remembered);
         }
         true
     });
@@ -261,7 +266,8 @@ fn transform_completion_response_to_host(
 /// that breaks a line stays unsafe.
 ///
 /// `caret` is the host position of the request, or `None` for an item that is
-/// resolved later and does not show it ([`Caret::of_served`]). It tells on which side of a text left out of the line the
+/// resolved in a region without text left out, whose envelope does not have it.
+/// It tells on which side of a text left out of the line the
 /// primary insertion belongs; what then stands beside that text is the user's
 /// own doing, as if typed there.
 pub(super) fn transform_completion_item(
@@ -539,6 +545,10 @@ pub(crate) struct KakehashiEnvelope {
     /// of its own, so it cannot be undone or skipped by looking at the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) written_additional_text_edits: Option<Vec<TextEdit>>,
+    /// Where the item was asked for, if text is left out of the region. The
+    /// resolved item is held to the same side of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) caret: Option<Caret>,
     /// Host-layer item (`bridge._self`, #958): it is already in host
     /// coordinates, so `completionItem/resolve` routes to the host server
     /// VERBATIM — no virtual URI, region, or offset translation.
@@ -644,11 +654,13 @@ pub(crate) struct EnvelopeContext<'a> {
 ///
 /// `written` is the item's `additionalTextEdits` as the server wrote them when
 /// the bridge rewrote them ([`rewritten_text_edits`]), kept for the
-/// item's resolve; `None` for every other item.
-pub(crate) fn envelope_item_data(
+/// item's resolve; `None` for every other item. `caret` is where it was asked
+/// for.
+pub(super) fn envelope_item_data(
     item: &mut CompletionItem,
     ctx: &EnvelopeContext,
     written: Option<Vec<TextEdit>>,
+    caret: Option<Caret>,
 ) {
     let inner = item.data.take();
     // An answer can have thousands of items, and the offset only leads the
@@ -665,6 +677,7 @@ pub(crate) fn envelope_item_data(
         offset,
         region_end: ctx.region_end.map(|end| (end.line, end.character)),
         written_additional_text_edits: written,
+        caret,
         host_layer: ctx.host_layer,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
@@ -761,6 +774,7 @@ pub(super) fn envelope_host_item(
         },
         region_end: None,
         written_additional_text_edits: None,
+        caret: None,
         host_layer: true,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
@@ -1399,7 +1413,7 @@ mod tests {
             region_end: Some(TEST_REGION_END),
             host_layer: false,
         };
-        envelope_item_data(&mut item, &ctx, None);
+        envelope_item_data(&mut item, &ctx, None, None);
 
         // data should now be wrapped
         let envelope = extract_envelope(&item).expect("should extract envelope");
@@ -1609,6 +1623,7 @@ mod tests {
                 host_layer: true,
             },
             None,
+            None,
         );
 
         let envelope = extract_envelope(&item).expect("should extract envelope");
@@ -1633,6 +1648,7 @@ mod tests {
                 region_end: Some(TEST_REGION_END),
                 host_layer: false,
             },
+            None,
             None,
         );
         let wire = virt.data.expect("enveloped");
@@ -1660,7 +1676,7 @@ mod tests {
             region_end: Some(TEST_REGION_END),
             host_layer: false,
         };
-        envelope_item_data(&mut item, &ctx, None);
+        envelope_item_data(&mut item, &ctx, None, None);
 
         let envelope = extract_envelope(&item).expect("should extract envelope");
         assert_eq!(envelope.inner, None);
@@ -1703,6 +1719,7 @@ mod tests {
                 region_end: Some(TEST_REGION_END),
                 host_layer: false,
             },
+            None,
             None,
         );
 
@@ -1965,7 +1982,7 @@ mod tests {
         .unwrap();
 
         let mut bare = CompletionItem::default();
-        envelope_item_data(&mut bare, &ctx, None);
+        envelope_item_data(&mut bare, &ctx, None, None);
         assert!(
             bare.data.as_ref().unwrap()[ENVELOPE_KEY]
                 .get("written_additional_text_edits")
@@ -1980,7 +1997,7 @@ mod tests {
         );
 
         let mut rewritten = CompletionItem::default();
-        envelope_item_data(&mut rewritten, &ctx, Some(written.clone()));
+        envelope_item_data(&mut rewritten, &ctx, Some(written.clone()), None);
         assert_eq!(
             extract_envelope(&rewritten)
                 .unwrap()
@@ -2419,31 +2436,81 @@ mod tests {
         assert_eq!(item.additional_text_edits.is_some(), kept);
     }
 
+    /// The envelope of `item` as asked for at `caret` in `marked`, and it as
+    /// served.
+    fn served(marked: &str, caret: u32, item: serde_json::Value) -> CompletionItem {
+        let (_, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let position = Position::new(0, caret);
+        transform_completion_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [item] }),
+            &offset,
+            region_end,
+            Some(Caret::new(position, &offset, &region.virtual_content)),
+            true,
+            &EnvelopeContext {
+                server_name: "server",
+                injection_language: "test",
+                incarnation: Some(1),
+                host_uri: "file:///test",
+                region_id: "region",
+                offset: &offset,
+                region_end: Some(region_end),
+                host_layer: false,
+            },
+        )
+        .unwrap()
+        .items
+        .remove(0)
+    }
+
+    /// `resolved` as served for the item that `served` was, if it is.
+    fn resolved(
+        marked: &str,
+        served: &CompletionItem,
+        resolved: serde_json::Value,
+    ) -> Option<CompletionItem> {
+        let (_, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item = serde_json::from_value(resolved).unwrap();
+        let caret = extract_envelope(served).unwrap().caret;
+        transform_completion_item(&mut item, &offset, region_end, caret).then_some(item)
+    }
+
     #[rstest]
     #[case::ahead(2)]
     #[case::behind(4)]
     fn a_resolved_insertion_stays_on_its_side_of_text_left_out(#[case] caret: u32) {
-        let (_, region) = marked_region("«a ‹$x› b»");
-        let offset = RegionOffset::of(&region);
-        let region_end = Position::new(0, 6);
-        let written: CompletionItem = serde_json::from_value(completing(2, 2, "foo")).unwrap();
-        let caret = Caret::new(Position::new(0, caret), &offset, &region.virtual_content);
-        let mut served = written.clone();
-        assert!(transform_completion_item(
-            &mut served,
-            &offset,
-            region_end,
-            Some(caret)
-        ));
-        let mut resolved = written;
-        let caret = Caret::of_served(&served, &resolved);
-        assert!(transform_completion_item(
-            &mut resolved,
-            &offset,
-            region_end,
-            caret
-        ));
+        let marked = "«a ‹$x› b»";
+        let insertion = completing(2, 2, "foo");
+        let served = served(marked, caret, insertion.clone());
+        let resolved = resolved(marked, &served, insertion).expect("is served");
         assert_eq!(resolved.text_edit, served.text_edit);
+    }
+
+    #[test]
+    fn a_resolved_replacement_on_the_other_side_of_text_left_out_is_refused() {
+        let marked = "«a ‹$x›foo»";
+        let served = served(marked, 2, completing(2, 2, "bar"));
+        assert_eq!(resolved(marked, &served, completing(2, 5, "bar")), None);
+    }
+
+    #[rstest]
+    #[case::overlapping((0, 2), false)]
+    #[case::apart((3, 5), true)]
+    fn resolved_edits_that_overlap_the_word_ahead_of_the_caret_are_dropped(
+        #[case] (start, end): (u32, u32),
+        #[case] kept: bool,
+    ) {
+        let marked = "«ab cd ‹$(T)›»";
+        let served = served(marked, 2, json!({ "label": "abc" }));
+        let answer = json!({
+            "label": "abc", "additionalTextEdits": [range_edit(start, end)]
+        });
+        let resolved = resolved(marked, &served, answer).expect("is served");
+        assert_eq!(resolved.additional_text_edits.is_some(), kept);
     }
 
     /// Without one an insertion could be on either side.
