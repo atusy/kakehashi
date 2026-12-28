@@ -258,9 +258,12 @@ A block written right behind its marker (`>a` rather than `> a`) has the
 prefix `>`, and added lines are written the same way. Markdown counts the first
 space behind `>` as part of the marker, so an indented line written there loses
 it: four spaces of indentation read as three. Of indentation by tabs, kakehashi's
-Markdown grammar takes the whole first tab. The block's lines of text then no
-longer share one prefix, and a later answer that adds lines to it is dropped.
-Write `> ` in front of the code to avoid both.
+Markdown grammar takes the whole first tab. An added line of exactly four spaces
+and the characters of the closing fence reads as three spaces and closes the
+block early. Where other lines keep the bare `>`, the block's lines of text no
+longer share one prefix, and a later answer that adds lines to it, or puts text
+on a blank `>` line, is dropped. Write `> ` in front of the code to avoid all of
+this.
 
 #### Host text on lines a formatter adds
 

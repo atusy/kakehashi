@@ -239,10 +239,13 @@ The prefix may be a bare marker, in a block written `>a` rather than `> a`. Adde
 lines, and text on the block's blank `>` lines, then stand right behind it, as
 the server wrote them. **Known limit:** Markdown counts the first space behind
 `>` as the marker's (its grammar here, a whole tab), so an indented line written
-there loses it. That is a rule of Markdown, not of every host with such a prefix, so no space is added and
-no edit refused for it; the lost character shows in the diff. The block then has
-lines behind `>` and lines behind `> `, no longer one prefix, and later edits that
-add a line to it are refused as below.
+there loses it. That is a rule of Markdown, not of every host with such a
+prefix, so no space is added and no edit refused for it; the lost character
+shows in the diff. Two things can follow. Where other lines of text stay behind
+the bare `>`, the block no longer has one prefix, and later edits that add a line
+to it, or put text on a blank `>` line, are refused as below. And a line of
+exactly four spaces and a closing fence's characters is left with three, which
+Markdown reads as the closing fence.
 
 The rewrite applies wherever the editor applies an edit's new text as written:
 the formatting family under `preferred`, completion `additionalTextEdits`,
@@ -277,14 +280,14 @@ refused whole, never clamped:
   document**, or beside a file operation. They would share an array or a
   sequence with edits the rewrite never read, or follow an operation that may
   leave another document under that URI. An array without edits is none.
-- **A region without one prefix** (lines of text behind different prefixes,
-  such as a lazy continuation line). Where all of them are markers and
-  indentation but not the same (a list item indented by tabs here and by spaces
-  there), text on a blank line whose prefix begins with none of theirs is refused
-  as well: what it lacks is not known. So is text at the start of a line in a region of
-  blank lines only, once the closing fence or a marker shows that it is in a
-  container. Behind whitespace of the region's own, the container has all of its
-  prefix, there as in any region, and the text goes out as written.
+- **A region without one prefix** (lines of text behind different prefixes, such
+  as a lazy continuation line). Where all of them are markers and indentation
+  but not the same (a list item indented by tabs here and by spaces there), text
+  on a blank line whose prefix begins with none of theirs, or is a bare `>`, is
+  refused as well: what it lacks is not known. So is text at the start of a line
+  in a region of blank lines only, once the closing fence or a marker shows that
+  it is in a container. Behind whitespace of the region's own, the container has
+  all of its prefix, there as in any region, and the text goes out as written.
 - **A region with a lone CR ending a line, or the line ahead of it.** An added
   LF could join the CR into one line break. A new text ending in a lone CR is
   refused wherever its lines would need a prefix: right ahead of an LF it adds
@@ -293,11 +296,13 @@ refused whole, never clamped:
 
 Two gaps are open. An edit can leave a line that closes the fence early, by its
 own text or by joining two lines (`~~` and `~` in a `~~~` fence). A block at the
-top level takes the same edit with the same result, and what closes a region is
-the grammar's to know, so nothing is checked. The other is a fence that nothing closes, holding a single line of text
-(`> ```lua` and `> a` at the end of the document). The grammar excludes nothing
-from such a region, so it looks like one that opens after a delimiter on its
-line, whose further lines have no prefix, and a line added there gets none.
+top level takes the same edit with the same result (but for a line that loses
+its first space to a bare marker, above), and what closes a region is the
+grammar's to know, so nothing is checked. The other is a fence that nothing
+closes, holding a single line of text (`> ```lua` and `> a` at the end of the
+document). The grammar excludes nothing from such a region, so it looks like one
+that opens after a delimiter on its line, whose further lines have no prefix,
+and a line added there gets none.
 
 #### textDocument/completion
 
