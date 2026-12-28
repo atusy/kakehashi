@@ -506,6 +506,7 @@ mod tests {
             line_column_offsets: vec![3],
             left_out: Vec::new(),
             contiguous: true,
+            skips_lines: false,
         };
 
         let (_, region_end, _, _) = resolved_region_geometry(LiveRegion {

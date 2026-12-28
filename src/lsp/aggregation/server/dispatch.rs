@@ -351,6 +351,7 @@ mod tests {
                 line_column_offsets: vec![],
                 left_out: Vec::new(),
                 contiguous: true,
+                skips_lines: false,
             },
             host_text: "".into(),
             region_end: None,

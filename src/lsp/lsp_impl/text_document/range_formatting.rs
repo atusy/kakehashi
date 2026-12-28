@@ -36,7 +36,7 @@ use crate::text::PositionMapper;
 
 use super::super::{Kakehashi, uri_to_url};
 use super::formatting::{
-    RegionFormatPlan, finalize_formatting_edits, plan_region_format, warn_of_regions_not_contiguous,
+    RegionFormatPlan, RegionsNotFormatted, finalize_formatting_edits, plan_region_format,
 };
 
 impl Kakehashi {
@@ -165,7 +165,7 @@ impl Kakehashi {
             let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
             let mut seen_edit_ranges = std::collections::HashSet::new();
-            let mut not_contiguous = Vec::new();
+            let mut not_formatted = RegionsNotFormatted::default();
             for resolved in all_regions.iter() {
                 // A covering request (its byte span encloses the whole region)
                 // prefers full formatting; a partial request range-formats the
@@ -247,7 +247,7 @@ impl Kakehashi {
                 // single replacement would overwrite the host's text between
                 // the region's.
                 if !resolved.contiguous {
-                    not_contiguous.push(resolved.region.line_range.start);
+                    not_formatted.note(resolved);
                     continue;
                 }
                 // Preserve discovery priority among executable same-range
@@ -378,7 +378,7 @@ impl Kakehashi {
                 });
             }
 
-            warn_of_regions_not_contiguous(&uri, &not_contiguous);
+            not_formatted.warn(&uri, &seen_edit_ranges);
 
             // One teardown guard for the whole request, held across the edit
             // collection so the synthetic terminal `End` fires once, after every

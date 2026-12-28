@@ -14,8 +14,8 @@ const URI: &str = "file:///left_out_text.md";
 /// The server has `echo    y  z`, the code span being left out behind column 6.
 const HOST: &str = "echo  `T`  y  z\n";
 
-/// kakehashi with [`HOST`] open and a server that answers with `edits`.
-fn open_with_edits(edits: &Value) -> (LspClient, tempfile::TempDir) {
+/// kakehashi with `host` open and a server that answers with `edits`.
+fn open_with_edits(host: &str, edits: &Value) -> (LspClient, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = dir.path().join("left_out_text.toml");
     std::fs::write(&config, "").expect("write config");
@@ -29,6 +29,7 @@ fn open_with_edits(edits: &Value) -> (LspClient, tempfile::TempDir) {
     let mut client = LspClient::builder()
         .arg("--config-file")
         .arg(config.to_str().expect("utf-8 path"))
+        .env("RUST_LOG", "warn")
         .build();
     client.send_request(
         "initialize",
@@ -59,7 +60,7 @@ fn open_with_edits(edits: &Value) -> (LspClient, tempfile::TempDir) {
     client.send_notification(
         "textDocument/didOpen",
         json!({ "textDocument": {
-            "uri": URI, "languageId": "markdown_inline", "version": 1, "text": HOST
+            "uri": URI, "languageId": "markdown_inline", "version": 1, "text": host
         }}),
     );
     // Its answer shows that the server is up: a request without an answer is
@@ -117,10 +118,11 @@ const CARRIERS: &[(&str, &str, &str)] = &[
 const EDITS_OF_THE_HOST: &str = "/changes/file:~1~1~1left_out_text.md";
 const EDITS_OF_AN_ACTION: &str = "/edit/changes/file:~1~1~1left_out_text.md";
 
-/// [`HOST`] after the edits of each of [`CARRIERS`], `None` where they are
-/// refused. The caret of the requests that have one is at `character`.
-fn host_after(edits: &Value, character: u32) -> Vec<Option<String>> {
-    let (mut client, _dir) = open_with_edits(edits);
+/// `host` after the edits of each of [`CARRIERS`], `None` where they are
+/// refused, and what kakehashi logged. The caret of the requests that have one
+/// is at `character`.
+fn host_after(host: &str, edits: &Value, character: u32) -> (Vec<Option<String>>, String) {
+    let (mut client, _dir) = open_with_edits(host, edits);
     let hosts = CARRIERS
         .iter()
         .map(|&(method, label, edits_at)| {
@@ -161,18 +163,19 @@ fn host_after(edits: &Value, character: u32) -> Vec<Option<String>> {
             match answer.and_then(|answer| answer.pointer(edits_at)) {
                 None | Some(Value::Null) => None,
                 Some(Value::Array(edits)) if edits.is_empty() => None,
-                Some(Value::Array(edits)) => Some(apply_edits(HOST, edits)),
-                Some(edit) => Some(apply_edits(HOST, std::slice::from_ref(edit))),
+                Some(Value::Array(edits)) => Some(apply_edits(host, edits)),
+                Some(edit) => Some(apply_edits(host, std::slice::from_ref(edit))),
             }
         })
         .collect();
+    let log = client.drain_stderr();
     shutdown_client(&mut client);
-    hosts
+    (hosts, log)
 }
 
 #[track_caller]
 fn assert_all_give(edits: &Value, character: u32, host: Option<&str>) {
-    for (carrier, after) in CARRIERS.iter().zip(host_after(edits, character)) {
+    for (carrier, after) in CARRIERS.iter().zip(host_after(HOST, edits, character).0) {
         assert_eq!(after.as_deref(), host, "{carrier:?}");
     }
 }
@@ -197,9 +200,23 @@ fn an_edit_ahead_of_the_text_left_out_is_applied() {
     assert_all_give(&json!([edit(0, 4, "ls")]), 4, Some("ls  `T`  y  z\n"));
 }
 
+/// Its lines are not the server's, so not even an edit ahead of it is asked for.
+#[test]
+fn a_block_with_a_line_break_in_the_text_left_out_brings_no_edits_and_says_so() {
+    let (hosts, log) = host_after("echo  `T\nU`  y\n", &json!([edit(0, 4, "ls")]), 0);
+    assert_eq!(hosts, vec![None; CARRIERS.len()]);
+    // Full and range formatting.
+    assert_eq!(
+        log.matches("left 1 region(s) of file:///left_out_text.md unformatted")
+            .count(),
+        2,
+        "{log}"
+    );
+}
+
 #[test]
 fn a_hover_behind_the_text_left_out_asks_about_what_is_under_the_cursor() {
-    let (mut client, _dir) = open_with_edits(&json!([]));
+    let (mut client, _dir) = open_with_edits(HOST, &json!([]));
     let (asked_at, range) = hover_at(&mut client, 11);
     shutdown_client(&mut client);
     assert_eq!(asked_at, json!({ "line": 0, "character": 8 }).to_string());

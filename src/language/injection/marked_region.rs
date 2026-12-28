@@ -69,6 +69,7 @@ pub(crate) fn marked_region(marked: &str) -> (String, ResolvedInjection) {
         line_column_offsets: layout.line_column_offsets,
         left_out: layout.left_out,
         contiguous: !layout.skips_lines,
+        skips_lines: layout.skips_lines,
     };
     (host, region)
 }

@@ -225,6 +225,7 @@ mod tests {
             line_column_offsets: columns.to_vec(),
             left_out: Vec::new(),
             contiguous: true,
+            skips_lines: false,
         };
         (host, region)
     }

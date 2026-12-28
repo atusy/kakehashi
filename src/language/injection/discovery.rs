@@ -957,6 +957,8 @@ pub(crate) struct ResolvedInjection {
     /// the text left out holds a line break, for the lines behind it are then
     /// not where the mapping has them; `left_out` tells of any other.
     pub contiguous: bool,
+    /// Whether that is what makes a region of one capture not contiguous.
+    pub skips_lines: bool,
 }
 
 /// A host's injections collected once for resolving several region IDs.
@@ -1157,6 +1159,7 @@ impl InjectionResolver {
             line_column_offsets: layout.line_column_offsets,
             left_out: layout.left_out,
             contiguous: !layout.skips_lines,
+            skips_lines: layout.skips_lines,
         })
     }
 
@@ -1213,6 +1216,7 @@ impl InjectionResolver {
                 line_column_offsets: layout.line_column_offsets,
                 left_out: layout.left_out,
                 contiguous: !layout.skips_lines,
+                skips_lines: layout.skips_lines,
             });
         }
         let included_sets: Vec<_> = regions
@@ -1255,6 +1259,7 @@ impl InjectionResolver {
                 line_column_offsets: layout.line_column_offsets,
                 left_out: layout.left_out,
                 contiguous: !layout.skips_lines,
+                skips_lines: layout.skips_lines,
             });
         }
         let anchor_index = active_indices.iter().copied().min_by_key(|&index| {
@@ -1312,6 +1317,7 @@ impl InjectionResolver {
             line_column_offsets,
             left_out: Vec::new(),
             contiguous,
+            skips_lines: false,
         })
     }
 
@@ -1624,6 +1630,7 @@ impl InjectionResolver {
                     line_column_offsets: layout.line_column_offsets,
                     left_out: layout.left_out,
                     contiguous: !layout.skips_lines,
+                    skips_lines: layout.skips_lines,
                 });
             } else {
                 let (tracker, uri, incarnation, lone_crs) =
