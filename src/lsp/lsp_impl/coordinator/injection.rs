@@ -661,6 +661,9 @@ impl InjectionCoordinator {
         content_version: u64,
         injections: &[BridgeInjection],
     ) -> bool {
+        if injections.iter().all(|it| it.question.is_none()) {
+            return true;
+        }
         let mut synchronized = true;
         let mut any_answered = false;
         let mut pending = FuturesUnordered::new();
@@ -679,12 +682,25 @@ impl InjectionCoordinator {
                 let question = Arc::clone(question);
                 let this = self.clone();
                 let uri = uri.clone();
+                let host_language = host_language.to_string();
                 pending.push(async move {
                     let _ = question.prepared().await;
                     // The pass for an edit follows the question by itself.
-                    let current = this.documents.get(&uri).map(|doc| doc.content_version());
-                    if current == Some(content_version) {
-                        block.await;
+                    let revision = this
+                        .document_revision(&uri)
+                        .filter(|revision| revision.content_version == content_version);
+                    let Some(revision) = revision else {
+                        return;
+                    };
+                    if !block.await {
+                        // This pass has told its caller already that all is sent.
+                        this.retry_injection_pass_when_settled(
+                            &uri,
+                            &host_language,
+                            true,
+                            revision.incarnation,
+                            None,
+                        );
                     }
                 });
             } else {
