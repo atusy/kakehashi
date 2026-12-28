@@ -57,7 +57,7 @@ impl LinePrefixes {
 
     /// The prefixes of a region, or `None` when its lines show nothing to go
     /// by: the region cannot be read ([`RegionLines::read`]), or has text of
-    /// the host's own behind its last line or ahead of any other — a comment
+    /// the host's own ahead of any line or behind the last one — a comment
     /// leader or an escape a query left out, a delimiter the region opens
     /// after. A line added next to it may tear it from what it belongs to.
     /// Every line having the same one says nothing either: in a string whose
@@ -225,11 +225,17 @@ impl<'a> RegionLines<'a> {
         !self.has_line_prefixes && !is_container_prefix(self.lines[0].prefix)
     }
 
-    /// The prefix a line added to the region takes: the one all its lines of
-    /// text have, or none where only the first line starts inside one of the
-    /// host's. `None` when that is not known: there is no line of text, they
-    /// do not agree, or the host has text of its own ahead of a line or behind
-    /// the last one.
+    /// The prefix a line added to the region takes.
+    ///
+    /// - Where every line has a column of its own, the one all lines of text
+    ///   have. `None` when there is no line of text, they do not agree, or
+    ///   the host has text of its own ahead of a line.
+    /// - Where only the first line starts inside one of the host's, an empty
+    ///   one: what is ahead of it is a delimiter's line, or the later lines
+    ///   have no prefix. A region with one line of text behind markers and
+    ///   indentation has no later line to show that, and gives those.
+    ///
+    /// Always `None` when the host has text of its own behind the last line.
     pub(super) fn added_line_prefix(&self) -> Option<&'a str> {
         let mut text_prefixes = self
             .lines

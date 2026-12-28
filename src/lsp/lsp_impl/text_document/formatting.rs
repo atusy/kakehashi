@@ -1179,7 +1179,7 @@ async fn dispatch_concatenated_formatting(
                     // coordinates, but the pipeline applies them to the *virtual*
                     // accumulated text, so request a fresh virtual-coordinate
                     // result by passing the zero offset for the response transform.
-                    // The region offset is only re-applied once, when the final
+                    // The host's prefixes are only put back once, when the final
                     // text is collapsed into the host replacement edit below.
                     //
                     // Per-step host-transform interaction: `send_formatting_request`

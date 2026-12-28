@@ -202,8 +202,8 @@ priorities = ["mock-range-upper"]
 #[test]
 fn e2e_concatenated_formatting_keeps_a_list_fence_indented_past_its_blank_line() {
     // The fence's blank line keeps no indentation, so it records no prefix.
-    // `append` adds a line, so every continuation line takes the region's
-    // common prefix, which must still be the item's two columns.
+    // `append` adds a line, so every line takes the prefix that the lines of
+    // text share: the item's two columns.
     const LIST_MARKDOWN: &str = "- item\n\n  ```lua\n  local x = 1\n\n  local y = 2\n  ```\n";
     const LIST_URI: &str = "file:///test_concatenated_formatting_list.md";
     let bin = mock_formatter_bin();
