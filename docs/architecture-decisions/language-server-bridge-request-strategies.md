@@ -235,6 +235,15 @@ With one prefix:
   character, and an edit removing whole lines up to it takes their first prefix
   out too.
 
+The prefix may be a bare marker, in a block written `>a` rather than `> a`. Added
+lines, and text on the block's blank `>` lines, then stand right behind it, as
+the server wrote them. **Known limit:** Markdown counts the first space behind
+`>` as the marker's (its grammar here, a whole tab), so an indented line written
+there loses it. That is a rule of Markdown, not of every host with such a prefix, so no space is added and
+no edit refused for it; the lost character shows in the diff. The block then has
+lines behind `>` and lines behind `> `, no longer one prefix, and later edits that
+add a line to it are refused as below.
+
 The rewrite applies wherever the editor applies an edit's new text as written:
 the formatting family under `preferred`, completion `additionalTextEdits`,
 inlay-hint `textEdits`, and the request's own edits in a `WorkspaceEdit`
@@ -276,9 +285,6 @@ refused whole, never clamped:
   blank lines only, once the closing fence or a marker shows that it is in a
   container. Behind whitespace of the region's own, the container has all of its
   prefix, there as in any region, and the text goes out as written.
-- **A block written right behind its marker** (`>a` rather than `> a`). The
-  container would take the first space of an added line, or of text on a blank
-  one, for its own.
 - **A region with a lone CR ending a line, or the line ahead of it.** An added
   LF could join the CR into one line break. A new text ending in a lone CR is
   refused wherever its lines would need a prefix: right ahead of an LF it adds

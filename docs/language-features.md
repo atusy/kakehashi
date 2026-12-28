@@ -250,9 +250,17 @@ embedded block (escape the region, write onto the closing fence's line, or
 break line prefixes that cannot be restored) is dropped **whole** — a formatter
 answer is one atomic diff, so applying only its safe edits could duplicate or
 lose content. Prefixes can be restored when the block's lines of text share one
-made of `>` markers and indentation. They cannot when all lines are blank, when
-the text stands right behind the marker (`>a`), or when a line ends in a lone
-CR. The same rules cover range and on-type formatting.
+made of `>` markers and indentation. They cannot when all lines are blank, or
+when a line ends in a lone CR. The same rules cover range and on-type
+formatting.
+
+A block written right behind its marker (`>a` rather than `> a`) has the
+prefix `>`, and added lines are written the same way. Markdown counts the first
+space behind `>` as part of the marker, so an indented line written there loses
+it: four spaces of indentation read as three. Of indentation by tabs, kakehashi's
+Markdown grammar takes the whole first tab. The block's lines of text then no
+longer share one prefix, and a later answer that adds lines to it is dropped.
+Write `> ` in front of the code to avoid both.
 
 #### Host text on lines a formatter adds
 
