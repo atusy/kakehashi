@@ -36,7 +36,9 @@ use crate::lsp::bridge::RequestText;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tower_lsp_server::ls_types::{InlayHint, InlayHintLabel, Position, Range, TextEdit, Uri};
+use tower_lsp_server::ls_types::{
+    InlayHint, InlayHintKind, InlayHintLabel, Position, Range, TextEdit, Uri,
+};
 use url::Url;
 
 use super::super::pool::{ConnectionKey, ConnectionState, LanguageServerPool, UpstreamId};
@@ -46,10 +48,10 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::super::protocol::{
-    JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, decode_command, encode_command,
-    place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
+    JsonRpcRequest, RegionOffset, RequestId, Side, VirtualDocumentUri, decode_command,
+    encode_command, place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
     text_edits_as_written, translate_host_position_to_virtual, translate_host_range_to_virtual,
-    translate_virtual_position_to_host, translate_virtual_range_to_host, virtual_uri_to_lsp_uri,
+    translate_to_side, translate_virtual_range_to_host, virtual_uri_to_lsp_uri,
 };
 use super::completion::EnvelopeOffset;
 use crate::config::{merge_bridge_server_configs, resolve_with_wildcard};
@@ -863,7 +865,13 @@ fn transform_inlay_hint_to_host(
     connection_key: &ConnectionKey,
     method: &str,
 ) -> Vec<usize> {
-    translate_virtual_position_to_host(&mut hint.position, offset);
+    // A type is written behind what it belongs to, anything else ahead of it.
+    let side = if hint.kind == Some(InlayHintKind::TYPE) {
+        Side::Ahead
+    } else {
+        Side::Behind
+    };
+    translate_to_side(&mut hint.position, offset, side);
 
     if let Some(text_edits) = &mut hint.text_edits {
         for edit in text_edits.iter_mut() {
@@ -951,6 +959,7 @@ fn transform_inlay_hint_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use crate::lsp::bridge::test_helpers::{
         create_handle_advertising_resolve_methods, wait_for_sent_request,
     };
@@ -2538,5 +2547,31 @@ mod tests {
             "region-escaping accept edits must drop: {:?}",
             hints[0].text_edits
         );
+    }
+
+    #[test]
+    fn a_type_hint_stays_with_the_name_ahead_of_text_left_out() {
+        let (_, region) = marked_region("«foo‹$x› = 1»");
+        let offset = RegionOffset::of(&region);
+        let host_character = |kind: Option<InlayHintKind>| {
+            let mut hint: InlayHint = serde_json::from_value(json!({
+                "position": { "line": 0, "character": 3 }, "label": ": int", "kind": kind
+            }))
+            .unwrap();
+            let host_uri: Uri = "file:///Makefile".parse().unwrap();
+            transform_inlay_hint_to_host(
+                &mut hint,
+                "",
+                &host_uri,
+                &offset,
+                Position::new(0, 9),
+                &ConnectionKey::for_server("server"),
+                "textDocument/inlayHint",
+            );
+            hint.position.character
+        };
+        assert_eq!(host_character(Some(InlayHintKind::TYPE)), 3);
+        assert_eq!(host_character(Some(InlayHintKind::PARAMETER)), 5);
+        assert_eq!(host_character(None), 5);
     }
 }

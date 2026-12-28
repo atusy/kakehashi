@@ -230,11 +230,11 @@ pub(crate) enum Side {
 /// only line 0 gets a column adjustment (line 1+ falls back to 0).
 /// A position with host text left out at it is the one behind that text.
 /// Uses saturating arithmetic for race-condition safety.
-pub(crate) fn translate_virtual_position_to_host(pos: &mut Position, offset: &RegionOffset) {
+pub(super) fn translate_virtual_position_to_host(pos: &mut Position, offset: &RegionOffset) {
     translate_to_side(pos, offset, Side::Behind);
 }
 
-fn translate_to_side(pos: &mut Position, offset: &RegionOffset, side: Side) {
+pub(crate) fn translate_to_side(pos: &mut Position, offset: &RegionOffset, side: Side) {
     pos.character = offset.host_character(pos.line, pos.character, side);
     pos.line = pos.line.saturating_add(offset.line());
 }
@@ -242,7 +242,8 @@ fn translate_to_side(pos: &mut Position, offset: &RegionOffset, side: Side) {
 /// Translate a virtual range to host coordinates.
 ///
 /// Applies position translation to both start and end. A range that only
-/// touches host text left out does not take it in.
+/// touches host text left out does not take it in, but for text that opens the
+/// line at whose start the range ends.
 pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &RegionOffset) {
     let end_side = if range.start == range.end {
         Side::Behind
