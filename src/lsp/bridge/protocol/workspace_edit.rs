@@ -2249,6 +2249,23 @@ mod tests {
     }
 
     #[test]
+    fn placing_adds_lines_ahead_of_a_blank_line_with_a_space_of_its_own() {
+        // The space stays on the blank line: on the added one it would give
+        // the lines of text two prefixes.
+        let region = prefixed_region(">", &[(">", "a"), ("> ", ""), (">", "b")], true);
+        let adds_a_line = text_edit((1, 0), (1, 0), "x\n");
+        assert_eq!(
+            host_after(&region, std::slice::from_ref(&adds_a_line)).as_deref(),
+            Some(">```lua\n>a\n>x\n> \n>b\n>```\n")
+        );
+        // A text written for the line as it is finds its space gone.
+        assert_eq!(
+            host_after(&region, &[adds_a_line, text_edit((1, 0), (1, 0), "  y")]),
+            None
+        );
+    }
+
+    #[test]
     fn placing_refuses_text_where_no_line_shows_the_prefix() {
         // The closing fence shows that the blank lines are in a container.
         // Text at the start of one would leave it.

@@ -21,8 +21,10 @@ pub(super) struct LinePrefixes {
     /// ones behind a prefix that begins with none of those of the lines of
     /// text, by virtual line, ascending.
     short_lines: Vec<(u32, Box<str>)>,
-    /// The blank lines that lack nothing, having whitespace of the region's
-    /// own, but are indented otherwise than `uniform`; ascending as well.
+    /// The blank lines that lack nothing, but have another prefix than
+    /// `uniform`: indented otherwise ahead of whitespace of the region's own,
+    /// or with a space behind the marker (`> ` where `uniform` is `>`).
+    /// Ascending as well.
     other_lines: Vec<(u32, Box<str>)>,
 }
 
@@ -159,7 +161,7 @@ impl LinePrefixes {
             let is_bare_marker = own.ends_with('>') && uniform != Some(own);
             if is_bare_marker || is_empty && !begins_with_one(own) {
                 short_lines.push((line, own.into()));
-            } else if !is_empty && uniform.is_some_and(|uniform| uniform != own) {
+            } else if uniform.is_some_and(|uniform| uniform != own) {
                 other_lines.push((line, own.into()));
             }
         }
