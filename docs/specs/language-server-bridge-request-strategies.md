@@ -40,8 +40,9 @@ action request is not translated.
 
 ## Unsafe edits
 
-An edit is safe if it stays in the region, keeps the host's line prefixes, and does
-not write onto the line of a closing fence. The edits of one array are accepted or
+An edit is safe if it stays in the region, keeps the host's line prefixes, does
+not write onto the line of a closing fence, and spares
+[text left out of a line](#text-left-out-of-a-line). The edits of one array are accepted or
 refused together.
 
 | Edit | If unsafe |
@@ -55,12 +56,15 @@ refused together.
 | `workspace/applyEdit` | answered with `applied: false` |
 
 A `WorkspaceEdit` is also refused if it creates, renames, or deletes a virtual
-document. Edits to the host document itself must stay within the region. The versions
+document. Edits to the host document itself must stay within the region and
+spare text left out of it. The versions
 servers give for documents are not passed on.
 
 A region joined from separate pieces (`injection.combined`) with host text between them
 gets no completion, code actions, color presentations, inlay hints, linked editing, rename,
-or formatting. `workspace/applyEdit` is refused for it.
+or formatting. `workspace/applyEdit` is refused for it. The same goes for a region
+with [left-out text](#text-left-out-of-a-line) that holds a line break ahead of more
+of the region's own.
 
 ## Line prefixes
 
@@ -97,15 +101,56 @@ Edits that would break a prefix are refused instead of rewritten for
 
 ### Known limits
 
-- Host text that a query leaves out in the middle of a line, such as a Make recipe's
-  `$(T)`, is not checked for edits outside the `concatenated` pipeline. An edit can
-  overwrite it, and positions behind it on that line are off.
 - In a block written `>a` instead of `> a`, added lines also follow the bare `>`.
   Markdown counts one space after `>` as part of the marker, so indented lines lose a
   space.
 - An edit can produce a line that closes the fence early. This is not checked.
 - A fence that is never closed and holds a single line looks like a region without
   prefixes, so lines added there get none.
+
+## Text left out of a line
+
+A query can leave host text out beside the region's own: the `$(T)` of a Make
+recipe, a shell expansion in a heredoc. The server is not told. `echo $(T) y`
+is `echo  y` to it, and what stands on the two sides is one text.
+
+Discovery records where such a text was, how wide it is and which kind of
+character the region has on either side of it: whitespace, a line break, or
+other text. Whitespace and `>` ahead of a line's own text, and a leader ending
+in whitespace (`// `), are line prefixes instead and follow the rules above.
+
+**Positions.** What stands behind the text on its line is moved by its width, in
+both directions, for every feature. The place where it stood is one position to
+the server and two in the host. A range starts behind it and ends ahead of it,
+so that a word on one side does not take it in; a lone position is the one
+behind. A host position inside the text is not in the region.
+
+**Edits.** An edit on one side is applied. It is refused, with all the edits it
+came with, when
+
+- its range takes the text in or overlaps it,
+- it only inserts at the text's place, for nothing tells which side was meant.
+  Where nothing of the region is behind the text there is one side only,
+- it ends or starts right at the text and leaves another kind of character there
+  than before. `-c $(T)` and `-c$(T)` are different commands, and the formatter
+  that trims the end of a line does not know that something follows. An edit
+  that only takes text away there does not say what comes to stand beside it,
+  and counts as a change.
+
+This holds for all edits in the region: the formatting family, the edits of a
+completion, an inlay hint or a color presentation, and `WorkspaceEdit`s,
+whether the server addressed them to the block or to the host. A
+`prepareRename` or `linkedEditingRange` range with the text inside it is no
+answer, for one name to the server is not one in the host. The `concatenated`
+pipeline replaces a region as a whole, so it can only spare text that opens a
+line or is behind the last one ([output](concatenated-formatting-pipeline.md#output)).
+
+A text left out that holds a line break, ahead of other text of the region, moves
+whole lines, and a region records one column per line of the host's. Such a region
+does count as not contiguous, which closes the methods that bring edits; formatting
+says so in the log. **Known limits:** positions behind that line break are still
+wrong for the methods that only read. And a formatter that trims whitespace next to
+the text has its whole answer refused, though the rest of it may be sound.
 
 ## Possible extensions, not implemented
 

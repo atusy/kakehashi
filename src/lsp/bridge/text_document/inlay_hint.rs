@@ -872,7 +872,7 @@ fn transform_inlay_hint_to_host(
         if place_text_edits_in_region(text_edits.iter_mut(), offset, region_end).is_err() {
             log::warn!(
                 target: "kakehashi::bridge",
-                "{method}: dropped a hint's textEdits ({}): an edit is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
+                "{method}: dropped a hint's textEdits ({}): an edit is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, or merges content into the closing fence)",
                 text_edits.len()
             );
             hint.text_edits = None;

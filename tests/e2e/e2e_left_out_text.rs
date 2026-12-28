@@ -117,7 +117,8 @@ const CARRIERS: &[(&str, &str, &str)] = &[
 const EDITS_OF_THE_HOST: &str = "/changes/file:~1~1~1left_out_text.md";
 const EDITS_OF_AN_ACTION: &str = "/edit/changes/file:~1~1~1left_out_text.md";
 
-/// [`HOST`] after the edits of each of [`CARRIERS`], `None` where there are none.
+/// [`HOST`] after the edits of each of [`CARRIERS`], `None` where they are
+/// refused.
 fn host_after(edits: &Value) -> Vec<Option<String>> {
     let (mut client, _dir) = open_with_edits(edits);
     let hosts = CARRIERS
@@ -174,6 +175,16 @@ fn assert_all_give(edits: &Value, host: Option<&str>) {
     for (carrier, after) in CARRIERS.iter().zip(host_after(edits)) {
         assert_eq!(after.as_deref(), host, "{carrier:?}");
     }
+}
+
+#[test]
+fn a_whole_text_edit_is_not_written_over_the_text_left_out() {
+    assert_all_give(&json!([edit(0, 12, "echo y z")]), None);
+}
+
+#[test]
+fn small_edits_are_dropped_together_when_one_takes_in_the_text_left_out() {
+    assert_all_give(&json!([edit(5, 8, ""), edit(10, 11, "")]), None);
 }
 
 #[test]

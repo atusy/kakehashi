@@ -137,6 +137,14 @@ fn transform_linked_editing_range_response_to_host(
             return None;
         }
     }
+    // Typing in one range replaces the text of the others, all of it.
+    if linked
+        .ranges
+        .iter()
+        .any(|range| offset.takes_in_left_out_text(*range))
+    {
+        return None;
+    }
 
     Some(linked)
 }
@@ -145,6 +153,7 @@ fn transform_linked_editing_range_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -374,5 +383,24 @@ mod tests {
                 character: 5
             }
         );
+    }
+
+    #[test]
+    fn ranges_on_both_sides_of_text_left_out_are_not_edited_together() {
+        let (_, region) = marked_region("«fo‹$x›o foo»");
+        let offset = RegionOffset::of(&region);
+        let answer = |ranges: [(u32, u32); 2]| {
+            let ranges = ranges.map(|(start, end)| {
+                json!({
+                    "start": { "line": 0, "character": start },
+                    "end": { "line": 0, "character": end }
+                })
+            });
+            let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ranges": ranges } });
+            transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
+                .map(|linked| linked.ranges.len())
+        };
+        assert_eq!(answer([(0, 3), (4, 7)]), None);
+        assert_eq!(answer([(0, 2), (4, 6)]), Some(2));
     }
 }

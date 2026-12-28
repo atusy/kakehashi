@@ -35,7 +35,9 @@ use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, parse_host_ve
 use crate::text::PositionMapper;
 
 use super::super::{Kakehashi, uri_to_url};
-use super::formatting::{RegionFormatPlan, finalize_formatting_edits, plan_region_format};
+use super::formatting::{
+    RegionFormatPlan, finalize_formatting_edits, plan_region_format, warn_of_regions_not_contiguous,
+};
 
 impl Kakehashi {
     pub(crate) async fn range_formatting_impl(
@@ -163,13 +165,8 @@ impl Kakehashi {
             let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
             let mut seen_edit_ranges = std::collections::HashSet::new();
+            let mut not_contiguous = Vec::new();
             for resolved in all_regions.iter() {
-                // Non-contiguous combined injections contain masked host-only
-                // gaps. Even a covering range may fall back to full formatting,
-                // whose single replacement would overwrite those real gaps.
-                if !resolved.contiguous {
-                    continue;
-                }
                 // A covering request (its byte span encloses the whole region)
                 // prefers full formatting; a partial request range-formats the
                 // clipped span. Either way we compute the clipped+content-clamped
@@ -244,6 +241,13 @@ impl Kakehashi {
                         continue;
                     }
                     RegionFormatPlan::Concatenated(_) | RegionFormatPlan::Preferred => {}
+                }
+                // Even a covering range may fall back to full formatting, whose
+                // single replacement would overwrite the host's text between
+                // the region's.
+                if !resolved.contiguous {
+                    not_contiguous.push(resolved.region.line_range.start);
+                    continue;
                 }
                 // Preserve discovery priority among executable same-range
                 // alternatives. Unconfigured/disabled layers deliberately do
@@ -372,6 +376,8 @@ impl Kakehashi {
                     }
                 });
             }
+
+            warn_of_regions_not_contiguous(&uri, &not_contiguous);
 
             // One teardown guard for the whole request, held across the edit
             // collection so the synthetic terminal `End` fires once, after every

@@ -157,6 +157,11 @@ fn transform_prepare_rename_response_to_host(
             if !range_safe_in_region(range, offset, region_end) {
                 return Ok(None);
             }
+            // One word to the server, but not in the host: its rename would be
+            // refused.
+            if offset.takes_in_left_out_text(*range) {
+                return Ok(None);
+            }
         }
         PrepareRenameResponse::DefaultBehavior { .. } => {
             // No coordinates to transform
@@ -170,6 +175,7 @@ fn transform_prepare_rename_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use serde_json::json;
 
     // ==========================================================================
@@ -461,5 +467,24 @@ mod tests {
         let on_one_line =
             serde_json::json!({"start": {"line":1,"character":0}, "end": {"line":1,"character":3}});
         assert!(transform(on_one_line).iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_word_on_both_sides_of_text_left_out_is_not_renameable() {
+        let (_, region) = marked_region("«a fo‹$x›o b»");
+        let offset = RegionOffset::of(&region);
+        let answer = |start: u32, end: u32| {
+            let range = json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            });
+            let response = json!({ "jsonrpc": "2.0", "id": 1, "result": range });
+            transform_prepare_rename_response_to_host(response, &offset, TEST_REGION_END).unwrap()
+        };
+        assert_eq!(answer(2, 5), None);
+        let Some(PrepareRenameResponse::Range(range)) = answer(6, 7) else {
+            panic!("`b` can be renamed");
+        };
+        assert_eq!((range.start.character, range.end.character), (8, 9));
     }
 }

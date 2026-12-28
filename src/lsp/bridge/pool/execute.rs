@@ -495,13 +495,14 @@ impl LanguageServerPool {
                 );
             } else {
                 // On a region line but left of that line's content start
-                // column (fence backticks, blockquote prefix). A normal cursor
-                // location just outside the injected content — debug, not warn.
+                // column (fence backticks, blockquote prefix), or inside text
+                // a query left out of the line. A normal cursor location just
+                // outside the injected content — debug, not warn.
                 let virtual_line = host_position.line - offset.line();
                 log::debug!(
                     target: "kakehashi::bridge",
-                    "{method}: host position (line {}, char {}) is before injection start column {}; \
-                     aborting request",
+                    "{method}: host position (line {}, char {}) is before injection start column {} \
+                     or in text left out of the injection; aborting request",
                     host_position.line,
                     host_position.character,
                     offset.column_for_line(virtual_line),

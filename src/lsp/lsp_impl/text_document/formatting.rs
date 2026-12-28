@@ -321,13 +321,8 @@ impl Kakehashi {
         let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
         let mut seen_edit_ranges = std::collections::HashSet::new();
+        let mut not_contiguous = Vec::new();
         for resolved in all_regions.iter() {
-            // Non-contiguous combined injections contain masked host-only gaps.
-            // A formatter returns a contiguous whole-document replacement, which
-            // would replace those real host gaps as well and corrupt the document.
-            if !resolved.contiguous {
-                continue;
-            }
             let configs = self
                 .bridge_configs_for_injection_language(language_name, &resolved.injection_language);
             if configs.is_empty() {
@@ -364,6 +359,12 @@ impl Kakehashi {
                     continue;
                 }
                 RegionFormatPlan::Concatenated(_) | RegionFormatPlan::Preferred => {}
+            }
+            // A formatter returns a contiguous whole-document replacement, which
+            // would replace the host's text between the region's as well.
+            if !resolved.contiguous {
+                not_contiguous.push(resolved.region.line_range.start);
+                continue;
             }
             // Same-range query alternatives are tried in discovery priority
             // order, but an unconfigured or explicitly disabled language is
@@ -466,6 +467,8 @@ impl Kakehashi {
                 }
             });
         }
+
+        warn_of_regions_not_contiguous(uri, &not_contiguous);
 
         // One teardown guard for the whole request, held across the edit
         // collection so the synthetic terminal `End` fires once, after every
@@ -665,6 +668,21 @@ pub(super) enum RegionFormatPlan {
     /// (aggregation-priorities-wildcard) — the region runs no servers at all,
     /// regardless of strategy.
     Disabled,
+}
+
+/// Say once per request which regions were not sent to a formatter for not being
+/// contiguous. `first_lines` are the host lines they start on, in order.
+pub(super) fn warn_of_regions_not_contiguous(uri: &url::Url, first_lines: &[u32]) {
+    let [first, ..] = first_lines else {
+        return;
+    };
+    log::warn!(
+        target: "kakehashi::formatting",
+        "left {} region(s) of {uri} unformatted, the first at line {}: text of the host's \
+         stands between the region's, and an edit could overwrite it",
+        first_lines.len(),
+        first + 1,
+    );
 }
 
 /// Decide the [`RegionFormatPlan`] for a region from its aggregation `strategy`,

@@ -19,7 +19,9 @@ is knowledge about the document format, so the injection query declares it with
 `injection.combined`. Replace intervening host text with whitespace to preserve
 positions. Withhold edits from joined documents with gaps
 between their regions, because an edit across a gap could overwrite host text
-that the server never saw.
+that the server never saw. Treat a region that was not joined the same way only
+when text left out of it holds a line break. Any other left-out text is
+[guarded edit by edit](language-server-bridge-request-strategies.md).
 
 **Proposed:** joining could also be configured per pair of host and injection
 language, since Python is an example in Markdown but part of a program in Org

@@ -169,6 +169,17 @@ impl RegionOffset {
         &self.left_out
     }
 
+    /// The host columns that `left_out`, one of [`Self::left_out_text`], is at.
+    pub(super) fn columns_of(&self, left_out: &LeftOutText) -> std::ops::Range<u32> {
+        let column = self.column_for_line(left_out.line);
+        if left_out.character == 0 {
+            // The line's column is the one behind it.
+            return column.saturating_sub(left_out.width)..column;
+        }
+        let start = self.host_character(left_out.line, left_out.character, Side::Ahead);
+        start..start.saturating_add(left_out.width)
+    }
+
     /// The host text left out of `virtual_line` behind text of the region's.
     fn left_out_inside(&self, virtual_line: u32) -> impl Iterator<Item = &LeftOutText> {
         let first = self

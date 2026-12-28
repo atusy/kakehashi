@@ -189,7 +189,7 @@ fn transform_completion_response_to_host(
     if dropped > 0 {
         log::warn!(
             target: "kakehashi::bridge",
-            "completion: dropped {dropped} item(s) whose primary insertion/edit is unsafe for the injection region (escapes it, breaks line prefixes, splits the host line, or merges content into the closing fence)"
+            "completion: dropped {dropped} item(s) whose primary insertion/edit is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, splits the host line, or merges content into the closing fence)"
         );
     }
 
@@ -323,7 +323,7 @@ pub(super) fn transform_completion_item(
         if place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err() {
             log::warn!(
                 target: "kakehashi::bridge",
-                "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
+                "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, or merges content into the closing fence)",
                 additional_edits.len()
             );
             item.additional_text_edits = None;

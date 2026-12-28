@@ -41,7 +41,7 @@ use super::virtual_uri::VirtualDocumentUri;
 /// document itself, which they would share an array or a sequence with, and
 /// beside a file operation, which may leave another document under that URI.
 /// Such a host-addressed edit is only ever checked
-/// ([`workspace_edit_within_region`],
+/// ([`workspace_edit_within_region`], [`RegionOffset::spares_left_out_text`],
 /// [`workspace_edit_preserves_line_prefixes`]): it is in host coordinates
 /// already and relayed verbatim — the server wrote its text against the
 /// host, and nothing tells whether that text carries the prefixes. Edits of
@@ -75,6 +75,9 @@ pub(crate) fn transform_workspace_edit_into_region(
     if !workspace_edit_within_region(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::OutsideRegion);
     }
+    if !host_uri_text_edits_all(edit, host_uri, |e| offset.spares_left_out_text(e)) {
+        return Err(RegionEditRefusal::TouchesLeftOutText);
+    }
     if !workspace_edit_preserves_line_prefixes(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::BreaksLinePrefixes);
     }
@@ -98,6 +101,8 @@ pub(crate) fn transform_workspace_edit_into_region(
             .all(|e| range_within_region(&e.range, offset, region_end))
         {
             Some(RegionEditRefusal::OutsideRegion)
+        } else if !edits.iter().all(|e| offset.spares_left_out_text(e)) {
+            Some(RegionEditRefusal::TouchesLeftOutText)
         } else if !edits
             .iter()
             .all(|e| stands_as_written(e, offset, region_end))
@@ -411,7 +416,8 @@ fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Positio
 }
 
 /// Combined per-edit safety check for response transforms: an
-/// already-host-translated edit is safe iff it stays inside the region AND
+/// already-host-translated edit is safe iff it stays inside the region, spares
+/// host text left out of it ([`RegionOffset::spares_left_out_text`]) AND
 /// preserves its structure (per-line prefixes and the newline separating
 /// content from the closing fence). Range translation guarantees the
 /// start bound, but not the end: a stale/oversized downstream range still
@@ -430,6 +436,7 @@ pub(crate) fn text_edit_safe_in_region(
     region_end: Position,
 ) -> bool {
     range_within_region(&e.range, offset, region_end)
+        && offset.spares_left_out_text(e)
         && text_edit_preserves_line_prefixes(e, offset, region_end)
 }
 
@@ -471,12 +478,14 @@ pub(crate) enum RegionEditRefusal {
     /// An edit of the host document reaches outside the injection region
     /// ([`range_within_region`]).
     OutsideRegion,
+    /// An edit takes in, or is made right beside, host text left out of the
+    /// region ([`RegionOffset::spares_left_out_text`]).
+    TouchesLeftOutText,
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the
     /// closing fence — and cannot be given what it lacks
-    /// ([`place_text_edits_in_region`]), or an edit of the whole region would
-    /// overwrite text left out of it as well
-    /// ([`region_replacement`](super::region_replacement)).
+    /// ([`place_text_edits_in_region`],
+    /// [`region_replacement`](super::region_replacement)).
     BreaksLinePrefixes,
 }
 
@@ -522,6 +531,9 @@ pub(crate) fn place_text_edits_in_region<'a>(
     for e in edits {
         if !range_within_region(&e.range, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
+        }
+        if !offset.spares_left_out_text(e) {
+            return Err(RegionEditRefusal::TouchesLeftOutText);
         }
         let (start, end) = (e.range.start, e.range.end);
         let ends_a_line = e.new_text.ends_with(['\n', '\r'])

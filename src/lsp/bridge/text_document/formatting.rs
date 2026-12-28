@@ -694,8 +694,8 @@ fn transform_formatting_style_response(
         warn!(
             target: "kakehashi::bridge",
             "Dropped a formatting response ({} edit(s)): an edit is unsafe for the \
-             injection region (escapes it, breaks per-line `> ` prefixes, or merges \
-             content into the closing fence)",
+             injection region (escapes it, touches host text left out of it, breaks per-line \
+             `> ` prefixes, or merges content into the closing fence)",
             edits.len()
         );
         return Ok(Vec::new());

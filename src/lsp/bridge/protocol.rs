@@ -19,6 +19,7 @@
 mod client_capabilities;
 mod command_routing;
 mod jsonrpc;
+mod left_out_text;
 mod lifecycle;
 mod line_prefixes;
 #[cfg(test)]

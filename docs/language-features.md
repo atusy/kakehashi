@@ -259,7 +259,8 @@ one of the block's blank lines that has only that shorter prefix gets the rest
 of it.
 
 A response whose edits would still corrupt the host document around the
-embedded block (escape the region, write onto the closing fence's line, or
+embedded block (escape the region, write onto the closing fence's line, touch
+[host text inside a line](#host-text-inside-a-line), or
 break line prefixes that cannot be restored) is dropped **whole** — a formatter
 answer is one atomic diff, so applying only its safe edits could duplicate or
 lose content. Prefixes can be restored when the block's lines of text share one
@@ -283,6 +284,34 @@ block early. Where other lines keep the bare `>`, the block's lines of text no
 longer share one prefix, and a later answer that adds lines to it, or puts text
 on a blank `>` line, is dropped. Write `> ` in front of the code to avoid all of
 this.
+
+#### Host text inside a line
+
+A query can leave out host text in the middle of a line, and the formatter never
+sees it. In a Makefile, the shell formatter gets this recipe without `$(T)`:
+
+```make
+all:
+	echo  $(T)  y  z
+```
+
+An answer is applied when each of its edits is on one side of such text. It is
+dropped whole, with a warning in the log, when an edit
+
+- takes the text in, as one that replaces the whole line does,
+- only inserts right at its place, where the side is not known, or
+- changes what stands right beside it: a space, a line break or other text.
+  `cd $(T)` must not become `cd$(T)`.
+
+So with a formatter that replaces a recipe as a whole, as
+`bash-language-server` does, recipes with a variable stay as they are and the
+others are formatted. A block whose left-out text holds a line break ahead of more
+of the block's own text is not sent to a formatter at all, and brings no other
+edits either.
+
+The same rules hold for the edits of renames, code actions, completions, inlay
+hints and color presentations: the unsafe edit, action or item is refused as
+described there. A name with such text inside it cannot be renamed.
 
 #### Host text on lines a formatter adds
 
