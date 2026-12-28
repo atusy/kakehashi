@@ -28,15 +28,18 @@ fn document_matches_lineage(
         && document.content_version() == expected_content_version
 }
 
-fn snapshot_document_for_lineage(
-    documents: &DocumentStore,
-    uri: &Url,
-    expected_lineage: Option<(u64, u64)>,
-) -> Option<(
+/// A document's snapshot, its language id and its content version.
+type DocumentRead = (
     crate::document::model::DocumentSnapshot,
     Option<String>,
     u64,
-)> {
+);
+
+pub(super) fn snapshot_document_for_lineage(
+    documents: &DocumentStore,
+    uri: &Url,
+    expected_lineage: Option<(u64, u64)>,
+) -> Option<DocumentRead> {
     let document = documents.get(uri)?;
     if expected_lineage.is_some_and(|(incarnation, content_version)| {
         !document_matches_lineage(&document, incarnation, content_version)
@@ -398,8 +401,16 @@ impl DiagnosticSnapshotPreparer {
         // Before any parser or query is read: a snapshot that saw the languages
         // from before an install must not claim to have seen those after it.
         let languages = self.cache.semantic_token_generation();
-        let (snapshot, language_id, content_version) =
-            snapshot_document_for_lineage(&self.documents, uri, expected_lineage)?;
+        let document = snapshot_document_for_lineage(&self.documents, uri, expected_lineage)?;
+        self.prepare_diagnostic_snapshot_of(uri, document, languages)
+    }
+
+    pub(super) fn prepare_diagnostic_snapshot_of(
+        &self,
+        uri: &Url,
+        (snapshot, language_id, content_version): DocumentRead,
+        languages: u64,
+    ) -> Option<DiagnosticSnapshot> {
         let language_name = self.language.detect_language(
             uri.path(),
             snapshot.text(),
