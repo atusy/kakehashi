@@ -215,7 +215,7 @@ impl LanguageServerPool {
         host_uri: &url::Url,
         host_uri_lsp: &tower_lsp_server::ls_types::Uri,
         expect: OpenExpectation<'_>,
-        injections: Vec<crate::lsp::bridge::coordinator::BridgeInjection>,
+        mut injections: Vec<crate::lsp::bridge::coordinator::BridgeInjection>,
     ) -> OpenOutcome {
         let OpenExpectation {
             incarnation: expected_incarnation,
@@ -381,13 +381,8 @@ impl LanguageServerPool {
             })
         };
         // Those that wait for their peer hold up none that need not.
-        let (pending, settled): (Vec<_>, Vec<_>) = injections.into_iter().partition(|injection| {
-            injection
-                .question
-                .as_ref()
-                .is_some_and(|question| question.is_pending())
-        });
-        for injection in settled.into_iter().chain(pending) {
+        injections.sort_by_cached_key(|it| it.question.as_ref().is_some_and(|it| it.is_pending()));
+        for injection in injections {
             // Before any lock is taken, because an edit needs those.
             let prepared_text = match &injection.question {
                 Some(question) => match question.prepared().await {

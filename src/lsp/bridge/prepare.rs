@@ -28,10 +28,6 @@ use crate::text::terminal::escape_terminal_controls;
 /// request waits for one, whether it is up or not.
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How much of a peer's reason a warning repeats: an error can hold a whole stack
-/// trace.
-const MAX_REASON_BYTES: usize = 500;
-
 /// A reason can hold anything, a position for instance, and be another one each
 /// time.
 const MAX_REPORTED_FAILURES: usize = 100;
@@ -346,15 +342,7 @@ impl Drop for Unanswered<'_> {
             "$/cancelRequest",
             serde_json::json!({ "id": request.as_i64() }),
         );
-        if self.handle.send_notification(cancel) != super::pool::NotificationSendResult::Queued {
-            // The connection may be lost, which is reported as the failure.
-            log::debug!(
-                target: "kakehashi::bridge::prepare",
-                "{}: could not queue the cancellation of prepare request {}",
-                self.handle.key(),
-                request.as_i64()
-            );
-        }
+        self.handle.send_notification(cancel);
     }
 }
 
@@ -498,18 +486,13 @@ impl LanguageServerPool {
     /// Say why servers do not get a block, once for each reason. Typing in one
     /// that the peer refuses would repeat it otherwise.
     fn warn_of_prepare_failure(&self, key: &Key, reason: &str) {
-        let shown = &reason[..reason.floor_char_boundary(MAX_REASON_BYTES)];
+        // An error can hold a whole stack trace.
         let message = format!(
-            "{} could not prepare a block of {} in {}, so no other language server gets it: {}{}",
+            "{} could not prepare a block of {} in {}, so no other language server gets it: {:.500}",
             escape_terminal_controls(&key.peer),
             escape_terminal_controls(&key.language),
             escape_terminal_controls(&key.host_language),
-            escape_terminal_controls(shown),
-            if shown.len() < reason.len() {
-                "…"
-            } else {
-                ""
-            },
+            escape_terminal_controls(reason),
         );
         let mut reported = self
             .reported_prepare_failures
@@ -1168,7 +1151,7 @@ mod tests {
         assert!(!first.contains('\u{1b}'), "{first:?}");
         assert_eq!(warned("no\u{1b}[31m"), None);
         let long = warned(&"é".repeat(100_000)).expect("another reason");
-        assert!(long.len() < 1000 && long.ends_with('…'));
+        assert!(long.chars().count() < 1000 && long.ends_with('é'));
         for reason in 0..200 {
             warned(&reason.to_string());
         }

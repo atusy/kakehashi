@@ -2892,10 +2892,10 @@ impl LanguageServerPool {
         let sent = sender
             .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
             .await;
-        if sent.is_err() {
+        if let Err(error) = sent {
             self.take_back_unsent_version(virtual_uri, connection_key, version);
+            return Err(error);
         }
-        sent?;
         self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
             .await;
         Ok(true)
