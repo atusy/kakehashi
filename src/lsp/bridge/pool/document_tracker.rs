@@ -209,7 +209,9 @@ impl SentContent {
     /// own, even if both read the same: a placeholder can equal the blanks that
     /// stand for its gap, and its positions still are others.
     pub(crate) fn is_text(&self, content: &str) -> bool {
-        self.answer.is_none() && self.fingerprint == content_fingerprint(content)
+        let answer = self.answer.as_ref();
+        answer.is_none_or(|answer| answer.changes_nothing())
+            && self.fingerprint == content_fingerprint(content)
     }
 
     /// [`Self::is_text`] for text whose fingerprint is known.

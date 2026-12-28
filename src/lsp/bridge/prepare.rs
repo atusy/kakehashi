@@ -1045,6 +1045,19 @@ mod tests {
         assert!(bench.holds("b", Some(&new)));
     }
 
+    #[tokio::test]
+    async fn only_a_text_that_the_peer_left_alone_is_the_blocks_own() {
+        for (placeholder, is_own) in [("    ", true), ("_", false)] {
+            let bench = Bench::new().await;
+            let question = bench.ask("a", &peer(), stamp(1)).unwrap();
+            let answer = answer_for_test("a    ", 1..5, "${x}", placeholder);
+            let text = answer.text().to_string();
+            question.settle(State::Ready(answer));
+            bench.request("a", Some(&question), false).await.unwrap();
+            assert_eq!(bench.sent().unwrap().is_text(&text), is_own);
+        }
+    }
+
     /// The gap grew, and what stands for it did not.
     #[tokio::test]
     async fn another_answer_with_the_same_text_is_recorded_and_not_sent() {
