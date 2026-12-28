@@ -26,11 +26,14 @@ use tokio::task::JoinSet;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{DocumentRangeFormattingParams, NumberOrString, Range, TextEdit};
 
+use crate::language::injection::ResolvedInjection;
 use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::{
     dispatch_preferred, dispatch_preferred_with_tokens, mint_region_progress_source,
 };
-use crate::lsp::bridge::{ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset};
+use crate::lsp::bridge::{
+    ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, region_host_end,
+};
 use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, parse_host_verbatim};
 use crate::text::PositionMapper;
 
@@ -193,7 +196,7 @@ impl Kakehashi {
                     resolved.region.line_range.start,
                     &resolved.line_column_offsets,
                 )
-                .filter(|range| !RegionOffset::of(resolved).has_nothing_in(*range)) else {
+                .filter(|range| selects_text_of(resolved, *range)) else {
                     continue;
                 };
 
@@ -464,6 +467,14 @@ fn clip_request_to_region(
     Some(Range { start, end })
 }
 
+/// Whether the host's `range`, clipped to `region`, has any of the text that the
+/// server sees in it: not only host text left out of it, be that inside a line
+/// or behind the region's last text.
+fn selects_text_of(region: &ResolvedInjection, range: Range) -> bool {
+    let offset = RegionOffset::of(region);
+    range.start < region_host_end(&region.virtual_content, &offset) && !offset.has_nothing_in(range)
+}
+
 /// Whether the request fully covers the injection region — i.e. the request's
 /// byte span encloses the region's entire `byte_range`.
 ///
@@ -537,6 +548,22 @@ mod tests {
                 character: end_char,
             },
         }
+    }
+
+    #[rstest::rstest]
+    #[case::text("«echo ‹$(T)› y»", pos_range(0, 0, 0, 7), true)]
+    #[case::text_left_out("«echo ‹$(T)› y»", pos_range(0, 5, 0, 9), false)]
+    #[case::text_left_out_at_the_end("«echo ‹$(T)›»", pos_range(0, 5, 0, 9), false)]
+    #[case::text_left_out_on_a_last_line_of_its_own("«echo\n‹$(T)›»", pos_range(1, 0, 1, 4), false)]
+    #[case::text_up_to_there("«echo\n‹$(T)›»", pos_range(0, 4, 1, 4), true)]
+    #[case::all_of_a_region("''«echo»''", pos_range(0, 2, 0, 6), true)]
+    fn a_selection_of_text_left_out_alone_is_none_of_the_region(
+        #[case] marked: &str,
+        #[case] range: Range,
+        #[case] expected: bool,
+    ) {
+        let (_, region) = crate::language::injection::marked_region::marked_region(marked);
+        assert_eq!(selects_text_of(&region, range), expected);
     }
 
     /// Build a request byte range from positions using the same mapper the
