@@ -11,13 +11,13 @@ use std::io;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
-use tower_lsp_server::ls_types::FoldingRange;
+use tower_lsp_server::ls_types::{FoldingRange, Position, Range};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::{
     DocumentParams, JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
-    build_whole_document_request, response_has_jsonrpc_error,
+    build_whole_document_request, response_has_jsonrpc_error, translate_virtual_range_to_host,
 };
 
 impl LanguageServerPool {
@@ -76,9 +76,7 @@ fn build_folding_range_request(
 /// Transform a folding range response from virtual to host document coordinates.
 ///
 /// `FoldingRange` uses bare line numbers plus optional character offsets rather
-/// than a `Range`, so translation mirrors `translate_virtual_position_to_host`:
-/// lines shift by the region's start line, and the optional characters shift by
-/// the per-line column offset of the virtual line they belong to.
+/// than a `Range`. A character left out is the line's length.
 fn transform_folding_range_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
@@ -95,16 +93,21 @@ fn transform_folding_range_response_to_host(
     let mut ranges: Vec<FoldingRange> = serde_json::from_value(result).ok()?;
 
     for folding in &mut ranges {
-        let virtual_start_line = folding.start_line;
-        let virtual_end_line = folding.end_line;
-        folding.start_line = folding.start_line.saturating_add(offset.line());
-        folding.end_line = folding.end_line.saturating_add(offset.line());
-        folding.start_character = folding
-            .start_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_start_line)));
-        folding.end_character = folding
-            .end_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_end_line)));
+        let mut range = Range {
+            start: Position::new(
+                folding.start_line,
+                folding.start_character.unwrap_or(u32::MAX),
+            ),
+            end: Position::new(folding.end_line, folding.end_character.unwrap_or(u32::MAX)),
+        };
+        translate_virtual_range_to_host(&mut range, offset);
+        folding.start_line = range.start.line;
+        folding.end_line = range.end.line;
+        // A line of a text that a peer changed can end inside a host line, so
+        // its end cannot be left out there.
+        let given = |character: Option<u32>| offset.is_prepared() || character.is_some();
+        folding.start_character = given(folding.start_character).then_some(range.start.character);
+        folding.end_character = given(folding.end_character).then_some(range.end.character);
     }
 
     Some(ranges)
@@ -256,5 +259,20 @@ mod tests {
             u32::MAX,
             "Overflow should saturate at u32::MAX, not panic"
         );
+    }
+
+    #[test]
+    fn a_fold_names_where_a_line_of_the_prepared_text_ends() {
+        let [prepared, as_it_is] = offsets_across_a_gap();
+        let fold = |offset| {
+            let response = json!({ "result": [{ "startLine": 0, "endLine": 1 }] });
+            let folds = transform_folding_range_response_to_host(response, offset).unwrap();
+            serde_json::to_value(&folds[0]).unwrap()
+        };
+        assert_eq!(
+            fold(&prepared),
+            json!({ "startLine": 12, "startCharacter": 4, "endLine": 13, "endCharacter": 1 })
+        );
+        assert_eq!(fold(&as_it_is), json!({ "startLine": 10, "endLine": 11 }));
     }
 }

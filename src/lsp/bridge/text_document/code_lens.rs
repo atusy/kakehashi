@@ -649,7 +649,13 @@ fn transform_code_lens_response_to_host(
     let mut lenses: Vec<CodeLens> = serde_json::from_value(result).ok()?;
 
     for lens in &mut lenses {
+        let on_one_line = lens.range.start.line == lens.range.end.line;
         translate_virtual_range_to_host(&mut lens.range, offset);
+        // A gap can put several host lines on one line of the prepared text, and
+        // a lens is to stay on one.
+        if offset.is_prepared() && on_one_line && lens.range.start.line != lens.range.end.line {
+            lens.range.end = lens.range.start;
+        }
         if should_envelope(lens.data.as_ref(), server_resolves) {
             envelope_lens_data(lens, envelope_ctx);
         }
@@ -684,6 +690,25 @@ mod tests {
         server_resolves: bool,
     ) -> Option<Vec<CodeLens>> {
         transform_code_lens_response_to_host(response, offset, server_resolves, &ctx_with(offset))
+    }
+
+    #[test]
+    fn a_lens_on_one_line_of_the_prepared_text_stays_on_one() {
+        let [prepared, as_it_is] = super::super::test_helpers::offsets_across_a_gap();
+        let place = |end: [u32; 2], offset| {
+            let response = json!({ "result": [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": end[0], "character": end[1] }
+                }
+            }] });
+            let range = transform_with_resolve_support(response, offset, false).unwrap()[0].range;
+            let [start, end] = [range.start, range.end].map(|at| (at.line, at.character));
+            (start, end)
+        };
+        assert_eq!(place([0, 6], &prepared), ((10, 0), (10, 0)));
+        assert_eq!(place([1, 1], &prepared), ((10, 0), (13, 1)));
+        assert_eq!(place([0, 1], &as_it_is), ((10, 0), (10, 1)));
     }
 
     #[test]

@@ -108,3 +108,12 @@ pub(super) fn resolve_host_snapshot(_: &url::Url) -> Option<super::host::HostRes
         },
     })
 }
+
+/// The offset of a block at line 10 whose first line holds a gap of three
+/// lines in the host, and that of the same block without its peer.
+pub(super) fn offsets_across_a_gap() -> [crate::lsp::bridge::protocol::RegionOffset; 2] {
+    let as_it_is = crate::lsp::bridge::protocol::RegionOffset::new(10, 0);
+    let answer =
+        crate::lsp::bridge::protocol::answer_for_test("x=  \n  \n ; a\nb", 2..9, "${\n y\n}", "_");
+    [as_it_is.clone().with_answer(Some(answer)), as_it_is]
+}

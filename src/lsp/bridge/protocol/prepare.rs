@@ -815,6 +815,46 @@ fn is_line_start(text: &str, offset: usize) -> bool {
     offset == 0 || matches!(text.as_bytes().get(offset - 1), Some(b'\n' | b'\r'))
 }
 
+/// The answer that puts `placeholder` in place of the one gap at `gap` in
+/// `virtual_text`, which holds `host_text` in the host.
+#[cfg(test)]
+pub(crate) fn answer_for_test(
+    virtual_text: &str,
+    gap: std::ops::Range<usize>,
+    host_text: &str,
+    placeholder: &str,
+) -> std::sync::Arc<Answer> {
+    let segments = [
+        (0..gap.start, None),
+        (gap.clone(), Some(host_text)),
+        (gap.end..virtual_text.len(), None),
+    ];
+    let answers: Vec<_> = segments
+        .iter()
+        .filter(|(range, _)| !range.is_empty())
+        .map(|(_, gap)| match gap {
+            Some(_) => serde_json::json!({ "type": "gap", "content": placeholder }),
+            None => serde_json::json!({ "type": "content" }),
+        })
+        .collect();
+    let host = [
+        &virtual_text[..gap.start],
+        host_text,
+        &virtual_text[gap.end..],
+    ]
+    .concat();
+    let gaps = [crate::language::injection::VirtualGap {
+        virtual_range: gap.clone(),
+        host_range: gap.start..gap.start + host_text.len(),
+    }];
+    let answer = apply_prepare_result(
+        virtual_text,
+        &self::segments(virtual_text, &host, &gaps),
+        Some(serde_json::from_value(serde_json::json!({ "segments": answers })).unwrap()),
+    );
+    std::sync::Arc::new(answer.unwrap().expect("a changed text"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

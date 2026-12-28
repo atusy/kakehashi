@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tower_lsp_server::ls_types::{Position, Range};
 
 use super::line_prefixes::{LinePrefixSource, LinePrefixes};
+use super::prepare::{Answer, Bias};
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -40,6 +41,9 @@ pub(crate) struct RegionOffset {
     columns: Vec<u32>,
     /// Where the text those columns skip is read from.
     line_prefixes: Option<Arc<LinePrefixSource>>,
+    /// How the text the servers have differs from the region, if a peer changed
+    /// it. The lines and columns above are the region's.
+    answer: Option<Arc<Answer>>,
 }
 
 impl PartialEq for RegionOffset {
@@ -57,6 +61,7 @@ impl RegionOffset {
             line,
             columns: vec![column],
             line_prefixes: None,
+            answer: None,
         }
     }
 
@@ -66,7 +71,19 @@ impl RegionOffset {
             line,
             columns,
             line_prefixes: None,
+            answer: None,
         }
+    }
+
+    /// The same offset, for positions in the text a peer made of the region.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used once blocks are prepared"))]
+    pub(crate) fn with_answer(mut self, answer: Option<Arc<Answer>>) -> Self {
+        self.answer = answer;
+        self
+    }
+
+    pub(crate) fn is_prepared(&self) -> bool {
+        self.answer.is_some()
     }
 
     /// The same offset, able to tell what its lines' prefixes say.
@@ -149,6 +166,13 @@ impl RegionOffset {
 /// only line 0 gets a column adjustment (line 1+ falls back to 0).
 /// Uses saturating arithmetic for race-condition safety.
 pub(crate) fn translate_virtual_position_to_host(pos: &mut Position, offset: &RegionOffset) {
+    virtual_position_to_host(pos, offset, Bias::Start);
+}
+
+fn virtual_position_to_host(pos: &mut Position, offset: &RegionOffset, bias: Bias) {
+    if let Some(answer) = &offset.answer {
+        *pos = answer.to_virtual(*pos, bias);
+    }
     let virtual_line = pos.line;
     pos.line = pos.line.saturating_add(offset.line());
     pos.character = pos
@@ -161,7 +185,29 @@ pub(crate) fn translate_virtual_position_to_host(pos: &mut Position, offset: &Re
 /// Applies position translation to both start and end.
 pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &RegionOffset) {
     translate_virtual_position_to_host(&mut range.start, offset);
-    translate_virtual_position_to_host(&mut range.end, offset);
+    virtual_position_to_host(&mut range.end, offset, Bias::End);
+    // An empty range has text on neither side to go by.
+    if offset.is_prepared() {
+        range.end = range.end.max(range.start);
+    }
+}
+
+/// [`translate_virtual_range_to_host`] for a range and the selection inside it,
+/// which stays inside.
+pub(crate) fn translate_virtual_range_and_selection_to_host(
+    range: &mut Range,
+    selection: &mut Range,
+    offset: &RegionOffset,
+) {
+    let inside = range.start <= selection.start
+        && selection.start <= selection.end
+        && selection.end <= range.end;
+    translate_virtual_range_to_host(range, offset);
+    translate_virtual_range_to_host(selection, offset);
+    if offset.is_prepared() && inside {
+        selection.start = selection.start.min(range.end);
+        selection.end = selection.end.min(range.end);
+    }
 }
 
 // =============================================================================
@@ -223,6 +269,18 @@ pub(crate) fn host_position_within_region_bounds(
 /// condition), column offset is NOT applied to avoid compounding the error.
 /// Uses saturating arithmetic for race-condition safety.
 pub(crate) fn translate_host_position_to_virtual(pos: &mut Position, offset: &RegionOffset) {
+    host_position_to_virtual(pos, offset, Bias::Start);
+}
+
+fn host_position_to_virtual(pos: &mut Position, offset: &RegionOffset, bias: Bias) {
+    region_position(pos, offset);
+    if let Some(answer) = &offset.answer {
+        *pos = answer.to_prepared(*pos, bias);
+    }
+}
+
+/// Where a host position lies in the region's own text.
+fn region_position(pos: &mut Position, offset: &RegionOffset) {
     let underflowed = pos.line < offset.line();
     pos.line = pos.line.saturating_sub(offset.line());
     if !underflowed {
@@ -241,7 +299,7 @@ pub(crate) fn translate_host_position_to_virtual(pos: &mut Position, offset: &Re
 /// degrade independently rather than coupling their error behavior.
 pub(crate) fn translate_host_range_to_virtual(range: &mut Range, offset: &RegionOffset) {
     translate_host_position_to_virtual(&mut range.start, offset);
-    translate_host_position_to_virtual(&mut range.end, offset);
+    host_position_to_virtual(&mut range.end, offset, Bias::End);
 }
 
 #[cfg(test)]
@@ -764,5 +822,35 @@ mod tests {
             &offset,
             region_end,
         ));
+    }
+
+    #[test]
+    fn a_selection_stays_in_its_range_across_an_emptied_gap() {
+        let place = |range: [u32; 2], selection: [u32; 2]| {
+            // The gap is gone from the text the server has: `ab`.
+            let answer = crate::lsp::bridge::protocol::answer_for_test("a    b", 1..5, "${x}", "");
+            let offset = RegionOffset::new(3, 0).with_answer(Some(answer));
+            let line = |[start, end]: [u32; 2]| Range {
+                start: Position::new(0, start),
+                end: Position::new(0, end),
+            };
+            let (mut range, mut selection) = (line(range), line(selection));
+            translate_virtual_range_and_selection_to_host(&mut range, &mut selection, &offset);
+            [range, selection].map(|range| (range.start.character, range.end.character))
+        };
+        // Behind `a`: the range ends before the gap, a start would be after it.
+        assert_eq!(place([0, 1], [1, 1]), [(0, 1), (1, 1)]);
+        assert_eq!(place([0, 2], [1, 2]), [(0, 6), (5, 6)]);
+        // A server's own mistake is not made another one.
+        assert_eq!(place([0, 1], [1, 2]), [(0, 1), (5, 6)]);
+    }
+
+    #[test]
+    fn an_empty_range_beside_an_emptied_gap_stays_empty() {
+        let answer = crate::lsp::bridge::protocol::answer_for_test("a    b", 1..5, "${x}", "");
+        let offset = RegionOffset::new(3, 0).with_answer(Some(answer));
+        let mut range = Range::new(Position::new(0, 1), Position::new(0, 1));
+        translate_virtual_range_to_host(&mut range, &offset);
+        assert_eq!(range.start, range.end);
     }
 }
