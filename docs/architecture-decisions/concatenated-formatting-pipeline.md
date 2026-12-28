@@ -189,6 +189,8 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    offset) has no prefix on the others. The text ahead of it is a delimiter's
    line, which is not repeated — unless it is made of markers and indentation: a
    nested fence of one line which nothing closes, say, or a recipe behind its tab.
+   A region that opens with a line break is behind a delimiter even then: a tag
+   can end with a `>` on a line of its own.
 
    **Known limit:** a query can include the prefixes in a nested region (an HTML
    block in a list item). The formatters then see the container's indentation on

@@ -8,7 +8,7 @@
 
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
-use super::line_prefixes::{RegionLines, is_blank, is_container_prefix};
+use super::line_prefixes::{RegionLines, is_blank};
 use super::workspace_edit::RegionEditRefusal;
 use crate::language::injection::ResolvedInjection;
 use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
@@ -75,7 +75,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     let is_emptied = text.is_empty() && last.text.is_empty();
     if last.text.is_empty()
         && !text.ends_with(['\n', '\r'])
-        && !(is_emptied && is_container_prefix(first.prefix))
+        && !(is_emptied && region.open_behind_a_prefix())
     {
         return None;
     }
@@ -112,7 +112,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     let mut new_text =
         String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
     let mut start = utf16_len(first.prefix);
-    if is_container_prefix(first.prefix) && (region.has_line_prefixes || is_emptied) {
+    if region.open_behind_a_prefix() && (region.has_line_prefixes || is_emptied) {
         let prefix = prefix_of(0, new_lines[0].0)?;
         if prefix != first.prefix {
             start = 0;
@@ -486,6 +486,17 @@ c
     ) {
         let (host, region) = marked_region(marked, virtual_content, columns);
         assert_eq!(region_replacement(&host, &region, formatted), Ok(None));
+    }
+
+    /// A tag's `>` on a line of its own is no quote marker.
+    #[test]
+    fn a_region_opening_with_a_line_break_is_behind_a_delimiter() {
+        let host = "<script\n  defer\n>«\na;\n»</script>\n";
+        assert_eq!(
+            plain_after(host, "a;\nb;\n").as_deref(),
+            Some("<script\n  defer\n>\na;\nb;\n</script>\n")
+        );
+        assert_eq!(plain_after(host, ""), None);
     }
 
     /// A query can include the prefixes in the region, as Markdown's does for

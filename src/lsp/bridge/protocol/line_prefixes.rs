@@ -222,7 +222,17 @@ impl<'a> RegionLines<'a> {
     /// layout. A nested fence of one line that nothing closes has one column
     /// as well, but opens at a line's start behind its prefix.
     pub(super) fn open_after_a_delimiter(&self) -> bool {
-        !self.has_line_prefixes && !is_container_prefix(self.lines[0].prefix)
+        !self.has_line_prefixes && !self.open_behind_a_prefix()
+    }
+
+    /// Whether what is ahead of the first line is a prefix, made of markers
+    /// and indentation. A region with one column that opens with a line break
+    /// is behind a delimiter whatever it looks like: the `>` that ends a tag
+    /// can be on a line of its own.
+    pub(super) fn open_behind_a_prefix(&self) -> bool {
+        let first = &self.lines[0];
+        is_container_prefix(first.prefix)
+            && (self.has_line_prefixes || first.prefix.is_empty() || !first.is_blank())
     }
 
     /// The prefix a line added to the region takes.
@@ -231,8 +241,8 @@ impl<'a> RegionLines<'a> {
     ///   have. `None` when there is no line of text, they do not agree, or
     ///   the host has text of its own ahead of a line.
     /// - Where only the first line starts inside one of the host's, what is
-    ///   ahead of it if that is markers and indentation, and otherwise an
-    ///   empty one: it is a delimiter's line.
+    ///   ahead of it if that is a prefix ([`Self::open_behind_a_prefix`]),
+    ///   and otherwise an empty one: it is a delimiter's line.
     ///
     /// Always `None` when the host has text of its own behind the last line.
     pub(super) fn added_line_prefix(&self) -> Option<&'a str> {
@@ -249,9 +259,8 @@ impl<'a> RegionLines<'a> {
         if !self.ends_behind_a_prefix() {
             return None;
         }
-        let first = self.lines[0].prefix;
-        Some(if is_container_prefix(first) {
-            first
+        Some(if self.open_behind_a_prefix() {
+            self.lines[0].prefix
         } else {
             ""
         })
