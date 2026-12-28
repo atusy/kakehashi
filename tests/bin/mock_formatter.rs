@@ -3005,6 +3005,10 @@ fn scripted_answer(method: &str, message: &Value) -> Option<Value> {
             "textEdit": edits[0],
         }, {
             "label": "additional",
+            "textEdit": {
+                "range": { "start": message["params"]["position"], "end": message["params"]["position"] },
+                "newText": "additional",
+            },
             "additionalTextEdits": edits,
         }, {
             "label": "lazy",

@@ -36,28 +36,28 @@ use tower_lsp_server::ls_types::TextDocumentPositionParams;
 #[serde(from = "CaretFields", into = "CaretFields")]
 pub(super) struct Caret {
     position: Position,
-    /// What an item without a range replaces ([`RegionOffset::word_at`]).
+    /// What an item without a range may replace ([`RegionOffset::word_at`]).
     word: Option<Range>,
 }
 
-/// The line, the character and that at which the word starts: an envelope
+/// The line, the character and those between which the word is: an envelope
 /// repeats them for every item.
-type CaretFields = (u32, u32, Option<u32>);
+type CaretFields = (u32, u32, Option<(u32, u32)>);
 
 impl From<CaretFields> for Caret {
-    fn from((line, character, word_start): CaretFields) -> Self {
-        let position = Position { line, character };
+    fn from((line, character, word): CaretFields) -> Self {
+        let at = |character| Position { line, character };
         Self {
-            position,
-            word: word_start.map(|start| Range::new(Position::new(line, start), position)),
+            position: at(character),
+            word: word.map(|(start, end)| Range::new(at(start), at(end))),
         }
     }
 }
 
 impl From<Caret> for CaretFields {
     fn from(Caret { position, word }: Caret) -> Self {
-        let word_start = word.map(|word| word.start.character);
-        (position.line, position.character, word_start)
+        let word = word.map(|word| (word.start.character, word.end.character));
+        (position.line, position.character, word)
     }
 }
 
@@ -355,7 +355,7 @@ pub(super) fn transform_completion_item(
     // reject signal. All-zero (plain fenced) regions take multi-line
     // insertions safely and stay exempt.
     if item.text_edit.is_none() {
-        // The client replaces the word it sees ahead of the caret, which would
+        // The client replaces the word it sees at the caret, which would
         // take in text left out or leave a part of the server's word standing.
         if caret.is_some_and(|caret| caret.word.is_none()) {
             return false;
@@ -2416,7 +2416,8 @@ mod tests {
         false
     )]
     #[case::overlapping_the_word(json!({ "label": "x" }), (1, 4), false)]
-    #[case::behind_the_word(json!({ "label": "x" }), (2, 4), true)]
+    #[case::the_rest_of_the_word(json!({ "label": "x" }), (2, 4), false)]
+    #[case::behind_the_word(json!({ "label": "x" }), (5, 7), true)]
     fn additional_edits_that_overlap_the_primary_one_are_dropped(
         #[case] mut item: serde_json::Value,
         #[case] (start, end): (u32, u32),
@@ -2500,12 +2501,13 @@ mod tests {
     #[rstest]
     #[case::overlapping((0, 2), false)]
     #[case::apart((3, 5), true)]
-    fn resolved_edits_that_overlap_the_word_ahead_of_the_caret_are_dropped(
+    #[case::behind_the_caret((1, 2), false)]
+    fn resolved_edits_that_overlap_the_word_around_the_caret_are_dropped(
         #[case] (start, end): (u32, u32),
         #[case] kept: bool,
     ) {
         let marked = "«ab cd ‹$(T)›»";
-        let served = served(marked, 2, json!({ "label": "abc" }));
+        let served = served(marked, 1, json!({ "label": "abc" }));
         let answer = json!({
             "label": "abc", "additionalTextEdits": [range_edit(start, end)]
         });

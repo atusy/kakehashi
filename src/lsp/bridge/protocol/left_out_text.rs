@@ -103,11 +103,10 @@ impl RegionOffset {
                 .all(|(_, place)| range.end <= place.start || place.end <= range.start)
     }
 
-    /// The word ahead of the host's `caret`, which an editor replaces with an
-    /// item that has no range of its own. `None` if a text left out may be a
-    /// part of the word around the caret: the server, which has
-    /// `virtual_content`, then completes another one, or the editor takes the
-    /// text in.
+    /// The word around the host's `caret`, all of which an editor may replace
+    /// with an item that has no range of its own. `None` if a text left out may
+    /// be a part of it: the server, which has `virtual_content`, then completes
+    /// another one, or the editor takes the text in.
     pub(crate) fn word_at(&self, caret: Position, virtual_content: &str) -> Option<Range> {
         let mut position = caret;
         translate_host_position_to_virtual(&mut position, self);
@@ -126,14 +125,15 @@ impl RegionOffset {
             .left_out_near(Range::new(caret, caret))
             .any(|(left_out, place)| {
                 if caret <= place.start {
-                    // Some editors replace the rest of the word as well.
                     return left_out.character.saturating_sub(position.character) <= width_behind;
                 }
                 let distance = position.character.saturating_sub(left_out.character);
                 width_ahead > distance || (width_ahead == distance && left_out.ends_in_word)
             });
-        let start = Position::new(caret.line, caret.character.saturating_sub(width_ahead));
-        (!is_parted).then_some(Range::new(start, caret))
+        let start = caret.character.saturating_sub(width_ahead);
+        let end = caret.character.saturating_add(width_behind);
+        let at = |character| Position::new(caret.line, character);
+        (!is_parted).then_some(Range::new(at(start), at(end)))
     }
 
     /// Whether nothing of the region is in the host's `range`, at most text left
