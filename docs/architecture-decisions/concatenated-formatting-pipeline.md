@@ -183,9 +183,10 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
 
    A result that would pull the host's line behind the region up onto a line of
    text leaves the region unformatted too. That is whitespace alone without a
-   final line break, ahead of a closing fence, and nothing at all behind other
-   text than markers and indentation: code would move into the comment that a
-   region was read from.
+   final line break and what followed it, ahead of a closing fence. And it is
+   nothing at all where only the first line has host text ahead of it, or where
+   that is other text than markers and indentation: code would move into the
+   comment that a region was read from.
 
    A region of which only the first line starts inside a host line (one column
    offset) has no prefix on the others. The text ahead of it is a delimiter's

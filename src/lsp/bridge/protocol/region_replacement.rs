@@ -70,11 +70,19 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     let (first, last) = (region.lines.first()?, region.lines.last()?);
     let new_lines: Vec<_> = lsp_lines(text).collect();
     // An emptied region takes its first prefix along, so the host's line moves
-    // to where that began. Text of another kind ahead of the region stays, and
-    // may be a comment leader that takes in whatever follows it.
-    if last.text.is_empty()
-        && !text.ends_with(['\n', '\r'])
-        && !(text.is_empty() && region.open_behind_a_prefix())
+    // to where that began. That needs prefixes that were left out of every
+    // line: what only the first one has may be a comment leader that takes in
+    // whatever follows it, or the `>` of a tag. The host's line can begin with
+    // indentation that is in the region.
+    let can_be_emptied = last.text.is_empty()
+        && region.open_behind_a_prefix()
+        && (region.has_line_prefixes || first.prefix.is_empty());
+    let stays_behind_a_break =
+        new_lines.len() > 1 && new_lines.last().is_some_and(|(line, _)| *line == last.text);
+    if region.lines.len() > 1
+        && last.is_blank()
+        && !stays_behind_a_break
+        && !(text.is_empty() && can_be_emptied)
     {
         return None;
     }
@@ -429,6 +437,10 @@ c
     fn a_region_behind_other_host_text_is_not_emptied() {
         assert_eq!(plain_after("/// «a\n»fn f() {}\n", ""), None);
         assert_eq!(plain_after("x([[«a\n»]])\n", ""), None);
+        assert_eq!(plain_after("<s\n  t\n>«a;\n»</s>\n", ""), None);
+        assert_eq!(plain_after("- a\n\n  «<b>\n  </b>\n»- c\n", ""), None);
+        assert_eq!(plain_after("  /// «a\n  »fn f() {}\n", ""), None);
+        assert_eq!(plain_after("  /// «a\n  »fn f() {}\n", "\n"), None);
         assert_eq!(
             plain_after("x([[«a»]])\n", "").as_deref(),
             Some("x([[]])\n")
