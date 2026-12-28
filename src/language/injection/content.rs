@@ -213,28 +213,30 @@ pub(super) fn compute_region_layout(
         if offsets.len() <= line {
             offsets.resize(line + 1, 0);
         }
+        // The CR of the host's CRLF is no column of its line.
+        let ends_in_cr = start > covered_until
+            && bytes.get(start - 1) == Some(&b'\r')
+            && bytes.get(start) == Some(&b'\n');
+        let line_end = if ends_in_cr { start - 1 } else { start };
         if opens_line {
             // For the first line of the content node, use start_column
             // (which accounts for the full prefix from the line start).
             // For subsequent lines, the prefix runs from the line start to
             // the range — convert its bytes to UTF-16.
             offsets[line] = if line == 0 {
-                start_column.saturating_add(utf16_len(byte_range.start..start))
+                start_column.saturating_add(utf16_len(byte_range.start..line_end))
             } else {
-                utf16_len(line_start..start)
+                utf16_len(line_start..line_end)
             };
         }
-        let mut left_out = clamped_slice(host_text, covered_until..start);
+        let left_out = clamped_slice(host_text, covered_until..start);
         // The two would be one line break of the region, but are two of the
         // host's.
         layout.skips_lines |= !left_out.is_empty()
             && covered_until > byte_range.start
             && bytes.get(covered_until - 1) == Some(&b'\r')
             && bytes.get(start) == Some(&b'\n');
-        // The CR of the host's CRLF is no column of its line.
-        if bytes.get(start) == Some(&b'\n') {
-            left_out = left_out.strip_suffix('\r').unwrap_or(left_out);
-        }
+        let left_out = clamped_slice(host_text, covered_until..line_end);
         if !layout.skips_lines && !left_out.is_empty() && !(opens_line && is_line_prefix(left_out))
         {
             let neighbour =
@@ -964,6 +966,13 @@ mod tests {
                 [Some(Beside::Text), Some(Beside::LineBreak)]
             )]
         );
+    }
+
+    #[test]
+    fn a_line_break_begun_in_text_that_opens_a_line_does_not_widen_it() {
+        let (_, region) = marked_region("«a\n‹)\r›\nb»");
+        assert_eq!(region.line_column_offsets, [0, 1, 0]);
+        assert_eq!(region.left_out[0].width, 1);
     }
 
     #[test]
