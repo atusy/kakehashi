@@ -247,6 +247,19 @@ mod tests {
         assert!(!has_nothing_in(7, 11));
     }
 
+    /// The text left out behind all others can go on over lines.
+    #[test]
+    fn a_selection_of_text_left_out_at_the_end_has_nothing_of_the_region() {
+        let (_, region) = marked_region("«echo ‹$(T\nU)›»");
+        let offset = RegionOffset::of(&region);
+        let has_nothing_in =
+            |start: (u32, u32), end: (u32, u32)| offset.has_nothing_in(edit(start, end, "").range);
+        assert!(has_nothing_in((0, 5), (0, 8)));
+        assert!(has_nothing_in((0, 7), (1, 2)));
+        assert!(has_nothing_in((1, 0), (1, 1)));
+        assert!(!has_nothing_in((0, 4), (0, 8)));
+    }
+
     #[rstest]
     #[case::overlapping([edit((0, 0), (0, 5), "x"), edit((0, 2), (0, 5), "")])]
     #[case::twice([edit((0, 0), (0, 4), "x"), edit((0, 0), (0, 4), "x")])]

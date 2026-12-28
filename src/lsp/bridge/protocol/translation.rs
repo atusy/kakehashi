@@ -331,12 +331,16 @@ pub(crate) fn host_position_within_region_bounds(
 /// resulting virtual line and the width of what is left out ahead of the
 /// position. When the line underflows (stale region data / race
 /// condition), column offset is NOT applied to avoid compounding the error.
-/// Uses saturating arithmetic for race-condition safety.
+/// Uses saturating arithmetic for race-condition safety. A position behind the
+/// start of text left out at the region's end is the end of the server's text.
 pub(crate) fn translate_host_position_to_virtual(pos: &mut Position, offset: &RegionOffset) {
     let underflowed = pos.line < offset.line();
     pos.line = pos.line.saturating_sub(offset.line());
     if !underflowed {
         pos.character = offset.virtual_character(pos.line, pos.character).0;
+    }
+    if let Some(last) = offset.left_out.last().filter(|last| last.width == 0) {
+        *pos = (*pos).min(Position::new(last.line, last.character));
     }
 }
 
