@@ -9,6 +9,7 @@ use crate::e2e_prefixed_region_edits::{apply_edits, request_until};
 use crate::helpers::lsp_client::LspClient;
 use crate::helpers::lua_bridge::shutdown_client;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 const URI: &str = "file:///left_out_text.md";
 /// The server has `echo    y  z`, the code span being left out behind column 6.
@@ -271,12 +272,16 @@ fn a_completion_resolved_after_a_change_of_the_block_is_only_described() {
         }),
     );
     let resolved = client.send_request("completionItem/resolve", lazy.clone());
-    let log = client.drain_stderr();
+    // The log comes over a pipe of its own, so it can be behind the answer.
+    let warning = "completionItem/resolve: dropped the additionalTextEdits";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut log = client.drain_stderr();
+    while !log.contains(warning) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        log += &client.drain_stderr();
+    }
     shutdown_client(&mut client);
-    assert!(
-        log.contains("completionItem/resolve: dropped the additionalTextEdits"),
-        "{log}"
-    );
+    assert!(log.contains(warning), "{log}");
     let item = &resolved["result"];
     assert_eq!(item["detail"], "resolved", "{resolved}");
     assert_eq!(item["textEdit"], lazy["textEdit"]);
