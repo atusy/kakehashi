@@ -97,6 +97,10 @@ fn transform_folding_range_response_to_host(
     for folding in &mut ranges {
         let virtual_start_line = folding.start_line;
         let virtual_end_line = folding.end_line;
+        // As with any range, an empty one has both of its ends on one side.
+        let is_empty = virtual_start_line == virtual_end_line
+            && folding.start_character == folding.end_character;
+        let end_side = if is_empty { Side::Behind } else { Side::Ahead };
         folding.start_line = folding.start_line.saturating_add(offset.line());
         folding.end_line = folding.end_line.saturating_add(offset.line());
         folding.start_character = folding
@@ -104,7 +108,7 @@ fn transform_folding_range_response_to_host(
             .map(|c| offset.host_character(virtual_start_line, c, Side::Behind));
         folding.end_character = folding
             .end_character
-            .map(|c| offset.host_character(virtual_end_line, c, Side::Ahead));
+            .map(|c| offset.host_character(virtual_end_line, c, end_side));
     }
 
     Some(ranges)
@@ -269,6 +273,18 @@ mod tests {
         let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
         assert_eq!(ranges[0].start_character, Some(4));
         assert_eq!(ranges[0].end_character, Some(8));
+    }
+
+    #[test]
+    fn an_empty_fold_at_text_left_out_does_not_end_ahead_of_its_start() {
+        let (_, region) = marked_region("«a‹$x›b»");
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 1, "endLine": 0, "endCharacter": 1 }
+        ] });
+        let offset = RegionOffset::of(&region);
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].start_character, Some(3));
+        assert_eq!(ranges[0].end_character, Some(3));
     }
 
     #[test]
