@@ -52,27 +52,21 @@ pub(crate) fn region_replacement(
 
 /// Whether `text`, in the place of all of `region`, spares the host text left
 /// out of it: none of it inside a line or ahead of the first one, which the
-/// range would take in, and what is behind the last line or ahead of a later
-/// one still beside the same kind of character. A line that stays in its
-/// place keeps what is ahead of it. A region that is emptied has nothing left
-/// to be kept apart from.
+/// range would take in; what is behind the last line still beside the same kind
+/// of character; and a later line that opens with it unchanged and in its
+/// place, for nothing tells whether another one there is what became of it. A
+/// region that is emptied has nothing left to be kept apart from.
 fn keeps_left_out_text(region: &ResolvedInjection, text: &str) -> bool {
+    let old_lines: Vec<_> = lsp_lines(&region.virtual_content).collect();
     let new_lines: Vec<_> = lsp_lines(text).collect();
-    let same_count = new_lines.len() == lsp_lines(&region.virtual_content).count();
+    let same_count = new_lines.len() == old_lines.len();
     region.left_out.iter().all(|left_out| {
         if left_out.width == 0 {
-            text.is_empty() || Beside::is_kept(left_out.ahead, text.chars().next_back())
-        } else {
-            left_out.character == 0
-                && left_out.line > 0
-                && same_count
-                && new_lines
-                    .get(left_out.line as usize)
-                    .is_some_and(|(line, line_break)| {
-                        let first = line.chars().chain(line_break.chars()).next();
-                        Beside::is_kept(left_out.behind, first)
-                    })
+            return text.is_empty() || Beside::is_kept(left_out.ahead, text.chars().next_back());
         }
+        let line = left_out.line as usize;
+        let opens_a_later_line = left_out.character == 0 && line > 0;
+        opens_a_later_line && same_count && new_lines.get(line) == old_lines.get(line)
     })
 }
 
@@ -740,6 +734,10 @@ c
     #[case::the_space_ahead_of_the_end("«a  ‹$x›»", "a")]
     #[case::the_space_behind_one_that_opens_a_line("''«\n‹$x› b»''", "\nb")]
     #[case::a_line_added_to_one_that_opens_a_line("''«\n‹$x›b»''", "\na\nb")]
+    #[case::another_text_behind_one_that_opens_a_line(
+        "''«\na; b\n‹$x›  c \\\n  e»''",
+        "\na\nb\n  c e"
+    )]
     fn text_left_out_keeps_its_place_and_its_neighbours(
         #[case] marked: &str,
         #[case] formatted: &str,
@@ -758,7 +756,7 @@ c
 
     #[rstest]
     #[case::behind_the_last_line("«a  b ‹$x›»;", "a b ", "a b $x;")]
-    #[case::opening_a_line("''«\n‹$x›b  c»''", "\nb c", "''\n$xb c''")]
+    #[case::opening_another_line("''«\n‹$x›b\nc  d»''", "\nb\nc d", "''\n$xb\nc d''")]
     fn text_beside_what_is_left_out_is_replaced(
         #[case] marked: &str,
         #[case] formatted: &str,
