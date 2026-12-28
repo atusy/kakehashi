@@ -470,7 +470,10 @@ impl Answer {
         match self.runs.get(holding) {
             Some(run) => match run.kind {
                 RunKind::Identity => false,
-                RunKind::Gap => run.virtual_.start < offset,
+                RunKind::Gap => {
+                    run.virtual_.start < offset
+                        || self.virtual_lines.position(offset).character < position.character
+                }
                 RunKind::Deleted | RunKind::LeadingLines | RunKind::TrailingLines => true,
             },
             // The end of V, which P's end maps before if its closing lines
@@ -893,6 +896,16 @@ mod tests {
         result: Option<PrepareResult>,
     ) -> Result<PreparedDocument, PrepareError> {
         build(virtual_text, layout, result, true)
+    }
+
+    /// A whole line that belongs to the host is empty in V, so all its columns are
+    /// clamped to where its gap starts.
+    #[test]
+    fn a_line_of_the_host_alone_is_hidden_behind_its_first_column() {
+        let answer = answer_for_test("ab\n\nf\n", 3..4, "ZZ\n", "");
+        assert!(!answer.is_hidden(Position::new(1, 0)));
+        assert!(answer.is_hidden(Position::new(1, 1)));
+        assert!(!answer.is_hidden(Position::new(2, 1)));
     }
 
     #[test]
