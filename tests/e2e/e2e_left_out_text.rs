@@ -217,12 +217,12 @@ fn small_edits_are_dropped_together_when_one_takes_in_the_text_left_out() {
 
 #[test]
 fn an_edit_behind_the_text_left_out_lands_where_the_server_meant_it() {
-    assert_all_give(&json!([edit(9, 11, " ")]), 13, Some("echo  `T`  y z\n"));
+    assert_all_give(&json!([edit(9, 11, " ")]), 14, Some("echo  `T`  y z\n"));
 }
 
 #[test]
 fn an_edit_ahead_of_the_text_left_out_is_applied() {
-    assert_all_give(&json!([edit(0, 4, "ls")]), 4, Some("ls  `T`  y  z\n"));
+    assert_all_give(&json!([edit(0, 4, "ls")]), 0, Some("ls  `T`  y  z\n"));
 }
 
 /// The lazy item inserts at the caret, a place with two sides when the item is

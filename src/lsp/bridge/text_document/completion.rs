@@ -18,7 +18,7 @@ use crate::language::injection::LeftOutText;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
 use tower_lsp_server::ls_types::{
-    CompletionItem, CompletionList, CompletionTextEdit, Position, TextEdit,
+    CompletionItem, CompletionList, CompletionTextEdit, Position, Range, TextEdit,
 };
 use url::Url;
 
@@ -35,16 +35,15 @@ use tower_lsp_server::ls_types::TextDocumentPositionParams;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Caret {
     position: Position,
-    /// Whether the word ahead of it is another one to the editor than to the
-    /// server ([`RegionOffset::parts_word_at`]).
-    parts_word: bool,
+    /// What an item without a range replaces ([`RegionOffset::word_at`]).
+    word: Option<Range>,
 }
 
 impl Caret {
     fn new(position: Position, offset: &RegionOffset, virtual_content: &str) -> Self {
         Self {
             position,
-            parts_word: offset.parts_word_at(position, virtual_content),
+            word: offset.word_at(position, virtual_content),
         }
     }
 
@@ -62,7 +61,7 @@ impl Caret {
         insertion(resolved)?;
         insertion(served).map(|position| Self {
             position,
-            parts_word: false,
+            word: None,
         })
     }
 }
@@ -352,7 +351,7 @@ pub(super) fn transform_completion_item(
     if item.text_edit.is_none() {
         // The client replaces the word it sees ahead of the caret, which would
         // take in text left out or leave a part of the server's word standing.
-        if caret.is_some_and(|caret| caret.parts_word) {
+        if caret.is_some_and(|caret| caret.word.is_none()) {
             return false;
         }
         let caret_line = position.map(|position| position.line);
@@ -380,10 +379,21 @@ pub(super) fn transform_completion_item(
         for edit in additional_edits.iter_mut() {
             translate_virtual_range_to_host(&mut edit.range, offset);
         }
-        if place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err() {
+        let primary = match &item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => vec![edit.range],
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => vec![edit.insert, edit.replace],
+            None => caret.and_then(|caret| caret.word).into_iter().collect(),
+        };
+        let overlaps_primary = primary.into_iter().any(|primary| {
+            let additional = additional_edits.iter().map(|edit| edit.range);
+            offset.is_unsafe_to_overlap(additional.chain([primary]).collect())
+        });
+        if overlaps_primary
+            || place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err()
+        {
             log::warn!(
                 target: "kakehashi::bridge",
-                "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, or merges content into the closing fence)",
+                "completion: dropped an item's additionalTextEdits ({}): a member overlaps the primary insertion or is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, or merges content into the closing fence)",
                 additional_edits.len()
             );
             item.additional_text_edits = None;
@@ -2306,13 +2316,19 @@ mod tests {
     }
 
     fn completing(start: u32, end: u32, text: &str) -> serde_json::Value {
-        json!({ "label": text, "textEdit": {
+        let mut edit = range_edit(start, end);
+        edit["newText"] = json!(text);
+        json!({ "label": text, "textEdit": edit })
+    }
+
+    fn range_edit(start: u32, end: u32) -> serde_json::Value {
+        json!({
             "range": {
                 "start": { "line": 0, "character": start },
                 "end": { "line": 0, "character": end }
             },
-            "newText": text
-        } })
+            "newText": "x"
+        })
     }
 
     #[rstest]
@@ -2365,6 +2381,38 @@ mod tests {
             accepted_at_caret(marked, item(range(0, 2), range(0, 4))),
             None
         );
+    }
+
+    /// Beside text left out: applied one after another they could reach it.
+    #[rstest]
+    #[case::overlapping(json!({ "label": "x", "textEdit": range_edit(0, 3) }), (1, 4), false)]
+    #[case::side_by_side(json!({ "label": "x", "textEdit": range_edit(0, 3) }), (3, 4), true)]
+    #[case::overlapping_when_replacing(
+        json!({ "label": "x", "textEdit": {
+            "insert": range_edit(0, 2)["range"], "replace": range_edit(0, 3)["range"], "newText": "x"
+        } }),
+        (2, 4),
+        false
+    )]
+    #[case::overlapping_the_word(json!({ "label": "x" }), (1, 4), false)]
+    #[case::behind_the_word(json!({ "label": "x" }), (2, 4), true)]
+    fn additional_edits_that_overlap_the_primary_one_are_dropped(
+        #[case] mut item: serde_json::Value,
+        #[case] (start, end): (u32, u32),
+        #[case] kept: bool,
+    ) {
+        let (_, region) = marked_region("«abcd‹$(T)›ef»");
+        let offset = RegionOffset::of(&region);
+        item["additionalTextEdits"] = json!([range_edit(start, end)]);
+        let mut item: CompletionItem = serde_json::from_value(item).unwrap();
+        let caret = Caret::new(Position::new(0, 2), &offset, &region.virtual_content);
+        assert!(transform_completion_item(
+            &mut item,
+            &offset,
+            Position::new(0, 10),
+            Some(caret)
+        ));
+        assert_eq!(item.additional_text_edits.is_some(), kept);
     }
 
     #[rstest]

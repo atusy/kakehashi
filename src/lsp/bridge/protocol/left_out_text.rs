@@ -93,27 +93,31 @@ impl RegionOffset {
                 .all(|(_, place)| range.end <= place.start || place.end <= range.start)
     }
 
-    /// Whether the word ahead of the host's `caret` is another one to an editor
-    /// than to the server, which has `virtual_content`: a text left out is
-    /// inside or right ahead of it. The editor replaces its own.
-    pub(crate) fn parts_word_at(&self, caret: Position, virtual_content: &str) -> bool {
-        let Some((left_out, _)) = self
-            .left_out_near(Range::new(caret, caret))
-            .filter(|(left_out, place)| left_out.width > 0 && place.end <= caret)
-            .last()
-        else {
-            return false;
-        };
+    /// The word ahead of the host's `caret`, which an editor replaces with an
+    /// item that has no range of its own. `None` if it is another one to the
+    /// server, which has `virtual_content`: a text left out is inside or right
+    /// ahead of it.
+    pub(crate) fn word_at(&self, caret: Position, virtual_content: &str) -> Option<Range> {
         let mut position = caret;
         translate_host_position_to_virtual(&mut position, self);
         let line = lsp_lines(virtual_content).nth(position.line as usize);
         let line = line.map_or("", |(line, _)| line);
         let up_to = |character| split_at_column(line, character).map_or(line, |(ahead, _)| ahead);
-        let ahead = up_to(left_out.character);
-        up_to(position.character)[ahead.len()..]
-            .chars()
-            .all(may_be_in_word)
-            && (left_out.ends_in_word || ahead.ends_with(may_be_in_word))
+        let word_width = |text: &str| -> u32 {
+            let word = text.chars().rev().take_while(|c| may_be_in_word(*c));
+            word.map(|c| c.len_utf16() as u32).sum()
+        };
+        let width = word_width(up_to(position.character));
+        let parted = self
+            .left_out_near(Range::new(caret, caret))
+            .filter(|(left_out, place)| left_out.width > 0 && place.end <= caret)
+            .last()
+            .is_some_and(|(left_out, _)| {
+                let behind = position.character.saturating_sub(left_out.character);
+                width > behind || (width == behind && left_out.ends_in_word)
+            });
+        let start = Position::new(caret.line, caret.character.saturating_sub(width));
+        (!parted).then_some(Range::new(start, caret))
     }
 
     /// Whether nothing of the region is in the host's `range`, at most text left
