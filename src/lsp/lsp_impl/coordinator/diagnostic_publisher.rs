@@ -1127,6 +1127,16 @@ impl DiagnosticPublisher {
         self.request_pull_diagnostic_refresh(false);
     }
 
+    /// Publish again after a peer has answered for blocks of the host. An editor
+    /// that pulls may have done so for the edit before that, and knows of no reason
+    /// to pull again. As in [`Self::publish_retraction`], the outcome does not tell:
+    /// the debounced pull may have published the change first.
+    pub(crate) async fn publish_for_late_answers(&self, host: &Url) {
+        if self.aggregator.has_region_slots(host) {
+            self.publish_retraction(host, true).await;
+        }
+    }
+
     /// Drop the host's cache entry and publish the now-empty set (host `didClose`).
     ///
     /// Deliberately does **not** emit `workspace/diagnostic/refresh` (#499): the

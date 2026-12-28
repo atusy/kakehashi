@@ -643,6 +643,69 @@ fn a_pushed_diagnostic_stays_over_an_edit_its_server_has_nothing_to_say_about() 
     assert_eq!(after[0]["range"], range((3, 4), (3, 26)));
 }
 
+/// It pulls for the edit before the peer answers, which takes two seconds here.
+#[test]
+fn an_editor_that_pulls_is_told_when_an_answer_moves_a_pushed_diagnostic() {
+    let mut client = Setup {
+        echo: "echo-document-push-changes",
+        capabilities: json!({ "workspace": { "diagnostics": { "refreshSupport": true } } }),
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, &NIX.replace("    b", "    SLOW"));
+    // A pull that meets the first push can miss it, with or without a peer.
+    loop {
+        let message = client
+            .receive_any_message(Duration::from_secs(10))
+            .expect("the first push");
+        answer_refresh(&mut client, &message);
+        if message["params"]["diagnostics"].get(0).is_some() {
+            break;
+        }
+    }
+    pulled_until(&mut client, &first_line());
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": URI, "version": 2 },
+            "contentChanges": [{ "range": range((2, 8), (2, 8)), "text": "\n      " }]
+        }),
+    );
+    let before = pulled_until(&mut client, &range((2, 4), (3, 24)));
+    assert_eq!(before.first(), Some(&first_line()));
+}
+
+/// Whether `message` is a refresh. No other follows an unanswered one.
+fn answer_refresh(client: &mut LspClient, message: &Value) -> bool {
+    let is_refresh = message["method"] == "workspace/diagnostic/refresh";
+    if is_refresh {
+        client.send_response(message["id"].clone(), Value::Null);
+    }
+    is_refresh
+}
+
+/// Pull once, and then only when told to, until a diagnostic is at `expected`.
+/// Returns where it was before.
+fn pulled_until(client: &mut LspClient, expected: &Value) -> Vec<Value> {
+    let document = json!({ "textDocument": { "uri": URI } });
+    let mut before = Vec::new();
+    client.send_request_async("textDocument/diagnostic", document.clone());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let message = client
+            .receive_any_message(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|| panic!("nothing at {expected}, only at {before:?}"));
+        if answer_refresh(client, &message) {
+            client.send_request_async("textDocument/diagnostic", document.clone());
+        } else if let Some(item) = message["result"]["items"].get(0) {
+            if item["range"] == *expected {
+                return before;
+            }
+            before.push(item["range"].clone());
+        }
+    }
+}
+
 /// The interpolation grows by a line, and its placeholder stays the same.
 #[test]
 fn a_pushed_diagnostic_moves_with_an_edit_that_leaves_the_prepared_text_alone() {

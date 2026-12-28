@@ -719,27 +719,19 @@ impl InjectionCoordinator {
                     if pending.is_empty() {
                         underway.take();
                     }
-                    this.republish_moved_diagnostics(&uri).await;
+                    // The text of a block's servers can stay the same over an edit
+                    // while its places in the host move. They then have nothing new
+                    // to push.
+                    this.publisher.publish_for_late_answers(&uri).await;
                 }
             });
         }
-        if any_answered {
-            tokio::spawn(self.republish_moved_diagnostics(uri));
+        if any_answered && self.diagnostics.has_region_slots(uri) {
+            let publisher = self.publisher.clone();
+            let uri = uri.clone();
+            tokio::spawn(async move { publisher.republish(&uri).await });
         }
         synchronized
-    }
-
-    /// The text of a block's servers can stay the same over an edit while its
-    /// places in the host move. They then have nothing new to push.
-    fn republish_moved_diagnostics(&self, uri: &Url) -> impl Future<Output = ()> + Send + 'static {
-        let publisher = self.publisher.clone();
-        let diagnostics = Arc::clone(&self.diagnostics);
-        let uri = uri.clone();
-        async move {
-            if diagnostics.has_region_slots(&uri) {
-                publisher.republish(&uri).await;
-            }
-        }
     }
 
     fn forward_prepared_block(
