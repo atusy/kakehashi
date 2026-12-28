@@ -39,12 +39,14 @@ pub(super) struct Caret {
     position: Position,
     /// What an item without a range may replace ([`RegionOffset::word_at`]).
     word: Option<Range>,
-    /// Of the block's text then. Short, for an editor may round a longer number.
+    /// Of the block then. Short, for an editor may round a longer number.
     text_stamp: u32,
 }
 
-fn text_stamp(virtual_content: &str) -> u32 {
-    fnv1a_hash(virtual_content) as u32
+/// Of the block's text and what is left out of it, which can change alone.
+fn text_stamp(offset: &RegionOffset, virtual_content: &str) -> u32 {
+    let left_out = offset.left_out_text();
+    fnv1a_hash(&format!("{left_out:?}{virtual_content}")) as u32
 }
 
 /// The line, the character, those between which the word is, and the stamp of
@@ -79,7 +81,7 @@ impl Caret {
         Self {
             position,
             word: offset.word_at(position, virtual_content),
-            text_stamp: text_stamp(virtual_content),
+            text_stamp: text_stamp(offset, virtual_content),
         }
     }
 }
@@ -632,9 +634,8 @@ impl EnvelopeOffset {
     }
 
     /// Whether an item served at `caret` can still be told where its edits go in
-    /// the `live` block, which has `virtual_content` now. The server's text can
-    /// be the same while that left out ahead of the caret is not. An item has no
-    /// caret if nothing was left out then.
+    /// the `live` block, which has `virtual_content` now. An item has no caret
+    /// if nothing was left out then.
     pub(super) fn still_holds_at(
         &self,
         caret: Option<Caret>,
@@ -645,14 +646,9 @@ impl EnvelopeOffset {
             return live.left_out_text().is_empty();
         };
         let line = caret.position.line.saturating_sub(self.line);
-        let on_line = |left_out: &[LeftOutText]| -> Vec<_> {
-            let on_it = left_out.iter().filter(|left_out| left_out.line == line);
-            on_it.cloned().collect()
-        };
         self.line == live.line()
-            && caret.text_stamp == text_stamp(virtual_content)
+            && caret.text_stamp == text_stamp(live, virtual_content)
             && RegionOffset::from(self).column_for_line(line) == live.column_for_line(line)
-            && on_line(&self.left_out) == on_line(live.left_out_text())
     }
 }
 
@@ -703,7 +699,7 @@ pub(super) fn envelope_item_data(
     let inner = item.data.take();
     // An answer can have thousands of items, and the offset only leads the
     // item's own ranges back to the server's.
-    let left_out = left_out_near_item(item, ctx.offset, caret);
+    let left_out = left_out_near_item(item, ctx.offset);
     let offset = EnvelopeOffset::with_left_out_text(ctx.offset, left_out);
     let envelope = KakehashiEnvelope {
         origin: ctx.server_name.to_string(),
@@ -721,13 +717,9 @@ pub(super) fn envelope_item_data(
     item.data = Some(wrap_envelope(&envelope, inner));
 }
 
-/// The texts left out of the lines that the `caret` and the edits of the
-/// host-translated `item` are on.
-fn left_out_near_item(
-    item: &CompletionItem,
-    offset: &RegionOffset,
-    caret: Option<Caret>,
-) -> Vec<LeftOutText> {
+/// The texts left out of the lines that the edits of the host-translated `item`
+/// are on.
+fn left_out_near_item(item: &CompletionItem, offset: &RegionOffset) -> Vec<LeftOutText> {
     let [insert, replace] = match &item.text_edit {
         None => [None, None],
         Some(CompletionTextEdit::Edit(edit)) => [Some(edit.range), None],
@@ -737,8 +729,7 @@ fn left_out_near_item(
     let ranges = insert
         .into_iter()
         .chain(replace)
-        .chain(additional.map(|edit| edit.range))
-        .chain(caret.map(|caret| Range::new(caret.position, caret.position)));
+        .chain(additional.map(|edit| edit.range));
     let lines: Vec<_> = ranges
         .map(|range| range.start.line..=range.end.line)
         .collect();
@@ -2540,6 +2531,7 @@ mod tests {
     #[rstest]
     #[case::the_same("«a ‹$x› b ‹$y› c»", true)]
     #[case::another_word("«a ‹$x› bb ‹$y› c»", false)]
+    #[case::text_left_out_elsewhere("«a ‹$x› b  c‹$y›»", false)]
     #[case::a_wider_text_ahead("«a ‹$xxx› b ‹$y› c»", false)]
     #[case::a_new_text_ahead("«‹$z›a ‹$x› b ‹$y› c»", false)]
     #[case::another_line("\n«a ‹$x› b ‹$y› c»", false)]
@@ -2654,10 +2646,8 @@ mod tests {
             let data = item.data.as_ref().unwrap();
             data["kakehashi"]["offset"]["left_out"].clone()
         };
-        // The one without edits still has that beside the caret.
-        for item in &list.items {
-            assert_eq!(left_out(item), json!([[1, 2, 2, "b", "b", true]]));
-        }
+        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b", true]]));
+        assert_eq!(left_out(&list.items[1]), json!(null));
         let envelope = extract_envelope(&list.items[0]).unwrap();
         assert_eq!(envelope.offset.left_out, region.left_out[1..2]);
     }
