@@ -135,6 +135,14 @@ fn transform_linked_editing_range_response_to_host(
         return None;
     }
 
+    // An empty one, as of `<></>`, does not tell its side.
+    if linked
+        .ranges
+        .iter()
+        .any(|range| offset.is_on_no_side(*range))
+    {
+        return None;
+    }
     for range in &mut linked.ranges {
         translate_virtual_range_to_host(range, offset);
         // Linked edits must update every occurrence together, never a subset.
@@ -407,6 +415,8 @@ mod tests {
         };
         assert_eq!(answer([(0, 3), (4, 7)]), None);
         assert_eq!(answer([(0, 2), (4, 6)]), Some(2));
+        // Empty ones, as the two names of `<></>` are.
+        assert_eq!(answer([(2, 2), (4, 4)]), None);
     }
 
     #[rstest]
