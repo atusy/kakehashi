@@ -37,9 +37,6 @@ pub(super) struct Caret {
     position: Position,
     /// What an item without a range replaces ([`RegionOffset::word_at`]).
     word: Option<Range>,
-    /// Whether an editor may replace more than that
-    /// ([`RegionOffset::may_replace_behind`]).
-    is_word_open: bool,
 }
 
 impl Caret {
@@ -47,7 +44,6 @@ impl Caret {
         Self {
             position,
             word: offset.word_at(position, virtual_content),
-            is_word_open: offset.may_replace_behind(position, virtual_content),
         }
     }
 
@@ -66,7 +62,6 @@ impl Caret {
         insertion(served).map(|position| Self {
             position,
             word: None,
-            is_word_open: false,
         })
     }
 }
@@ -368,13 +363,6 @@ pub(super) fn transform_completion_item(
         }
         if snippet_unsafe(effective, caret_line) {
             return false;
-        }
-        // A range holds the editor to the word ahead of the caret.
-        if let Some(caret) = caret.filter(|caret| caret.is_word_open)
-            && let Some(range) = caret.word
-        {
-            let new_text = effective.to_string();
-            item.text_edit = Some(CompletionTextEdit::Edit(TextEdit { range, new_text }));
         }
     }
 
@@ -2356,8 +2344,9 @@ mod tests {
     #[case::a_word_after_the_caret("«a ¦‹$x›foo»", completing(2, 5, "foobar"), None)]
     #[case::no_range("«a fo¦ ‹$x› b»", json!({ "label": "o" }), Some("a foo $x b"))]
     // The editor's word around the caret may be `fo$x` or `foo$x`.
-    #[case::no_range_ahead_of_one("«a fo¦‹$x› b»", json!({ "label": "foo" }), Some("a foo$x b"))]
-    #[case::no_range_ahead_of_its_rest("«a fo¦o‹$x› b»", json!({ "label": "foo" }), Some("a fooo$x b"))]
+    #[case::no_range_ahead_of_one("«a fo¦‹$x› b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_ahead_of_its_rest("«a fo¦o‹$x› b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_ahead_of_another_word("«a fo¦/o‹$x› b»", json!({ "label": "o" }), Some("a foo/o$x b"))]
     #[case::no_range_behind_no_word("«a ‹$(x)›¦ b»", json!({ "label": "o" }), Some("a $(x)o b"))]
     #[case::no_range_nor_a_word("«(‹$(x)›/¦»", json!({ "label": "o" }), Some("($(x)/o"))]
     // The editor's word ahead of the caret is `$x` or `$xfo`.
@@ -2416,7 +2405,7 @@ mod tests {
         #[case] (start, end): (u32, u32),
         #[case] kept: bool,
     ) {
-        let (_, region) = marked_region("«abcd‹$(T)›ef»");
+        let (_, region) = marked_region("«abcd ef‹$(T)›gh»");
         let offset = RegionOffset::of(&region);
         item["additionalTextEdits"] = json!([range_edit(start, end)]);
         let mut item: CompletionItem = serde_json::from_value(item).unwrap();
@@ -2424,7 +2413,7 @@ mod tests {
         assert!(transform_completion_item(
             &mut item,
             &offset,
-            Position::new(0, 10),
+            Position::new(0, 13),
             Some(caret)
         ));
         assert_eq!(item.additional_text_edits.is_some(), kept);

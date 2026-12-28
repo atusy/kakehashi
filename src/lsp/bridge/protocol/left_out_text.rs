@@ -102,50 +102,36 @@ impl RegionOffset {
     }
 
     /// The word ahead of the host's `caret`, which an editor replaces with an
-    /// item that has no range of its own. `None` if it is another one to the
-    /// server, which has `virtual_content`: a text left out is inside or right
-    /// ahead of it.
+    /// item that has no range of its own. `None` if a text left out may be a
+    /// part of the word around the caret: the server, which has
+    /// `virtual_content`, then completes another one, or the editor takes the
+    /// text in.
     pub(crate) fn word_at(&self, caret: Position, virtual_content: &str) -> Option<Range> {
         let mut position = caret;
         translate_host_position_to_virtual(&mut position, self);
         let line = lsp_lines(virtual_content).nth(position.line as usize);
         let line = line.map_or("", |(line, _)| line);
-        let up_to = |character| split_at_column(line, character).map_or(line, |(ahead, _)| ahead);
-        let word_width = |text: &str| -> u32 {
-            let word = text.chars().rev().take_while(|c| may_be_in_word(*c));
-            word.map(|c| c.len_utf16() as u32).sum()
+        let (ahead, behind) = split_at_column(line, position.character).unwrap_or((line, ""));
+        let word_width = |chars: &mut dyn Iterator<Item = char>| -> u32 {
+            chars
+                .take_while(|c| may_be_in_word(*c))
+                .map(|c| c.len_utf16() as u32)
+                .sum()
         };
-        let width = word_width(up_to(position.character));
-        let parted = self
+        let width_ahead = word_width(&mut ahead.chars().rev());
+        let width_behind = word_width(&mut behind.chars());
+        let is_parted = self
             .left_out_near(Range::new(caret, caret))
-            .filter(|(left_out, place)| left_out.width > 0 && place.end <= caret)
-            .last()
-            .is_some_and(|(left_out, _)| {
-                let behind = position.character.saturating_sub(left_out.character);
-                width > behind || (width == behind && left_out.ends_in_word)
+            .any(|(left_out, place)| {
+                if caret <= place.start {
+                    // Some editors replace the rest of the word as well.
+                    return left_out.character.saturating_sub(position.character) <= width_behind;
+                }
+                let distance = position.character.saturating_sub(left_out.character);
+                width_ahead > distance || (width_ahead == distance && left_out.ends_in_word)
             });
-        let start = Position::new(caret.line, caret.character.saturating_sub(width));
-        (!parted).then_some(Range::new(start, caret))
-    }
-
-    /// Whether what may be the rest of a word behind the host's `caret` goes on
-    /// up to a text left out. An editor that replaces whole words then takes
-    /// that text in.
-    pub(crate) fn may_replace_behind(&self, caret: Position, virtual_content: &str) -> bool {
-        let mut position = caret;
-        translate_host_position_to_virtual(&mut position, self);
-        let Some((left_out, _)) = self
-            .left_out_near(Range::new(caret, caret))
-            .find(|(_, place)| caret <= place.start)
-        else {
-            return false;
-        };
-        let line = lsp_lines(virtual_content).nth(position.line as usize);
-        let line = line.map_or("", |(line, _)| line);
-        let rest = split_at_column(line, position.character).map_or("", |(_, rest)| rest);
-        let width = left_out.character.saturating_sub(position.character);
-        let up_to_it = split_at_column(rest, width).map_or(rest, |(up_to_it, _)| up_to_it);
-        up_to_it.chars().all(may_be_in_word)
+        let start = Position::new(caret.line, caret.character.saturating_sub(width_ahead));
+        (!is_parted).then_some(Range::new(start, caret))
     }
 
     /// Whether nothing of the region is in the host's `range`, at most text left
