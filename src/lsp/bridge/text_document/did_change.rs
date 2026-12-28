@@ -73,81 +73,80 @@ impl LanguageServerPool {
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
 
-            // Include pre-send claims, then serialize behind their didOpen
-            // transition. Otherwise an edit in the claim→enqueue window would
-            // be dropped and the downstream document could remain stale.
-            // Multiple servers may handle the same language (e.g., emmylua and
-            // lua_ls), and one server may back several workspace roots (#382).
-            let connection_keys = self.connections_opening_or_opened(&virtual_uri).await;
+            synchronized &= self.forward_block(&virtual_uri, &injection.content).await;
+        }
+        synchronized
+    }
 
-            for connection_key in connection_keys {
-                // Match didOpen's connections→transition order. Hold the map only
-                // until this generation owns the transition: a respawn also waits
-                // on that transition before purging the old generation, so the
-                // cloned handle stays pinned without blocking unrelated map users
-                // during the version/fingerprint awaits below.
-                let connections = self.connections().await;
-                let Some(handle) = connections
-                    .get(&connection_key)
-                    .filter(|handle| handle.state() == ConnectionState::Ready)
-                    .cloned()
-                else {
-                    continue;
-                };
-                let transition = self.open_transition_lock(&virtual_uri, &connection_key);
-                let transition_guard = transition.lock().await;
-                drop(connections);
-                if !self.is_document_opened_on_connection(&virtual_uri, &connection_key) {
-                    drop(transition_guard);
-                    self.remove_open_transition_lock_if_unshared(
-                        &virtual_uri,
-                        &connection_key,
-                        &transition,
-                    );
-                    continue;
-                }
+    /// Send the servers that have a block's document open, or are opening it,
+    /// its new text. Returns whether every one of their queues took it.
+    async fn forward_block(&self, virtual_uri: &VirtualDocumentUri, text: &str) -> bool {
+        let mut synchronized = true;
+        // Include pre-send claims, then serialize behind their didOpen
+        // transition. Otherwise an edit in the claim→enqueue window would
+        // be dropped and the downstream document could remain stale.
+        // Multiple servers may handle the same language (e.g., emmylua and
+        // lua_ls), and one server may back several workspace roots (#382).
+        let connection_keys = self.connections_opening_or_opened(virtual_uri).await;
 
-                // Per-connection filter (returns None if this connection hasn't
-                // registered the doc) AND content guard: skip the re-send when this
-                // region's extracted content is unchanged since the last didChange to
-                // this connection, so a position-only host edit doesn't re-analyze
-                // every region (#422). Mirrors the host path's fingerprint guard.
-                let Some(version) = self
-                    .increment_version_if_content_changed(
-                        &virtual_uri,
-                        &connection_key,
-                        &injection.content,
-                    )
-                    .await
-                else {
-                    continue;
-                };
-
-                // Send didChange notification via single-writer loop (ls-bridge-message-ordering).
-                // This is non-blocking and maintains FIFO ordering.
-                let send_result = Self::send_didchange_for_virtual_doc(
-                    &handle,
-                    &virtual_uri.to_uri_string(),
-                    &injection.content,
-                    version,
-                );
-                // Record the fingerprint ONLY on a confirmed enqueue (#422): a dropped
-                // send (full/closed queue) must leave no fingerprint for this content
-                // so the next edit or request re-sends, rather than marking content
-                // the server never received.
-                if matches!(send_result, NotificationSendResult::Queued) {
-                    self.record_sent_content_fingerprint(
-                        &virtual_uri,
-                        &connection_key,
-                        &injection.content,
-                        version,
-                    )
-                    .await;
-                } else {
-                    synchronized = false;
-                }
+        for connection_key in connection_keys {
+            // Match didOpen's connections→transition order. Hold the map only
+            // until this generation owns the transition: a respawn also waits
+            // on that transition before purging the old generation, so the
+            // cloned handle stays pinned without blocking unrelated map users
+            // during the version/fingerprint awaits below.
+            let connections = self.connections().await;
+            let Some(handle) = connections
+                .get(&connection_key)
+                .filter(|handle| handle.state() == ConnectionState::Ready)
+                .cloned()
+            else {
+                continue;
+            };
+            let transition = self.open_transition_lock(virtual_uri, &connection_key);
+            let transition_guard = transition.lock().await;
+            drop(connections);
+            if !self.is_document_opened_on_connection(virtual_uri, &connection_key) {
                 drop(transition_guard);
+                self.remove_open_transition_lock_if_unshared(
+                    virtual_uri,
+                    &connection_key,
+                    &transition,
+                );
+                continue;
             }
+
+            // Per-connection filter (returns None if this connection hasn't
+            // registered the doc) AND content guard: skip the re-send when this
+            // region's extracted content is unchanged since the last didChange to
+            // this connection, so a position-only host edit doesn't re-analyze
+            // every region (#422). Mirrors the host path's fingerprint guard.
+            let Some(version) = self
+                .increment_version_if_content_changed(virtual_uri, &connection_key, text)
+                .await
+            else {
+                continue;
+            };
+
+            // Send didChange notification via single-writer loop (ls-bridge-message-ordering).
+            // This is non-blocking and maintains FIFO ordering.
+            let send_result = Self::send_didchange_for_virtual_doc(
+                &handle,
+                &virtual_uri.to_uri_string(),
+                text,
+                version,
+            );
+            // Record the fingerprint ONLY on a confirmed enqueue (#422): a dropped
+            // send (full/closed queue) must leave no fingerprint for this content
+            // so the next edit or request re-sends, rather than marking content
+            // the server never received.
+            if matches!(send_result, NotificationSendResult::Queued) {
+                self.record_sent_content_fingerprint(virtual_uri, &connection_key, text, version)
+                    .await;
+            } else {
+                synchronized = false;
+            }
+            drop(transition_guard);
         }
         synchronized
     }
