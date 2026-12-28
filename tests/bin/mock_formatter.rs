@@ -227,14 +227,18 @@
 //!   `workspace-folders-static-id`, then withdraws that id via
 //!   `client/unregisterCapability` on `initialized` (#1117).
 //! - `edit-until-synced` — advertises four commands. `mock.holds` answers
-//!   whether an open document contains the word `victim`. `mock.edit` replaces
-//!   that word through versioned `workspace/applyEdit` requests computed from
+//!   whether an open document contains its argument, or `victim` without one.
+//!   `mock.edit` replaces `victim` through versioned `workspace/applyEdit` requests computed from
 //!   the text this server holds: with `stale`, one after another, until a
 //!   `didChange` for the document arrives, then with `fresh` until that edit is
 //!   applied. It covers the time between a host edit and its `didChange`
 //!   without the test having to hit it (#1200). `mock.compute` prepares one
 //!   such edit without sending it, and `mock.send-computed` sends it later and
-//!   answers what became of it: a server that is slow to send its edit.
+//!   answers what became of it: a server that is slow to send its edit. With
+//!   the argument `unversioned`, `mock.compute` prepares a `changes` map. With
+//!   `after-next-change`, `mock.send-computed` first waits for a `didChange` and
+//!   for a `mock.holds` behind it: a command that goes on with the text it
+//!   started from, while the server answers others.
 //!
 //! `--stamp-resolve-process` tags completion/action data and resolved output with
 //! the process ID; `--reject-old-resolve` rejects data from another process.
@@ -1629,7 +1633,11 @@ fn main() {
                     continue;
                 }
                 if command == "mock.holds" {
-                    let holds = documents.values().any(|text| text.contains("victim"));
+                    let word = message
+                        .pointer("/params/arguments/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("victim");
+                    let holds = documents.values().any(|text| text.contains(word));
                     respond(&mut writer, id, json!(holds));
                     continue;
                 }
@@ -1643,10 +1651,35 @@ fn main() {
                     let uri = victim_document(&documents);
                     computed_edit =
                         victim_edit(&uri, &documents[&uri], versions[&uri], "computed earlier");
+                    if message.pointer("/params/arguments/0") == Some(&json!("unversioned")) {
+                        let edits = computed_edit["edit"]["documentChanges"][0]["edits"].take();
+                        computed_edit = json!({ "edit": { "changes": { uri: edits } } });
+                    }
                     respond(&mut writer, id, json!(null));
                     continue;
                 }
                 if command == "mock.send-computed" {
+                    if message.pointer("/params/arguments/0") == Some(&json!("after-next-change")) {
+                        let mut changed_text = false;
+                        loop {
+                            let next = read_message(&mut reader)
+                                .expect("stdin stays open until the document changes");
+                            append_wire_log(next["method"].as_str().unwrap_or_default(), &next);
+                            track_version(&next, &mut versions);
+                            if next["method"] == "textDocument/didChange" {
+                                let changed = &next["params"]["textDocument"]["uri"];
+                                let text = &next["params"]["contentChanges"][0]["text"];
+                                if let (Some(uri), Some(text)) = (changed.as_str(), text.as_str()) {
+                                    documents.insert(uri.to_string(), text.to_string());
+                                }
+                                changed_text = true;
+                            } else if changed_text && next["params"]["command"] == "mock.holds" {
+                                let holds = documents.values().any(|text| text.contains("victim"));
+                                respond(&mut writer, next.get("id").cloned(), json!(holds));
+                                break;
+                            }
+                        }
+                    }
                     request_with_params(
                         &mut writer,
                         json!(6000),

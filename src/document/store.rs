@@ -119,24 +119,39 @@ impl DocumentStore {
         uris
     }
 
-    /// Register a new document lifetime. Production callers must hold this URI's
-    /// side effect lock across registration, serializing both watermark seeding and
-    /// document insertion with `remove_preserving_side_effect_lock` and close cleanup.
-    pub fn insert(
+    /// [`open`](Self::open) without a client that counts versions.
+    #[cfg(test)]
+    pub(crate) fn insert(
         &self,
         uri: Url,
         text: String,
         language_id: Option<String>,
         tree: Option<Tree>,
     ) -> u64 {
+        self.open(uri, text, 0, language_id, tree)
+    }
+
+    /// Register a new document lifetime, with the client's version of `text`.
+    /// Production callers must hold this URI's
+    /// side effect lock across registration, serializing both watermark seeding and
+    /// document insertion with `remove_preserving_side_effect_lock` and close cleanup.
+    pub(crate) fn open(
+        &self,
+        uri: Url,
+        text: String,
+        client_version: i32,
+        language_id: Option<String>,
+        tree: Option<Tree>,
+    ) -> u64 {
         // didOpen registers a fresh lifetime → a fresh incarnation, so an
         // in-flight parse from a prior open of this URI can't publish against it.
         let incarnation = self.next_incarnation();
-        let document = match (language_id, tree) {
+        let mut document = match (language_id, tree) {
             (Some(lang), Some(t)) => Document::with_tree(text, lang, t, incarnation),
             (Some(lang), None) => Document::with_language(text, lang, incarnation),
             _ => Document::new(text, incarnation),
         };
+        document.set_client_version(client_version);
 
         // Seed this lifetime's watermark before documents.insert consumes the
         // URI, avoiding a clone. Non-inserting advance paths rely on this entry;
@@ -232,7 +247,30 @@ impl DocumentStore {
         self.ensure_watermark_entry(&uri, incarnation);
     }
 
-    /// Apply a `didChange`'s new text and log its edits for the **incremental
+    /// Give the current text another version, as if the client had sent it so.
+    #[cfg(test)]
+    pub(crate) fn set_client_version(&self, uri: &Url, version: i32) {
+        self.documents
+            .get_mut(uri)
+            .expect("the document is open")
+            .set_client_version(version);
+    }
+
+    /// [`change`](Self::change) that leaves the client's version as it is.
+    #[cfg(test)]
+    pub(crate) fn apply_edit<R>(
+        &self,
+        uri: &Url,
+        text: String,
+        edits: &[InputEdit],
+        shift_nodes: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let client_version = self.get(uri)?.client_version();
+        self.change(uri, text, client_version, edits, shift_nodes)
+    }
+
+    /// Apply a `didChange`'s new text, with the client's version of it, and log
+    /// its edits for the **incremental
     /// parse seed** — the per-document-parse-scheduler flip's edit path.
     /// `None`, without calling `shift_nodes`, when the document is not open.
     ///
@@ -246,16 +284,18 @@ impl DocumentStore {
     /// guard, so a reader that holds [`get`](Self::get) sees either both the
     /// old version and the old positions, or both the new ones. The guard is
     /// taken before the tracker's locks, never the other way round.
-    pub(crate) fn apply_edit<R>(
+    pub(crate) fn change<R>(
         &self,
         uri: &Url,
         text: String,
+        client_version: i32,
         edits: &[InputEdit],
         shift_nodes: impl FnOnce() -> R,
     ) -> Option<R> {
         let mut doc = self.documents.get_mut(uri)?;
         let shifted = shift_nodes();
         doc.apply_edit(text, edits);
+        doc.set_client_version(client_version);
         Some(shifted)
     }
 
@@ -384,7 +424,7 @@ impl DocumentStore {
     /// order) cannot regress it — so a reader's `>= target` wait is stable.
     ///
     /// **Non-inserting**: it advances an existing entry but never creates one. The
-    /// entry is seeded by [`insert`](Self::insert) when the document is registered
+    /// entry is seeded by [`open`](Self::open) when the document is registered
     /// and dropped on close, so a straggler parse that resolves *after* a
     /// `didClose` (its epoch now stale) finds no entry and no-ops, rather than
     /// resurrecting a ghost watermark for a closed URI. Every live mutation that

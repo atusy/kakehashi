@@ -15,18 +15,23 @@
 //! (execute-command-routing-token); needing a host document for it was the only
 //! reason the routing token ever named one.
 
+use std::time::Duration;
+
 use serde_json::Value;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::ExecuteCommandParams;
 
 use super::super::Kakehashi;
 
+/// How long a command waits for the edits that arrived before it to be sent to
+/// the servers of the blocks. Past that, it goes out ahead of them, as it would without the wait.
+const FORWARD_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
 impl Kakehashi {
     pub(crate) async fn execute_command_impl(
         &self,
         params: ExecuteCommandParams,
     ) -> Result<Option<Value>> {
-        let settings = self.settings_manager.load_settings();
         let upstream_id = crate::lsp::current_upstream_id();
 
         // Subscribe for the client's $/cancelRequest BEFORE the first await:
@@ -43,7 +48,32 @@ impl Kakehashi {
         // would otherwise collapse that to `Ok(None)` (the same masking the
         // multi-region codeAction walk already fixed).
         let pool = self.bridge.pool_arc();
-        let dispatch = pool.dispatch_execute_command(params, &settings, upstream_id);
+        let dispatch = async {
+            // An edit is parsed before the servers are sent it. A command right
+            // behind it (accepting a completion does that) would overtake it and
+            // work on the text from before the edit. A command does not say which
+            // document it is about, so this waits for all of them. An edit that is
+            // itself still waiting for a `didOpen` is not seen here; if the command
+            // overtakes it, an unversioned edit from the command is refused. Nor
+            // does this cover the servers of the host document, which are brought
+            // up to date with the next request for it or after a pause in typing.
+            if !self
+                .parse_scheduler
+                .wait_until_forwarded(FORWARD_WAIT_LIMIT)
+                .await
+            {
+                log::debug!(
+                    target: "kakehashi::bridge",
+                    "executeCommand: edits are still being forwarded after \
+                     {FORWARD_WAIT_LIMIT:?}; sending the command ahead of them"
+                );
+            }
+            // Not read before the wait: settings that were replaced meanwhile could
+            // bring back a server that the user has just reconfigured.
+            let settings = self.settings_manager.load_settings();
+            pool.dispatch_execute_command(params, &settings, upstream_id)
+                .await
+        };
         // The cancel arm DROPS the in-flight dispatch, which then never
         // reaches its own refcounted unregister — an RAII sweep (dropped at
         // function exit) covers that, and unlike a trailing statement it also

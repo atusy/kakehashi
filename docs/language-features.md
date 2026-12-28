@@ -398,8 +398,24 @@ answered `applied: false` locally; it never reaches the editor and no action
 is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or
 whose document version is not the last one sent to it: its positions refer to
-other text. When a `window/showDocument` request from a server without the
-current text is translated to the host document, its selection is dropped.
+other text. An edit without a version could be for an older text. It is refused if
+the block was changed after kakehashi had received the edit, or after the start
+of a command that the server had not answered when the edit came. This also happens if a command asks you
+something and you type before you answer. lua-language-server asks when you
+accept a completion that adds a `require`; if the line is missing afterwards,
+accept the completion again or use the server's code action. A question that you
+never answer keeps this up for the blocks you change, until the server is
+restarted.
+
+A translated edit names the version your editor gave the text it was placed in,
+if the editor declares `workspace.workspaceEdit.documentChanges`, so that the
+editor can refuse it when you typed while it was on its way. Neovim up to 0.12
+does not declare it by default, although it applies such edits; set
+`capabilities.workspace.workspaceEdit.documentChanges = true` in the client's
+configuration to get this check. Even then, it checks only the first file of an
+edit, so an edit that starts with another file is not protected. When a `window/showDocument` request from a
+server without the current text is translated to the host document, its selection
+is dropped.
 
 Default combine strategy: `concatenated`, across servers and across the
 virt/host layers. Advertised only to clients with

@@ -73,6 +73,7 @@ impl Kakehashi {
         let incarnation = ingress.open(
             &uri,
             text,
+            text_document.version,
             language_name.clone(),
             crate::lsp::current_writer_ticket(),
         );
@@ -2950,7 +2951,7 @@ print("hello")
         let uri = Url::parse("file:///test/overtaken-save.rs").unwrap();
         let ingress = server.text_ingress();
         let saved = "fn saved() {}";
-        let incarnation = ingress.open(&uri, saved.to_string(), Some("rust".to_string()), None);
+        let incarnation = ingress.open(&uri, saved.to_string(), 1, Some("rust".to_string()), None);
         server.bridge.open_host_incarnation(&uri, incarnation).await;
         server.bridge.eager_open_host_document_on_servers(
             &server.settings_manager.load_settings(),
