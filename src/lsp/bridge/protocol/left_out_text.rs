@@ -16,8 +16,7 @@ impl RegionOffset {
     /// as it is, on one side of all that `e` changes and with the same kind of
     /// character beside it.
     pub(super) fn spares_left_out_text(&self, e: &TextEdit) -> bool {
-        self.left_out_text().iter().all(|left_out| {
-            let place = self.place_of(left_out);
+        self.left_out_near(e.range).all(|(left_out, place)| {
             // A position behind the end of its line is that end.
             let at = |position: Position| {
                 let is_behind_line_end = left_out.behind == Some(Beside::LineBreak)
@@ -48,20 +47,41 @@ impl RegionOffset {
     /// Whether the host-translated `range` has text on both sides of one left
     /// out of the region: what the server took for one word, say.
     pub(crate) fn takes_in_left_out_text(&self, range: Range) -> bool {
-        self.left_out_text().iter().any(|left_out| {
-            let place = self.place_of(left_out);
-            range.start < place.start && place.end < range.end
-        })
+        self.left_out_near(range)
+            .any(|(_, place)| range.start < place.start && place.end < range.end)
     }
 
-    /// The host's range of `left_out`, one of [`Self::left_out_text`].
-    fn place_of(&self, left_out: &LeftOutText) -> Range {
-        let columns = self.columns_of(left_out);
-        let line = self.line().saturating_add(left_out.line);
-        Range {
-            start: Position::new(line, columns.start),
-            end: Position::new(line, columns.end),
-        }
+    /// The texts left out of the lines that the host's `range` is on, each with
+    /// the host's range of it.
+    fn left_out_near(&self, range: Range) -> impl Iterator<Item = (&LeftOutText, Range)> {
+        let first_line = range.start.line.saturating_sub(self.line());
+        let last_line = range.end.line.saturating_sub(self.line());
+        let left_out = self.left_out_text();
+        let first = left_out.partition_point(|left_out| left_out.line < first_line);
+        // The width of what was left out inside a line so far.
+        let mut shift = (first_line, 0u32);
+        left_out[first..]
+            .iter()
+            .take_while(move |left_out| left_out.line <= last_line)
+            .map(move |left_out| {
+                let column = self.column_for_line(left_out.line);
+                let (start, end) = if left_out.character == 0 {
+                    // The line's column is the one behind it.
+                    (column.saturating_sub(left_out.width), column)
+                } else {
+                    if shift.0 != left_out.line {
+                        shift = (left_out.line, 0);
+                    }
+                    let start = column
+                        .saturating_add(left_out.character)
+                        .saturating_add(shift.1);
+                    shift.1 = shift.1.saturating_add(left_out.width);
+                    (start, start.saturating_add(left_out.width))
+                };
+                let line = self.line().saturating_add(left_out.line);
+                let place = Range::new(Position::new(line, start), Position::new(line, end));
+                (left_out, place)
+            })
     }
 }
 
