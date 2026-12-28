@@ -21,6 +21,8 @@ mod command_routing;
 mod jsonrpc;
 mod lifecycle;
 mod line_prefixes;
+#[cfg(test)]
+mod nested_fence;
 mod request;
 mod request_id;
 mod response;
