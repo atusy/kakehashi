@@ -252,10 +252,13 @@ the formatting family under `preferred`, completion `additionalTextEdits`,
 inlay-hint `textEdits`, and the request's own edits in a `WorkspaceEdit`
 (rename, code actions including `codeAction/resolve`, `workspace/applyEdit`).
 The edits of one array are rewritten one by one, each against the document as
-it stands. Two rewrites lean on a line's prefix being in the host as it is —
-completing a blank line's prefix, and taking a prefix out with trailing whole
-lines — and are refused when another edit of the array is on that line, unless
-all of them insert whole lines ahead of it.
+it stands. The one edit the `concatenated` formatting pipeline makes of a whole
+region reads the prefixes the same way, but has a rule of its own for putting
+them back, since it knows every line of the result
+(concatenated-formatting-pipeline). Two rewrites lean on a line's prefix being
+in the host as it is — completing a blank line's prefix, and taking a prefix out
+with trailing whole lines — and are refused when another edit of the array is on
+that line, unless all of them insert whole lines ahead of it.
 
 `completionItem/resolve` and `inlayHint/resolve` send an item back to its
 server. The envelope of an item with rewritten edits keeps them as the server

@@ -1,0 +1,475 @@
+//! One edit that replaces the whole text of an injection region.
+//!
+//! The concatenated formatting pipeline answers with such an edit
+//! (concatenated-formatting-pipeline Decision point 4). It is not placed like
+//! an edit of a server's own (`place_text_edits_in_region`): every line of the
+//! result is known here, so a line that stays in its place keeps the prefix it
+//! has, whether or not the region's lines share one.
+
+use tower_lsp_server::ls_types::{Position, Range, TextEdit};
+
+use super::line_prefixes::{RegionLines, is_blank, is_container_prefix};
+use super::workspace_edit::RegionEditRefusal;
+use crate::language::injection::ResolvedInjection;
+use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
+
+/// The edit of `host_text` that gives `region` the text `formatted`, with the
+/// region's edge layout kept and every line behind its host prefix. `None`
+/// when that leaves the region as it is.
+///
+/// Refused when the region is not made of the host's own lines (a child
+/// excluded in the middle of one would be overwritten), or when a line needs
+/// a prefix that the region's lines do not show.
+pub(crate) fn region_replacement(
+    host_text: &str,
+    region: &ResolvedInjection,
+    formatted: &str,
+) -> Result<Option<TextEdit>, RegionEditRefusal> {
+    let original = region.virtual_content.as_str();
+    let lines = RegionLines::read(
+        host_text,
+        region.region.byte_range.clone(),
+        original,
+        &region.line_column_offsets,
+    )
+    .ok_or(RegionEditRefusal::BreaksLinePrefixes)?;
+    let text = restore_edge_layout(original, formatted, lines.open_after_a_delimiter());
+    // The formatters may have changed only what the restore just put back.
+    if text == original {
+        return Ok(None);
+    }
+    replace_lines(&lines, region.region.line_range.start, &text)
+        .map(Some)
+        .ok_or(RegionEditRefusal::BreaksLinePrefixes)
+}
+
+/// The edit that puts `text` in the place of all of `region`, whose first line
+/// is `first_line` of the host.
+///
+/// - **When the number of lines stays the same**, each line keeps the prefix
+///   of the one it replaces — but text that lands on a blank line, whose
+///   prefix may be a shorter one, takes that of an added line.
+/// - **Otherwise** nothing tells which lines are the old ones, and every line
+///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
+/// - **An empty line** takes its prefix without trailing whitespace.
+/// - **The first line** has its prefix in the host already, ahead of the
+///   range. The range is drawn out over it where the line needs another one,
+///   and where whole lines are removed up to the region's end.
+///
+/// `None` when a line needs the prefix of an added line and there is none, or
+/// when a text without a final line break would pull up the host's line behind
+/// the region, such as a closing fence.
+fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Option<TextEdit> {
+    let (first, last) = (region.lines.first()?, region.lines.last()?);
+    let new_lines: Vec<_> = lsp_lines(text).collect();
+    if last.text.is_empty()
+        && region.lines.len() > 1
+        && !(text.is_empty() || text.ends_with(['\n', '\r']))
+    {
+        return None;
+    }
+    let same_count = new_lines.len() == region.lines.len();
+    let added = region.added_line_prefix();
+    let prefix_of = |index: usize, line: &str| {
+        if index + 1 == new_lines.len() && line.is_empty() && last.text.is_empty() {
+            // Not an added line, but where the region ends.
+            return Some(last.prefix);
+        }
+        let replaced = region
+            .lines
+            .get(index)
+            .filter(|replaced| same_count && (!replaced.is_blank() || is_blank(line)));
+        let prefix = replaced.map(|replaced| replaced.prefix).or(added)?;
+        Some(if line.is_empty() {
+            prefix.trim_end()
+        } else {
+            prefix
+        })
+    };
+
+    let first_needs_another = is_container_prefix(first.prefix)
+        && if text.is_empty() {
+            region.lines.len() > 1 && last.text.is_empty()
+        } else {
+            region.has_line_prefixes && first.is_blank() && !is_blank(new_lines[0].0)
+        };
+    let mut new_text =
+        String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
+    let mut start = utf16_len(first.prefix);
+    if first_needs_another {
+        let prefix = prefix_of(0, new_lines[0].0)?;
+        if prefix != first.prefix {
+            start = 0;
+            new_text.push_str(prefix);
+        }
+    }
+    for (index, (line, line_break)) in new_lines.iter().enumerate() {
+        if index > 0 {
+            new_text.push_str(prefix_of(index, line)?);
+        }
+        new_text.push_str(line);
+        new_text.push_str(line_break);
+    }
+    let last_line = first_line.checked_add(u32::try_from(region.lines.len() - 1).ok()?)?;
+    Some(TextEdit {
+        range: Range {
+            start: Position {
+                line: first_line,
+                character: start,
+            },
+            end: Position {
+                line: last_line,
+                character: utf16_len(last.prefix) + utf16_len(last.text),
+            },
+        },
+        new_text,
+    })
+}
+
+fn utf16_len(text: &str) -> u32 {
+    text.encode_utf16().count() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nested_fence::resolve;
+    use super::*;
+    use crate::language::injection::CacheableInjectionRegion;
+    use crate::text::edit::apply_text_edits;
+    use rstest::rstest;
+
+    /// `host` with the text of `region` replaced, or `None` when refused.
+    fn replaced(host: &str, region: &ResolvedInjection, formatted: &str) -> Option<String> {
+        let edit = region_replacement(host, region, formatted).ok()?;
+        Some(apply_text_edits(host, edit.as_slice()))
+    }
+
+    /// The same for the Markdown fence in `host`.
+    fn fence_after(host: &str, formatted: &str) -> Option<String> {
+        replaced(host, &resolve(host).expect("the fence resolves"), formatted)
+    }
+
+    /// The region between the `«»` of `marked`, whose text is `virtual_content`
+    /// and whose lines start at `columns`, and the host without the marks.
+    fn marked_region(
+        marked: &str,
+        virtual_content: &str,
+        columns: &[u32],
+    ) -> (String, ResolvedInjection) {
+        let start = marked.find('«').expect("marks the region's start");
+        let host = marked.replace(['«', '»'], "");
+        let end = marked.find('»').expect("marks the region's end") - '«'.len_utf8();
+        let first_line = lsp_lines(&host[..start]).count() as u32 - 1;
+        let region = ResolvedInjection {
+            region: CacheableInjectionRegion {
+                language: "json".to_string(),
+                byte_range: start..end,
+                line_range: first_line..first_line + 1,
+                start_column: columns[0],
+                region_id: "region".to_string(),
+                content_hash: 0,
+            },
+            injection_language: "json".to_string(),
+            virtual_content: virtual_content.to_string(),
+            line_column_offsets: columns.to_vec(),
+            contiguous: true,
+        };
+        (host, region)
+    }
+
+    /// The same for a region nothing is left out of.
+    fn plain_after(marked: &str, formatted: &str) -> Option<String> {
+        let (ahead, rest) = marked.split_once('«').expect("marks the region's start");
+        let (text, _) = rest.split_once('»').expect("marks the region's end");
+        let column = utf16_len(lsp_lines(ahead).last().expect("never empty").0);
+        let (host, region) = marked_region(marked, text, &[column]);
+        replaced(&host, &region, formatted)
+    }
+
+    #[rstest]
+    #[case::top_level("```lua\na\nb\n```\n", "a\n\nx\n", "```lua\na\n\nx\n```\n")]
+    #[case::quote(
+        "> ```lua\n> a\n> ```\n",
+        "a\n\n  x\n",
+        "> ```lua\n> a\n>\n>   x\n> ```\n"
+    )]
+    #[case::list(
+        "- ```lua\n  a\n  b\n  ```\n",
+        "a\n\nx\nb\n",
+        "- ```lua\n  a\n\n  x\n  b\n  ```\n"
+    )]
+    #[case::fewer_lines("> ```lua\n> a\n> b\n> ```\n", "ab\n", "> ```lua\n> ab\n> ```\n")]
+    #[case::crlf(
+        "> ```lua\r\n> a\r\n> ```\r\n",
+        "a\r\nx\r\n",
+        "> ```lua\r\n> a\r\n> x\r\n> ```\r\n"
+    )]
+    // Every line is written anew, so no line break added here can join the CR.
+    #[case::lone_cr(
+        "> ```lua\n> a\r> b\n> ```\n",
+        "a\rx\nb\n",
+        "> ```lua\n> a\r> x\n> b\n> ```\n"
+    )]
+    // The block is written right behind its marker, and so are added lines.
+    #[case::bare_marker(">```lua\n>a\n>```\n", "a\nx\n", ">```lua\n>a\n>x\n>```\n")]
+    fn an_added_line_takes_the_prefix_of_the_lines_of_text(
+        #[case] host: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(fence_after(host, formatted).as_deref(), Some(expected));
+    }
+
+    /// A list item leaves a blank line without its indentation, and a
+    /// blockquote writes `>` for `> `: neither is the prefix of an added line.
+    #[rstest]
+    #[case::list(
+        "- ```lua\n  a\n\n  b\n  ```\n",
+        "a\n\n\nb\n",
+        "- ```lua\n  a\n\n\n  b\n  ```\n"
+    )]
+    #[case::half_indented(
+        "- ```lua\n  a\n \n  ```\n",
+        "a\n  x\n\nb\n",
+        "- ```lua\n  a\n    x\n\n  b\n  ```\n"
+    )]
+    #[case::quote(
+        "> ```lua\n> a\n>\n> ```\n",
+        "a\n  x\n}\n\n",
+        "> ```lua\n> a\n>   x\n> }\n>\n> ```\n"
+    )]
+    fn a_blank_line_says_nothing_about_the_prefix(
+        #[case] host: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(fence_after(host, formatted).as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case::list(
+        "- ```lua\n  a\n\n  b\n  ```\n",
+        "a\nb\nc\n",
+        "- ```lua\n  a\n  b\n  c\n  ```\n"
+    )]
+    #[case::quote(
+        "> ```lua\n> a\n>\n> b\n> ```\n",
+        "a\n  b\nc\n",
+        "> ```lua\n> a\n>   b\n> c\n> ```\n"
+    )]
+    // The first line's own prefix is ahead of the region, in the host.
+    #[case::first_of_a_list(
+        "- ```lua\n\n  a\n  b\n  ```\n",
+        "a\nb\n",
+        "- ```lua\n  a\n  b\n  ```\n"
+    )]
+    #[case::first_of_a_quote(
+        "> ```lua\n>\n> a\n> b\n> ```\n",
+        "a\nb\n",
+        "> ```lua\n> a\n> b\n> ```\n"
+    )]
+    fn text_on_a_blank_line_takes_the_whole_prefix(
+        #[case] host: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(fence_after(host, formatted).as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case::marker_with_and_without_a_space("> ```lua\n> a\n>b\n>\n> ```\n")]
+    #[case::marker_indented("> ```lua\n> a\n > b\n>\n> ```\n")]
+    #[case::tab_and_spaces("1.  i\n\n    ```lua\n\ta\n    b\n\n    ```\n")]
+    fn a_line_that_stays_in_its_place_keeps_its_own_prefix(#[case] host: &str) {
+        let expected = host.replace("a\n", "x\n").replace("```lux", "```lua");
+        assert_eq!(fence_after(host, "x\nb\n\n"), Some(expected));
+        // What a line without a place takes is not known: a common beginning
+        // of the prefixes may be none at all, and would end the container.
+        assert_eq!(fence_after(host, "a\nx\nb\n\n"), None);
+        assert_eq!(fence_after(host, "a\nb\nx\n"), None);
+    }
+
+    #[test]
+    fn removing_all_lines_takes_the_first_prefix_with_them() {
+        assert_eq!(
+            fence_after("> ```lua\n> a\n> b\n> ```\n", "").as_deref(),
+            Some("> ```lua\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn a_closing_fence_stays_on_its_own_line() {
+        assert_eq!(fence_after("> ```lua\n> a\n> ```\n", " "), None);
+        assert_eq!(fence_after("> ```lua\n> a\n> ```\n", "\n "), None);
+    }
+
+    /// Nothing is excluded from a nested fence of one line that nothing
+    /// closes, so it has one column offset, as a region opening after a
+    /// delimiter has.
+    #[rstest]
+    #[case::quote("> ```lua\n> a", "a\nx", "> ```lua\n> a\n> x")]
+    #[case::quote_with_a_line_break("> ```lua\n> a\n", "a\nx\n", "> ```lua\n> a\n> x\n")]
+    #[case::a_blank_line_added_first("> ```lua\n> a", "\na", "> ```lua\n> \n> a")]
+    #[case::list_with_a_blank_line("- ```lua\n  a\n\n", "a\nx\n\n", "- ```lua\n  a\n  x\n\n")]
+    #[case::two_lines("> ```lua\n> a\n> b", "a\nx\nb", "> ```lua\n> a\n> x\n> b")]
+    fn a_fence_at_the_end_of_the_document_keeps_its_prefix(
+        #[case] host: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(fence_after(host, formatted).as_deref(), Some(expected));
+    }
+
+    /// The text ahead of a region that opens after a delimiter is the
+    /// delimiter's line, not a prefix.
+    #[rstest]
+    #[case::inline(
+        "d = ''«{\"a\":1}»''; e",
+        "{\n  \"a\": 1\n}",
+        "d = ''{\n  \"a\": 1\n}''; e"
+    )]
+    #[case::several_lines("x = ''«\n  a\n  »'';\n", "\na\n  b\n  ", "x = ''\na\n  b\n  '';\n")]
+    #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\na\n  '';\n")]
+    #[case::text_behind_the_delimiter("x([[«a\nb\n»]])\n", "a\nx\nb\n", "x([[a\nx\nb\n]])\n")]
+    #[case::only_the_layout_changed("x = ''«\n  a\n  »'';\n", "  a\n  ", "x = ''\n  a\n  '';\n")]
+    fn a_region_opening_after_a_delimiter_has_no_prefix(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(plain_after(marked, formatted).as_deref(), Some(expected));
+    }
+
+    /// The later lines of a Make recipe have their tab in the region's text.
+    #[test]
+    fn a_region_whose_later_lines_have_no_prefix_is_given_none() {
+        assert_eq!(
+            plain_after("a:\n\t«x; \\\n\ty»\n", "x; \\\n\ty; \\\n\tz").as_deref(),
+            Some("a:\n\tx; \\\n\ty; \\\n\tz\n")
+        );
+    }
+
+    #[test]
+    fn host_text_left_out_of_the_region_is_not_overwritten() {
+        // A Make recipe with an expansion in the middle of its line…
+        let (host, region) = marked_region("a:\n\t«x  $(T) y»\n", "x   y", &[1]);
+        assert_eq!(replaced(&host, &region, "x  y"), None);
+        // …and one with it at the end, where a line can be changed but not
+        // split: the expansion would go to the added line.
+        let (host, region) = marked_region("a:\n\t«x  y; $(T)»\n", "x  y; ", &[1]);
+        assert_eq!(
+            replaced(&host, &region, "x y; ").as_deref(),
+            Some("a:\n\tx y; $(T)\n")
+        );
+        assert_eq!(replaced(&host, &region, "x\ny; "), None);
+    }
+
+    #[test]
+    fn text_other_than_container_markers_is_kept_but_never_added() {
+        // Comment leaders a query left out.
+        let (host, region) = marked_region("// «a\n// b»\n", "a\nb", &[3, 3]);
+        assert_eq!(
+            replaced(&host, &region, "A\nB").as_deref(),
+            Some("// A\n// B\n")
+        );
+        assert_eq!(replaced(&host, &region, "a\nx\nb"), None);
+    }
+
+    #[test]
+    fn a_region_the_host_does_not_have_is_refused() {
+        let (_, region) = marked_region("«a\nb\n»", "a\nb\n", &[0]);
+        assert_eq!(replaced("a\nc\n", &region, "x\n"), None);
+    }
+
+    #[test]
+    fn the_edit_leaves_a_first_prefix_that_stays_alone() {
+        let host = "> ```lua\n> a\n> ```\n";
+        let region = resolve(host).expect("the fence resolves");
+        let edit = region_replacement(host, &region, "x\n")
+            .expect("not refused")
+            .expect("a change");
+        assert_eq!(
+            (edit.range.start, edit.range.end, edit.new_text.as_str()),
+            (Position::new(1, 2), Position::new(2, 0), "x\n")
+        );
+    }
+
+    mod round_trip {
+        //! What the pipeline writes over a nested fence reads back as the text
+        //! it wrote, with the document around the fence untouched.
+
+        use super::super::super::nested_fence::*;
+        use super::*;
+        use proptest::prelude::*;
+
+        fn formatted_text() -> impl Strategy<Value = String> {
+            let piece = prop_oneof![
+                Just("x"),
+                Just("  y"),
+                Just("\tz"),
+                Just("\n"),
+                Just("\n"),
+                Just("\n"),
+                Just("\r\n"),
+                Just(" "),
+            ];
+            proptest::collection::vec(piece, 0..10).prop_map(|pieces| pieces.concat())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 3000,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn a_replaced_region_reads_back_as_the_new_text(
+                (container, lines) in document(),
+                line_break in prop_oneof![3 => Just("\n"), 1 => Just("\r\n"), 1 => Just("\r")],
+                formatted in formatted_text(),
+            ) {
+                // An LF opening the text behind a line that ends in a lone CR
+                // joins it into one line break: the blank line is lost, there
+                // as in a fence at the top level, and nothing else is.
+                prop_assume!(line_break != "\r" || !formatted.starts_with('\n'));
+                let host = host_of(&container, &lines, line_break);
+                let region = resolve(&host).expect("the fence resolves");
+                let after = replaced(&host, &region, &formatted);
+                // All lines of text of these fences have the same prefix.
+                prop_assert!(
+                    after.is_some() || formatted.trim().is_empty(),
+                    "refused for {host:?}"
+                );
+                prop_assume!(after.is_some());
+                let after = after.expect("checked");
+
+                let mut expected =
+                    restore_edge_layout(&region.virtual_content, &formatted, false);
+                if container.prefix == BARE_MARKER && expected != region.virtual_content {
+                    let first_line = region.region.line_range.start as usize;
+                    expected = read_behind_bare_markers(&expected, &after, first_line);
+                }
+                // A fence left without a line has no content to resolve.
+                let read_back = resolve(&after)
+                    .map(|region| region.virtual_content)
+                    .unwrap_or_default();
+                prop_assert_eq!(
+                    without_blanks(&read_back),
+                    without_blanks(&expected),
+                    "host {:?} became {:?}",
+                    host,
+                    after
+                );
+                let above = format!("# T\n\n{}{}```lua\n", container.above, container.prefix)
+                    .replace('\n', line_break);
+                let below = format!("{}```\n\nafter\n", container.prefix)
+                    .replace('\n', line_break);
+                prop_assert!(
+                    after.starts_with(&above) && after.ends_with(&below),
+                    "the document around the fence changed: {after:?}"
+                );
+            }
+        }
+    }
+}
