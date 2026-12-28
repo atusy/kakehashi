@@ -312,6 +312,14 @@ impl Prepared {
     }
 }
 
+struct Underway(Arc<watch::Sender<usize>>);
+
+impl Drop for Underway {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 /// Takes a request back unless it is answered.
 struct Unanswered<'a> {
     handle: &'a ConnectionHandle,
@@ -500,6 +508,19 @@ impl LanguageServerPool {
             .lock()
             .recover_poison("LanguageServerPool::failed_peers")
             .remove(peer);
+    }
+
+    /// Count a block that waits for its peer until the guard is dropped.
+    pub(crate) fn prepared_block_underway(&self) -> impl Send + 'static {
+        self.prepared_blocks_underway
+            .send_modify(|count| *count += 1);
+        Underway(Arc::clone(&self.prepared_blocks_underway))
+    }
+
+    /// Wait until no block waits for its peer.
+    pub(crate) async fn wait_for_prepared_blocks(&self) {
+        let mut underway = self.prepared_blocks_underway.subscribe();
+        let _ = underway.wait_for(|count| *count == 0).await;
     }
 
     /// The question in the slot of a block, if it has one.
@@ -1019,6 +1040,19 @@ mod tests {
         assert!(made_from().is_some_and(|answer| answer.is_some()));
         bench.pool.replace_process_for_test(key).await;
         assert!(made_from().is_none());
+    }
+
+    #[tokio::test]
+    async fn blocks_that_wait_for_the_peer_are_waited_for() {
+        let pool = LanguageServerPool::new();
+        let first = pool.prepared_block_underway();
+        let second = pool.prepared_block_underway();
+        let mut waiting = tokio_test::task::spawn(pool.wait_for_prepared_blocks());
+        assert!(waiting.poll().is_pending());
+        drop(first);
+        assert!(waiting.poll().is_pending());
+        drop(second);
+        assert!(waiting.poll().is_ready());
     }
 
     #[rstest]

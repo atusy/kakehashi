@@ -675,9 +675,11 @@ impl InjectionCoordinator {
                 Arc::clone(question),
             );
             if question.is_pending() {
+                let underway = self.bridge.pool_arc().prepared_block_underway();
                 let republish = self.republish_moved_diagnostics(uri);
                 tokio::spawn(async move {
                     block.await;
+                    drop(underway);
                     republish.await;
                 });
             } else {

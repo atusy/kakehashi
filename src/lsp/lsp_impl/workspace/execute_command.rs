@@ -59,7 +59,7 @@ impl Kakehashi {
             // up to date with the next request for it or after a pause in typing.
             if !self
                 .parse_scheduler
-                .wait_until_forwarded(FORWARD_WAIT_LIMIT)
+                .wait_until_forwarded(FORWARD_WAIT_LIMIT, pool.wait_for_prepared_blocks())
                 .await
             {
                 log::debug!(

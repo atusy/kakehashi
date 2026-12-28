@@ -765,3 +765,25 @@ fn an_item_from_before_the_block_got_a_gap_stays_unresolved() {
         assert!(resolved["result"][lazy].is_null(), "{mode}: {resolved}");
     }
 }
+
+#[test]
+fn a_command_right_behind_an_edit_waits_for_the_peer() {
+    let mut client = Setup {
+        echo: "edit-until-synced",
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    let holds = |client: &mut LspClient, text: &str| {
+        let holds = json!({ "command": "mock.holds", "arguments": [text] });
+        client.send_request("workspace/executeCommand", holds)["result"] == json!(true)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holds(&mut client, PREPARED) {
+        assert!(Instant::now() < deadline, "the block is never open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The peer takes a moment for this text.
+    change(&mut client, 2, &NIX.replace("    b", "    PAUSE"));
+    assert!(holds(&mut client, "PAUSE"));
+}
