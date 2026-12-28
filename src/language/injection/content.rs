@@ -224,13 +224,17 @@ pub(super) fn compute_region_layout(
                 utf16_len(line_start..start)
             };
         }
-        let left_out = clamped_slice(host_text, covered_until..start);
+        let mut left_out = clamped_slice(host_text, covered_until..start);
         // The two would be one line break of the region, but are two of the
         // host's.
         layout.skips_lines |= !left_out.is_empty()
             && covered_until > byte_range.start
             && bytes.get(covered_until - 1) == Some(&b'\r')
             && bytes.get(start) == Some(&b'\n');
+        // The CR of the host's CRLF is no column of its line.
+        if bytes.get(start) == Some(&b'\n') {
+            left_out = left_out.strip_suffix('\r').unwrap_or(left_out);
+        }
         if !layout.skips_lines && !left_out.is_empty() && !(opens_line && is_line_prefix(left_out))
         {
             let neighbour =
@@ -945,6 +949,20 @@ mod tests {
         assert_eq!(
             region.left_out,
             [left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])]
+        );
+    }
+
+    #[test]
+    fn a_line_break_begun_in_text_left_out_does_not_widen_it() {
+        let (_, region) = marked_region("«a‹)\r›\nb»");
+        assert_eq!(
+            region.left_out,
+            [left_out(
+                0,
+                1,
+                1,
+                [Some(Beside::Text), Some(Beside::LineBreak)]
+            )]
         );
     }
 
