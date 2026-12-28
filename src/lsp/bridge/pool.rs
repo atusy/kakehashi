@@ -3053,7 +3053,7 @@ impl LanguageServerPool {
         };
         let question = request_text.and_then(RequestText::question);
         let answer = request_text.and_then(RequestText::answer);
-        let refused = !self.may_send(host_uri, virtual_uri, question)
+        let mut refused = !self.may_send(host_uri, virtual_uri, question)
             || request_text.is_some_and(|text| {
                 text.is_superseded()
                     && self
@@ -3070,6 +3070,9 @@ impl LanguageServerPool {
             self.document_tracker
                 .register_pending_document(host_uri, virtual_uri, connection_key)
                 .await;
+            // A peer's failure closes only what is registered. If it came
+            // before that, nobody would close what is opened now.
+            refused = !self.may_send(host_uri, virtual_uri, question);
         }
         // A deferred open refreshes from that cache as close to enqueue as
         // possible. A revision-guarded repair and a request made for the

@@ -1015,6 +1015,59 @@ mod tests {
         assert!(bench.sent().is_none());
     }
 
+    /// Taking the host's documents holds the lock an open needs to be registered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_block_that_fails_while_it_is_being_opened_is_not_opened() {
+        let bench = Arc::new(Bench::new().await);
+        let other = VirtualDocumentUri::new(&url_to_uri(&bench.host_uri), "bash", "other");
+        bench
+            .pool
+            .ensure_document_opened(
+                &mut ConnectionHandleSender(&bench.handle),
+                &bench.host_uri,
+                &other,
+                "b",
+                bench.handle.key(),
+            )
+            .await
+            .unwrap();
+        let (locked, is_locked) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holding = Arc::clone(&bench);
+        let taking = tokio::spawn(async move {
+            let mut locked = Some(locked);
+            let take = move |_: &crate::lsp::bridge::pool::OpenedVirtualDoc| {
+                if let Some(locked) = locked.take() {
+                    locked.send(()).unwrap();
+                    released.recv().unwrap();
+                }
+                false
+            };
+            holding
+                .pool
+                .take_host_virtual_docs_where(&holding.host_uri, take)
+                .await;
+        });
+        is_locked.await.unwrap();
+        let opening = Arc::clone(&bench);
+        let request = tokio::spawn(async move { opening.request("a", None, false).await });
+        while bench
+            .pool
+            .connections_opening_or_opened(&bench.virtual_uri)
+            .await
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let failed = bench.ask("a", &peer(), stamp(2)).unwrap();
+        failed.settle(REFUSED);
+        release.send(()).unwrap();
+        taking.await.unwrap();
+        assert!(request.await.unwrap().is_err());
+        assert!(bench.sent().is_none());
+    }
+
     #[tokio::test]
     async fn a_failure_closes_nothing_once_the_peer_was_asked_again() {
         let bench = Bench::new().await;
