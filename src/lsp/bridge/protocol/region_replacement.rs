@@ -52,8 +52,9 @@ pub(crate) fn region_replacement(
 /// is `first_line` of the host.
 ///
 /// - **When the number of lines stays the same**, each line keeps the prefix
-///   of the one it replaces. But a blank line's prefix may be a shorter one:
-///   text that lands there, whitespace included, takes that of an added line.
+///   of the one it replaces. But a blank line's prefix may be a shorter one,
+///   where prefixes are left out of every line: text that lands there,
+///   whitespace included, takes that of an added line.
 ///   Where that is not known, the blank line's own will do if every line of
 ///   text has the same, or if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
@@ -98,7 +99,9 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
         }
         let replaced = region.lines.get(index).filter(|_| same_count || index == 0);
         let prefix = replaced
-            .filter(|old| !old.is_blank() || line.is_empty() || line == old.text)
+            .filter(|old| {
+                !region.has_line_prefixes || !old.is_blank() || line.is_empty() || line == old.text
+            })
             .map(|old| old.prefix)
             .or(added)
             .or_else(|| {
@@ -516,6 +519,16 @@ c
             Some("<script\n  defer\n>\na;\nb;\n</script>\n")
         );
         assert_eq!(plain_after(host, ""), None);
+    }
+
+    /// What is ahead of the first line alone may be no prefix at all, so a line
+    /// that stays in its place is not given it.
+    #[test]
+    fn text_on_a_blank_line_takes_no_prefix_where_only_the_first_line_has_one() {
+        assert_eq!(
+            plain_after("<s\n  t\n>«a;\n\nb;\n»</s>\n", "a;\nx;\nb;\n").as_deref(),
+            Some("<s\n  t\n>a;\nx;\nb;\n</s>\n")
+        );
     }
 
     /// A query can include the prefixes in the region, as Markdown's does for
