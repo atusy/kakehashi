@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::language::injection::LeftOutText;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
 use tower_lsp_server::ls_types::{CompletionItem, CompletionList, Position, TextEdit};
@@ -514,6 +515,9 @@ pub(crate) struct EnvelopeOffset {
     /// `None` for non-blockquote injections (backwards-compatible default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_column_offsets: Option<Vec<u32>>,
+    /// Host text left out of the region's lines, which moves what is behind it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutText>,
 }
 
 impl From<&RegionOffset> for EnvelopeOffset {
@@ -522,6 +526,7 @@ impl From<&RegionOffset> for EnvelopeOffset {
             line: o.line(),
             column: o.column_for_line(0),
             line_column_offsets: Some(o.columns().to_vec()),
+            left_out: o.left_out_text().to_vec(),
         }
     }
 }
@@ -532,6 +537,7 @@ impl From<&EnvelopeOffset> for RegionOffset {
             Some(columns) => Self::with_per_line_offsets(o.line, columns.clone()),
             None => Self::new(o.line, o.column),
         }
+        .with_left_out_text(o.left_out.clone())
     }
 }
 
@@ -643,6 +649,7 @@ pub(super) fn envelope_host_item(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         },
         region_end: None,
         written_additional_text_edits: None,
@@ -1312,7 +1319,8 @@ mod tests {
             EnvelopeOffset {
                 line: 3,
                 column: 4,
-                line_column_offsets: Some(vec![4])
+                line_column_offsets: Some(vec![4]),
+                left_out: Vec::new(),
             }
         );
 
@@ -1668,6 +1676,7 @@ mod tests {
             line: 5,
             column: 2,
             line_column_offsets: Some(vec![2, 2, 2]),
+            left_out: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         let deserialized: EnvelopeOffset =
@@ -1682,6 +1691,7 @@ mod tests {
             line: 5,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         assert!(json.get("line_column_offsets").is_none());

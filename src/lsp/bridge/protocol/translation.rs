@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tower_lsp_server::ls_types::{Position, Range};
 
 use super::line_prefixes::{LinePrefixSource, LinePrefixes};
-use crate::language::injection::ResolvedInjection;
+use crate::language::injection::{LeftOutText, ResolvedInjection};
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -26,11 +26,14 @@ use crate::language::injection::ResolvedInjection;
 /// real prefix is unrecorded; `workspace_edit_preserves_line_prefixes`
 /// derives its boundary semantics from the region end instead.
 ///
+/// Host text left out in the middle of a line ([`LeftOutText`]) moves what
+/// stands behind it on that line, so a line may need more than its column.
+///
 /// An offset built from a live parse of the host can also tell the TEXT of
 /// those prefixes ([`RegionOffset::with_host_text`]), which is what lets
 /// an edit that adds lines be given them. Two offsets are equal when they
-/// place the region the same way — same line, same columns — whether or not
-/// either knows what the prefixes say: an offset that crossed the wire in a
+/// place the region the same way — same line, same columns, same text left
+/// out — whether or not either knows what the prefixes say: an offset that crossed the wire in a
 /// resolve envelope never does.
 #[derive(Debug, Clone)]
 pub(crate) struct RegionOffset {
@@ -39,13 +42,15 @@ pub(crate) struct RegionOffset {
     /// Per-virtual-line column offsets (UTF-16 code units).
     /// Index = virtual line number, value = column offset for that line.
     columns: Vec<u32>,
+    /// Host text left out of the region's lines, in the order of the text.
+    left_out: Vec<LeftOutText>,
     /// Where the text those columns skip is read from.
     line_prefixes: Option<Arc<LinePrefixSource>>,
 }
 
 impl PartialEq for RegionOffset {
     fn eq(&self, other: &Self) -> bool {
-        self.line == other.line && self.columns == other.columns
+        self.line == other.line && self.columns == other.columns && self.left_out == other.left_out
     }
 }
 
@@ -58,6 +63,13 @@ impl RegionOffset {
             region.region.line_range.start,
             region.line_column_offsets.clone(),
         )
+        .with_left_out_text(region.left_out.clone())
+    }
+
+    /// The same offset for a region that `left_out` was left out of.
+    pub(crate) fn with_left_out_text(mut self, left_out: Vec<LeftOutText>) -> Self {
+        self.left_out = left_out;
+        self
     }
 
     /// Construct a `RegionOffset` with a single column offset (non-blockquote case).
@@ -65,6 +77,7 @@ impl RegionOffset {
         Self {
             line,
             columns: vec![column],
+            left_out: Vec::new(),
             line_prefixes: None,
         }
     }
@@ -74,6 +87,7 @@ impl RegionOffset {
         Self {
             line,
             columns,
+            left_out: Vec::new(),
             line_prefixes: None,
         }
     }
@@ -94,9 +108,13 @@ impl RegionOffset {
     }
 
     /// What is known of the region's line prefixes: `None` when this offset
-    /// was built without the host text, or the region's lines show nothing to
-    /// go by ([`LinePrefixes`]).
+    /// was built without the host text, the region had other text left out,
+    /// which a line added next to it may tear from what it belongs to, or its
+    /// lines show nothing to go by ([`LinePrefixes`]).
     pub(super) fn line_prefixes(&self) -> Option<&LinePrefixes> {
+        if !self.left_out.is_empty() {
+            return None;
+        }
         self.line_prefixes.as_ref()?.prefixes(&self.columns)
     }
 
@@ -145,6 +163,60 @@ impl RegionOffset {
             .copied()
             .unwrap_or(0)
     }
+
+    /// Host text left out of the region's lines, in the order of the text.
+    pub(crate) fn left_out_text(&self) -> &[LeftOutText] {
+        &self.left_out
+    }
+
+    /// The host text left out of `virtual_line` behind text of the region's.
+    fn left_out_inside(&self, virtual_line: u32) -> impl Iterator<Item = &LeftOutText> {
+        let first = self
+            .left_out
+            .partition_point(|left_out| (left_out.line, left_out.character) < (virtual_line, 1));
+        self.left_out[first..]
+            .iter()
+            .take_while(move |left_out| left_out.line == virtual_line)
+    }
+
+    /// The host column of `character` on `virtual_line`: on the given `side` of
+    /// the text left out there, if any.
+    pub(crate) fn host_character(&self, virtual_line: u32, character: u32, side: Side) -> u32 {
+        self.left_out_inside(virtual_line)
+            .take_while(|left_out| match side {
+                Side::Ahead => left_out.character < character,
+                Side::Behind => left_out.character <= character,
+            })
+            .fold(
+                character.saturating_add(self.column_for_line(virtual_line)),
+                |character, left_out| character.saturating_add(left_out.width),
+            )
+    }
+
+    /// The character of `virtual_line` at `host_character`, and whether that is
+    /// a place in the region: not ahead of the line's own text, nor inside a
+    /// text left out. The character is then that of the text behind it.
+    fn virtual_character(&self, virtual_line: u32, host_character: u32) -> (u32, bool) {
+        let column = self.column_for_line(virtual_line);
+        let mut character = host_character.saturating_sub(column);
+        for left_out in self.left_out_inside(virtual_line) {
+            if character <= left_out.character {
+                break;
+            }
+            if character - left_out.character < left_out.width {
+                return (left_out.character, false);
+            }
+            character -= left_out.width;
+        }
+        (character, host_character >= column)
+    }
+}
+
+/// A side of a [`LeftOutText`]. Both are one position to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Ahead,
+    Behind,
 }
 
 // =============================================================================
@@ -156,21 +228,29 @@ impl RegionOffset {
 /// Applies the per-line column offset for the virtual line, then adds the
 /// line offset. For non-blockquote injections (single-element `columns`),
 /// only line 0 gets a column adjustment (line 1+ falls back to 0).
+/// A position with host text left out at it is the one behind that text.
 /// Uses saturating arithmetic for race-condition safety.
 pub(crate) fn translate_virtual_position_to_host(pos: &mut Position, offset: &RegionOffset) {
-    let virtual_line = pos.line;
+    translate_to_side(pos, offset, Side::Behind);
+}
+
+fn translate_to_side(pos: &mut Position, offset: &RegionOffset, side: Side) {
+    pos.character = offset.host_character(pos.line, pos.character, side);
     pos.line = pos.line.saturating_add(offset.line());
-    pos.character = pos
-        .character
-        .saturating_add(offset.column_for_line(virtual_line));
 }
 
 /// Translate a virtual range to host coordinates.
 ///
-/// Applies position translation to both start and end.
+/// Applies position translation to both start and end. A range that only
+/// touches host text left out does not take it in.
 pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &RegionOffset) {
-    translate_virtual_position_to_host(&mut range.start, offset);
-    translate_virtual_position_to_host(&mut range.end, offset);
+    let end_side = if range.start == range.end {
+        Side::Behind
+    } else {
+        Side::Ahead
+    };
+    translate_to_side(&mut range.start, offset, Side::Behind);
+    translate_to_side(&mut range.end, offset, end_side);
 }
 
 // =============================================================================
@@ -188,7 +268,7 @@ pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &Region
 /// concurrent host edit. A position on a region line but *before* that line's
 /// content start column (e.g. the cursor is on the markdown fence backticks or
 /// inside a blockquote `> ` prefix rather than the injected content) is
-/// likewise outside.
+/// likewise outside, and so is one inside host text left out of the region.
 ///
 /// Either case would otherwise be silently mistranslated by the `saturating_sub`
 /// in [`translate_host_position_to_virtual`] and forwarded as wrong coordinates:
@@ -203,7 +283,9 @@ pub(crate) fn host_position_within_region(host_position: Position, offset: &Regi
         return false;
     }
     let virtual_line = host_position.line - offset.line();
-    host_position.character >= offset.column_for_line(virtual_line)
+    offset
+        .virtual_character(virtual_line, host_position.character)
+        .1
 }
 
 /// [`host_position_within_region`] plus the trailing bound: the position must
@@ -227,17 +309,16 @@ pub(crate) fn host_position_within_region_bounds(
 
 /// Translate a single host position to virtual coordinates.
 ///
-/// Subtracts the line offset, then applies the per-line column offset for the
-/// resulting virtual line. When the line underflows (stale region data / race
+/// Subtracts the line offset, then the per-line column offset for the
+/// resulting virtual line and the width of what is left out ahead of the
+/// position. When the line underflows (stale region data / race
 /// condition), column offset is NOT applied to avoid compounding the error.
 /// Uses saturating arithmetic for race-condition safety.
 pub(crate) fn translate_host_position_to_virtual(pos: &mut Position, offset: &RegionOffset) {
     let underflowed = pos.line < offset.line();
     pos.line = pos.line.saturating_sub(offset.line());
     if !underflowed {
-        pos.character = pos
-            .character
-            .saturating_sub(offset.column_for_line(pos.line));
+        pos.character = offset.virtual_character(pos.line, pos.character).0;
     }
 }
 
@@ -256,6 +337,8 @@ pub(crate) fn translate_host_range_to_virtual(range: &mut Range, offset: &Region
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
+    use rstest::rstest;
 
     #[test]
     fn a_region_opens_mid_line_only_after_a_delimiter_on_its_line() {
@@ -266,6 +349,73 @@ mod tests {
         // Blockquoted and list-item fences: a prefix column per line.
         assert!(!RegionOffset::with_per_line_offsets(3, vec![2, 2, 0]).opens_mid_line());
         assert!(!RegionOffset::with_per_line_offsets(3, vec![2, 0]).opens_mid_line());
+    }
+
+    // ======================================================================
+    // Host text left out inside the region's lines
+    // ======================================================================
+
+    /// The part of `text` that `range` covers.
+    fn covered(text: &str, range: Range) -> &str {
+        let mapper = crate::text::PositionMapper::new(text);
+        let byte = |position| mapper.position_to_byte(position).expect("in the text");
+        &text[byte(range.start)..byte(range.end)]
+    }
+
+    #[rstest]
+    #[case("a:\n\t«echo  ‹$(T)›  y  z»\n")]
+    #[case("a:\n\t«‹$(CC)›  -c ‹$(X)›x‹$(Y)›»\n")]
+    #[case("s = ''«\n  é𠮷 ‹${é𠮷}› b‹$c›d\n‹${e}›f\n  g ‹${h}›\ni»'';\n")]
+    #[case("> «a ‹$x› b\n‹> ›c ‹$y› d\n»> \n")]
+    fn text_behind_a_left_out_one_is_found_where_the_host_has_it(#[case] marked: &str) {
+        let (host, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        for (line, (text, _)) in (0..).zip(crate::text::lsp_lines(&region.virtual_content)) {
+            let mut character = 0;
+            for c in text.chars() {
+                let start = Position::new(line, character);
+                character += c.len_utf16() as u32;
+                let in_region = Range::new(start, Position::new(line, character));
+                let mut range = in_region;
+                translate_virtual_range_to_host(&mut range, &offset);
+                assert_eq!(covered(&host, range), c.to_string(), "{in_region:?}");
+                assert!(host_position_within_region(range.start, &offset));
+                assert!(host_position_within_region(range.end, &offset));
+                translate_host_range_to_virtual(&mut range, &offset);
+                assert_eq!(range, in_region);
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_takes_in_only_the_text_left_out_between_its_ends() {
+        let (host, region) = marked_region("«ab‹$(T)›cd‹$(U)›»\n");
+        let offset = RegionOffset::of(&region);
+        let host_text = |start, end| {
+            let mut range = Range::new(Position::new(0, start), Position::new(0, end));
+            translate_virtual_range_to_host(&mut range, &offset);
+            covered(&host, range).to_string()
+        };
+        assert_eq!(host_text(0, 2), "ab");
+        assert_eq!(host_text(1, 3), "b$(T)c");
+        assert_eq!(host_text(2, 4), "cd");
+        assert_eq!(host_text(0, 4), "ab$(T)cd");
+        assert_eq!(host_text(4, 4), "");
+    }
+
+    #[test]
+    fn a_place_inside_a_text_left_out_is_not_in_the_region() {
+        // The span of `$(T)` is 3 to 7.
+        let (_, region) = marked_region("«ab ‹$(T)›cd»\n");
+        let offset = RegionOffset::of(&region);
+        let within: Vec<u32> = (0..=9)
+            .filter(|&character| host_position_within_region(Position::new(0, character), &offset))
+            .collect();
+        assert_eq!(within, [0, 1, 2, 3, 7, 8, 9]);
+        // A range's end there is taken to where the text around it meets.
+        let mut inside = Position::new(0, 5);
+        translate_host_position_to_virtual(&mut inside, &offset);
+        assert_eq!(inside, Position::new(0, 3));
     }
 
     // ======================================================================

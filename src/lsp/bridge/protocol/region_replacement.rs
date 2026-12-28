@@ -200,6 +200,7 @@ mod tests {
             injection_language: "json".to_string(),
             virtual_content: virtual_content.to_string(),
             line_column_offsets: columns.to_vec(),
+            left_out: Vec::new(),
             contiguous: true,
         };
         (host, region)

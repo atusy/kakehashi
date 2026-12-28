@@ -263,6 +263,7 @@ mod tests {
                 injection_language: "python".to_string(),
                 virtual_content: String::new(),
                 line_column_offsets: vec![],
+                left_out: Vec::new(),
                 contiguous: true,
             },
             host_text: "".into(),

@@ -16,7 +16,7 @@ use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::{
-    DocumentParams, JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
+    DocumentParams, JsonRpcRequest, RegionOffset, RequestId, Side, VirtualDocumentUri,
     build_whole_document_request, response_has_jsonrpc_error,
 };
 
@@ -101,10 +101,10 @@ fn transform_folding_range_response_to_host(
         folding.end_line = folding.end_line.saturating_add(offset.line());
         folding.start_character = folding
             .start_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_start_line)));
+            .map(|c| offset.host_character(virtual_start_line, c, Side::Behind));
         folding.end_character = folding
             .end_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_end_line)));
+            .map(|c| offset.host_character(virtual_end_line, c, Side::Ahead));
     }
 
     Some(ranges)

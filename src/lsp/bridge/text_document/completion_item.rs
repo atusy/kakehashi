@@ -680,6 +680,7 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                left_out: Vec::new(),
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
@@ -1009,7 +1010,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                left_out: Vec::new(),
             }
         );
     }
@@ -1077,6 +1079,7 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                left_out: Vec::new(),
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
@@ -1329,7 +1332,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                left_out: Vec::new(),
             }
         );
     }

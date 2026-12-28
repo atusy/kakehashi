@@ -8,7 +8,7 @@ use tree_sitter::{Node, Query, QueryCapture, QueryCursor, QueryMatch, StreamingI
 use ulid::Ulid;
 use url::Url;
 
-use super::content::{compute_line_column_offsets, extract_clean_content};
+use super::content::{LeftOutText, RegionLayout, compute_region_layout, extract_clean_content};
 use super::language::extract_injection_language;
 use super::offset::InjectionOffset;
 use super::ranges::{
@@ -265,13 +265,13 @@ pub(crate) fn effective_content_range(info: &InjectionRegionInfo<'_>, text: &str
 /// Compute clean virtual content and per-line column offsets for an injection region.
 ///
 /// This combines `compute_included_ranges`, `extract_clean_content`, and
-/// `compute_line_column_offsets` into a single call, avoiding duplication
+/// `compute_region_layout` into a single call, avoiding duplication
 /// across resolve methods.
-fn extract_virtual_content_and_offsets(
+fn extract_virtual_content_and_layout(
     region: &InjectionRegionInfo,
     cacheable: &CacheableInjectionRegion,
     text: &str,
-) -> Option<(String, Vec<u32>)> {
+) -> Option<(String, RegionLayout)> {
     // Child-exclusion gaps restricted to the effective window (#186):
     // cacheable.byte_range already reflects any #offset! directive (applied
     // and char-boundary-aligned by from_region_info), so gaps are clipped to
@@ -296,13 +296,13 @@ fn extract_virtual_content_and_offsets(
         cacheable.byte_range.clone(),
         included_ranges.as_deref(),
     );
-    let line_column_offsets = compute_line_column_offsets(
+    let layout = compute_region_layout(
         text,
         cacheable.byte_range.clone(),
         cacheable.start_column,
         included_ranges.as_deref(),
     );
-    Some((virtual_content, line_column_offsets))
+    Some((virtual_content, layout))
 }
 
 impl CacheableInjectionRegion {
@@ -946,11 +946,16 @@ pub(crate) struct ResolvedInjection {
     /// Per-virtual-line column offsets for coordinate translation.
     /// Each entry is the UTF-16 column offset for that virtual line.
     pub line_column_offsets: Vec<u32>,
+    /// The host text that a query left out next to the region's own. Empty for
+    /// a multi-capture combined document, which has whitespace in its place.
+    pub left_out: Vec<LeftOutText>,
     /// Whether `virtual_content` maps through the ordinary single-region path.
     /// For a multi-capture combined document this is `false` whenever the union
     /// of included ranges leaves uncovered host bytes, including inter-capture
     /// gaps and excluded prefix/child bytes. A combined pattern that currently
-    /// matches one capture uses the ordinary mapping and remains `true`.
+    /// matches one capture uses the ordinary mapping. That is `false` only where
+    /// the text left out holds a line break, for the lines behind it are then
+    /// not where the mapping has them; `left_out` tells of any other.
     pub contiguous: bool,
 }
 
@@ -999,7 +1004,7 @@ impl InjectionResolver {
                     text,
                     &lone_crs,
                 );
-                extract_virtual_content_and_offsets(region, &cacheable, text)?;
+                extract_virtual_content_and_layout(region, &cacheable, text)?;
 
                 let group: Vec<_> = injections
                     .iter()
@@ -1141,16 +1146,17 @@ impl InjectionResolver {
         let region_id_str = region_id.to_string();
         let cacheable_region =
             CacheableInjectionRegion::from_region_info(region, &region_id_str, text, lone_crs);
-        let (virtual_content, line_column_offsets) =
-            extract_virtual_content_and_offsets(region, &cacheable_region, text)?;
+        let (virtual_content, layout) =
+            extract_virtual_content_and_layout(region, &cacheable_region, text)?;
         let resolved_language =
             Self::resolve_language(coordinator, &region.language, &virtual_content, None)?;
         Some(ResolvedInjection {
             region: cacheable_region,
             injection_language: resolved_language,
             virtual_content,
-            line_column_offsets,
-            contiguous: true,
+            line_column_offsets: layout.line_column_offsets,
+            left_out: layout.left_out,
+            contiguous: !layout.skips_lines,
         })
     }
 
@@ -1194,8 +1200,8 @@ impl InjectionResolver {
         if regions.len() == 1 {
             let first = regions[0];
             let first_cacheable = cacheable[0];
-            let (virtual_content, line_column_offsets) =
-                extract_virtual_content_and_offsets(first, first_cacheable, text)?;
+            let (virtual_content, layout) =
+                extract_virtual_content_and_layout(first, first_cacheable, text)?;
             let injection_language =
                 Self::resolve_language(coordinator, &first.language, &virtual_content, cancel)?;
             let mut region = first_cacheable.clone();
@@ -1204,8 +1210,9 @@ impl InjectionResolver {
                 region,
                 injection_language,
                 virtual_content,
-                line_column_offsets,
-                contiguous: true,
+                line_column_offsets: layout.line_column_offsets,
+                left_out: layout.left_out,
+                contiguous: !layout.skips_lines,
             });
         }
         let included_sets: Vec<_> = regions
@@ -1235,8 +1242,8 @@ impl InjectionResolver {
             let index = active_indices[0];
             let first = regions[index];
             let first_cacheable = cacheable[index];
-            let (virtual_content, line_column_offsets) =
-                extract_virtual_content_and_offsets(first, first_cacheable, text)?;
+            let (virtual_content, layout) =
+                extract_virtual_content_and_layout(first, first_cacheable, text)?;
             let injection_language =
                 Self::resolve_language(coordinator, &first.language, &virtual_content, cancel)?;
             let mut region = first_cacheable.clone();
@@ -1245,8 +1252,9 @@ impl InjectionResolver {
                 region,
                 injection_language,
                 virtual_content,
-                line_column_offsets,
-                contiguous: true,
+                line_column_offsets: layout.line_column_offsets,
+                left_out: layout.left_out,
+                contiguous: !layout.skips_lines,
             });
         }
         let anchor_index = active_indices.iter().copied().min_by_key(|&index| {
@@ -1302,6 +1310,7 @@ impl InjectionResolver {
             injection_language: resolved_language,
             virtual_content,
             line_column_offsets,
+            left_out: Vec::new(),
             contiguous,
         })
     }
@@ -1435,7 +1444,7 @@ impl InjectionResolver {
         // group remains active.
         let selected =
             CacheableInjectionRegion::from_region_info(region, region_id, text, lone_crs);
-        extract_virtual_content_and_offsets(region, &selected, text)?;
+        extract_virtual_content_and_layout(region, &selected, text)?;
 
         if region.combined {
             let group: Vec<_> = regions
@@ -1597,8 +1606,8 @@ impl InjectionResolver {
             };
             let region = &regions[index];
             if let Some(cacheable) = prebuilt {
-                let Some((virtual_content, line_column_offsets)) =
-                    extract_virtual_content_and_offsets(region, &cacheable[index], text)
+                let Some((virtual_content, layout)) =
+                    extract_virtual_content_and_layout(region, &cacheable[index], text)
                 else {
                     continue;
                 };
@@ -1612,8 +1621,9 @@ impl InjectionResolver {
                     region: cacheable[index].clone(),
                     injection_language: resolved_language,
                     virtual_content,
-                    line_column_offsets,
-                    contiguous: true,
+                    line_column_offsets: layout.line_column_offsets,
+                    left_out: layout.left_out,
+                    contiguous: !layout.skips_lines,
                 });
             } else {
                 let (tracker, uri, incarnation, lone_crs) =

@@ -1,0 +1,202 @@
+//! Edits of a block that a query leaves text of the host's own out of, in the
+//! middle of a line, as Make's does with the `$(T)` of a recipe.
+//!
+//! The host here is a line of inline Markdown, whose code spans stand for
+//! `$(T)`: they are children of the node injected, so the server gets the line
+//! without them.
+
+use crate::e2e_prefixed_region_edits::{apply_edits, request_until};
+use crate::helpers::lsp_client::LspClient;
+use crate::helpers::lua_bridge::shutdown_client;
+use serde_json::{Value, json};
+
+const URI: &str = "file:///left_out_text.md";
+/// The server has `echo    y  z`, the code span being left out behind column 6.
+const HOST: &str = "echo  `T`  y  z\n";
+
+/// kakehashi with [`HOST`] open and a server that answers with `edits`.
+fn open_with_edits(edits: &Value) -> (LspClient, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config = dir.path().join("left_out_text.toml");
+    std::fs::write(&config, "").expect("write config");
+    let query = dir.path().join("injections.scm");
+    std::fs::write(
+        &query,
+        "((inline) @injection.content (#set! injection.language \"lua\"))",
+    )
+    .expect("write query");
+
+    let mut client = LspClient::builder()
+        .arg("--config-file")
+        .arg(config.to_str().expect("utf-8 path"))
+        .build();
+    client.send_request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": null,
+            "capabilities": { "textDocument": { "codeAction": {
+                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } }
+            }}},
+            "initializationOptions": {
+                "autoInstall": false,
+                "languages": { "markdown_inline": {
+                    "queries": [{ "path": query, "kind": "injections" }]
+                }},
+                "languageServers": { "mock": {
+                    "cmd": [
+                        env!("CARGO_BIN_EXE_mock-lsp-formatter"),
+                        "scripted",
+                        edits.to_string()
+                    ],
+                    "languages": ["lua"],
+                    "onTypeFormattingTriggers": [";"]
+                }}
+            }
+        }),
+    );
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": URI, "languageId": "markdown_inline", "version": 1, "text": HOST
+        }}),
+    );
+    // Its answer shows that the server is up: a request without an answer is
+    // from then on one whose edits were refused.
+    hover_at(&mut client, 0);
+    (client, dir)
+}
+
+/// The position the server was asked at for a hover on `character` of the
+/// host's line, and the range it answered as the client gets it.
+fn hover_at(client: &mut LspClient, character: u32) -> (String, Value) {
+    request_until(
+        client,
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": URI },
+            "position": { "line": 0, "character": character }
+        }),
+        |hover| {
+            let asked_at = hover["contents"]["value"]
+                .as_str()
+                .or_else(|| hover["contents"].as_str())?;
+            Some((asked_at.to_owned(), hover["range"].clone()))
+        },
+    )
+}
+
+fn edit(start: u32, end: u32, new_text: &str) -> Value {
+    json!({
+        "range": {
+            "start": { "line": 0, "character": start },
+            "end": { "line": 0, "character": end }
+        },
+        "newText": new_text
+    })
+}
+
+/// What a request brings edits in, and where its answer has them: the label of
+/// the item, if it has several, and the pointer to an edit or an array of them.
+const CARRIERS: &[(&str, &str, &str)] = &[
+    ("textDocument/formatting", "", ""),
+    ("textDocument/rangeFormatting", "", ""),
+    ("textDocument/onTypeFormatting", "", ""),
+    ("textDocument/rename", "", EDITS_OF_THE_HOST),
+    ("textDocument/codeAction", "scripted", EDITS_OF_AN_ACTION),
+    ("textDocument/completion", "scripted", "/textEdit"),
+    (
+        "textDocument/completion",
+        "additional",
+        "/additionalTextEdits",
+    ),
+    ("textDocument/inlayHint", "scripted", "/textEdits"),
+    ("textDocument/colorPresentation", "scripted", "/textEdit"),
+];
+const EDITS_OF_THE_HOST: &str = "/changes/file:~1~1~1left_out_text.md";
+const EDITS_OF_AN_ACTION: &str = "/edit/changes/file:~1~1~1left_out_text.md";
+
+/// [`HOST`] after the edits of each of [`CARRIERS`], `None` where there are none.
+fn host_after(edits: &Value) -> Vec<Option<String>> {
+    let (mut client, _dir) = open_with_edits(edits);
+    let hosts = CARRIERS
+        .iter()
+        .map(|&(method, label, edits_at)| {
+            let response = client.send_request(
+                method,
+                json!({
+                    "textDocument": { "uri": URI },
+                    "position": { "line": 0, "character": 11 },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 12 }
+                    },
+                    "options": { "tabSize": 4, "insertSpaces": true },
+                    "ch": ";",
+                    "newName": "n",
+                    "context": { "diagnostics": [], "triggerKind": 1 },
+                    "color": { "red": 0, "green": 0, "blue": 0, "alpha": 0 }
+                }),
+            );
+            assert!(response.get("error").is_none(), "{method}: {response}");
+            let result = &response["result"];
+            // A completion comes as a list or as its items.
+            let items = result.get("items").unwrap_or(result).as_array();
+            let answer = if label.is_empty() {
+                Some(result)
+            } else {
+                items.and_then(|items| {
+                    items
+                        .iter()
+                        // An action's title goes on with the server's name.
+                        .find(|item| {
+                            [&item["label"], &item["title"]]
+                                .iter()
+                                .any(|name| name.as_str().is_some_and(|n| n.starts_with(label)))
+                        })
+                })
+            };
+            match answer.and_then(|answer| answer.pointer(edits_at)) {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(edits)) if edits.is_empty() => None,
+                Some(Value::Array(edits)) => Some(apply_edits(HOST, edits)),
+                Some(edit) => Some(apply_edits(HOST, std::slice::from_ref(edit))),
+            }
+        })
+        .collect();
+    shutdown_client(&mut client);
+    hosts
+}
+
+#[track_caller]
+fn assert_all_give(edits: &Value, host: Option<&str>) {
+    for (carrier, after) in CARRIERS.iter().zip(host_after(edits)) {
+        assert_eq!(after.as_deref(), host, "{carrier:?}");
+    }
+}
+
+#[test]
+fn an_edit_behind_the_text_left_out_lands_where_the_server_meant_it() {
+    assert_all_give(&json!([edit(9, 11, " ")]), Some("echo  `T`  y z\n"));
+}
+
+#[test]
+fn an_edit_ahead_of_the_text_left_out_is_applied() {
+    assert_all_give(&json!([edit(0, 4, "ls")]), Some("ls  `T`  y  z\n"));
+}
+
+#[test]
+fn a_hover_behind_the_text_left_out_asks_about_what_is_under_the_cursor() {
+    let (mut client, _dir) = open_with_edits(&json!([]));
+    let (asked_at, range) = hover_at(&mut client, 11);
+    shutdown_client(&mut client);
+    assert_eq!(asked_at, json!({ "line": 0, "character": 8 }).to_string());
+    assert_eq!(
+        range,
+        json!({
+            "start": { "line": 0, "character": 11 },
+            "end": { "line": 0, "character": 12 }
+        })
+    );
+}

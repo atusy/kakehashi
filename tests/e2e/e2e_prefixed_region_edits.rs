@@ -57,7 +57,7 @@ fn open_with_mock(mode: &str, capabilities: Value, text: &str) -> (LspClient, te
 
 /// Ask until `pick` finds what the test is after: the downstream is still
 /// handshaking when the first request arrives.
-fn request_until<T>(
+pub(crate) fn request_until<T>(
     client: &mut LspClient,
     method: &str,
     params: Value,
@@ -84,7 +84,7 @@ fn request_until<T>(
 /// offset is a byte offset. An edit past a line's end, a reversed range or
 /// overlapping edits fail the test: they are what a wrong translation looks
 /// like.
-fn apply_edits(text: &str, edits: &[Value]) -> String {
+pub(crate) fn apply_edits(text: &str, edits: &[Value]) -> String {
     let offset = |position: &Value| -> usize {
         let line = position["line"].as_u64().expect("line");
         let character = position["character"].as_u64().expect("character") as usize;

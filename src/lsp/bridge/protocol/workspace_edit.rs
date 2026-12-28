@@ -854,7 +854,7 @@ fn workspace_edit_preserves_line_prefixes(
 ) -> bool {
     // In the per-line (blockquote) shape, content ending with a newline puts
     // the region end at column 0 of the NEXT host row — the closing fence,
-    // whose recorded offset is 0 (`compute_line_column_offsets` leaves a
+    // whose recorded offset is 0 (`compute_region_layout` leaves a
     // trailing zero for the row where the included ranges end) even though the
     // host line carries the `> ` prefix. That row is the prefixed BOUNDARY:
     // derived from the region end, not the array shape, because a trailing
@@ -1339,7 +1339,7 @@ mod tests {
 
     #[rstest::rstest]
     // The PRODUCTION blockquote shape: included ranges end at column 0 of the
-    // closing-fence line, so `compute_line_column_offsets` leaves a trailing
+    // closing-fence line, so `compute_region_layout` leaves a trailing
     // EXPLICIT zero entry for that row — content on host lines 3-4, fence on
     // host line 5 recorded as offset 0 despite its real `> ` prefix.
     #[case::trailing_zero_entry(vec![2, 2, 0], 4, 5)]
@@ -1765,7 +1765,7 @@ mod tests {
         // adds the STORED width verbatim, so this test pins only that
         // addition (offset 2 → +2 columns). The byte-vs-UTF-16 distinction is
         // enforced where offsets are MINTED — see
-        // compute_line_column_offsets_converts_non_ascii_prefix_to_utf16 in
+        // region_layout_converts_non_ascii_prefix_to_utf16 in
         // language/injection/content.rs, whose fullwidth prefix would mint 4
         // if the width were byte-derived.
         let virtual_uri = make_virtual_uri_string();

@@ -163,6 +163,7 @@ fn envelope_host_action(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         },
         original_title: action.title.clone(),
         inner: None,
