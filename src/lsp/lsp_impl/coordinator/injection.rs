@@ -719,7 +719,9 @@ impl InjectionCoordinator {
                     if pending.is_empty() {
                         underway.take();
                     }
-                    this.publisher.publish_for_answers(&uri).await;
+                    // Not here: an editor that reads slowly would hold up the rest.
+                    let (publisher, uri) = (this.publisher.clone(), uri.clone());
+                    tokio::spawn(async move { publisher.publish_for_answers(&uri).await });
                 }
             });
         }
