@@ -339,15 +339,9 @@ impl LanguageServerPool {
             return Ok(item);
         };
 
-        // Where the caret is by now is not known, and so neither on which side
-        // of a text left out the answer belongs.
-        let is_caret_lost = envelope
-            .caret
-            .is_some_and(|caret| !envelope.offset.still_holds_at(caret, &offset));
-        if is_caret_lost {
-            re_envelope_item(&mut item, &envelope);
-            return Ok(item);
-        }
+        let has_place = envelope
+            .offset
+            .still_holds_at(envelope.caret, &offset, &document.text);
 
         // The original host-coordinate `item` is kept untouched for the
         // fail-soft returns below; the outgoing clone carries virtual ranges.
@@ -362,6 +356,14 @@ impl LanguageServerPool {
             .send_completion_resolve_on_handle(&handle, outgoing, upstream_id, &envelope, document)
             .await?
         {
+            // On which side of a text left out the edits belong is not known any
+            // more. What only describes the item needs no place.
+            Some(resolved) if !has_place => {
+                item.detail = resolved.detail.or(item.detail);
+                item.documentation = resolved.documentation.or(item.documentation);
+                re_envelope_item(&mut item, &envelope);
+                Ok(item)
+            }
             Some(mut resolved) => {
                 let written =
                     text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);

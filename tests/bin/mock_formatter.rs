@@ -3022,6 +3022,7 @@ fn scripted_answer(method: &str, message: &Value) -> Option<Value> {
             let mut item = message["params"].clone();
             if let Some(field) = item["data"].as_str().map(str::to_owned) {
                 item[field] = edits;
+                item["detail"] = json!("resolved");
             }
             item
         }

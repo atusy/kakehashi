@@ -143,8 +143,8 @@ came with, when
 
 A completion's own insertion is the exception: the caret tells the side. It goes
 to the caret's, whatever then stands beside the text, for the user chose it, and
-stays there when the item is resolved; if the caret's line has moved or changed in
-the host by then, the item is served as it was. An item whose range takes the text in, or
+stays there when the item is resolved; if the block has changed by then, only what
+describes the item is taken from the answer, no edits. An item whose range takes the text in, or
 is not around the caret, is dropped. So is one without a range where the word around
 the caret may have such text in it, as right behind `$x` or ahead of it: the editor
 would replace its own word, and some replace the part behind the caret as well.

@@ -17,6 +17,7 @@ use crate::config::settings::BridgeServerConfig;
 use crate::language::injection::LeftOutText;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
+use crate::text::fnv1a_hash;
 use tower_lsp_server::ls_types::{
     CompletionItem, CompletionList, CompletionTextEdit, Position, Range, TextEdit,
 };
@@ -38,26 +39,38 @@ pub(super) struct Caret {
     position: Position,
     /// What an item without a range may replace ([`RegionOffset::word_at`]).
     word: Option<Range>,
+    /// Of the block's text then. Short, for an editor may round a longer number.
+    text_stamp: u32,
 }
 
-/// The line, the character and those between which the word is: an envelope
-/// repeats them for every item.
-type CaretFields = (u32, u32, Option<(u32, u32)>);
+fn text_stamp(virtual_content: &str) -> u32 {
+    fnv1a_hash(virtual_content) as u32
+}
+
+/// The line, the character, those between which the word is, and the stamp of
+/// the text: an envelope repeats them for every item.
+type CaretFields = (u32, u32, Option<(u32, u32)>, u32);
 
 impl From<CaretFields> for Caret {
-    fn from((line, character, word): CaretFields) -> Self {
+    fn from((line, character, word, text_stamp): CaretFields) -> Self {
         let at = |character| Position { line, character };
         Self {
             position: at(character),
             word: word.map(|(start, end)| Range::new(at(start), at(end))),
+            text_stamp,
         }
     }
 }
 
 impl From<Caret> for CaretFields {
-    fn from(Caret { position, word }: Caret) -> Self {
+    fn from(caret: Caret) -> Self {
+        let Caret {
+            position,
+            word,
+            text_stamp,
+        } = caret;
         let word = word.map(|word| (word.start.character, word.end.character));
-        (position.line, position.character, word)
+        (position.line, position.character, word, text_stamp)
     }
 }
 
@@ -66,6 +79,7 @@ impl Caret {
         Self {
             position,
             word: offset.word_at(position, virtual_content),
+            text_stamp: text_stamp(virtual_content),
         }
     }
 }
@@ -617,16 +631,26 @@ impl EnvelopeOffset {
         }
     }
 
-    /// Whether what was at `caret` in the host still is by the `live` offset.
-    /// The server's text can be the same while that left out ahead of the caret
-    /// is not.
-    pub(super) fn still_holds_at(&self, caret: Caret, live: &RegionOffset) -> bool {
+    /// Whether an item served at `caret` can still be told where its edits go in
+    /// the `live` block, which has `virtual_content` now. The server's text can
+    /// be the same while that left out ahead of the caret is not. An item has no
+    /// caret if nothing was left out then.
+    pub(super) fn still_holds_at(
+        &self,
+        caret: Option<Caret>,
+        live: &RegionOffset,
+        virtual_content: &str,
+    ) -> bool {
+        let Some(caret) = caret else {
+            return live.left_out_text().is_empty();
+        };
         let line = caret.position.line.saturating_sub(self.line);
         let on_line = |left_out: &[LeftOutText]| -> Vec<_> {
             let on_it = left_out.iter().filter(|left_out| left_out.line == line);
             on_it.cloned().collect()
         };
         self.line == live.line()
+            && caret.text_stamp == text_stamp(virtual_content)
             && RegionOffset::from(self).column_for_line(line) == live.column_for_line(line)
             && on_line(&self.left_out) == on_line(live.left_out_text())
     }
@@ -2510,25 +2534,47 @@ mod tests {
         assert_eq!(resolved.text_edit, served.text_edit);
     }
 
-    /// Its text is the same to the server in all of them.
     #[rstest]
     #[case::the_same("«a ‹$x› b ‹$y› c»", true)]
-    #[case::a_change_behind("«a ‹$x› b ‹$y› c\n‹$z›»", true)]
+    #[case::another_word("«a ‹$x› bb ‹$y› c»", false)]
     #[case::a_wider_text_ahead("«a ‹$xxx› b ‹$y› c»", false)]
     #[case::a_new_text_ahead("«‹$z›a ‹$x› b ‹$y› c»", false)]
     #[case::another_line("\n«a ‹$x› b ‹$y› c»", false)]
     #[case::another_column("  «a ‹$x› b ‹$y› c»", false)]
-    fn a_caret_is_good_only_while_its_line_is_as_it_was(
+    fn a_caret_is_good_only_while_the_text_around_it_is_as_it_was(
         #[case] live: &str,
         #[case] expected: bool,
     ) {
         for item in [json!({ "label": "x" }), completing(3, 4, "x")] {
             let served = served("«a ‹$x› b ‹$y› c»", 6, item);
             let envelope = extract_envelope(&served).unwrap();
-            let live = RegionOffset::of(&marked_region(live).1);
-            let caret = envelope.caret.expect("is remembered");
-            assert_eq!(envelope.offset.still_holds_at(caret, &live), expected);
+            let (_, live) = marked_region(live);
+            let holds = envelope.offset.still_holds_at(
+                envelope.caret,
+                &RegionOffset::of(&live),
+                &live.virtual_content,
+            );
+            assert_eq!(holds, expected);
         }
+    }
+
+    #[rstest]
+    #[case::nothing_left_out("«a foo c»", true)]
+    #[case::text_left_out_since("«a ‹$x›foo»", false)]
+    fn an_item_without_a_caret_is_good_only_where_nothing_is_left_out(
+        #[case] live: &str,
+        #[case] expected: bool,
+    ) {
+        let served = served("«a foo»", 2, completing(2, 2, "x"));
+        let envelope = extract_envelope(&served).unwrap();
+        assert_eq!(envelope.caret, None);
+        let (_, live) = marked_region(live);
+        let holds = envelope.offset.still_holds_at(
+            envelope.caret,
+            &RegionOffset::of(&live),
+            &live.virtual_content,
+        );
+        assert_eq!(holds, expected);
     }
 
     #[test]

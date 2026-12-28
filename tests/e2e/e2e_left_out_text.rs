@@ -239,6 +239,35 @@ fn a_completion_right_at_the_text_left_out_keeps_its_edits_when_resolved() {
     }
 }
 
+/// Nothing tells any more on which side of the text left out the edits belong.
+#[test]
+fn a_completion_resolved_after_a_change_of_the_block_is_only_described() {
+    let (mut client, _dir) = open_with_edits(HOST, &json!([edit(0, 4, "ls")]));
+    let position = json!({ "line": 0, "character": 6 });
+    let response = client.send_request(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": URI }, "position": position }),
+    );
+    let result = &response["result"];
+    let items = result.get("items").unwrap_or(result).as_array();
+    let lazy = items
+        .and_then(|items| items.iter().find(|item| item["label"] == "lazy"))
+        .expect("has the lazy item");
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": URI, "version": 2 },
+            "contentChanges": [{ "text": HOST.replace("y", "yy") }]
+        }),
+    );
+    let resolved = client.send_request("completionItem/resolve", lazy.clone());
+    shutdown_client(&mut client);
+    let item = &resolved["result"];
+    assert_eq!(item["detail"], "resolved", "{resolved}");
+    assert_eq!(item["textEdit"], lazy["textEdit"]);
+    assert_eq!(item.get("additionalTextEdits"), None);
+}
+
 /// Its lines are not the server's, so not even an edit ahead of it is asked for.
 #[test]
 fn a_block_with_a_line_break_in_the_text_left_out_brings_no_edits_and_says_so() {
