@@ -400,10 +400,12 @@ fn keep_ignored_code(
         };
     }
     // The column of the line that opens what this one closes, and that of the
-    // first line within.
+    // first line within. Where a sign opens that line, as in `? {`, what is
+    // behind it can be closed on a column of its own.
     let opening_and_body = |index: usize| {
         let opening = place(index).closes?.checked_sub(1)?;
-        is_laid_out(opening).then(|| (column(opening), next_columns[opening]))
+        (is_laid_out(opening) && place(opening).peers.is_some())
+            .then(|| (column(opening), next_columns[opening]))
     };
 
     let mut ignored = Vec::new();
@@ -1083,6 +1085,12 @@ mod tests {
         "\n    if (a) {\n    if (b ) {\n        // c\n        d();\n    }\n    }\n",
         "\nif (a) {\n    if (b) {\n        // c\n        d();\n    }\n}\n",
         "\n    if (a) {\n        if (b) {\n            // c\n            d();\n        }\n    }\n"
+    )]
+    // The bracket is closed below itself, not below the sign.
+    #[case::opened_behind_a_sign(
+        "\n  x = y\n    ?  {\n          b: 1,\n      }\n    :  c;\n",
+        "\nx = y\n    ? {\n          b: 1,\n      }\n    : c;\n",
+        "\n  x = y\n      ? {\n            b: 1,\n        }\n      : c;\n"
     )]
     fn code_that_was_laid_out_moves(
         #[case] original: &str,

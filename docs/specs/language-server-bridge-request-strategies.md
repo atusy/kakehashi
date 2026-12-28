@@ -143,10 +143,11 @@ pipeline has taken it off:
   back as they were, with the indentation, and so may code that was indented to its
   old column. No list of such comments is kept. The layout tells the two apart: laid
   out, nodes of one kind next to each other are on one column, and a closing bracket
-  is not between the column of its opening line and that of the lines within. Where
-  that does not hold, the lines stay. Where there is nothing to compare with, a run of
-  such lines with a comment at or right ahead of its start is not known to be laid
-  out, and any other run is.
+  is not between the column of its opening line and that of the lines within. (What
+  opens behind a sign, as in `? {`, is closed on a column of its own and says
+  nothing.) Where that does not hold, the lines stay. Where there is nothing to
+  compare with, a run of such lines with a comment at or right ahead of its start is
+  not known to be laid out, and any other run is.
 
 An answer is refused whole when
 
