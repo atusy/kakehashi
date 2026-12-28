@@ -81,7 +81,7 @@ pub(crate) fn transform_workspace_edit_into_region(
             ranges.push(e.range);
             offset.spares_left_out_text(e)
         });
-        if !all_spare_it || any_overlap(ranges) {
+        if !all_spare_it || offset.is_unsafe_to_overlap(ranges) {
             return Err(RegionEditRefusal::TouchesLeftOutText);
         }
     }
@@ -115,7 +115,9 @@ pub(crate) fn transform_workspace_edit_into_region(
             .all(|e| range_within_region(&e.range, offset, region_end))
         {
             Some(RegionEditRefusal::OutsideRegion)
-        } else if !edits.iter().all(|e| offset.spares_left_out_text(e)) {
+        } else if !edits.iter().all(|e| offset.spares_left_out_text(e))
+            || offset.is_unsafe_to_overlap(edits.iter().map(|e| e.range).collect())
+        {
             Some(RegionEditRefusal::TouchesLeftOutText)
         } else if !edits
             .iter()
@@ -591,7 +593,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
         }
         touched_lines.push((start.line, end.line, ends_a_line && start == end));
     }
-    if any_overlap(ranges) {
+    if offset.is_unsafe_to_overlap(ranges) {
         return Err(RegionEditRefusal::TouchesLeftOutText);
     }
     if needs_its_line.is_empty() && empty_first_lines.is_empty() {
@@ -628,14 +630,6 @@ pub(crate) fn place_text_edits_in_region<'a>(
         }
     }
     Ok(())
-}
-
-/// Whether any of the `ranges` of one array of edits overlap. Such edits are
-/// malformed. An editor that applies them all the same moves the later ones
-/// over what is behind them.
-fn any_overlap(mut ranges: Vec<Range>) -> bool {
-    ranges.sort_by_key(|range| (range.start, range.end));
-    ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
 }
 
 /// The prefix of the line `e` starts on, without its trailing whitespace, if

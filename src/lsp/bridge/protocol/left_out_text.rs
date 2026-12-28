@@ -50,6 +50,16 @@ impl RegionOffset {
         })
     }
 
+    /// Whether any of the `ranges` of edits that are applied together overlap,
+    /// with text left out of the region. Such edits are malformed. An editor
+    /// that applies them all the same moves the later ones over what is behind
+    /// them.
+    pub(crate) fn is_unsafe_to_overlap(&self, mut ranges: Vec<Range>) -> bool {
+        ranges.sort_by_key(|range| (range.start, range.end));
+        !self.left_out_text().is_empty()
+            && ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
+    }
+
     /// Whether the host-translated `range` has text on both sides of one left
     /// out of the region: what the server took for one word, say.
     pub(crate) fn takes_in_left_out_text(&self, range: Range) -> bool {
@@ -314,6 +324,28 @@ mod tests {
             result(&[shorter, vec![edit((0, 3), (0, 4), "z")]]),
             Err(RegionEditRefusal::TouchesLeftOutText)
         );
+    }
+
+    /// Beside a file operation, the block's own are not placed as one array.
+    #[test]
+    fn overlapping_edits_beside_a_file_operation_are_refused() {
+        let (_, region) = marked_region("«abcd‹$(T)›ef»");
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let host: Uri = "file:///Makefile".parse().unwrap();
+        let block = VirtualDocumentUri::new(&host, "test", "region").to_uri_string();
+        let result = |second: (u32, u32)| {
+            let edits = [edit((0, 0), (0, 3), "x"), edit(second, (0, 4), "x")];
+            let mut edit: WorkspaceEdit =
+                serde_json::from_value(serde_json::json!({ "documentChanges": [
+                    { "kind": "create", "uri": "file:///other" },
+                    { "textDocument": { "uri": block }, "edits": edits },
+                ] }))
+                .unwrap();
+            transform_workspace_edit_into_region(&mut edit, &block, &host, &offset, region_end)
+        };
+        assert_eq!(result((0, 1)), Err(RegionEditRefusal::TouchesLeftOutText));
+        assert_eq!(result((0, 3)), Ok(()));
     }
 
     /// Such edits are relayed as they come, so nothing else looks at them.
