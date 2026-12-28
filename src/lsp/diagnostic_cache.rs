@@ -1085,6 +1085,8 @@ impl DiagnosticAggregator {
         diagnostics: Vec<Diagnostic>,
         answer: Option<Arc<Answer>>,
     ) -> bool {
+        // An empty push is the same one whatever text it is for.
+        let answer = answer.filter(|_| !diagnostics.is_empty());
         let mut revisions = self
             .cache_revisions
             .lock()
@@ -1170,7 +1172,7 @@ impl DiagnosticAggregator {
                     && let Some(offset) = regions.get(region_id)
                 {
                     let answer = offset.for_text_of(slot.answer.clone()).answer().cloned();
-                    moved |= !slot.diagnostics.is_empty() && answer != slot.answer;
+                    moved |= answer != slot.answer;
                     slot.answer = answer;
                 }
             }
@@ -4819,6 +4821,18 @@ mod tests {
             "a known lifetime must not re-key an unidentified debt into being \
              clearable"
         );
+    }
+
+    #[test]
+    fn an_empty_push_for_another_text_changes_nothing() {
+        let agg = DiagnosticAggregator::new();
+        let push = |placeholder| {
+            let answer = crate::lsp::bridge::answer_for_test("a    b", 1..5, "${x}", placeholder);
+            let source = DiagnosticSource::Region("r".to_string());
+            agg.record_prepared(&host(), source, "s".into(), None, Vec::new(), Some(answer))
+        };
+        push("_");
+        assert!(!push("__"));
     }
 
     #[test]
