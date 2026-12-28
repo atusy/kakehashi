@@ -84,7 +84,14 @@ pub(crate) fn transform_workspace_edit_into_region(
 
     // Asked before the transform re-keys anything: afterwards the two kinds
     // share the host URI.
-    let one_array = is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]);
+    let arrays = arrays_for(edit, [request_virtual_uri, host_uri.as_str()]);
+    if arrays > 1 && !offset.left_out_text().is_empty() {
+        // A later array counts on what the ones ahead of it did to the line,
+        // and so would the place of the text left out.
+        return Err(RegionEditRefusal::TouchesLeftOutText);
+    }
+    let has_operations = matches!(edit.document_changes, Some(DocumentChanges::Operations(_)));
+    let one_array = arrays == 1 && !has_operations;
     let mut refusal = None;
     let mut place = |edits: &mut dyn Iterator<Item = &mut TextEdit>| {
         let mut edits: Vec<&mut TextEdit> = edits.collect();
@@ -126,9 +133,9 @@ pub(crate) fn transform_workspace_edit_into_region(
     refusal.map_or(Ok(()), Err)
 }
 
-/// Whether `edit` holds a single array of text edits for the document the
-/// `uris` name, and no file operation. An empty array holds none.
-fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
+/// How many arrays of text edits `edit` holds for the document the `uris`
+/// name. An empty array holds none.
+fn arrays_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> usize {
     let holds_edits =
         |uri: &Uri, is_empty: bool| !is_empty && uris.iter().any(|named| uri.as_str() == *named);
     let in_changes = edit
@@ -143,9 +150,17 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
             .iter()
             .filter(|e| holds_edits(&e.text_document.uri, e.edits.is_empty()))
             .count(),
-        Some(DocumentChanges::Operations(_)) => return false,
+        Some(DocumentChanges::Operations(ops)) => ops
+            .iter()
+            .filter(|op| match op {
+                DocumentChangeOperation::Edit(e) => {
+                    holds_edits(&e.text_document.uri, e.edits.is_empty())
+                }
+                DocumentChangeOperation::Op(_) => false,
+            })
+            .count(),
     };
-    in_changes + in_document_changes == 1
+    in_changes + in_document_changes
 }
 
 /// Whether a `WorkspaceEdit` contains at least one actual change.
@@ -536,12 +551,17 @@ pub(crate) fn place_text_edits_in_region<'a>(
     // The edits that make an empty line of a prefix with trailing whitespace,
     // and that prefix without it.
     let mut empty_first_lines = Vec::new();
+    // Only looked at when there is text left out of the region.
+    let mut ranges = Vec::new();
     for e in edits {
         if !range_within_region(&e.range, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
         }
-        if !offset.spares_left_out_text(e) {
-            return Err(RegionEditRefusal::TouchesLeftOutText);
+        if !offset.left_out_text().is_empty() {
+            if !offset.spares_left_out_text(e) {
+                return Err(RegionEditRefusal::TouchesLeftOutText);
+            }
+            ranges.push((e.range.start, e.range.end));
         }
         let (start, end) = (e.range.start, e.range.end);
         let ends_a_line = e.new_text.ends_with(['\n', '\r'])
@@ -563,6 +583,12 @@ pub(crate) fn place_text_edits_in_region<'a>(
             continue;
         }
         touched_lines.push((start.line, end.line, ends_a_line && start == end));
+    }
+    // Overlapping edits are malformed. An editor that applies them all the same
+    // moves the later ones over what is behind them.
+    ranges.sort();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(RegionEditRefusal::TouchesLeftOutText);
     }
     if needs_its_line.is_empty() && empty_first_lines.is_empty() {
         return Ok(());

@@ -1771,8 +1771,8 @@ mod tests {
     #[case::document_changes(false, |uri: String, edit| json!({ "documentChanges": [
         { "textDocument": { "uri": uri, "version": null }, "edits": [edit] }
     ] }))]
-    #[case::two_arrays(false, |uri: String, edit| json!({ "documentChanges": [
-        { "textDocument": { "uri": uri, "version": null }, "edits": [edit] },
+    #[case::beside_a_file_operation(false, |uri: String, edit| json!({ "documentChanges": [
+        { "kind": "create", "uri": "file:///project/new.md" },
         { "textDocument": { "uri": uri, "version": null }, "edits": [edit] }
     ] }))]
     #[case::of_the_host(true, |uri: String, edit| json!({ "changes": { uri: [edit] } }))]

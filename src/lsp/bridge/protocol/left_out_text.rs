@@ -125,14 +125,17 @@ mod tests {
     use super::super::nested_fence;
     use super::super::region_replacement::region_replacement;
     use super::super::translation::translate_virtual_range_to_host;
+    use super::super::virtual_uri::VirtualDocumentUri;
     use super::super::workspace_edit::{
         RegionEditRefusal, place_text_edits_in_region, region_host_end,
+        transform_workspace_edit_into_region,
     };
     use super::*;
     use crate::language::injection::marked_region::marked_region;
     use crate::text::edit::apply_text_edits;
     use proptest::prelude::*;
     use rstest::rstest;
+    use tower_lsp_server::ls_types::{Uri, WorkspaceEdit};
 
     fn edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> TextEdit {
         TextEdit {
@@ -212,6 +215,44 @@ mod tests {
         let edits = [edit((0, 5), (0, 8), ""), edit((0, 10), (0, 11), "")];
         assert_eq!(
             host_after(RECIPE, &edits),
+            Err(RegionEditRefusal::TouchesLeftOutText)
+        );
+    }
+
+    #[rstest]
+    #[case::overlapping([edit((0, 0), (0, 5), "x"), edit((0, 2), (0, 5), "")])]
+    #[case::twice([edit((0, 0), (0, 4), "x"), edit((0, 0), (0, 4), "x")])]
+    fn overlapping_edits_are_refused(#[case] edits: [TextEdit; 2]) {
+        assert_eq!(
+            host_after(RECIPE, &edits),
+            Err(RegionEditRefusal::TouchesLeftOutText)
+        );
+    }
+
+    /// The arrays of a `WorkspaceEdit` apply one after another.
+    #[test]
+    fn an_edit_that_counts_on_an_earlier_array_is_refused() {
+        let (_, region) = marked_region(RECIPE);
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let host: Uri = "file:///Makefile".parse().unwrap();
+        let block = VirtualDocumentUri::new(&host, "test", "region").to_uri_string();
+        let result = |arrays: &[Vec<TextEdit>]| {
+            let changes: Vec<_> = arrays
+                .iter()
+                .map(
+                    |edits| serde_json::json!({ "textDocument": { "uri": block }, "edits": edits }),
+                )
+                .collect();
+            let mut edit: WorkspaceEdit =
+                serde_json::from_value(serde_json::json!({ "documentChanges": changes })).unwrap();
+            transform_workspace_edit_into_region(&mut edit, &block, &host, &offset, region_end)
+        };
+        let shorter = vec![edit((0, 0), (0, 4), "ls")];
+        assert_eq!(result(std::slice::from_ref(&shorter)), Ok(()));
+        assert_eq!(result(&[shorter.clone(), vec![]]), Ok(()));
+        assert_eq!(
+            result(&[shorter, vec![edit((0, 3), (0, 4), "z")]]),
             Err(RegionEditRefusal::TouchesLeftOutText)
         );
     }
