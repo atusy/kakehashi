@@ -36,9 +36,17 @@ fn open_with_edits(host: &str, edits: &Value) -> (LspClient, tempfile::TempDir) 
         json!({
             "processId": std::process::id(),
             "rootUri": null,
-            "capabilities": { "textDocument": { "codeAction": {
-                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } }
-            }}},
+            "capabilities": { "textDocument": {
+                "codeAction": {
+                    "codeActionLiteralSupport": { "codeActionKind": { "valueSet": [] } },
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit"] }
+                },
+                "completion": { "completionItem": {
+                    "resolveSupport": { "properties": ["additionalTextEdits"] }
+                }},
+                "inlayHint": { "resolveSupport": { "properties": ["textEdits"] } }
+            }},
             "initializationOptions": {
                 "autoInstall": false,
                 "languages": { "markdown_inline": {
@@ -100,19 +108,23 @@ fn edit(start: u32, end: u32, new_text: &str) -> Value {
 
 /// What a request brings edits in, and where its answer has them: the label of
 /// the item, if it has several, and the pointer to an edit or an array of them.
+/// A `lazy` item has them once it is resolved.
 const CARRIERS: &[(&str, &str, &str)] = &[
     ("textDocument/formatting", "", ""),
     ("textDocument/rangeFormatting", "", ""),
     ("textDocument/onTypeFormatting", "", ""),
     ("textDocument/rename", "", EDITS_OF_THE_HOST),
     ("textDocument/codeAction", "scripted", EDITS_OF_AN_ACTION),
+    ("textDocument/codeAction", "lazy", EDITS_OF_AN_ACTION),
     ("textDocument/completion", "scripted", "/textEdit"),
     (
         "textDocument/completion",
         "additional",
         "/additionalTextEdits",
     ),
+    ("textDocument/completion", "lazy", "/additionalTextEdits"),
     ("textDocument/inlayHint", "scripted", "/textEdits"),
+    ("textDocument/inlayHint", "lazy", "/textEdits"),
     ("textDocument/colorPresentation", "scripted", "/textEdit"),
 ];
 const EDITS_OF_THE_HOST: &str = "/changes/file:~1~1~1left_out_text.md";
@@ -160,7 +172,20 @@ fn host_after(host: &str, edits: &Value, character: u32) -> (Vec<Option<String>>
                         })
                 })
             };
-            match answer.and_then(|answer| answer.pointer(edits_at)) {
+            let resolved = answer.filter(|_| label == "lazy").map(|item| {
+                let method = match method {
+                    "textDocument/codeAction" => "codeAction/resolve",
+                    "textDocument/completion" => "completionItem/resolve",
+                    _ => "inlayHint/resolve",
+                };
+                // An action whose edit is refused comes back as an error.
+                client.send_request(method, item.clone())["result"].take()
+            });
+            match resolved
+                .as_ref()
+                .or(answer)
+                .and_then(|answer| answer.pointer(edits_at))
+            {
                 None | Some(Value::Null) => None,
                 Some(Value::Array(edits)) if edits.is_empty() => None,
                 Some(Value::Array(edits)) => Some(apply_edits(host, edits)),
@@ -227,4 +252,27 @@ fn a_hover_behind_the_text_left_out_asks_about_what_is_under_the_cursor() {
             "end": { "line": 0, "character": 12 }
         })
     );
+}
+
+#[test]
+fn a_diagnostic_behind_the_text_left_out_is_on_what_it_is_about() {
+    let (mut client, _dir) = open_with_edits(HOST, &json!([edit(9, 11, "")]));
+    let ranges = request_until(
+        &mut client,
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": URI } }),
+        |report| {
+            let items = report["items"]
+                .as_array()
+                .filter(|items| !items.is_empty())?;
+            Some(
+                items
+                    .iter()
+                    .map(|item| item["range"].clone())
+                    .collect::<Vec<_>>(),
+            )
+        },
+    );
+    shutdown_client(&mut client);
+    assert_eq!(ranges, [edit(12, 14, "")["range"].clone()]);
 }

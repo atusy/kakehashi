@@ -2835,6 +2835,49 @@ mod tests {
         assert_eq!(ids(resolve(&new_query)), current);
     }
 
+    /// A combined pattern that matches once maps like any other.
+    #[rstest::rstest]
+    #[case::one_match("")]
+    #[case::one_match_of_a_combined_pattern("(#set! injection.combined)")]
+    fn resolving_records_the_text_left_out(#[case] combined: &str) {
+        use crate::language::injection::marked_region::marked_region;
+
+        let mut parser = create_rust_parser();
+        // The string's content is a child of it.
+        let (text, expected) = marked_region("fn f() { «\"‹<div>›\"» }");
+        let tree = parse_rust_code(&mut parser, &text);
+        let query = Query::new(
+            &tree_sitter_rust::LANGUAGE.into(),
+            &format!(
+                r#"((string_literal) @injection.content
+                    (#set! injection.language "html") {combined})"#
+            ),
+        )
+        .expect("valid query");
+        let (coordinator, tracker) = (test_coordinator(), NodeTracker::new());
+        let uri = test_uri("left_out");
+
+        let all =
+            InjectionResolver::resolve_all(&coordinator, &tracker, &uri, &tree, &text, &query, 0);
+        let by_id = InjectionResolver::resolve_by_region_ids(
+            &coordinator,
+            &tracker,
+            &uri,
+            &tree,
+            &text,
+            &query,
+            &[all[0].region.region_id.as_str()],
+            0,
+        );
+        for resolved in all.iter().chain(by_id.iter().flatten()) {
+            assert_eq!(resolved.virtual_content, expected.virtual_content);
+            assert_eq!(resolved.line_column_offsets, expected.line_column_offsets);
+            assert_eq!(resolved.left_out, expected.left_out);
+            assert!(resolved.contiguous);
+        }
+        assert_eq!(expected.left_out.len(), 1);
+    }
+
     #[test]
     fn resolve_all_combines_regions_marked_combined() {
         let mut parser = create_rust_parser();

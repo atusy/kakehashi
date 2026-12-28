@@ -114,6 +114,7 @@ fn transform_folding_range_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -256,5 +257,17 @@ mod tests {
             u32::MAX,
             "Overflow should saturate at u32::MAX, not panic"
         );
+    }
+
+    #[test]
+    fn a_fold_beside_text_left_out_covers_what_the_server_folds() {
+        let (_, region) = marked_region("«a ‹$x› (b)‹$y›c»");
+        let offset = RegionOffset::of(&region);
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 2, "endLine": 0, "endCharacter": 6 }
+        ] });
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].start_character, Some(4));
+        assert_eq!(ranges[0].end_character, Some(8));
     }
 }

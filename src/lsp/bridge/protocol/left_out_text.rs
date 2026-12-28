@@ -173,6 +173,8 @@ mod tests {
     #[case::up_to_it(RECIPE, (0, 4), (0, 6), " ", "a:\n\techo $(T)  y  z\n")]
     #[case::from_it_on(RECIPE, (0, 6), (0, 8), " ", "a:\n\techo  $(T) y  z\n")]
     #[case::a_word_ahead("«foo‹$x› b»", (0, 0), (0, 3), "qux", "qux$x b")]
+    #[case::between_two("«a ‹$x› bb ‹$y› c»", (0, 3), (0, 5), "dd", "a $x dd $y c")]
+    #[case::lines_ahead("''«\na\nb\nc ‹$x›»''", (1, 0), (2, 1), "d\ne", "''\nd\ne\nc $x''")]
     #[case::a_word_behind("«a ‹$x›foo»", (0, 2), (0, 5), "qux", "a $xqux")]
     #[case::inserted_ahead_of_one_behind_all("«cd fo‹$x›»", (0, 5), (0, 5), "o", "cd foo$x")]
     #[case::on_a_line_without_one("''«\n a ‹$x› b\n  c»''", (2, 0), (2, 2), "", "''\n a $x b\nc''")]
@@ -281,13 +283,19 @@ mod tests {
         );
     }
 
-    /// A region of a few lines, and the texts left out of it: `①` to `⑪`,
-    /// in order, which nothing else has.
+    /// Characters that nothing but text left out has, the last one whitespace.
+    fn is_left_out(c: char) -> bool {
+        ('①'..='⑪').contains(&c) || c == '🄰' || c == '\u{2003}'
+    }
+
+    /// A region of a few lines, and the texts left out of it, in order.
     fn marked_text() -> impl Strategy<Value = String> {
+        let own = |text| Ok::<_, [&str; 2]>(text);
         let piece = prop_oneof![
-            4 => prop::sample::select(vec!["a", "é𠮷", " ", "  ", "\t", "b c"]).prop_map(Some),
-            1 => prop::sample::select(vec!["\n", "\r\n"]).prop_map(Some),
-            3 => Just(None),
+            4 => prop::sample::select(vec!["a", "é𠮷", " ", "  ", "\t", "b c"]).prop_map(own),
+            1 => prop::sample::select(vec!["\n", "\r\n"]).prop_map(own),
+            3 => prop::sample::select(vec![["", ""], ["", "🄰"], ["\u{2003}", ""], ["", "\u{2003}"]])
+                .prop_map(Err),
         ];
         (
             prop::sample::select(vec!["", "x\n\t", "é = ''"]),
@@ -295,14 +303,14 @@ mod tests {
             prop::sample::select(vec!["", "\n", "''; y\n"]),
         )
             .prop_map(|(ahead, pieces, behind)| {
-                let mut left_out = '①'..='⑪';
+                let mut numbers = '①'..='⑪';
                 let mut marked = format!("{ahead}«");
                 for piece in pieces {
                     match piece {
-                        Some(text) => marked.push_str(text),
-                        None => {
-                            let c = left_out.next().expect("no more than eleven pieces");
-                            marked.push_str(&format!("‹{c}›"));
+                        Ok(text) => marked.push_str(text),
+                        Err([before, after]) => {
+                            let number = numbers.next().expect("no more than eleven pieces");
+                            marked.push_str(&format!("‹{before}{number}{after}›"));
                         }
                     }
                 }
@@ -310,23 +318,62 @@ mod tests {
             })
     }
 
-    fn is_left_out(c: char) -> bool {
-        ('①'..='⑪').contains(&c)
+    /// Where an edit starts, by place in the text, how many places it covers
+    /// and its new text.
+    type Cut = (prop::sample::Index, usize, String);
+
+    fn cuts() -> impl Strategy<Value = Vec<Cut>> {
+        prop::collection::vec(
+            (any::<prop::sample::Index>(), 0usize..4, "[ab \n]{0,3}"),
+            1..4,
+        )
+    }
+
+    /// The `cuts` that do not overlap an earlier one, as edits of `text`.
+    fn edits_of(text: &str, mut cuts: Vec<Cut>) -> Vec<TextEdit> {
+        let places: Vec<usize> = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain([text.len()])
+            .filter(|&at| !(text[..at].ends_with('\r') && text[at..].starts_with('\n')))
+            .collect();
+        let mapper = crate::text::PositionMapper::new(text);
+        let position = |place: usize| mapper.byte_to_position(places[place]).unwrap();
+        cuts.sort_by_key(|(start, ..)| start.index(places.len()));
+        let mut covered_until = 0;
+        let mut edits = Vec::new();
+        for (start, length, new_text) in cuts {
+            let start = start.index(places.len());
+            if start < covered_until {
+                continue;
+            }
+            let end = (start + length).min(places.len() - 1);
+            covered_until = end + 1;
+            edits.push(TextEdit {
+                range: Range::new(position(start), position(end)),
+                new_text,
+            });
+        }
+        edits
     }
 
     fn left_out(host: &str) -> String {
         host.chars().filter(|c| is_left_out(*c)).collect()
     }
 
-    /// What stands on the two sides of each text left out. The start of the host
-    /// is that of a line, as behind a line break.
+    /// What stands on the two sides of each character left out. The start of the
+    /// host is that of a line, as behind a line break. Beside whitespace only
+    /// a line break matters.
     fn neighbours(host: &str) -> Vec<Option<Beside>> {
         let chars: Vec<char> = host.chars().collect();
         let mut kinds = Vec::new();
-        for (index, _) in chars.iter().enumerate().filter(|(_, c)| is_left_out(**c)) {
+        for (index, own) in chars.iter().enumerate().filter(|(_, c)| is_left_out(**c)) {
             let ahead = Some(index.checked_sub(1).map_or('\n', |index| chars[index]));
             let behind = chars.get(index + 1).copied();
-            kinds.extend([ahead, behind].map(|c| c.map(Beside::of)));
+            kinds.extend([ahead, behind].map(|c| {
+                c.map(Beside::of)
+                    .filter(|kind| !own.is_whitespace() || *kind == Beside::LineBreak)
+            }));
         }
         kinds
     }
@@ -336,51 +383,38 @@ mod tests {
 
         /// Whatever edits a server sends, the text left out is in the host
         /// afterwards, unchanged and in order, and between the same texts as
-        /// far as the server can have meant them.
+        /// far as the server can have meant them. Only edits at such a text are
+        /// refused for it.
         #[test]
         fn placed_edits_do_in_the_host_what_they_do_in_the_region(
             marked in marked_text(),
-            cuts in prop::collection::vec((any::<prop::sample::Index>(), 0usize..4, "[ab \n]{0,3}"), 1..4),
+            cuts in cuts(),
         ) {
             let (host, region) = marked_region(&marked);
             let text = &region.virtual_content;
             prop_assume!(region.contiguous && !text.is_empty());
-            let places: Vec<usize> = text
-                .char_indices()
-                .map(|(at, _)| at)
-                .chain([text.len()])
-                .filter(|&at| !(text[..at].ends_with('\r') && text[at..].starts_with('\n')))
-                .collect();
-            let mapper = crate::text::PositionMapper::new(text);
-            let mut covered_until = 0;
-            let mut starts: Vec<_> = cuts
-                .iter()
-                .map(|(start, length, new_text)| (start.index(places.len()), length, new_text))
-                .collect();
-            starts.sort();
-            let mut edits = Vec::new();
-            for (start, length, new_text) in starts {
-                if start < covered_until {
-                    continue;
+            let edits = edits_of(text, cuts);
+            match host_after(&marked, &edits) {
+                Ok(after) => {
+                    prop_assert_eq!(left_out(&after), left_out(&host));
+                    prop_assert_eq!(neighbours(&after), neighbours(&host));
+                    let range = region.region.byte_range.clone();
+                    let shown: String = after[range.start..after.len() - (host.len() - range.end)]
+                        .chars()
+                        .filter(|c| !is_left_out(*c))
+                        .collect();
+                    prop_assert_eq!(shown, apply_text_edits(text, &edits));
                 }
-                let end = (start + length).min(places.len() - 1);
-                covered_until = end + 1;
-                let position = |place: usize| mapper.byte_to_position(places[place]).unwrap();
-                edits.push(TextEdit {
-                    range: Range::new(position(start), position(end)),
-                    new_text: new_text.clone(),
-                });
-            }
-
-            if let Ok(after) = host_after(&marked, &edits) {
-                prop_assert_eq!(left_out(&after), left_out(&host));
-                prop_assert_eq!(neighbours(&after), neighbours(&host));
-                let range = region.region.byte_range.clone();
-                let shown: String = after[range.start..after.len() - (host.len() - range.end)]
-                    .chars()
-                    .filter(|c| !is_left_out(*c))
-                    .collect();
-                prop_assert_eq!(shown, apply_text_edits(text, &edits));
+                Err(RegionEditRefusal::TouchesLeftOutText) => {
+                    let is_touched = region.left_out.iter().any(|left_out| {
+                        let place = Position::new(left_out.line, left_out.character);
+                        edits
+                            .iter()
+                            .any(|e| (e.range.start..=e.range.end).contains(&place))
+                    });
+                    prop_assert!(is_touched, "{:?} of {:?}", edits, region.left_out);
+                }
+                Err(_) => {}
             }
         }
 
@@ -398,17 +432,20 @@ mod tests {
             }
         }
 
-        /// The same for a pipeline's answer, one text for the whole region.
+        /// The same for a pipeline's answer, one text for the whole region. But
+        /// text that ends in whitespace and opens a line is a prefix, which an
+        /// empty line gets without that.
         #[test]
-        fn a_replaced_region_keeps_the_text_left_out(
-            marked in marked_text(),
-            formatted in "[ab \n]{0,8}",
-        ) {
+        fn a_replaced_region_keeps_the_text_left_out(marked in marked_text(), cuts in cuts()) {
             let (host, region) = marked_region(&marked);
-            prop_assume!(region.contiguous);
+            let text = &region.virtual_content;
+            prop_assume!(region.contiguous && !text.is_empty());
+            let formatted = apply_text_edits(text, &edits_of(text, cuts));
             if let Ok(Some(edit)) = region_replacement(&host, &region, &formatted) {
                 let is_emptied = edit.new_text.is_empty();
-                let after = apply_text_edits(&host, &[edit]);
+                let trim_lines = |text: &str| text.replace("\u{2003}\r", "\r").replace("\u{2003}\n", "\n");
+                let after = trim_lines(&apply_text_edits(&host, &[edit]));
+                let host = trim_lines(&host);
                 prop_assert_eq!(left_out(&after), left_out(&host));
                 if !is_emptied {
                     prop_assert_eq!(neighbours(&after), neighbours(&host));

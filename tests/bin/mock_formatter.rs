@@ -20,8 +20,10 @@
 //! - `scripted` — answers every request that can bring edits with those of its
 //!   second argument, a JSON `TextEdit[]`: formatting (full, range, on type),
 //!   rename, code actions, completion (the first as the item's own, all of them
-//!   as its additional ones), inlay hints and colour presentations. Hover echoes
-//!   the position it was asked at, and a range of one character there. Used by
+//!   as its additional ones), inlay hints and colour presentations. Code actions,
+//!   completion and inlay hints also bring a `lazy` item that gets them only when
+//!   resolved. Hover echoes the position it was asked at, and a range of one
+//!   character there; a diagnostic is on the range of the first edit. Used by
 //!   `tests/e2e/e2e_left_out_text.rs`.
 //! - `range-upper` — advertises ONLY `documentRangeFormattingProvider`;
 //!   uppercases the text. Exercises the pipeline's capability-based
@@ -388,9 +390,12 @@ fn main() {
                         "documentRangeFormattingProvider": true,
                         "documentOnTypeFormattingProvider": { "firstTriggerCharacter": ";" },
                         "renameProvider": true,
-                        "codeActionProvider": true,
-                        "completionProvider": {},
-                        "inlayHintProvider": true,
+                        "codeActionProvider": { "resolveProvider": true },
+                        "completionProvider": { "resolveProvider": true },
+                        "inlayHintProvider": { "resolveProvider": true },
+                        "diagnosticProvider": {
+                            "interFileDependencies": false, "workspaceDiagnostics": false
+                        },
                         "colorProvider": true,
                         "hoverProvider": true,
                         "textDocumentSync": 1
@@ -2984,19 +2989,47 @@ fn scripted_answer(method: &str, message: &Value) -> Option<Value> {
         | "textDocument/rangeFormatting"
         | "textDocument/onTypeFormatting" => edits,
         "textDocument/rename" => workspace_edit(),
-        "textDocument/codeAction" => json!([{ "title": "scripted", "edit": workspace_edit() }]),
+        "textDocument/codeAction" => json!([
+            { "title": "scripted", "edit": workspace_edit() },
+            { "title": "lazy", "data": uri },
+        ]),
+        "codeAction/resolve" => {
+            let mut action = message["params"].clone();
+            if let Some(uri) = action["data"].as_str() {
+                action["edit"] = json!({ "changes": { uri: edits } });
+            }
+            action
+        }
         "textDocument/completion" => json!([{
             "label": "scripted",
             "textEdit": edits[0],
         }, {
             "label": "additional",
             "additionalTextEdits": edits,
+        }, {
+            "label": "lazy",
+            "data": "additionalTextEdits",
         }]),
+        "completionItem/resolve" | "inlayHint/resolve" => {
+            let mut item = message["params"].clone();
+            if let Some(field) = item["data"].as_str().map(str::to_owned) {
+                item[field] = edits;
+            }
+            item
+        }
         "textDocument/inlayHint" => json!([{
             "position": edits[0]["range"]["start"],
             "label": "scripted",
             "textEdits": edits,
+        }, {
+            "position": { "line": 0, "character": 0 },
+            "label": "lazy",
+            "data": "textEdits",
         }]),
+        "textDocument/diagnostic" => json!({
+            "kind": "full",
+            "items": [{ "range": edits[0]["range"], "message": "scripted" }],
+        }),
         "textDocument/colorPresentation" => json!([{
             "label": "scripted",
             "textEdit": edits[0],
