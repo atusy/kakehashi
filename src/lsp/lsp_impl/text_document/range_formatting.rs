@@ -469,8 +469,12 @@ fn clip_request_to_region(
 
 /// Whether the host's `range`, clipped to `region`, has any of the text that the
 /// server sees in it: not only host text left out of it, be that inside a line
-/// or behind the region's last text.
+/// or behind the region's last text. Where such text moves the region's lines
+/// that cannot be told, and it is taken to have some.
 fn selects_text_of(region: &ResolvedInjection, range: Range) -> bool {
+    if region.skips_lines {
+        return true;
+    }
     let offset = RegionOffset::of(region);
     range.start < region_host_end(&region.virtual_content, &offset) && !offset.has_nothing_in(range)
 }
@@ -556,6 +560,7 @@ mod tests {
     #[case::text_left_out_at_the_end("«echo ‹$(T)›»", pos_range(0, 5, 0, 9), false)]
     #[case::text_left_out_on_a_last_line_of_its_own("«echo\n‹$(T)›»", pos_range(1, 0, 1, 4), false)]
     #[case::text_up_to_there("«echo\n‹$(T)›»", pos_range(0, 4, 1, 4), true)]
+    #[case::text_behind_a_line_break_left_out("«echo ‹$(T\nU)› y»", pos_range(1, 3, 1, 4), true)]
     #[case::all_of_a_region("''«echo»''", pos_range(0, 2, 0, 6), true)]
     fn a_selection_of_text_left_out_alone_is_none_of_the_region(
         #[case] marked: &str,
