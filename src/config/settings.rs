@@ -39,8 +39,8 @@ pub(crate) const LANGUAGES_WILDCARD: &str = "*";
 pub(crate) const BRIDGE_ROUTING_METHOD: &str = "kakehashi/bridge/routing";
 
 /// The request that asks a peer how other servers are to see a block
-/// (virtual-document-prepare). The first server its `priorities` name is the
-/// peer. It inherits nothing from the `"_"` method wildcard either: servers
+/// (virtual-document-prepare-protocol). The peer is the first server its
+/// `priorities` name that serves the block's language. It inherits nothing from the `"_"` method wildcard either: servers
 /// are listed there to answer the editor.
 pub(crate) const VIRTUAL_DOCUMENT_PREPARE_METHOD: &str = "kakehashi/virtualDocument/prepare";
 

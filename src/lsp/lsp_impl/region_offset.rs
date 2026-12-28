@@ -156,6 +156,8 @@ impl Kakehashi {
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was
     /// deliberately produced would leave those items permanently unresolved.
+    /// Only those of a block that a peer changed stay so: the item does not say
+    /// which text of the block it was made for.
     pub(super) async fn region_is_fresh(
         &self,
         host_uri: &str,
@@ -174,8 +176,7 @@ impl Kakehashi {
         if !self.host_incarnation_is_current(&host_url, incarnation) {
             return false;
         }
-        // The server may have the block as a peer changed it now, while the item
-        // was made for the block itself, or the other way round.
+        // Also refuses items made for the present answer, see above.
         if self.bridge.pool().may_be_changed(&host_url, region_id) {
             return false;
         }

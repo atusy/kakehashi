@@ -380,7 +380,7 @@ impl LanguageServerPool {
                     })
             })
         };
-        // Those that wait for their peer hold up no others.
+        // Those that wait for their peer hold up none that need not.
         let (pending, settled): (Vec<_>, Vec<_>) = injections.into_iter().partition(|injection| {
             injection
                 .question
@@ -396,8 +396,8 @@ impl LanguageServerPool {
                         crate::cancel::CancelToken::default(),
                         Some(prepared),
                     )),
-                    // Without a text there is nothing to open. If the block
-                    // changed, that is for the pass that saw it change.
+                    // Without a text there is nothing to open. If the question
+                    // was replaced, the pass that asked it is run again.
                     Err(_) => {
                         enqueued_all &= question.has_failed();
                         continue;

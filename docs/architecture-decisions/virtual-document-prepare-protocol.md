@@ -67,11 +67,14 @@ type VirtualDocumentPrepareResult = {
 
 - `null` leaves the block as it is.
 - `changes` are relative to their segment, and may only delete: whitespace that
-  begins a line, or whole blank lines at the start or the end of the block.
+  begins a line, or whole blank lines at the start or the end of the block. Blank
+  lines at the end go only together with the indentation of the last line. A blank
+  line beside a gap that starts or ends a line is inside the block, and stays.
 - `content` of a gap replaces its mask by any text. Without it the mask stays.
-- An answer that would join a CR and a LF into one line break, or split a CRLF, is
-  invalid: positions could not be translated.
-- Any other answer is invalid as well.
+- An answer that would join a CR and a LF into one line break is invalid, as is a
+  change that splits a CRLF: positions could not be translated.
+- An answer with other segments or other changes is invalid as well. Fields that are
+  not listed here are ignored.
 
 ### What servers get
 
@@ -84,7 +87,8 @@ type VirtualDocumentPrepareResult = {
   `ContentModified` or `ServerCancelled`, the next edit of the host asks again.
 - A request of the editor waits up to 5 seconds for the answer. A server's command
   that follows an edit waits for it within the time it waits for any edit.
-- A save that comes while the peer works is not passed on.
+- A save that comes while the peer works, or that an edit overtakes, is not passed
+  on.
 
 ### What comes back
 
@@ -129,7 +133,8 @@ and to `workspace/applyEdit`.
 - **Any server that advertises the method is the peer.** Not chosen: the first
   document of each language would wait for all servers to start, and answers
   would have to be withdrawn whenever a server comes or goes. Now a misspelt name
-  leaves blocks unsent, with a warning.
+  leaves blocks unsent, with a warning, unless a server named beside it serves the
+  language.
 - **Send the block as it is when the peer fails.** Not chosen: the false errors
   would come and go with the peer.
 - **Prepare every block at once.** Put off: blocks without gaps have completion,
@@ -161,4 +166,9 @@ and to `workspace/applyEdit`.
   the block's own text: an interpolation that begins a host line, or a prefix such
   as `> `. A line that begins with one reaches servers without it, as before.
 - After a failure that may pass, only an edit asks again.
+- A request gives up on a peer that takes more than 5 seconds to start. Servers then
+  get the block once it is up, but diagnostics that are pulled are asked for again
+  only after an edit or a save.
+- If new settings change an answer that servers already have, those that no request
+  asks get the new one with the next edit.
 - The closed methods are to be opened one by one, once edits are translated.

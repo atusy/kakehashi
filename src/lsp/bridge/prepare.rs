@@ -64,7 +64,8 @@ impl Stamp {
 pub(crate) enum Peer {
     /// Nobody is named: servers get the blocks as they are.
     Nobody,
-    /// Only servers are named that cannot be started.
+    /// No server is named that serves the language, and this one is unknown or
+    /// disabled.
     Missing(String),
     Server(ResolvedServerConfig),
 }
@@ -118,8 +119,8 @@ enum State {
     /// `None` if the servers get the block as it is.
     Ready(Option<Arc<Answer>>),
     Failed {
-        /// The peer gave no answer, so the next edit asks again. An answer that
-        /// is an error or not valid stands for its key.
+        /// The peer gave no answer, or one that says to ask again, which the next
+        /// edit does. Any other failure stands for its key.
         unanswered: bool,
     },
     /// Another question took the slot, or the block is gone.
@@ -358,7 +359,7 @@ impl Drop for Unanswered<'_> {
     }
 }
 
-/// Why there is no answer, and whether the peer gave one at all.
+/// Why there is no answer, and [`State::Failed::unanswered`].
 struct Failure {
     reason: String,
     unanswered: bool,
@@ -825,7 +826,7 @@ mod tests {
                 .await
         }
 
-        /// The version of the text last sent, and whether it is `text`.
+        /// The record of the text last sent.
         fn sent(&self) -> Option<crate::lsp::bridge::SentContent> {
             self.pool.last_sent(
                 &self.virtual_uri.to_uri_string(),

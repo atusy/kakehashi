@@ -30,7 +30,8 @@ impl LanguageServerPool {
     /// injections that haven't been opened yet (`didOpen` happens on
     /// their first request). Uses full content sync for simplicity. Returns
     /// false if any attempted enqueue fails, leaving its sent fingerprint old
-    /// so a synchronization waiter can retry.
+    /// so a synchronization waiter can retry, or if a peer was asked about a
+    /// block meanwhile, whose text this pass then has not sent.
     ///
     /// Notifications go through `send_notification()` (single writer task,
     /// ls-bridge-message-ordering) for FIFO order — fire-and-forget but no reordering.

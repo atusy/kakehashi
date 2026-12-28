@@ -743,8 +743,8 @@ impl DocumentTracker {
     /// [`Self::record_sent_content_fingerprint`] only after the `didChange` is
     /// confirmed enqueued, keeping "fingerprint set ⟺ content sent". `None` is also
     /// returned when the document isn't registered for this connection (as for
-    /// `increment`). If only the answer the content comes from is another one,
-    /// nothing is sent either, but the record takes the new one.
+    /// `increment`). If the content comes from another answer than before, and
+    /// reads the same, nothing is sent either, but the record takes the new one.
     pub(super) async fn increment_version_if_content_changed<'a>(
         &self,
         virtual_uri: &VirtualDocumentUri,

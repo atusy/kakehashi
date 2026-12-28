@@ -104,8 +104,8 @@ pub(crate) struct SlotEntry {
     /// slots, never a live restart's (#469).
     pub(crate) connection_id: Option<ProgressConnectionId>,
     /// What a peer had made of the region for these diagnostics, if it changed
-    /// it: their positions are in that text. An edit since then moves them no
-    /// more than it moves those of a region without a peer.
+    /// it: their positions are in that text. See [`RegionOffset::for_text_of`]
+    /// for edits since then.
     pub(crate) answer: Option<Arc<Answer>>,
 }
 
