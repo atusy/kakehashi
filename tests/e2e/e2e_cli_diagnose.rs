@@ -8,23 +8,14 @@
 //! stdout/stderr split, stdin mode, and the broken-server error path.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 
 /// Shared persistent data dir with markdown/lua parsers preinstalled (same one
 /// the rest of the e2e suite uses). Treated as read-only after install so
 /// concurrent test processes can share it.
 fn data_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = kakehashi::install::test_support::test_data_dir_path();
-        std::fs::create_dir_all(&dir).expect("create shared test data dir");
-        kakehashi::install::test_support::ensure_test_languages_installed(&dir)
-            .expect("install test parsers into the shared data dir");
-        dir
-    })
-    .as_path()
+    kakehashi::install::test_support::installed_test_data_dir()
 }
 
 /// Workspace config bridging lua injections to the mock diagnostics server.

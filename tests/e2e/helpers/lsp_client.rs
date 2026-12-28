@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 /// (already gitignored). Parser/query installs persist across runs to
 /// avoid re-downloading.
 ///
-/// The expensive, idempotent setup (dir creation + parser/query install) is
-/// cached once per process via `OnceLock`. The directory is treated as
+/// The expensive, idempotent setup (dir creation + parser/query install) runs
+/// once per process. The directory is treated as
 /// read-only after install, which is what lets independent test processes —
 /// and parallel spawns within one process — share it without isolation.
 ///
@@ -29,21 +29,7 @@ use std::time::{Duration, Instant};
 /// path — the binary itself runs without `cfg(test)`, so it cannot
 /// auto-redirect like lib unit tests do.
 pub(crate) fn test_data_dir() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        // Shares the same path and install logic as the lib-side
-        // `kakehashi::install::test_data_dir` so unit tests and
-        // E2E-spawned binaries reuse one cached parser/query install.
-        let dir = kakehashi::install::test_support::test_data_dir_path();
-        // Fail fast with a clear message on a broken setup (permissions, disk
-        // full, corrupt cache) rather than letting every later test fail with a
-        // murky downstream error. Matches the CLI helpers' `data_dir()`.
-        std::fs::create_dir_all(&dir).expect("create shared test data dir");
-        kakehashi::install::test_support::ensure_test_languages_installed(&dir)
-            .expect("install test parsers/queries into the shared data dir");
-        dir
-    })
-    .as_path()
+    kakehashi::install::test_support::installed_test_data_dir()
 }
 
 /// Empty `XDG_CONFIG_HOME` for the spawned server, so it never reads the
