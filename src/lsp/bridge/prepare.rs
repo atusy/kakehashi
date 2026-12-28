@@ -1092,6 +1092,21 @@ mod tests {
         assert!(made_from().is_some_and(|answer| answer.is_some()));
         bench.pool.replace_process_for_test(key).await;
         assert_eq!(made_from(), None);
+
+        // Nor does it cost the new process what is known of its texts.
+        let push = |generation, version| {
+            let directory = &bench.pool.peer_directory;
+            directory.push_made_from(&uri, key, generation, Some(version))
+        };
+        let current = bench.pool.document_connection_generation(key);
+        bench.request("a", Some(&question), false).await.unwrap();
+        let first = push(current, 1);
+        assert!(first.as_ref().is_some_and(|answer| answer.is_some()));
+        let next = bench.ask("b", &peer(), stamp(2)).unwrap();
+        next.settle(answered("b"));
+        bench.request("b", Some(&next), false).await.unwrap();
+        assert_eq!(push(generation, 9), None);
+        assert_eq!(push(current, 1), first);
     }
 
     #[tokio::test]
