@@ -1110,6 +1110,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_block_the_peer_is_slow_with_holds_up_the_open_of_no_other() {
+        const OTHER: &str = "01JPMQ8ZYYQA1W3AVPW4JDRZFS";
+        let bench = Bench::new().await;
+        // It never gets ready.
+        let silent = Peer::Server(ResolvedServerConfig {
+            server_name: "silent".to_string(),
+            config: Arc::new(crate::lsp::bridge::pool::test_helpers::devnull_config()),
+        });
+        let injections = [REGION, OTHER].map(|region_id| {
+            let block = Block {
+                host_uri: &bench.host_uri,
+                host_language: "nix",
+                host_text: "a${x}",
+                language: "bash",
+                region_id,
+                virtual_text: &as_it_is("a"),
+                gaps: &[],
+            };
+            BridgeInjection {
+                question: bench.pool.ask_to_prepare(&block, &silent, stamp(1)),
+                language: "bash".to_string(),
+                region_id: region_id.to_string(),
+                content: as_it_is("a"),
+            }
+        });
+        let second = injections[1].question.clone().expect("a peer");
+        let host_uri = url_to_uri(&bench.host_uri);
+        let other = VirtualDocumentUri::new(&host_uri, "bash", OTHER);
+        let config = crate::lsp::bridge::pool::test_helpers::devnull_config();
+        let expect = crate::lsp::bridge::OpenExpectation {
+            incarnation: 1,
+            connection: Some(bench.handle.key()),
+            expected_connection: None,
+            revision: None,
+        };
+        let open = bench.pool.eager_open_virtual_documents(
+            "server",
+            &config,
+            &bench.host_uri,
+            &host_uri,
+            expect,
+            injections.into(),
+        );
+        let opened = async {
+            tokio::task::yield_now().await;
+            second.settle(answered("a"));
+            let key = bench.handle.key();
+            while !bench.pool.is_document_opened_on_connection(&other, key) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        };
+        tokio::select! {
+            _ = open => panic!("the first is still with the peer"),
+            () = opened => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("not opened"),
+        }
+    }
+
+    #[tokio::test]
     async fn blocks_that_wait_for_the_peer_are_waited_for() {
         let pool = LanguageServerPool::new();
         let first = pool.prepared_block_underway();

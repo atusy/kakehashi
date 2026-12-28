@@ -14,6 +14,7 @@ use super::super::pool::{
 };
 use super::super::protocol::VirtualDocumentUri;
 use super::super::protocol::{RoutingLanguageServer, RoutingParams, RoutingTextDocument};
+use futures::{StreamExt, stream::FuturesUnordered};
 
 /// Whether an eager open did what the caller asked for.
 ///
@@ -215,7 +216,7 @@ impl LanguageServerPool {
         host_uri: &url::Url,
         host_uri_lsp: &tower_lsp_server::ls_types::Uri,
         expect: OpenExpectation<'_>,
-        mut injections: Vec<crate::lsp::bridge::coordinator::BridgeInjection>,
+        injections: Vec<crate::lsp::bridge::coordinator::BridgeInjection>,
     ) -> OpenOutcome {
         let OpenExpectation {
             incarnation: expected_incarnation,
@@ -380,26 +381,32 @@ impl LanguageServerPool {
                     })
             })
         };
-        // Those that wait for their peer hold up none that need not.
-        injections.sort_by_cached_key(|it| it.question.as_ref().is_some_and(|it| it.is_pending()));
-        for injection in injections {
-            // Before any lock is taken, because an edit needs those.
-            let prepared_text = match &injection.question {
-                Some(question) => match question.prepared().await {
-                    Ok(prepared) => Some(RequestText::prepared(
-                        injection.content.as_str().into(),
-                        crate::cancel::CancelToken::default(),
-                        Some(prepared),
-                    )),
-                    // Without a text there is nothing to open. If the question
-                    // was replaced, the pass that asked it is run again.
-                    Err(_) => {
-                        enqueued_all &= question.has_failed();
-                        continue;
-                    }
-                },
-                None => None,
+        // Waited for before any lock is taken, because an edit needs those, and side
+        // by side, so that a block the peer is slow with holds up no other.
+        let mut prepared: FuturesUnordered<_> = injections
+            .into_iter()
+            .map(|injection| async move {
+                let prepared = match &injection.question {
+                    Some(question) => Some(question.prepared().await),
+                    None => None,
+                };
+                (injection, prepared.transpose())
+            })
+            .collect();
+        while let Some((injection, prepared)) = prepared.next().await {
+            let Ok(prepared) = prepared else {
+                // Without a text there is nothing to open. If the question was
+                // replaced, the pass that asked it is run again.
+                enqueued_all &= injection.question.is_some_and(|it| it.has_failed());
+                continue;
             };
+            let prepared_text = prepared.map(|prepared| {
+                RequestText::prepared(
+                    injection.content.as_str().into(),
+                    crate::cancel::CancelToken::default(),
+                    Some(prepared),
+                )
+            });
             // Hold the host cache guard through didOpen. didClose/reopen replaces
             // this entry, so it either linearizes after this open (and closes the
             // tracked virtual document) or wins first and makes this stale batch
