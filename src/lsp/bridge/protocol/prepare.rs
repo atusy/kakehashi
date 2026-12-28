@@ -471,10 +471,6 @@ impl Answer {
     /// Whether a V position has none in P: it is strictly inside a gap, or on
     /// text the peer deleted. Where deleted text ends, the text behind it
     /// starts, and that has one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used once requests ask about prepared blocks")
-    )]
     pub(crate) fn is_hidden(&self, position: Position) -> bool {
         let offset = self.virtual_lines.offset_clamped(position);
         self.offset_in_removed_lines(offset)

@@ -15,7 +15,7 @@ use crate::config::settings::{
     ResolvedLayerConfig,
 };
 use crate::language::injection::ResolvedInjection;
-use crate::lsp::bridge::{ResolvedServerConfig, UpstreamId, workspace_edit_has_effect};
+use crate::lsp::bridge::{Block, ResolvedServerConfig, UpstreamId, workspace_edit_has_effect};
 use crate::lsp::request_id::{CancelReceiver, CancelSubscriptionGuard, current_upstream_id};
 use crate::text::PositionMapper;
 
@@ -174,6 +174,10 @@ pub(crate) struct DocumentRequestContext {
     /// read from; what [`RequestText`](crate::lsp::bridge::RequestText) carries
     /// to the servers.
     pub(crate) superseded: crate::cancel::CancelToken,
+    /// What a peer was asked about `resolved`, if it prepares the region. Asked
+    /// when the context is made, so that a request over many regions has asked
+    /// about all before it waits for any.
+    pub(crate) question: Option<std::sync::Arc<crate::lsp::bridge::Question>>,
     /// The region's end-of-content in host coordinates, when the producing
     /// path already derived it (the position/range preamble derives it for
     /// the bounds precheck). `None` on paths that never need it (diagnostics,
@@ -279,6 +283,8 @@ struct PreambleResult {
     region_end: Position,
     incarnation: u64,
     content_version: u64,
+    /// The languages generation from before the region was resolved.
+    languages: u64,
     /// See [`DocumentRequestContext::superseded`].
     superseded: crate::cancel::CancelToken,
 }
@@ -1032,6 +1038,7 @@ impl Kakehashi {
             position.character
         );
 
+        let languages = self.cache.semantic_token_generation();
         // Get document snapshot (minimizes lock duration)
         let snapshot = match self.documents.get(&uri) {
             None => {
@@ -1144,6 +1151,7 @@ impl Kakehashi {
                 host_text: snapshot.text_arc(),
                 incarnation: snapshot.incarnation(),
                 content_version: snapshot.content_version(),
+                languages,
                 superseded: snapshot.superseded(),
             },
             position,
@@ -1333,6 +1341,18 @@ impl Kakehashi {
         );
 
         Some(DocumentRequestContext {
+            question: self.bridge.ask_to_prepare(
+                &self.settings_manager.load_settings_pair(),
+                &Block::of_region(
+                    &preamble.uri,
+                    &preamble.language_name,
+                    &preamble.host_text,
+                    &preamble.resolved,
+                ),
+                preamble.incarnation,
+                preamble.content_version,
+                preamble.languages,
+            ),
             uri: preamble.uri,
             resolved: preamble.resolved,
             host_text: preamble.host_text,
@@ -1964,6 +1984,7 @@ impl Kakehashi {
                 upstream_request_id: upstream_request_id.clone(),
                 host_text: snapshot.text_arc(),
                 incarnation: snapshot.incarnation(),
+                languages: generation,
                 content_version: snapshot.content_version(),
                 superseded: snapshot.superseded(),
             };

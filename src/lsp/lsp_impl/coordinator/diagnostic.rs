@@ -2,7 +2,7 @@ use crate::config::settings::ResolvedAggregationConfig;
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::aggregation::server::{expand_priorities, truncate_entries};
-use crate::lsp::bridge::{BridgeCoordinator, ResolvedServerConfig};
+use crate::lsp::bridge::{Block, BridgeCoordinator, ResolvedServerConfig};
 use crate::lsp::debounced_diagnostics::DebouncedDiagnosticsManager;
 use crate::lsp::lsp_impl::bridge_context::resolve_aggregation_config_from_settings;
 use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, HostRequestContext};
@@ -583,6 +583,13 @@ impl DiagnosticSnapshotPreparer {
                             resolved: resolved.clone(),
                             host_text: snapshot.text_arc(),
                             superseded: snapshot.superseded(),
+                            question: self.bridge.ask_to_prepare(
+                                &settings_pair,
+                                &Block::of_region(uri, &language_name, snapshot.text(), resolved),
+                                snapshot.incarnation(),
+                                content_version,
+                                languages,
+                            ),
                             region_end: None,
                             configs: configs.clone(),
                             upstream_request_id: None,

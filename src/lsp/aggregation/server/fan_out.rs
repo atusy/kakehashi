@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::LanguageServerPool;
+use crate::lsp::bridge::Prepared;
 use crate::lsp::bridge::RegionOffset;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::ResolvedServerConfig;
@@ -33,6 +34,8 @@ pub(crate) struct FanOutTask {
     pub(crate) region_id: String,
     pub(crate) offset: RegionOffset,
     pub(crate) virtual_content: RequestText,
+    /// The region's own text, which `virtual_content` is unless a peer changed it.
+    region_text: Arc<str>,
     /// Lazily derived end-of-content position, shared across every arm of one
     /// request (see [`FanOutTask::region_end`]).
     region_end_cell: std::sync::Arc<std::sync::OnceLock<tower_lsp_server::ls_types::Position>>,
@@ -45,14 +48,15 @@ pub(crate) struct FanOutTask {
 
 impl FanOutTask {
     /// The region's end-of-content in host coordinates
-    /// (`region_host_end(virtual_content, offset)`), derived at most ONCE per
+    /// (`region_host_end(region_text, offset)`), derived at most ONCE per
     /// request no matter how many arms read it — deriving it is
     /// O(virtual_content), and only position-shaped senders need it, so
     /// non-position fan-outs (diagnostics, symbols, formatting, …) never pay
     /// for it.
     pub(crate) fn region_end(&self) -> tower_lsp_server::ls_types::Position {
         *self.region_end_cell.get_or_init(|| {
-            crate::lsp::bridge::region_host_end(&self.virtual_content, &self.offset)
+            let offset = self.offset.clone().with_answer(None);
+            crate::lsp::bridge::region_host_end(&self.region_text, &offset)
         })
     }
 }
@@ -100,11 +104,13 @@ pub(crate) fn select_servers(
 /// [`super::priority::expand_priorities`]) — its flattened names are both the
 /// membership allowlist and the spawn order. The caller supplies a closure
 /// that receives a [`FanOutTask`] and returns the handler-specific future.
+/// `prepared` is what the peer of the region made of it, if it has one.
 /// Each task result is wrapped in [`TaggedResult`] so fan-in strategies can
 /// identify which server produced it.
 #[must_use = "the JoinSet must be passed to a collection strategy"]
 pub(crate) fn fan_out<T, F, Fut>(
     ctx: &DocumentRequestContext,
+    prepared: Option<Prepared>,
     pool: Arc<LanguageServerPool>,
     f: F,
     selected: &[ResolvedServerConfig],
@@ -129,10 +135,9 @@ where
     if let Some(region_end) = ctx.region_end {
         let _ = region_end_cell.set(region_end);
     }
-    let virtual_content = RequestText::new(
-        ctx.resolved.virtual_content.as_str(),
-        ctx.superseded.clone(),
-    );
+    let region_text: Arc<str> = ctx.resolved.virtual_content.as_str().into();
+    let virtual_content =
+        RequestText::prepared(Arc::clone(&region_text), ctx.superseded.clone(), prepared);
     for config in selected {
         let server_name = config.server_name.clone();
         let task = FanOutTask {
@@ -149,8 +154,10 @@ where
             .with_host_text(
                 &ctx.host_text,
                 ctx.resolved.region.byte_range.clone(),
-                virtual_content.text_arc(),
-            ),
+                Arc::clone(&region_text),
+            )
+            .with_answer(virtual_content.answer().cloned()),
+            region_text: Arc::clone(&region_text),
             virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),

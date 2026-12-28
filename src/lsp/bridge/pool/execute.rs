@@ -470,8 +470,17 @@ impl LanguageServerPool {
         // preamble's document snapshot, and the request is only enqueued behind
         // that same text (`ensure_document_holds_request_text`), so a position
         // found inside the region here is inside the document the server has.
-        if !host_position_within_region_bounds(host_position, offset, region_end) {
-            if host_position.line < offset.line() {
+        let outside = !host_position_within_region_bounds(host_position, offset, region_end);
+        if outside || offset.hides(host_position) {
+            if !outside {
+                log::debug!(
+                    target: "kakehashi::bridge",
+                    "{method}: the peer took host position (line {}, char {}) out of the text; \
+                     aborting request",
+                    host_position.line,
+                    host_position.character,
+                );
+            } else if host_position.line < offset.line() {
                 // Line above the region → almost certainly stale region data
                 // (a concurrent host edit shifted the region). Unexpected.
                 warn!(

@@ -24,7 +24,9 @@ use crate::lsp::aggregation::server::{
     FanInResult, FanOutTask, dispatch_host_preferred, dispatch_preferred,
     dispatch_preferred_with_tokens, mint_region_progress_source,
 };
-use crate::lsp::bridge::{ClientProgressAggregator, ClientProgressDeregisterGuard, HostDocument};
+use crate::lsp::bridge::{
+    Block, ClientProgressAggregator, ClientProgressDeregisterGuard, HostDocument,
+};
 
 use super::bridge_context::{DocumentRequestContext, parse_host_verbatim};
 use super::{Kakehashi, uri_to_url};
@@ -104,6 +106,8 @@ impl Kakehashi {
                 return Ok(None);
             }
 
+            let languages = self.cache.semantic_token_generation();
+            let settings = self.settings_manager.load_settings_pair();
             // Preferred may use another layer; concatenated deliberately
             // rejects the request rather than present a partial set as complete.
             let all_regions = self
@@ -180,6 +184,13 @@ impl Kakehashi {
                     resolved: resolved.clone(),
                     host_text: Arc::clone(&snapshot.text),
                     superseded: superseded.clone(),
+                    question: self.bridge.ask_to_prepare(
+                        &settings,
+                        &Block::of_region(&uri, &language_name, &snapshot.text, resolved),
+                        snapshot.incarnation,
+                        snapshot.parsed_version,
+                        languages,
+                    ),
                     region_end: None,
                     configs,
                     upstream_request_id: upstream_request_id.clone(),

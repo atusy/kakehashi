@@ -24,7 +24,8 @@ use crate::error::LockResultExt;
 use crate::language::injection::{ResolvedInjection, VirtualGap};
 use crate::text::terminal::escape_terminal_controls;
 
-/// How long the peer may take for an answer once it is up.
+/// How long the peer may take for an answer once it is up, and how long a
+/// request waits for one, whether it is up or not.
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which state of the document, the settings and the languages a block was read
@@ -186,6 +187,18 @@ impl Question {
             State::Ready(answer) => Some(self.with(answer.clone())),
             _ => None,
         }
+    }
+
+    /// [`Self::prepared`] for a request, which gives up in the end.
+    pub(crate) async fn prepared_in_time(self: &Arc<Self>) -> io::Result<Prepared> {
+        tokio::time::timeout(PREPARE_TIMEOUT, self.prepared())
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "bridge: the peer has not prepared this block yet",
+                ))
+            })
     }
 
     async fn dropped(&self) {
@@ -550,6 +563,18 @@ impl LanguageServerPool {
                     .get(region_id)
                     .is_some_and(|slot| Arc::ptr_eq(&slot.question, question))
             })
+    }
+
+    /// Whether the text servers have of the block may be another than its own,
+    /// so that what they made for the one does not fit the other.
+    pub(crate) fn may_be_changed(&self, host_uri: &Url, region_id: &str) -> bool {
+        self.host_virtual_contents(host_uri).is_some_and(|host| {
+            host.slots().get(region_id).is_some_and(|slot| {
+                slot.question
+                    .now_or_never()
+                    .is_none_or(|prepared| prepared.answer.is_some())
+            })
+        })
     }
 
     async fn consult(

@@ -174,6 +174,11 @@ impl Kakehashi {
         if !self.host_incarnation_is_current(&host_url, incarnation) {
             return false;
         }
+        // The server may have the block as a peer changed it now, while the item
+        // was made for the block itself, or the other way round.
+        if self.bridge.pool().may_be_changed(&host_url, region_id) {
+            return false;
+        }
         self.wait_for_resolve_parse(&host_url).await;
         resolve_region(
             &self.documents,

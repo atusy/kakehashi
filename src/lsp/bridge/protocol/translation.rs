@@ -76,7 +76,6 @@ impl RegionOffset {
     }
 
     /// The same offset, for positions in the text a peer made of the region.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used once blocks are prepared"))]
     pub(crate) fn with_answer(mut self, answer: Option<Arc<Answer>>) -> Self {
         self.answer = answer;
         self
@@ -84,6 +83,15 @@ impl RegionOffset {
 
     pub(crate) fn is_prepared(&self) -> bool {
         self.answer.is_some()
+    }
+
+    /// Whether the text the servers have shows nothing of a host position in
+    /// the region, so that they cannot be asked about it.
+    pub(crate) fn hides(&self, mut position: Position) -> bool {
+        self.answer.as_ref().is_some_and(|answer| {
+            region_position(&mut position, self);
+            answer.is_hidden(position)
+        })
     }
 
     /// The same offset, able to tell what its lines' prefixes say.

@@ -19,7 +19,7 @@ use tower_lsp_server::ls_types::NumberOrString;
 
 use crate::lsp::bridge::{
     ClientProgressAggregator, ClientProgressDeregisterGuard, ClientProgressRegistry,
-    LanguageServerPool, ResolvedServerConfig,
+    LanguageServerPool, Prepared, ResolvedServerConfig,
 };
 use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
 use crate::lsp::request_id::CancelReceiver;
@@ -136,6 +136,41 @@ pub(crate) fn effective_priorities_from(
         .collect()
 }
 
+/// Wait for what the peer of the region makes of it, once for all servers.
+/// `Err` if there is no text to ask them about.
+async fn prepared_region<T>(
+    ctx: &DocumentRequestContext,
+    cancel_rx: &mut Option<CancelReceiver>,
+) -> Result<Option<Prepared>, FanInResult<T>> {
+    let Some(question) = &ctx.question else {
+        return Ok(None);
+    };
+    let cancelled = async {
+        if let Some(cancel) = cancel_rx.as_mut() {
+            if cancel.await.is_ok() {
+                return;
+            }
+            // A dropped sender cancels nothing, and the receiver must not be
+            // polled again.
+            *cancel_rx = None;
+        }
+        std::future::pending().await
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(FanInResult::Cancelled),
+        prepared = question.prepared_in_time() => prepared.map(Some).map_err(|error| {
+            log::debug!(
+                target: "kakehashi::bridge::prepare",
+                "nothing to ask about region {} of {}: {error}",
+                ctx.resolved.region.region_id,
+                ctx.uri
+            );
+            FanInResult::NoResult { errors: 1 }
+        }),
+    }
+}
+
 /// Server-level aggregation entry point using the preferred strategy.
 ///
 /// Fans out one task per selected server and returns the highest-priority
@@ -146,13 +181,17 @@ pub(crate) async fn dispatch_preferred<T, F, Fut>(
     pool: Arc<LanguageServerPool>,
     f: F,
     is_nonempty: impl Fn(&T) -> bool,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
 ) -> FanInResult<T>
 where
     T: Send + 'static,
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
+    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
     let entries = expanded_entries(ctx);
     // Compute the selected servers once and share it with both client-progress
     // setup and fan-out (avoids a second `select_servers` on the dispatch path).
@@ -162,7 +201,7 @@ where
     // `workDoneToken`; every other candidate is suppressed (handed no token).
     let client_progress = setup_client_progress(ctx, &pool, &selected, &entries);
     let cp_tokens = client_progress.as_ref().map(|(m, _guard)| m);
-    let mut join_set = fan_out(ctx, pool, f, &selected, cp_tokens);
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, cp_tokens);
     let result = preferred::preferred(&mut join_set, is_nonempty, &entries, cancel_rx).await;
     // Hold the client-progress guard across the await above (it owns the routing
     // and the synthetic-terminal-End-on-teardown); tear it down only now, after
@@ -188,7 +227,7 @@ pub(crate) async fn dispatch_preferred_with_tokens<T, F, Fut>(
     pool: Arc<LanguageServerPool>,
     f: F,
     is_nonempty: impl Fn(&T) -> bool,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
     tokens: HashMap<String, NumberOrString>,
 ) -> FanInResult<T>
 where
@@ -196,9 +235,13 @@ where
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
+    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
     let entries = expanded_entries(ctx);
     let selected = select_servers(&ctx.configs, &entries);
-    let mut join_set = fan_out(ctx, pool, f, &selected, Some(&tokens));
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, Some(&tokens));
     preferred::preferred(&mut join_set, is_nonempty, &entries, cancel_rx).await
 }
 
@@ -231,10 +274,10 @@ pub(crate) async fn dispatch_concatenated<T, F, Fut>(
     ctx: &DocumentRequestContext,
     pool: Arc<LanguageServerPool>,
     f: F,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
     log_target: Option<&str>,
     // Counts panicking tasks even on partial-success `Done`, so a panicking
-    // server still drives CLI exit 2 (#506). The caller still counts I/O
+    // server still drives CLI exit 2 (#506), and a region without a text. The caller still counts I/O
     // failures in-task; only panics feed this.
     panic_sink: Option<&std::sync::atomic::AtomicUsize>,
 ) -> FanInResult<Vec<T>>
@@ -243,12 +286,21 @@ where
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
+    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => {
+            if let (FanInResult::NoResult { errors }, Some(sink)) = (&result, panic_sink) {
+                sink.fetch_add(*errors, std::sync::atomic::Ordering::Relaxed);
+            }
+            return result;
+        }
+    };
     let entries = expanded_entries(ctx);
     let ordering = entry_names(&entries);
     let selected = select_servers(&ctx.configs, &entries);
     // Client progress under concatenated is a later stage; pass no tokens so
     // downstream `$/progress` is dropped (non-regressing).
-    let mut join_set = fan_out(ctx, pool, f, &selected, None);
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, None);
     concatenated::concatenated(&mut join_set, &ordering, cancel_rx, log_target, panic_sink).await
 }
 
@@ -353,6 +405,7 @@ mod tests {
                 gaps: Default::default(),
             },
             host_text: "".into(),
+            question: None,
             region_end: None,
             configs: vec![],
             upstream_request_id: None,
@@ -368,6 +421,7 @@ mod tests {
         let ctx = ctx_with_token(None);
         let mut join_set = fan_out(
             &ctx,
+            None,
             Arc::new(LanguageServerPool::new()),
             |task: FanOutTask| async move { Ok(task.virtual_content) },
             &[config("ra"), config("typos")],
@@ -416,6 +470,7 @@ mod tests {
         let seen_for_closure = Arc::clone(&seen);
         let mut join_set = fan_out(
             &ctx,
+            None,
             Arc::clone(&pool),
             move |task: FanOutTask| {
                 let seen = Arc::clone(&seen_for_closure);
