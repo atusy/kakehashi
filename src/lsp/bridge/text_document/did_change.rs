@@ -164,6 +164,7 @@ impl LanguageServerPool {
                 self.record_sent_content_fingerprint(virtual_uri, &connection_key, text, version)
                     .await;
             } else {
+                self.take_back_unsent_version(virtual_uri, &connection_key, version);
                 forwarded = Forwarded::NotQueued;
             }
             drop(transition_guard);

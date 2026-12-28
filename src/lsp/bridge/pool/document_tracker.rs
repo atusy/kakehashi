@@ -853,6 +853,17 @@ impl DocumentTracker {
         }
     }
 
+    /// The change to `version` could not be queued, so the server keeps its text.
+    pub(super) fn take_back_unsent_version(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        version: i32,
+    ) {
+        self.sent_answers
+            .take_back(connection_key, &virtual_uri.to_uri_string(), version);
+    }
+
     /// Remove the record stamped `sequence`, unless a later one replaced it.
     fn take_back_sent_content(
         &self,

@@ -153,6 +153,8 @@ impl LanguageServerPool {
                             version,
                         )
                         .await;
+                    } else {
+                        self.take_back_unsent_version(&virtual_uri, &connection_key, version);
                     }
                     Some(outcome)
                 } else {

@@ -2889,9 +2889,13 @@ impl LanguageServerPool {
                 text: content.text().to_owned(),
             }],
         };
-        sender
+        let sent = sender
             .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
-            .await?;
+            .await;
+        if sent.is_err() {
+            self.take_back_unsent_version(virtual_uri, connection_key, version);
+        }
+        sent?;
         self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
             .await;
         Ok(true)
@@ -3426,6 +3430,17 @@ impl LanguageServerPool {
             &receipt.connection,
             receipt.sent_by,
         )
+    }
+
+    /// See [`DocumentTracker::take_back_unsent_version`].
+    pub(super) fn take_back_unsent_version(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        version: i32,
+    ) {
+        self.document_tracker
+            .take_back_unsent_version(virtual_uri, connection_key, version);
     }
 
     /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a

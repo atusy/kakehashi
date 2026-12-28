@@ -21,8 +21,7 @@ pub(super) struct SentAnswers(Mutex<HashMap<ConnectionKey, HashMap<String, Histo
 
 impl SentAnswers {
     /// `version` is about to be sent. Called before that, because the server
-    /// may push for it at once. If the send then fails, the version is never
-    /// named, or it is sent later and recorded again.
+    /// may push for it at once. If the send then fails, [`Self::take_back`] it.
     pub(super) fn record(
         &self,
         connection: &ConnectionKey,
@@ -53,6 +52,18 @@ impl SentAnswers {
         }
         if history.len() > MAX_KEPT {
             history.pop_front();
+        }
+    }
+
+    /// `version` was not sent after all. A push that names none would be taken for
+    /// one for it.
+    pub(super) fn take_back(&self, connection: &ConnectionKey, uri: &str, version: i32) {
+        if let Some(history) = self
+            .lock()
+            .get_mut(connection)
+            .and_then(|documents| documents.get_mut(uri))
+        {
+            history.retain(|(from, _)| *from != version);
         }
     }
 
@@ -139,6 +150,16 @@ mod tests {
         fn made_from(&self, version: Option<i32>) -> Option<Option<Arc<Answer>>> {
             self.answers.made_from(&self.connection, URI, version)
         }
+    }
+
+    #[test]
+    fn a_push_without_a_version_is_not_for_a_text_that_was_never_sent() {
+        let records = Records::new();
+        let [first, second] = [answer("_"), answer("__")];
+        records.sent(1, Some(&first));
+        records.sent(2, Some(&second));
+        records.answers.take_back(&records.connection, URI, 2);
+        assert_eq!(records.made_from(None), Some(Some(first)));
     }
 
     #[test]
