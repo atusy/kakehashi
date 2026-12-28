@@ -22,6 +22,8 @@ Hold each edit to the [text left out of a line](../specs/language-server-bridge-
 instead of closing the region to edits. To the server both sides of such text are
 one place. Apply an edit only when it is known to be on one side and to leave the
 same kind of character beside the text. Refuse any other rather than guess a side.
+Only a completion's own insertion may go right beside such text, because the caret
+tells which side the user chose.
 
 Prefer to reject a partly safe edit as a whole, because
 applying the safe part could lose or duplicate text. Exceptions need a part that

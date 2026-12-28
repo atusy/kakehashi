@@ -18,8 +18,9 @@ use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
 /// when that leaves the region as it is.
 ///
 /// Refused when host text left out of the region would be overwritten or get
-/// another neighbour ([`keeps_left_out_text`]), when a line needs a prefix that the region's lines do not show, or when the host's text behind
-/// the region would move up onto a line of it.
+/// another neighbour ([`keeps_left_out_text`]), when a line needs a prefix that
+/// the region's lines do not show, or when the host's text behind the region
+/// would move up onto a line of it.
 pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,

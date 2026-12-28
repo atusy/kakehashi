@@ -4,7 +4,9 @@
 //! two sides for one text. So an edit across it says nothing about where it
 //! should go, one that only inserts at its place does not say on which side,
 //! and one that takes the space beside it away joins it to the text there
-//! (`-c $(T)`, `-c$(T)`). All of these are refused, never clamped.
+//! (`-c $(T)`, `-c$(T)`). All of these are refused, never clamped. But where no
+//! text of the region is behind a [`LeftOutText`], an insertion can only be meant
+//! for the side ahead, and the caret tells a completion's.
 
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 

@@ -141,7 +141,9 @@ unresolved item is served instead), while an unsafe auto-import set — at eithe
 stage — is dropped whole and the completion itself still applies. An item whose
 own text breaks a line is such an unsafe primary edit in a blockquote or a list
 item: the editor, not kakehashi, indents its later lines, so they cannot be
-given the prefix. A resolve
+given the prefix. Right beside [host text that the server does not
+see](#host-text-inside-a-line), an item is inserted on the caret's side of it,
+and one that would replace such text is dropped. A resolve
 is refused, and the item returned unchanged, when the host document was
 closed and reopened since the item was produced (the list is meant to outlive
 ordinary edits: the editor filters it locally while the user keeps typing and
@@ -220,6 +222,8 @@ to OTHER regions' virtual URIs are filtered out; edits to other real files
 (e.g. a cross-file rename from a project-aware server) pass through. An edit
 the server addresses to the host document itself must stay inside the block
 and keep its line prefixes as it comes, or the whole rename is refused.
+So is one that touches [host text that the server does not
+see](#host-text-inside-a-line).
 A prepare-rename range that would take host text with it — a line prefix,
 or text outside the block — or join the closing fence's line to the block's
 text is not offered.
@@ -231,9 +235,9 @@ Default combine strategy: `preferred`.
 
 Edits matching occurrences in an embedded block together, such as an HTML
 tag's start and end names. The editor edits the ranges itself, so if any of
-them would take host text with it — a line prefix, or text outside the
-block — or join the closing fence's line to the block's text, none are
-offered.
+them would take host text with it — a line prefix, [host text that the server
+does not see](#host-text-inside-a-line), or text outside the block — or join
+the closing fence's line to the block's text, none are offered.
 Default combine strategy: `preferred`.
 
 ### Formatting
@@ -299,19 +303,25 @@ An answer is applied when each of its edits is on one side of such text. It is
 dropped whole, with a warning in the log, when an edit
 
 - takes the text in, as one that replaces the whole line does,
-- only inserts right at its place, where the side is not known, or
+- only inserts right at its place, where the side is not known,
 - changes what stands right beside it: a space, a line break or other text.
-  `cd $(T)` must not become `cd$(T)`.
+  `cd $(T)` must not become `cd$(T)`, or
+- overlaps another one.
 
 So with a formatter that replaces a recipe as a whole, as
 `bash-language-server` does, recipes with a variable stay as they are and the
-others are formatted. A block whose left-out text holds a line break ahead of more
-of the block's own text is not sent to a formatter at all, and brings no other
-edits either.
+others are formatted. The sequential pipeline (`strategy = "concatenated"`) always
+replaces a block as a whole, and leaves every block with such text between its own
+unformatted. A block whose left-out text holds a line break ahead of more of the
+block's own text is not sent to a formatter at all, and brings no other edits
+either. Formatting a selection of nothing but such text does nothing.
 
 The same rules hold for the edits of renames, code actions, completions, inlay
-hints and color presentations: the unsafe edit, action or item is refused as
-described there. A name with such text inside it cannot be renamed.
+hints and color presentations, and for those a server sends by itself: the unsafe
+edit, action or item is refused as described there. The edits of a rename or an
+action must also come in one array. Only a completion's own insertion is let in
+right at such a text, on the side the caret is on. A name with such text inside it
+cannot be renamed.
 
 #### Host text on lines a formatter adds
 
@@ -408,8 +418,9 @@ request returns to the exact downstream process that produced the hint. A hint
 remains unresolved after any host-content revision (including same-size edits),
 region movement or invalidation observed before the request is forwarded,
 document reopen, or downstream replacement.
-Resolve is also rejected for non-contiguous injections, where lazy edits could
-cross masked gaps. Runtime query offsets such as frontmatter `#offset!` are
+Resolve is also rejected for non-contiguous injections (combined of several
+pieces, or with a line break in [host text left out](#host-text-inside-a-line)),
+where lazy edits could cross masked gaps. Runtime query offsets such as frontmatter `#offset!` are
 included in the freshness and coordinate checks. Default combine strategy:
 `preferred`.
 
@@ -475,7 +486,7 @@ the block's line prefix on them, as in formatting — in the initial response,
 after `codeAction/resolve`, and in a relayed `workspace/applyEdit` alike —
 under the same conditions as for a rename; otherwise it must keep the prefixes
 as it comes. One that cannot be represented in the host document (touching another injection
-region, virtual-document file operations, escaping the block, or breaking line
+region or [host text that the server does not see](#host-text-inside-a-line), virtual-document file operations, escaping the block, or breaking line
 prefixes that cannot be restored) is
 rejected: in the initial response it surfaces as a disabled action where the
 client declares `disabledSupport` and is dropped otherwise; during `codeAction/resolve`
@@ -487,7 +498,8 @@ real document and pass through as-is. A downstream server's own
 underlying transform: virtual-document edits are translated (real-file-only
 requests pass through verbatim), and an untranslatable one — e.g. an unknown
 or stale region, a multi-region edit, a virtual-URI file operation, or a
-translated edit escaping the region or its per-line prefix floor — is
+translated edit escaping the region or its per-line prefix floor, or touching
+host text that the server does not see — is
 answered `applied: false` locally; it never reaches the editor and no action
 is involved. The same answer goes to an edit from a server that has not been
 sent the block's current text yet (you typed in the block just before), or

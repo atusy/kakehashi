@@ -516,7 +516,7 @@ fn ensure_editable_region(contiguous: bool) -> Result<(), String> {
     if contiguous {
         Ok(())
     } else {
-        Err("kakehashi: the edit targets a non-contiguous virtual document (whitespace-masked host bytes — gaps between combined captures, stripped prefixes, or excluded child ranges); it cannot be applied without overwriting that host text".to_string())
+        Err("kakehashi: the edit targets a non-contiguous virtual document (whitespace-masked host bytes — gaps between combined captures, stripped prefixes, or excluded child ranges — or host text with a line break left out of the region); it cannot be applied without overwriting that host text".to_string())
     }
 }
 
@@ -554,8 +554,8 @@ fn transform_params_to_host(
                      applied to the host document without corrupting surrounding text"
             }
             RegionEditRefusal::TouchesLeftOutText => {
-                "kakehashi: the edit takes in, or is made right beside, host text inside the \
-                     injected region that the server does not see; it cannot be applied \
+                "kakehashi: the edit takes in host text inside the injected region that the \
+                     server does not see, or changes what stands beside it; it cannot be applied \
                      without risk to that text"
             }
             // An edit that spans or inserts lines in a line-prefixed

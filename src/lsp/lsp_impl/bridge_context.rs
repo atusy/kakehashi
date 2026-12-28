@@ -58,6 +58,8 @@ fn capability_prefilter_applies(method: &str) -> bool {
 /// range, including inter-capture gaps, stripped line prefixes, and excluded
 /// child ranges. Until edit translation carries the exact allowed spans,
 /// forwarding these methods could apply virtual whitespace over real host text.
+/// A region of one capture is not contiguous where text left out of it moves its
+/// lines: the positions behind that text are then wrong.
 fn method_requires_contiguous_injection(method: &str) -> bool {
     matches!(
         method,

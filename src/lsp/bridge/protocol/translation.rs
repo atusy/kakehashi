@@ -33,8 +33,8 @@ use crate::language::injection::{LeftOutText, ResolvedInjection};
 /// those prefixes ([`RegionOffset::with_host_text`]), which is what lets
 /// an edit that adds lines be given them. Two offsets are equal when they
 /// place the region the same way — same line, same columns, same text left
-/// out — whether or not either knows what the prefixes say: an offset that crossed the wire in a
-/// resolve envelope never does.
+/// out — whether or not either knows what the prefixes say: an offset that
+/// crossed the wire in a resolve envelope never does.
 #[derive(Debug, Clone)]
 pub(crate) struct RegionOffset {
     /// The starting line of the injection region in the host document.

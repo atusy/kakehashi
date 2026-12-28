@@ -63,8 +63,7 @@ servers give for documents are not passed on.
 A region joined from separate pieces (`injection.combined`) with host text between them
 gets no completion, code actions, color presentations, inlay hints, linked editing, rename,
 or formatting. `workspace/applyEdit` is refused for it. The same goes for a region
-with [left-out text](#text-left-out-of-a-line) that holds a line break ahead of more
-of the region's own.
+with [left-out text](#text-left-out-of-a-line) that moves its lines.
 
 ## Line prefixes
 
@@ -123,7 +122,9 @@ in whitespace (`// `), are line prefixes instead and follow the rules above.
 both directions, for every feature. The place where it stood is one position to
 the server and two in the host. A range starts behind it and ends ahead of it,
 so that a word on one side does not take it in; a lone position is the one
-behind. A host position inside the text is not in the region.
+behind, but for a type's inlay hint, which belongs to the name ahead of it. An
+empty `selectionRange` is moved into the `range` it is of. A host position inside
+the text is not in the region.
 
 **Edits.** An edit on one side is applied. It is refused, with all the edits it
 came with, when
@@ -135,22 +136,36 @@ came with, when
   than before. `-c $(T)` and `-c$(T)` are different commands, and the formatter
   that trims the end of a line does not know that something follows. An edit
   that only takes text away there does not say what comes to stand beside it,
-  and counts as a change.
+  and counts as a change,
+- it overlaps another one, or the block's edits come in more than one array.
+  Arrays apply one after another, so a later one has positions in a text that
+  was never checked.
 
-This holds for all edits in the region: the formatting family, the edits of a
-completion, an inlay hint or a color presentation, and `WorkspaceEdit`s,
-whether the server addressed them to the block or to the host. A
+A completion's own insertion is the exception: the caret tells the side. It goes
+to the caret's, whatever then stands beside the text, for the user chose it. An
+item whose range takes the text in, or is not around the caret, is dropped.
+
+This holds for all edits in the region: the formatting family, the additional
+edits of a completion, the edits of an inlay hint or a color presentation, and
+`WorkspaceEdit`s, whether the server addressed them to the block or to the host. A
 `prepareRename` or `linkedEditingRange` range with the text inside it is no
 answer, for one name to the server is not one in the host. The `concatenated`
 pipeline replaces a region as a whole, so it can only spare text that opens a
-line or is behind the last one ([output](concatenated-formatting-pipeline.md#output)).
+later line which comes out unchanged and in its place, or is behind the last one
+([output](concatenated-formatting-pipeline.md#output)). A selection that has nothing of the region in
+it is not formatted: some servers format the line around an empty range.
 
 A text left out that holds a line break, ahead of other text of the region, moves
-whole lines, and a region records one column per line of the host's. Such a region
-does count as not contiguous, which closes the methods that bring edits; formatting
-says so in the log. **Known limits:** positions behind that line break are still
-wrong for the methods that only read. And a formatter that trims whitespace next to
-the text has its whole answer refused, though the rest of it may be sound.
+whole lines, and a region records one column per line of the host's. So does one
+between a CR and an LF, which are one line break to the server. Such a region does
+count as not contiguous, which closes the methods that bring edits; formatting says
+so in the log. **Known limits:**
+
+- Positions behind that line break are still wrong for the methods that only read.
+- A formatter that trims whitespace next to the text has its whole answer refused,
+  though the rest of it may be sound.
+- A `workspace/applyEdit` that names no virtual document is relayed as it comes,
+  so an edit of the host's text by a server is not checked there.
 
 ## Possible extensions, not implemented
 

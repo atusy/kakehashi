@@ -501,8 +501,8 @@ pub(crate) enum RegionEditRefusal {
     /// An edit of the host document reaches outside the injection region
     /// ([`range_within_region`]).
     OutsideRegion,
-    /// An edit takes in, or is made right beside, host text left out of the
-    /// region ([`RegionOffset::spares_left_out_text`]).
+    /// An edit takes in host text left out of the region, or changes what
+    /// stands beside it ([`RegionOffset::spares_left_out_text`]).
     TouchesLeftOutText,
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the

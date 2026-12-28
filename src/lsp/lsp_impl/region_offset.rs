@@ -151,7 +151,8 @@ impl Kakehashi {
     ///
     /// Contiguity is deliberately NOT required here. A non-contiguous
     /// combined region masks its host gaps with whitespace, so its line
-    /// geometry — and therefore range translation — stays valid; only
+    /// geometry — and therefore range translation — stays valid (one with a
+    /// line break in text left out has it only ahead of that text); only
     /// edit-carrying methods are refused on such regions
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was

@@ -52,7 +52,8 @@ pub(crate) fn extract_clean_content(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "LeftOutFields", into = "LeftOutFields")]
 pub(crate) struct LeftOutText {
-    /// The line of the region it is on. It never holds a line break itself.
+    /// The line of the region it is on. It holds a line break itself only when
+    /// no text of the region is behind it.
     pub(crate) line: u32,
     /// The UTF-16 character of the region that comes right behind it. 0 when it
     /// opens its line: that line's column offset then has it in already.
