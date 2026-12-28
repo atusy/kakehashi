@@ -170,12 +170,11 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
      can end the container: lines behind `> ` and ` > ` have no beginning in common.
    - **An empty line** takes its prefix without trailing whitespace (`>`, or
      nothing in a list item), so the pipeline does not introduce
-     trailing-whitespace violations. The one exception is an empty line added as
-     the first: its prefix is in the host, ahead of the replaced range.
-   - **The first line** needs no prefix, for that reason. The range is drawn out
-     over the one it has where text lands on a blank first line behind a shorter
-     prefix, and where nothing is left of the region: a prefix without a line
-     would end up ahead of the closing fence's.
+     trailing-whitespace violations.
+   - **The first line** has its prefix in the host already, ahead of the replaced
+     range. The range is drawn out over it only where the line needs another one:
+     text on a blank line behind a shorter prefix, an empty line, or nothing left
+     of the region, where the prefix would end up ahead of the closing fence's.
 
    A result that would pull the host's line behind the region up onto a line of
    text leaves the region unformatted too. That is whitespace alone without a

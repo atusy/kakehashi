@@ -55,8 +55,8 @@ pub(crate) fn region_replacement(
 ///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
 /// - **An empty line** takes its prefix without trailing whitespace.
 /// - **The first line** has its prefix in the host already, ahead of the
-///   range. The range is drawn out over it where the line needs another one,
-///   and where whole lines are removed up to the region's end.
+///   range, however many lines follow. The range is drawn out over it where the
+///   line needs another one.
 ///
 /// `None` when a line needs the prefix of an added line and there is none, or
 /// when the host's line behind the region, such as a closing fence, would move
@@ -87,7 +87,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
             // Not an added line, but where the region ends.
             return Some(last.prefix);
         }
-        let replaced = region.lines.get(index).filter(|_| same_count);
+        let replaced = region.lines.get(index).filter(|_| same_count || index == 0);
         let prefix = replaced
             .filter(|old| !old.is_blank() || line.is_empty() || line == old.text)
             .map(|old| old.prefix)
@@ -104,13 +104,10 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
         })
     };
 
-    let first_needs_another = is_container_prefix(first.prefix)
-        && (is_emptied
-            || region.has_line_prefixes && first.is_blank() && !is_blank(new_lines[0].0));
     let mut new_text =
         String::with_capacity(text.len() + new_lines.len() * added.map_or(0, str::len));
     let mut start = utf16_len(first.prefix);
-    if first_needs_another {
+    if is_container_prefix(first.prefix) && (region.has_line_prefixes || is_emptied) {
         let prefix = prefix_of(0, new_lines[0].0)?;
         if prefix != first.prefix {
             start = 0;
@@ -375,6 +372,14 @@ c
         assert_eq!(
             fence_after("> ```lua\n> a\n> b\n> ```\n", "").as_deref(),
             Some("> ```lua\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn an_empty_first_line_leaves_no_trailing_whitespace() {
+        assert_eq!(
+            fence_after("> ```lua\n> a\n> ```\n", "\na\n").as_deref(),
+            Some("> ```lua\n>\n> a\n> ```\n")
         );
     }
 
