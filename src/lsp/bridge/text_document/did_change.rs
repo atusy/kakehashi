@@ -78,7 +78,7 @@ impl LanguageServerPool {
             // be dropped and the downstream document could remain stale.
             // Multiple servers may handle the same language (e.g., emmylua and
             // lua_ls), and one server may back several workspace roots (#382).
-            let connection_keys = self.connections_opening_or_opened(&virtual_uri);
+            let connection_keys = self.connections_opening_or_opened(&virtual_uri).await;
 
             for connection_key in connection_keys {
                 // Match didOpen's connections→transition order. Hold the map only

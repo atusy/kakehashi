@@ -229,4 +229,130 @@ mod tests {
             "the next edit must not wait for the outdated text's regions"
         );
     }
+
+    /// A server whose `didOpen` is being confirmed has the old text already.
+    /// The edit must find it, whether it still counts as opening or already as
+    /// open. No request is sent, because that would bring the server up to date.
+    #[cfg(unix)]
+    // One worker is blocked while the opening is held; the rest needs another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_reaches_a_server_whose_open_is_just_being_confirmed() {
+        use crate::config::WorkspaceSettings;
+        use crate::lsp::bridge::{ConnectionKey, VirtualDocumentUri};
+        use futures::StreamExt;
+        use std::time::Duration;
+        use tower_lsp_server::ls_types::{
+            DidOpenTextDocumentParams, Position, Range, TextDocumentItem,
+        };
+
+        let (service, socket) = LspService::new(Kakehashi::new);
+        // Unread messages to the client would block the handlers.
+        tokio::spawn(socket.for_each(|_| std::future::ready(())));
+        let server = service.inner();
+        server.settings_manager.apply_settings(WorkspaceSettings {
+            auto_install: false,
+            language_servers: std::collections::HashMap::from([(
+                "recorder".to_string(),
+                serde_json::from_value(serde_json::json!({
+                    "cmd": ["never-spawned"],
+                    "languages": ["lua"]
+                }))
+                .expect("valid server config"),
+            )]),
+            ..Default::default()
+        });
+        let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        let query = tree_sitter::Query::new(
+            &grammar,
+            "(fenced_code_block (info_string (language) @injection.language) \
+             (code_fence_content) @injection.content)",
+        )
+        .expect("valid injection query");
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("markdown".to_string(), grammar);
+        server
+            .language
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+        let recording = tempfile::NamedTempFile::new().expect("a temporary file");
+        server
+            .bridge
+            .insert_recording_test_connection("recorder", recording.path())
+            .await;
+        let received = || std::fs::read_to_string(recording.path()).expect("the recording");
+        async fn until(what: &str, condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what}"));
+        }
+
+        let uri = url::Url::parse("file:///test/edit-during-open.md").unwrap();
+        let lsp_uri = crate::lsp::lsp_impl::url_to_uri(&uri).unwrap();
+        let pool = server.bridge.pool();
+        // Nothing is opened before the name of the block's document is known.
+        let connections = pool.lock_connections_for_test().await;
+        server
+            .did_open_impl(DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: lsp_uri.clone(),
+                    language_id: "markdown".to_string(),
+                    version: 1,
+                    text: "```lua\nprint(1)\n```\n".to_string(),
+                },
+            })
+            .await;
+        until("the block is found", || {
+            server
+                .cache
+                .get_injections(&uri)
+                .is_some_and(|regions| regions.len() == 1)
+        })
+        .await;
+        let region = server.cache.get_injections(&uri).unwrap()[0]
+            .region_id
+            .clone();
+        let virtual_uri = VirtualDocumentUri::new(&lsp_uri, "lua", &region);
+        let held = pool.hold_opened_index_for_test(&virtual_uri);
+        drop(connections);
+        let key = ConnectionKey::for_server("recorder");
+        until("the didOpen is sent, and its claim given up", || {
+            received().contains("textDocument/didOpen")
+                && !pool.is_opening_for_test(&virtual_uri, &key)
+        })
+        .await;
+
+        let edit = server.did_change_impl(DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier {
+                uri: lsp_uri.clone(),
+                version: 2,
+            },
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: Some(Range::new(Position::new(1, 6), Position::new(1, 7))),
+                range_length: None,
+                text: "2".to_string(),
+            }],
+        });
+        tokio::join!(edit, async {
+            until("the edit is forwarded", || {
+                pool.latest_virtual_content_for_test(&uri, &virtual_uri)
+                    .is_some_and(|content| content.contains("print(2)"))
+            })
+            .await;
+            // The forwarding looks for the servers next.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        });
+
+        until("the server gets the edited text", || {
+            received().contains("print(2)")
+        })
+        .await;
+        assert_eq!(received().matches("textDocument/didOpen").count(), 1);
+    }
 }

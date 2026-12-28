@@ -136,8 +136,8 @@ pub(crate) fn build_whole_document_request_with_progress(
     JsonRpcRequest::new(request_id.as_i64(), method, params)
 }
 
-/// The version every virtual document is opened with; each content-changing
-/// `didChange` adds one.
+/// The version a virtual document is first opened with. Each content-changing
+/// `didChange` adds one, and so does opening it again after a close.
 pub(crate) const DID_OPEN_VERSION: i32 = 1;
 
 /// Build a JSON-RPC didOpen notification carrying a virtual document's initial
@@ -145,12 +145,13 @@ pub(crate) const DID_OPEN_VERSION: i32 = 1;
 pub(crate) fn build_didopen_notification(
     virtual_uri: &VirtualDocumentUri,
     content: &str,
+    version: i32,
 ) -> JsonRpcNotification<DidOpenTextDocumentParams> {
     let params = DidOpenTextDocumentParams {
         text_document: TextDocumentItem::new(
             virtual_uri_to_lsp_uri(virtual_uri),
             virtual_uri.language().to_string(),
-            DID_OPEN_VERSION,
+            version,
             content.to_string(),
         ),
     };
