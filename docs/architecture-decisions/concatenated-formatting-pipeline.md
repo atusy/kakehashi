@@ -154,14 +154,15 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    region that is not — a query left out something in the middle of a line, such
    as a Make recipe's `$(T)` — is left unformatted, for the replacement would
    overwrite that text. Text left out ahead of every line or behind the last one
-   stays where it is, but no line is added beside it. Ahead of the first line
-   alone it is a delimiter's line, and lines are added after it.
+   stays where it is, but no line is added or removed beside it. Ahead of the
+   first line alone it is a delimiter's line, and lines are added after it.
    How the prefixes are put back is the pipeline's own, because every line of the
    result is known here and an edit of a server's own tells only its part:
 
    - **The line count is unchanged**: each line keeps the prefix of the line it
-     replaces, whether or not the region's lines have the same one. Text that
-     lands on a blank line takes the prefix of an added line instead, for a list
+     replaces, whether or not the region's lines have the same one. Where
+     prefixes are left out of every line, text that lands on a blank line takes
+     the prefix of an added line instead, for a list
      item leaves its blank lines without indentation and a blockquote may write
      `>` for `> `. Where the lines of text do not share a prefix, the region is
      left unformatted for that, but not for whitespace landing there.
@@ -169,8 +170,8 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
      nothing tells which lines were added. Every line takes the prefix of an added
      line: the one all lines of text share, made of `>` markers and indentation
      only. Where they do not share one, the region is left unformatted, unless
-     the result is one line and the first one held text: its prefix is in the
-     host. Their longest common
+     the result has one line of content and the first one held text: its prefix
+     is in the host. Their longest common
      beginning would be shorter than what some of them have, and
      can end the container: lines behind `> ` and ` > ` have no beginning in common.
    - **An empty line** takes its prefix without trailing whitespace (`>`, or

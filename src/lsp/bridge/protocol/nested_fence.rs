@@ -12,7 +12,7 @@ const QUERY: &str = r#"
       (code_fence_content) @injection.content)
 "#;
 
-/// The first fence of `host`, as discovery resolves it.
+/// The fence of `host`, as discovery resolves it, when there is just one.
 pub(super) fn resolve(host: &str) -> Option<ResolvedInjection> {
     let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
     let mut parser = tree_sitter::Parser::new();
