@@ -174,4 +174,7 @@ and to `workspace/applyEdit`.
 - The peer is asked before the block's routing is known
   ([bridge-routing-protocol](bridge-routing-protocol.md)). The first question about
   a block can therefore reach the peer's instance for another workspace folder.
+- If the last gap of a block is replaced by exactly what the peer had put there, its
+  servers keep their text while the peer is no longer asked. Pushed diagnostics
+  behind that place stay where they were until the server pushes again.
 - The closed methods are to be opened one by one, once edits are translated.
