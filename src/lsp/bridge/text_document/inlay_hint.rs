@@ -278,7 +278,7 @@ impl LanguageServerPool {
                 )
             },
             |response, ctx| {
-                transform_inlay_hint_response_to_host_and_envelope(
+                let mut hints = transform_inlay_hint_response_to_host_and_envelope(
                     response,
                     &ctx.virtual_uri_string,
                     ctx.host_uri_lsp,
@@ -297,7 +297,9 @@ impl LanguageServerPool {
                         host_layer: false,
                     },
                     origin.has_capability("inlayHint/resolve"),
-                )
+                )?;
+                drop_hints_put_outside(&mut hints, host_range, ctx.offset);
+                Some(hints)
             },
         )
         .await
@@ -854,6 +856,15 @@ fn transform_inlay_hint_response_to_host_and_envelope(
     }
 
     Some(hints)
+}
+
+/// Drop the `hints` that are outside the `host_range` they were asked for. The
+/// two sides of a text left out are one place to the server, so it also answers
+/// with those on the side that was not asked about.
+fn drop_hints_put_outside(hints: &mut Vec<InlayHint>, host_range: Range, offset: &RegionOffset) {
+    if !offset.left_out_text().is_empty() {
+        hints.retain(|hint| (host_range.start..=host_range.end).contains(&hint.position));
+    }
 }
 
 fn transform_inlay_hint_to_host(
@@ -2080,6 +2091,31 @@ mod tests {
         // line 2 + 5 = 7
         assert_eq!(hints[1].position.line, 7);
         assert_eq!(hints[1].position.character, 15);
+    }
+
+    /// The server is asked from its column 3 on, where the type is.
+    #[rstest]
+    #[case::behind_it(5, 0)]
+    #[case::around_it(0, 1)]
+    fn a_hint_on_the_side_of_left_out_text_not_asked_about_is_dropped(
+        #[case] start: u32,
+        #[case] count: usize,
+    ) {
+        let (_, region) = marked_region("«foo‹$x› = 1»");
+        let offset = RegionOffset::of(&region);
+        let mut hints = transform_inlay_hint_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 42, "result": [
+                { "position": { "line": 0, "character": 3 }, "label": ": number", "kind": 1 }
+            ] }),
+            &make_virtual_uri_string(),
+            &make_host_uri(),
+            &offset,
+            TEST_REGION_END,
+        )
+        .unwrap();
+        let asked_for = Range::new(Position::new(0, start), Position::new(0, 9));
+        drop_hints_put_outside(&mut hints, asked_for, &offset);
+        assert_eq!(hints.len(), count);
     }
 
     #[rstest]
