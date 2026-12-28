@@ -161,14 +161,19 @@ fn transform_workspace_edit_response_to_host_bounded(
 
     // The region's own edits must stay inside it and keep its lines' host
     // prefixes; one that adds or joins lines is given them.
-    transform_workspace_edit_into_region(
+    if let Err(refusal) = transform_workspace_edit_into_region(
         &mut edit,
         request_virtual_uri,
         host_uri,
         offset,
         region_end,
-    )
-    .ok()?;
+    ) {
+        log::warn!(
+            target: "kakehashi::bridge",
+            "textDocument/rename: dropped an edit that is unsafe for the injection region ({refusal:?})"
+        );
+        return None;
+    }
     // A multi-file rename's OTHER real files can carry versioned entries;
     // those versions are bridge-local (the downstream's own counters) and
     // would read as stale to version-checking editors.

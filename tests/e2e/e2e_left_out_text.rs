@@ -239,6 +239,16 @@ fn a_completion_right_at_the_text_left_out_keeps_its_edits_when_resolved() {
     }
 }
 
+/// An editor shows nothing for a rename without an answer.
+#[test]
+fn a_refused_rename_is_logged() {
+    let (_, log) = host_after(HOST, &json!([edit(0, 12, "echo y z")]), 11);
+    assert!(
+        log.contains("textDocument/rename: dropped an edit"),
+        "{log}"
+    );
+}
+
 /// Nothing tells any more on which side of the text left out the edits belong.
 #[test]
 fn a_completion_resolved_after_a_change_of_the_block_is_only_described() {
