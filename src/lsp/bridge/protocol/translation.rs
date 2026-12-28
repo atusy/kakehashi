@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tower_lsp_server::ls_types::{Position, Range};
 
 use super::line_prefixes::{LinePrefixSource, LinePrefixes};
+use crate::language::injection::ResolvedInjection;
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -51,6 +52,14 @@ impl PartialEq for RegionOffset {
 impl Eq for RegionOffset {}
 
 impl RegionOffset {
+    /// Where discovery found `region` in its host.
+    pub(crate) fn of(region: &ResolvedInjection) -> Self {
+        Self::with_per_line_offsets(
+            region.region.line_range.start,
+            region.line_column_offsets.clone(),
+        )
+    }
+
     /// Construct a `RegionOffset` with a single column offset (non-blockquote case).
     pub(crate) fn new(line: u32, column: u32) -> Self {
         Self {

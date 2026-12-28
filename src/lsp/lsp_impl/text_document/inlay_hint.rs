@@ -183,10 +183,7 @@ impl Kakehashi {
                 if resolved.virtual_content.is_empty() {
                     return None;
                 }
-                let offset = crate::lsp::bridge::RegionOffset::with_per_line_offsets(
-                    resolved.region.line_range.start,
-                    resolved.line_column_offsets.clone(),
-                );
+                let offset = crate::lsp::bridge::RegionOffset::of(resolved);
                 let text_end = ctx.document.region_end.unwrap_or_else(|| {
                     crate::lsp::bridge::region_host_end(&resolved.virtual_content, &offset)
                 });

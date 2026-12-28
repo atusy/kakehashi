@@ -1110,10 +1110,7 @@ impl Kakehashi {
         //
         // `#offset!` trims no longer reach here: the region lookup measures the
         // effective span, so a trimmed byte is in no region at all.
-        let precheck_offset = crate::lsp::bridge::RegionOffset::with_per_line_offsets(
-            resolved.region.line_range.start,
-            resolved.line_column_offsets.clone(),
-        );
+        let precheck_offset = crate::lsp::bridge::RegionOffset::of(&resolved);
         let region_end =
             crate::lsp::bridge::region_host_end(&resolved.virtual_content, &precheck_offset);
         if !crate::lsp::bridge::host_position_within_region_bounds(
@@ -1954,10 +1951,7 @@ impl Kakehashi {
                 uri: uri.clone(),
                 region_end: crate::lsp::bridge::region_host_end(
                     &resolved.virtual_content,
-                    &crate::lsp::bridge::RegionOffset::with_per_line_offsets(
-                        resolved.region.line_range.start,
-                        resolved.line_column_offsets.clone(),
-                    ),
+                    &crate::lsp::bridge::RegionOffset::of(&resolved),
                 ),
                 resolved,
                 language_name: language_name.clone(),

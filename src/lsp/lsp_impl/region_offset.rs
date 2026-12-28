@@ -304,10 +304,7 @@ pub(super) fn resolved_region_geometry(
         host_text,
     }: LiveRegion,
 ) -> (RegionOffset, Position, bool, String) {
-    let offset = RegionOffset::with_per_line_offsets(
-        resolved.region.line_range.start,
-        resolved.line_column_offsets,
-    );
+    let offset = RegionOffset::of(&resolved);
     let region_end = region_host_end(&resolved.virtual_content, &offset);
     (
         offset.with_host_text(

@@ -327,10 +327,7 @@ impl CrossRegionMapper {
                     continue;
                 }
                 let line_widths = lsp_line_widths(&resolved.virtual_content);
-                let offset = RegionOffset::with_per_line_offsets(
-                    resolved.region.line_range.start,
-                    resolved.line_column_offsets,
-                );
+                let offset = RegionOffset::of(&resolved);
                 targets.insert(
                     (*virtual_uri).to_owned(),
                     HostTarget {

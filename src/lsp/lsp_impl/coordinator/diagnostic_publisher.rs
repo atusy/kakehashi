@@ -2037,10 +2037,7 @@ impl DiagnosticPublisher {
         for resolved in resolved_regions.iter() {
             geometry.offsets.insert(
                 resolved.region.region_id.clone(),
-                RegionOffset::with_per_line_offsets(
-                    resolved.region.line_range.start,
-                    resolved.line_column_offsets.clone(),
-                ),
+                RegionOffset::of(resolved),
             );
         }
         geometry.host_language = Some(language_name);
