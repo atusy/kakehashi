@@ -903,7 +903,8 @@ async fn dispatch_preferred_formatting(
 /// content — each server formats the previous server's output — then collapses
 /// the final text into a single host-coordinate region-replacement edit. When
 /// the final text is byte-identical to the region's original content (no step
-/// changed anything, or the changes round-tripped), contributes no edit.
+/// changed anything, or the changes round-tripped), or cannot be put back into
+/// the host ([`region_replacement`]), contributes no edit.
 ///
 /// Each step targets a unique scratch virtual document ([`scratch_region_id`]),
 /// so the bridge always sends a fresh `didOpen` carrying the current
@@ -1362,10 +1363,11 @@ async fn dispatch_concatenated_formatting(
         Err(_) => {
             log::warn!(
                 target: "kakehashi::formatting",
-                "dropped the concatenated formatting of a {} region in {}: it would \
-                 overwrite host text left out of the region, or add a line whose \
-                 host prefix is not known",
+                "dropped the concatenated formatting of the {} region at line {} of {}: \
+                 a line needs a host prefix that is not known, or host text beside or \
+                 behind the region would be overwritten or moved",
                 escape_terminal_controls(&region_ctx.resolved.injection_language),
+                region_ctx.resolved.region.line_range.start + 1,
                 region_ctx.uri,
             );
             None

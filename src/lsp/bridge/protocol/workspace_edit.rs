@@ -445,7 +445,9 @@ pub(crate) enum RegionEditRefusal {
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the
     /// closing fence — and cannot be given what it lacks
-    /// ([`place_text_edits_in_region`]).
+    /// ([`place_text_edits_in_region`]), or an edit of the whole region would
+    /// overwrite text left out of it as well
+    /// ([`region_replacement`](super::region_replacement)).
     BreaksLinePrefixes,
 }
 
