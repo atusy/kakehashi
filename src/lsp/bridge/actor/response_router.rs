@@ -461,7 +461,12 @@ impl ResponseRouter {
         };
         match pending.delivery {
             RequestDelivery::Writing => pending.delivery = RequestDelivery::Sent,
-            RequestDelivery::CancelledWriting if pending.settled_tx.is_some() => {
+            RequestDelivery::CancelledWriting
+                if pending
+                    .settled_tx
+                    .as_ref()
+                    .is_some_and(|watcher| !watcher.is_closed()) =>
+            {
                 pending.delivery = RequestDelivery::CancelledSent;
             }
             RequestDelivery::CancelledWriting => {
@@ -1336,6 +1341,19 @@ mod tests {
             router.route(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": null })),
             RouteResult::NotFound
         );
+    }
+
+    #[test]
+    fn a_cancelled_write_whose_watcher_is_gone_is_retired_on_completion() {
+        let router = ResponseRouter::new();
+        let peer_id = RequestId::new(1);
+        let (_rx, _epoch, watcher) = router.register_peer(peer_id).unwrap();
+        drop(watcher);
+        assert!(router.claim_for_write(peer_id));
+        router.retire_on_timeout(peer_id);
+        assert_eq!(router.pending_count(), 1, "evidence of a stalled write");
+        router.mark_sent(peer_id);
+        assert_eq!(router.pending_count(), 0);
     }
 
     /// A watched (peer) entry keeps the cancelled-sent state on completion so

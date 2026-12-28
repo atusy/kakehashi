@@ -653,8 +653,8 @@ impl LanguageServerPool {
             .await
             .map_err(Failure::unanswered)?;
         // As a peer request, so that a connection that is lost is told apart from
-        // an error the peer answers with.
-        let (request_id, response, _settled) = handle
+        // an error the peer answers with. Nobody watches it once it is given up.
+        let (request_id, response, _) = handle
             .register_peer_request()
             .map_err(Failure::unanswered)?;
         let params = serde_json::json!({
