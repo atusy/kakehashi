@@ -153,7 +153,7 @@ pub(super) struct RegionLayout {
     pub(super) left_out: Vec<LeftOutText>,
     /// Whether text left out ahead of the region's last holds a line break. The
     /// lines behind it are then not the host's, counted from the region's
-    /// first, and `left_out` is empty: no position there can be told.
+    /// first, so `left_out` ends ahead of it: no position there can be told.
     pub(super) skips_lines: bool,
 }
 
@@ -231,7 +231,8 @@ pub(super) fn compute_region_layout(
             && covered_until > byte_range.start
             && bytes.get(covered_until - 1) == Some(&b'\r')
             && bytes.get(start) == Some(&b'\n');
-        if !left_out.is_empty() && !(opens_line && is_line_prefix(left_out)) {
+        if !layout.skips_lines && !left_out.is_empty() && !(opens_line && is_line_prefix(left_out))
+        {
             let neighbour =
                 |range, at: fn(&str) -> Option<char>| at(clamped_slice(host_text, range));
             let ahead = neighbour(byte_range.start..covered_until, |text| {
@@ -265,7 +266,7 @@ pub(super) fn compute_region_layout(
     // is what the host has ahead of the line that follows, such as the prefix
     // of a closing fence.
     let left_out = clamped_slice(host_text, covered_until..byte_range.end);
-    if character > 0 && !left_out.is_empty() {
+    if !layout.skips_lines && character > 0 && !left_out.is_empty() {
         let ahead = clamped_slice(host_text, byte_range.start..covered_until);
         layout.left_out.push(LeftOutText {
             line: line as u32,
@@ -278,9 +279,6 @@ pub(super) fn compute_region_layout(
     }
     if offsets.is_empty() {
         offsets.push(start_column);
-    }
-    if layout.skips_lines {
-        layout.left_out.clear();
     }
     layout
 }
@@ -937,6 +935,16 @@ mod tests {
         let (_, region) = marked_region(marked);
         assert!(!region.contiguous);
         assert_eq!(region.left_out, []);
+    }
+
+    #[test]
+    fn text_left_out_ahead_of_a_line_break_left_out_is_still_told_of() {
+        let (_, region) = marked_region("«a‹$(x)›b\nc‹(\n)›d ‹$(y)› e»");
+        assert!(!region.contiguous);
+        assert_eq!(
+            region.left_out,
+            [left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])]
+        );
     }
 
     #[test]
