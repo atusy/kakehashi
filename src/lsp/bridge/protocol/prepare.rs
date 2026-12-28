@@ -20,7 +20,7 @@ use crate::language::injection::VirtualGap;
 use crate::text::position::normalize_lone_carriage_returns;
 
 /// Kind of a virtual-document segment, as named on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SegmentKind {
     /// Injected text the downstream language owns.
@@ -122,14 +122,8 @@ impl<'a> PrepareParams<'a> {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum WireSegmentResult {
-    Content {
-        #[serde(default)]
-        changes: Option<Vec<TextEdit>>,
-    },
-    Gap {
-        #[serde(default)]
-        content: Option<String>,
-    },
+    Content { changes: Option<Vec<TextEdit>> },
+    Gap { content: Option<String> },
 }
 
 /// The result; `null` on the wire means "unchanged".
@@ -169,10 +163,9 @@ pub(crate) fn apply_prepare_result(
     if fuses_a_line_break(&text, &runs, virtual_text) {
         return Err(PrepareError::FusedLineBreak);
     }
-    let changes_nothing = runs.iter().all(|run| {
-        matches!(run.kind, RunKind::Identity | RunKind::Gap)
-            && text[run.prepared.clone()] == virtual_text[run.virtual_.clone()]
-    });
+    let changes_nothing = runs
+        .iter()
+        .all(|run| text[run.prepared.clone()] == virtual_text[run.virtual_.clone()]);
     Ok((!changes_nothing).then(|| Answer {
         virtual_lines: LineMap::new(virtual_text.to_string()),
         prepared_lines: LineMap::new(text),
@@ -414,7 +407,7 @@ pub(crate) enum Bias {
     End,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunKind {
     /// Text present unchanged in both documents.
     Identity,
@@ -431,7 +424,7 @@ enum RunKind {
     Gap,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Run {
     kind: RunKind,
     prepared: Range<usize>,
@@ -473,45 +466,20 @@ impl Answer {
     /// starts, and that has one.
     pub(crate) fn is_hidden(&self, position: Position) -> bool {
         let offset = self.virtual_lines.offset_clamped(position);
-        self.offset_in_removed_lines(offset)
-            || self.runs_at_virtual(offset).any(|run| match run.kind {
-                RunKind::Gap => run.virtual_.start < offset && offset < run.virtual_.end,
-                RunKind::Deleted => run.virtual_.contains(&offset),
-                _ => false,
-            })
-    }
-
-    fn offset_in_removed_lines(&self, offset: usize) -> bool {
-        // From where the document's deleted closing lines start, V holds only
-        // what P dropped (those lines and the closing indent after them), up
-        // to its very end. P's end maps to that start, yet a position there
-        // is on the first of those lines, which P does not have. Those are
-        // the runs empty in P at its end; the closing lines may be several
-        // runs, deleted one by one.
-        if let Some(lines) = self
-            .runs
-            .iter()
-            .rev()
-            .take_while(|run| run.prepared.is_empty())
-            .filter(|run| run.kind == RunKind::TrailingLines)
-            .last()
-            && offset >= lines.virtual_.start
-        {
-            return true;
+        let holding = self.runs.partition_point(|run| run.virtual_.end <= offset);
+        match self.runs.get(holding) {
+            Some(run) => match run.kind {
+                RunKind::Identity => false,
+                RunKind::Gap => run.virtual_.start < offset,
+                RunKind::Deleted | RunKind::LeadingLines | RunKind::TrailingLines => true,
+            },
+            // The end of V, which P's end maps before if its closing lines
+            // were deleted.
+            None => self
+                .runs
+                .iter()
+                .any(|run| run.kind == RunKind::TrailingLines),
         }
-        self.runs_at_virtual(offset).any(|run| {
-            run.kind == RunKind::LeadingLines
-                && run.virtual_.start <= offset
-                && offset < run.virtual_.end
-        })
-    }
-
-    /// The runs whose V range may hold V `offset`.
-    fn runs_at_virtual(&self, offset: usize) -> impl Iterator<Item = &Run> {
-        let first = self.runs.partition_point(|run| run.virtual_.end <= offset);
-        self.runs[first..]
-            .iter()
-            .take_while(move |run| run.virtual_.start <= offset)
     }
 }
 
@@ -566,40 +534,18 @@ fn map_offset(runs: &[Run], offset: usize, bias: Bias, from: Side) -> usize {
     let index = runs.partition_point(|run| from.ranges(run).0.end <= offset);
     if let Some(run) = runs.get(index) {
         let (source, target) = from.ranges(run);
-        if source.start <= offset {
-            return match run.kind {
-                RunKind::Identity => target.start + (offset - source.start),
-                _ if offset == source.start => target.start,
-                _ => match bias {
-                    Bias::Start => target.start,
-                    Bias::End => target.end,
-                },
-            };
-        }
+        return match run.kind {
+            RunKind::Identity => target.start + (offset - source.start),
+            _ if offset > source.start && bias == Bias::End => target.end,
+            _ => target.start,
+        };
     }
-    // Past every run non-empty on this side: the document end, unless a run
-    // empty on this side sits exactly here and the caller wants its start.
-    if bias == Bias::Start {
-        let first = runs.partition_point(|run| from.ranges(run).0.start < offset);
-        let mut passed = None;
-        for run in runs[first..]
-            .iter()
-            .take_while(|run| from.ranges(run).0.start == offset)
-            .filter(|run| from.ranges(run).0.is_empty())
-        {
-            let target = from.ranges(run).1;
-            // Lines deleted from the document's start and a removed indent
-            // at the very end are passed, as at any line start; a gap
-            // emptied there stays after the position.
-            match run.kind {
-                RunKind::LeadingLines => passed = Some(target.end),
-                RunKind::Deleted => return target.end,
-                _ => return target.start,
-            }
-        }
-        if let Some(end) = passed {
-            return end;
-        }
+    // The document's end. Lines and an indent deleted there are passed, as at any
+    // line start. A gap emptied there stays after the position.
+    if matches!(from, Side::Prepared)
+        && let Some(gap) = empty_run(runs, offset, |kind| kind == RunKind::Gap)
+    {
+        return gap.virtual_.start;
     }
     runs.last().map_or(0, |run| from.ranges(run).1.end)
 }
@@ -732,24 +678,16 @@ impl Eq for LineMap {}
 /// to another line.
 fn fuses_a_line_break(prepared: &str, runs: &[Run], virtual_text: &str) -> bool {
     // The run a prepared byte at `offset` comes from (runs tile P in order).
-    let run_of = |offset: usize| {
-        let index = runs.partition_point(|run| run.prepared.end <= offset);
-        runs.get(index)
-            .filter(|run| run.prepared.contains(&offset))
-            .map(|_| index)
-    };
+    let run_of = |offset: usize| runs.partition_point(|run| run.prepared.end <= offset);
     // Whether each run holds V's text verbatim: unchanged content, or a gap
     // kept as its original text (a CRLF's LF left out of combined captures
     // that took its CR, say). Once per run, not per CRLF: a gap's
     // comparison reads all of it.
     let verbatim: Vec<bool> = runs
         .iter()
-        .map(|run| match run.kind {
-            RunKind::Identity => true,
-            RunKind::Gap => {
-                prepared.get(run.prepared.clone()) == virtual_text.get(run.virtual_.clone())
-            }
-            _ => false,
+        .map(|run| {
+            run.kind == RunKind::Identity
+                || prepared[run.prepared.clone()] == virtual_text[run.virtual_.clone()]
         })
         .collect();
     // The V offset of the prepared byte at `offset` in run `index`, when V
@@ -762,9 +700,6 @@ fn fuses_a_line_break(prepared: &str, runs: &[Run], virtual_text: &str) -> bool 
         if verbatim[index] {
             return Some(run.virtual_.start + (offset - run.prepared.start));
         }
-        if !matches!(run.kind, RunKind::Gap) || run.virtual_.is_empty() {
-            return None;
-        }
         let virtual_at = match edge {
             Edge::Leading => run.virtual_.start,
             Edge::Trailing => run.virtual_.end - 1,
@@ -772,9 +707,7 @@ fn fuses_a_line_break(prepared: &str, runs: &[Run], virtual_text: &str) -> bool 
         (virtual_text.as_bytes()[virtual_at] == prepared.as_bytes()[offset]).then_some(virtual_at)
     };
     prepared.match_indices("\r\n").any(|(cr, _)| {
-        let (Some(left), Some(right)) = (run_of(cr), run_of(cr + 1)) else {
-            return true;
-        };
+        let (left, right) = (run_of(cr), run_of(cr + 1));
         if left == right {
             // Within one run: as V has it there (a verbatim run), or the
             // placeholder's (or the answer's) own line break.

@@ -69,7 +69,7 @@ impl RequestText {
 
     /// What the text is an answer to, if a peer prepares the block.
     pub(super) fn question(&self) -> Option<&Arc<Question>> {
-        self.prepared.as_ref().map(Prepared::question)
+        self.prepared.as_ref().map(|prepared| &prepared.question)
     }
 
     /// Text that is not a block of the host document, so that no edit

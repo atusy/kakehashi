@@ -137,7 +137,7 @@ pub(crate) struct Question {
 /// A block's text as the peer wants it: with an [`Answer`], or as it is.
 #[derive(Clone, Debug)]
 pub(crate) struct Prepared {
-    question: Arc<Question>,
+    pub(super) question: Arc<Question>,
     pub(crate) answer: Option<Arc<Answer>>,
 }
 
@@ -321,12 +321,6 @@ pub(super) fn admit(
     }
 }
 
-impl Prepared {
-    pub(super) fn question(&self) -> &Arc<Question> {
-        &self.question
-    }
-}
-
 struct Underway(Arc<watch::Sender<usize>>);
 
 impl Drop for Underway {
@@ -338,6 +332,7 @@ impl Drop for Underway {
 /// Takes a request back unless it is answered.
 struct Unanswered<'a> {
     handle: &'a ConnectionHandle,
+    /// `None` once it is.
     request: Option<RequestId>,
 }
 
@@ -679,10 +674,6 @@ impl LanguageServerPool {
         let (request_id, response, _settled) = handle
             .register_peer_request()
             .map_err(Failure::unanswered)?;
-        let mut unanswered = Unanswered {
-            handle: &handle,
-            request: None,
-        };
         let params = PrepareParams::new(
             PrepareTextDocument {
                 uri: &uri,
@@ -701,7 +692,10 @@ impl LanguageServerPool {
                 request_id,
             )
             .map_err(Failure::unanswered)?;
-        unanswered.request = Some(request_id);
+        let mut unanswered = Unanswered {
+            handle: &handle,
+            request: Some(request_id),
+        };
         let response = handle
             .wait_for_response_until(
                 request_id,
