@@ -246,15 +246,10 @@ impl<'a> RegionLines<'a> {
     ///
     /// Always `None` when the host has text of its own behind the last line.
     pub(super) fn added_line_prefix(&self) -> Option<&'a str> {
-        let mut text_prefixes = self
-            .lines
-            .iter()
-            .filter(|line| !line.is_blank())
-            .map(|line| line.prefix);
         if self.has_line_prefixes {
-            let prefix = text_prefixes.next()?;
-            return (self.stands_behind_containers() && text_prefixes.all(|other| other == prefix))
-                .then_some(prefix);
+            return self
+                .shared_prefix()
+                .filter(|_| self.stands_behind_containers());
         }
         if !self.ends_behind_a_prefix() {
             return None;
@@ -264,6 +259,18 @@ impl<'a> RegionLines<'a> {
         } else {
             ""
         })
+    }
+
+    /// What the host has ahead of every line of text, of whatever kind, or
+    /// `None` when that differs or there is no line of text.
+    pub(super) fn shared_prefix(&self) -> Option<&'a str> {
+        let mut prefixes = self
+            .lines
+            .iter()
+            .filter(|line| !line.is_blank())
+            .map(|line| line.prefix);
+        let prefix = prefixes.next()?;
+        prefixes.all(|other| other == prefix).then_some(prefix)
     }
 
     /// Whether nothing but container markers and indentation stands ahead of

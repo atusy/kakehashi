@@ -89,12 +89,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     }
     let same_count = new_lines.len() == region.lines.len();
     let added = region.added_line_prefix();
-    let every_text_line_has = |prefix: &str| {
-        region
-            .lines
-            .iter()
-            .all(|line| line.is_blank() || line.prefix == prefix)
-    };
+    let shared = region.shared_prefix();
     let prefix_of = |index: usize, line: &str| {
         if index + 1 == new_lines.len() && is_blank(line) && line == last.text {
             // Not an added line, but where the region ends: at the start of
@@ -109,7 +104,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
             .or_else(|| {
                 replaced
                     .map(|old| old.prefix)
-                    .filter(|prefix| is_blank(line) || every_text_line_has(prefix))
+                    .filter(|prefix| is_blank(line) || shared == Some(prefix))
             })?;
         // Behind the last line comes whatever the host has there.
         Some(if line.is_empty() && index + 1 < new_lines.len() {
