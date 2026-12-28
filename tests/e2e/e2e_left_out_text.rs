@@ -271,7 +271,12 @@ fn a_completion_resolved_after_a_change_of_the_block_is_only_described() {
         }),
     );
     let resolved = client.send_request("completionItem/resolve", lazy.clone());
+    let log = client.drain_stderr();
     shutdown_client(&mut client);
+    assert!(
+        log.contains("completionItem/resolve: dropped the additionalTextEdits"),
+        "{log}"
+    );
     let item = &resolved["result"];
     assert_eq!(item["detail"], "resolved", "{resolved}");
     assert_eq!(item["textEdit"], lazy["textEdit"]);

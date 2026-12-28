@@ -172,6 +172,8 @@ so in the log. **Known limits:**
   though the rest of it may be sound.
 - An edit of whole lines ahead of one that such text opens is refused, for that
   text is a width ahead of the line's own, as a prefix is.
+- Typing changes the block too, so the edits that a completion item only gets when it
+  is resolved (an import) are often lost in such a block.
 - An edit addressed to the host is known by the exact URI. Under another spelling of
   it (`%4D` for `M`) it passes for one of another file, in every region.
 - A `workspace/applyEdit` that names no virtual document is relayed as it comes,

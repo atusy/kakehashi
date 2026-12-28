@@ -359,6 +359,15 @@ impl LanguageServerPool {
             // On which side of a text left out the edits belong is not known any
             // more. What only describes the item needs no place.
             Some(resolved) if !has_place => {
+                if resolved
+                    .additional_text_edits
+                    .is_some_and(|edits| !edits.is_empty())
+                {
+                    warn!(
+                        target: "kakehashi::bridge",
+                        "completionItem/resolve: dropped the additionalTextEdits from {server_name}: the block has host text left out of it and has changed since the item was served"
+                    );
+                }
                 item.detail = resolved.detail.or(item.detail);
                 item.documentation = resolved.documentation.or(item.documentation);
                 re_envelope_item(&mut item, &envelope);
