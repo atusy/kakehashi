@@ -589,6 +589,16 @@ impl DiagnosticSnapshotPreparer {
                             continue;
                         };
 
+                        // After an edit the regions can be newer than this text, which a
+                        // peer is asked about by them. Its parse schedules a new
+                        // pull.
+                        if !resolved.gaps.is_empty()
+                            && (cfg!(test) || crate::experimental::enabled())
+                            && snapshot.superseded().is_cancelled()
+                        {
+                            return None;
+                        }
+
                         contexts.push(DocumentRequestContext {
                             uri: uri.clone(),
                             resolved: resolved.clone(),

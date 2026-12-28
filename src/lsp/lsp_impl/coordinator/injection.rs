@@ -3439,6 +3439,55 @@ mod tests {
         (uri, incarnation)
     }
 
+    /// The regions are those of the newest text, which can be longer.
+    #[tokio::test]
+    async fn a_pull_of_an_edited_text_asks_no_peer_about_newer_regions() {
+        use crate::lsp::lsp_impl::coordinator::diagnostic::{
+            DiagnosticSnapshotPreparer, snapshot_document_for_lineage,
+        };
+        let (service, _socket) = LspService::new(crate::lsp::lsp_impl::Kakehashi::new);
+        let server = service.inner();
+        let text = r#"fn main() { let pair = ("<div>", "</div>"); }"#;
+        let (uri, _) = host_with_a_peer(server, text).await;
+        let before = snapshot_document_for_lineage(&server.documents, &uri, None).unwrap();
+
+        let edited = format!("// {}\n{text}", "longer ".repeat(20));
+        server
+            .documents
+            .apply_edit(&uri, edited.clone(), &[], || ());
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(&edited, None).unwrap();
+        let document = server.documents.get(&uri).unwrap();
+        let mut newer = crate::document::snapshot::ParseSnapshot {
+            text: edited.into(),
+            tree: Some(tree),
+            language: Some("rust".to_string()),
+            parsed_version: document.content_version(),
+            incarnation: document.incarnation(),
+            injection_regions: None,
+            regions: None,
+            layer_trees: Default::default(),
+        };
+        drop(document);
+        let regions = server.whole_document_regions(&uri, &newer).unwrap();
+        assert!(!regions[0].gaps.is_empty());
+        let languages = server.cache.semantic_token_generation();
+        newer.regions = Some(crate::document::snapshot::ResolvedRegions {
+            whole_document: regions,
+            ..crate::document::snapshot::ResolvedRegions::empty(languages)
+        });
+        let document = server.documents.get(&uri).unwrap();
+        assert!(document.publish_snapshot(&std::sync::Arc::new(newer)));
+        drop(document);
+
+        let preparer = DiagnosticSnapshotPreparer::new(server);
+        let pull = preparer.prepare_diagnostic_snapshot_of(&uri, before, languages);
+        assert!(pull.is_none());
+        assert_eq!(server.bridge.pool().pending_blocks(&uri), 0);
+    }
+
     /// Settings or a query can change while the peer starts, and a request then
     /// asks anew. Only a pass opens the block on the servers that request leaves
     /// out.
