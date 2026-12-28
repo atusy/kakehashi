@@ -322,10 +322,13 @@ the block left as it was, when
   `<script>f( )` with more lines below;
 - the block has a heredoc that ends in an indented word, as every heredoc in a
   `run: |` block does. A shell formatter finds no end to it and adds one. This
-  includes `cat <<EOF >> "$GITHUB_STEP_SUMMARY"` in a workflow.
+  includes `cat <<EOF >> "$GITHUB_STEP_SUMMARY"` in a workflow;
+- code behind a comment comes back as it was, and kakehashi cannot tell whether
+  the comment had the formatter ignore it, or the formatter indented the code to
+  the column it was on. Indenting the code by hand once helps.
 
 Code that a comment tells the formatter to ignore, such as `// deno-fmt-ignore`,
-can move to the right each time such a block is formatted.
+stays where it is.
 
 The indentation of a block is what all its lines begin with, those of strings
 too. If a template literal in a `<script>` has a line at column 0, there is
