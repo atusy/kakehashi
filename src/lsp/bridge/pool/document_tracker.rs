@@ -938,16 +938,10 @@ impl DocumentTracker {
         if !self.sent_answers.knows(connection_key) {
             return Some(None);
         }
-        let is_current = || self.connection_generation(connection_key) == connection_generation;
-        // Before the read as well, which forgets what is older than the push.
-        if !is_current() {
-            return None;
-        }
-        let made_from = self
-            .sent_answers
-            .made_from(connection_key, virtual_uri, version);
-        // After the read, as in `last_sent`.
-        is_current().then_some(made_from).flatten()
+        self.sent_answers
+            .made_from(connection_key, virtual_uri, version, || {
+                self.connection_generation(connection_key) == connection_generation
+            })
     }
 
     /// Stamp and store `content` as last sent; returns the stamp.

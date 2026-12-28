@@ -70,14 +70,20 @@ impl SentAnswers {
     /// What the push of a server for `version` was made from: the inner `None`
     /// for the block as it is, the outer one if that is not known any more. A
     /// push without a version counts as made for the text last sent. A server
-    /// does not go back, so what is older than its push is forgotten.
+    /// does not go back, so what is older than its push is forgotten, unless the
+    /// push is from a process that is not current.
     pub(super) fn made_from(
         &self,
         connection: &ConnectionKey,
         uri: &str,
         version: Option<i32>,
+        is_current: impl FnOnce() -> bool,
     ) -> Option<Option<Arc<Answer>>> {
         let mut connections = self.lock();
+        // Under the lock: a purge ends the generation before it clears the records.
+        if !is_current() {
+            return None;
+        }
         let Some(history) = connections
             .get_mut(connection)
             .and_then(|documents| documents.get_mut(uri))
@@ -153,7 +159,8 @@ mod tests {
         }
 
         fn made_from(&self, version: Option<i32>) -> Option<Option<Arc<Answer>>> {
-            self.answers.made_from(&self.connection, URI, version)
+            self.answers
+                .made_from(&self.connection, URI, version, || true)
         }
     }
 
