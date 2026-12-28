@@ -450,11 +450,12 @@ fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Positio
         return false;
     }
     // A host position is in-region iff it's at/after the region's start line, at
-    // /after that line's column floor, and at/before the region end.
+    // /after that line's own text or the text left out that opens it, and at
+    // /before the region end.
     let in_region = |p: Position| {
         p.line >= offset.line() && {
             let virtual_line = p.line - offset.line();
-            p.character >= offset.column_for_line(virtual_line) && !position_after(p, region_end)
+            offset.is_from_text_on(virtual_line, p.character) && !position_after(p, region_end)
         }
     };
     in_region(range.start) && in_region(range.end)

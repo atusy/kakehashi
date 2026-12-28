@@ -223,7 +223,15 @@ impl RegionOffset {
             }
             character -= left_out.width;
         }
-        (character, host_character >= column)
+        let is_in_region = self.is_from_text_on(virtual_line, host_character);
+        (character, is_in_region)
+    }
+
+    /// Whether the `host_character` is not ahead of the region's own text on
+    /// `virtual_line`, or right ahead of text left out that opens the line.
+    pub(super) fn is_from_text_on(&self, virtual_line: u32, host_character: u32) -> bool {
+        host_character >= self.column_for_line(virtual_line)
+            || host_character == self.host_character(virtual_line, 0, Side::Ahead)
     }
 }
 
@@ -989,5 +997,24 @@ mod tests {
             &offset,
             region_end,
         ));
+    }
+
+    #[rstest]
+    #[case::ahead_of_the_text_left_out(2, true)]
+    #[case::inside_it(3, false)]
+    #[case::behind_it(4, true)]
+    #[case::ahead_of_the_region(1, false)]
+    fn a_position_beside_text_that_opens_the_region_is_in_it(
+        #[case] character: u32,
+        #[case] expected: bool,
+    ) {
+        let (_, region) = marked_region("> «‹$x› b»");
+        let offset = RegionOffset::of(&region);
+        let position = Position::new(0, character);
+        let region_end = Position::new(0, 6);
+        assert_eq!(
+            host_position_within_region_bounds(position, &offset, region_end),
+            expected
+        );
     }
 }

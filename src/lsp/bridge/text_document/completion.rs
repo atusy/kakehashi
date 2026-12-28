@@ -2409,6 +2409,7 @@ mod tests {
     #[case::no_range_ahead_of_one("«a fo¦‹$x› b»", json!({ "label": "foo" }), None)]
     #[case::no_range_ahead_of_its_rest("«a fo¦o‹$x› b»", json!({ "label": "foo" }), None)]
     #[case::no_range_ahead_of_another_word("«a fo¦,o‹$x› b»", json!({ "label": "o" }), Some("a foo,o$x b"))]
+    #[case::ahead_of_one_that_opens_the_block("«¦‹$x› b»", completing(0, 0, "a"), Some("a$x b"))]
     #[case::punctuation_ahead_of_the_caret("«a ‹$x›.foo¦»", json!({ "label": "x" }), None)]
     #[case::no_range_behind_no_word("«a ‹$(x)›¦ b»", json!({ "label": "o" }), Some("a $(x)o b"))]
     #[case::no_range_nor_a_word("«(‹$(x)›/¦»", json!({ "label": "o" }), Some("($(x)/o"))]
