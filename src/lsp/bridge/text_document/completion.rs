@@ -24,8 +24,8 @@ use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
-    place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
-    text_edit_safe_in_region, text_edits_as_written,
+    insertion_safe_in_region, place_text_edits_in_region, response_has_jsonrpc_error,
+    rewritten_text_edits, text_edits_as_written,
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
 
@@ -89,7 +89,7 @@ impl LanguageServerPool {
                     response,
                     ctx.offset,
                     region_end,
-                    Some(host_position.line),
+                    Some(host_position),
                     origin.has_capability("completionItem/resolve"),
                     &EnvelopeContext {
                         server_name,
@@ -136,7 +136,7 @@ fn transform_completion_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
     region_end: Position,
-    request_host_line: Option<u32>,
+    caret: Option<Position>,
     server_resolves: bool,
     envelope_ctx: &EnvelopeContext<'_>,
 ) -> Option<CompletionList> {
@@ -175,7 +175,7 @@ fn transform_completion_response_to_host(
         let written = enveloped
             .then(|| text_edits_as_written(item.additional_text_edits.as_ref(), offset))
             .flatten();
-        if !transform_completion_item(item, offset, region_end, request_host_line) {
+        if !transform_completion_item(item, offset, region_end, caret) {
             return false;
         }
         if enveloped {
@@ -218,11 +218,16 @@ fn transform_completion_response_to_host(
 /// (`insertTextMode`, whose default is the client's), so no text this
 /// transform could put there is right for every client, and an insertion
 /// that breaks a line stays unsafe.
+///
+/// `caret` is the host position of the request, or `None` for an item that is
+/// resolved later. It tells on which side of a text left out of the line the
+/// primary insertion belongs; what then stands beside that text is the user's
+/// own doing, as if typed there.
 pub(super) fn transform_completion_item(
     item: &mut CompletionItem,
     offset: &RegionOffset,
     region_end: Position,
-    request_host_line: Option<u32>,
+    caret: Option<Position>,
 ) -> bool {
     // A multi-line insertion is unsafe only where its INSERTION POINT's
     // neighborhood is prefixed — a mixed region (single-element `[n]` offsets:
@@ -255,7 +260,8 @@ pub(super) fn transform_completion_item(
         match text_edit {
             tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit) => {
                 translate_virtual_range_to_host(&mut edit.range, offset);
-                if !text_edit_safe_in_region(edit, offset, region_end)
+                if !offset.settle_at_caret(&mut edit.range, caret)
+                    || !insertion_safe_in_region(edit, offset, region_end)
                     || snippet_unsafe(&edit.new_text, Some(edit.range.start.line))
                 {
                     return false;
@@ -264,15 +270,20 @@ pub(super) fn transform_completion_item(
             tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(edit) => {
                 translate_virtual_range_to_host(&mut edit.insert, offset);
                 translate_virtual_range_to_host(&mut edit.replace, offset);
+                if !offset.settle_at_caret(&mut edit.insert, caret)
+                    || !offset.settle_at_caret(&mut edit.replace, caret)
+                {
+                    return false;
+                }
                 // Check both ranges through one probe edit, moving new_text in
                 // and out instead of cloning it per range.
                 let mut probe = tower_lsp_server::ls_types::TextEdit {
                     range: edit.insert,
                     new_text: std::mem::take(&mut edit.new_text),
                 };
-                let insert_ok = text_edit_safe_in_region(&probe, offset, region_end);
+                let insert_ok = insertion_safe_in_region(&probe, offset, region_end);
                 probe.range = edit.replace;
-                let replace_ok = text_edit_safe_in_region(&probe, offset, region_end);
+                let replace_ok = insertion_safe_in_region(&probe, offset, region_end);
                 edit.new_text = probe.new_text;
                 // Check BOTH client-selectable ranges: with unequal starts,
                 // the minimum line could be unprefixed while the other range
@@ -296,13 +307,19 @@ pub(super) fn transform_completion_item(
     // reject signal. All-zero (plain fenced) regions take multi-line
     // insertions safely and stay exempt.
     if item.text_edit.is_none() {
+        // The server completes a word that the client does not have ahead of
+        // the caret.
+        if caret.is_some_and(|caret| offset.parts_from_word_ahead(caret)) {
+            return false;
+        }
+        let caret_line = caret.map(|caret| caret.line);
         let effective = item.insert_text.as_deref().unwrap_or(&item.label);
         if (effective.contains('\n') || effective.contains('\r'))
-            && prefixed_at_insertion(request_host_line)
+            && prefixed_at_insertion(caret_line)
         {
             return false;
         }
-        if snippet_unsafe(effective, request_host_line) {
+        if snippet_unsafe(effective, caret_line) {
             return false;
         }
     }
@@ -679,10 +696,13 @@ pub(crate) fn strip_envelope(item: &mut CompletionItem) -> Option<KakehashiEnvel
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::protocol::region_host_end;
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
+    use tower_lsp_server::ls_types::CompletionTextEdit;
 
     /// Run the virt transform for a NON-resolving origin, the shape most
     /// coordinate tests want: ranges translate, `data` passes through bare.
@@ -708,7 +728,7 @@ mod tests {
             response,
             offset,
             region_end,
-            request_host_line,
+            request_host_line.map(|line| Position::new(line, 0)),
             server_resolves,
             &EnvelopeContext {
                 server_name: "lua-ls",
@@ -2175,5 +2195,115 @@ mod tests {
         let list =
             transform_for_non_resolving_server(response, &plain, region_end, Some(4)).unwrap();
         assert_eq!(list.items.len(), 1, "all-zero regions keep no boundary");
+    }
+
+    /// The host after accepting the only item of an answer at the `¦` of
+    /// `marked`, or `None` when it is dropped. An editor replaces what is
+    /// between the start of the item's range, or of the word, and the caret.
+    fn accepted_at_caret(marked: &str, item: serde_json::Value) -> Option<String> {
+        let unmarked = marked.replace(['«', '‹', '›', '»'], "");
+        let caret = unmarked.find('¦').expect("marks the caret") as u32;
+        let (host, region) = marked_region(&marked.replace('¦', ""));
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item: CompletionItem = serde_json::from_value(item).unwrap();
+        if !transform_completion_item(
+            &mut item,
+            &offset,
+            region_end,
+            Some(Position::new(0, caret)),
+        ) {
+            return None;
+        }
+        let (start, end, text) = match item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => (
+                edit.range.start.character,
+                edit.range.end.character,
+                edit.new_text,
+            ),
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => (
+                edit.replace.start.character,
+                edit.replace.end.character,
+                edit.new_text,
+            ),
+            None => (caret, caret, item.label),
+        };
+        assert!(
+            start <= caret && caret <= end,
+            "the range is around the caret"
+        );
+        let (start, end) = (start as usize, end as usize);
+        Some(format!("{}{text}{}", &host[..start], &host[end..]))
+    }
+
+    fn completing(start: u32, end: u32, text: &str) -> serde_json::Value {
+        json!({ "label": text, "textEdit": {
+            "range": {
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            },
+            "newText": text
+        } })
+    }
+
+    #[rstest]
+    #[case::a_word_ahead("«fo¦‹$x› b»", completing(0, 2, "foobar"), Some("foobar$x b"))]
+    #[case::a_word_behind("«a ‹$x›fo¦»", completing(2, 4, "foobar"), Some("a $xfoobar"))]
+    // Both sides are one position to the server.
+    #[case::nothing_yet_ahead("«a ¦‹$x› b»", completing(2, 2, "foo"), Some("a foo$x b"))]
+    #[case::nothing_yet_behind("«a ‹$x›¦ b»", completing(2, 2, "foo"), Some("a $xfoo b"))]
+    #[case::at_the_end("«a ¦‹$x›»", completing(2, 2, "foo"), Some("a foo$x"))]
+    // The server takes `fo` for the word ahead of the caret.
+    #[case::a_word_on_the_other_side("«fo‹$x›¦ b»", completing(0, 2, "foobar"), None)]
+    #[case::a_word_around_it("«fo‹$x›o¦ b»", completing(0, 3, "foobar"), None)]
+    #[case::a_word_after_the_caret("«a ¦‹$x›foo»", completing(2, 5, "foobar"), None)]
+    #[case::no_range("«a fo¦‹$x› b»", json!({ "label": "o" }), Some("a foo$x b"))]
+    #[case::no_range_behind_a_blank("«a ‹$x›¦ b»", json!({ "label": "o" }), Some("a $xo b"))]
+    #[case::no_range_behind_a_word("«fo‹$x›¦ b»", json!({ "label": "foo" }), None)]
+    fn the_caret_tells_the_side_of_text_left_out(
+        #[case] marked: &str,
+        #[case] item: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(accepted_at_caret(marked, item).as_deref(), expected);
+    }
+
+    #[test]
+    fn both_ranges_of_an_insert_replace_edit_are_held_to_the_caret() {
+        let range = |start: u32, end: u32| {
+            json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            })
+        };
+        let item = |insert, replace| {
+            json!({ "label": "foobar", "textEdit": {
+                "insert": insert, "replace": replace, "newText": "foobar"
+            } })
+        };
+        let marked = "«fo¦o‹$x›o b»";
+        assert_eq!(
+            accepted_at_caret(marked, item(range(0, 2), range(0, 3))).as_deref(),
+            Some("foobar$xo b")
+        );
+        assert_eq!(
+            accepted_at_caret(marked, item(range(0, 2), range(0, 4))),
+            None
+        );
+    }
+
+    /// Resolving has no caret: an insertion that could be on either side is not
+    /// served anew.
+    #[test]
+    fn an_insertion_at_text_left_out_needs_a_caret() {
+        let (_, region) = marked_region("«a ‹$x› b»");
+        let offset = RegionOffset::of(&region);
+        let resolved = |start, end| {
+            let mut item = serde_json::from_value(completing(start, end, "foo")).unwrap();
+            transform_completion_item(&mut item, &offset, Position::new(0, 6), None)
+        };
+        assert!(!resolved(2, 2));
+        assert!(resolved(0, 1));
+        assert!(resolved(3, 4));
     }
 }

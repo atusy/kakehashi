@@ -118,8 +118,8 @@ const EDITS_OF_THE_HOST: &str = "/changes/file:~1~1~1left_out_text.md";
 const EDITS_OF_AN_ACTION: &str = "/edit/changes/file:~1~1~1left_out_text.md";
 
 /// [`HOST`] after the edits of each of [`CARRIERS`], `None` where they are
-/// refused.
-fn host_after(edits: &Value) -> Vec<Option<String>> {
+/// refused. The caret of the requests that have one is at `character`.
+fn host_after(edits: &Value, character: u32) -> Vec<Option<String>> {
     let (mut client, _dir) = open_with_edits(edits);
     let hosts = CARRIERS
         .iter()
@@ -128,7 +128,7 @@ fn host_after(edits: &Value) -> Vec<Option<String>> {
                 method,
                 json!({
                     "textDocument": { "uri": URI },
-                    "position": { "line": 0, "character": 11 },
+                    "position": { "line": 0, "character": character },
                     "range": {
                         "start": { "line": 0, "character": 0 },
                         "end": { "line": 0, "character": 12 }
@@ -171,30 +171,30 @@ fn host_after(edits: &Value) -> Vec<Option<String>> {
 }
 
 #[track_caller]
-fn assert_all_give(edits: &Value, host: Option<&str>) {
-    for (carrier, after) in CARRIERS.iter().zip(host_after(edits)) {
+fn assert_all_give(edits: &Value, character: u32, host: Option<&str>) {
+    for (carrier, after) in CARRIERS.iter().zip(host_after(edits, character)) {
         assert_eq!(after.as_deref(), host, "{carrier:?}");
     }
 }
 
 #[test]
 fn a_whole_text_edit_is_not_written_over_the_text_left_out() {
-    assert_all_give(&json!([edit(0, 12, "echo y z")]), None);
+    assert_all_give(&json!([edit(0, 12, "echo y z")]), 11, None);
 }
 
 #[test]
 fn small_edits_are_dropped_together_when_one_takes_in_the_text_left_out() {
-    assert_all_give(&json!([edit(5, 8, ""), edit(10, 11, "")]), None);
+    assert_all_give(&json!([edit(5, 8, ""), edit(10, 11, "")]), 11, None);
 }
 
 #[test]
 fn an_edit_behind_the_text_left_out_lands_where_the_server_meant_it() {
-    assert_all_give(&json!([edit(9, 11, " ")]), Some("echo  `T`  y z\n"));
+    assert_all_give(&json!([edit(9, 11, " ")]), 13, Some("echo  `T`  y z\n"));
 }
 
 #[test]
 fn an_edit_ahead_of_the_text_left_out_is_applied() {
-    assert_all_give(&json!([edit(0, 4, "ls")]), Some("ls  `T`  y  z\n"));
+    assert_all_give(&json!([edit(0, 4, "ls")]), 4, Some("ls  `T`  y  z\n"));
 }
 
 #[test]

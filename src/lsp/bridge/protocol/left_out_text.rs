@@ -51,6 +51,41 @@ impl RegionOffset {
             .any(|(_, place)| range.start < place.start && place.end < range.end)
     }
 
+    /// Bring the host-translated `range` of a completion's own insertion to the
+    /// side of a text left out that the `caret` is on. `false` if the insertion
+    /// cannot be made there: its range takes such a text in, or is not around
+    /// the caret, as LSP asks. An editor would then replace what is between the
+    /// two. Without a caret an insertion at such a text has no known side.
+    pub(crate) fn settle_at_caret(&self, range: &mut Range, caret: Option<Position>) -> bool {
+        if self.left_out_text().is_empty() {
+            return true;
+        }
+        if range.start == range.end
+            && let Some((_, place)) = self.left_out_near(*range).find(|(_, place)| {
+                place.start < place.end && (place.start..=place.end).contains(&range.start)
+            })
+        {
+            match caret.filter(|&caret| caret == place.start || caret == place.end) {
+                Some(caret) => *range = Range::new(caret, caret),
+                None => return false,
+            }
+        }
+        let is_around_caret = caret.is_none_or(|caret| (range.start..=range.end).contains(&caret));
+        is_around_caret
+            && self
+                .left_out_near(*range)
+                .all(|(_, place)| range.end <= place.start || place.end <= range.start)
+    }
+
+    /// Whether the `caret` is right behind a text left out that the server does
+    /// not know to stand between it and a word.
+    pub(crate) fn parts_from_word_ahead(&self, caret: Position) -> bool {
+        self.left_out_near(Range::new(caret, caret))
+            .any(|(left_out, place)| {
+                place.end == caret && left_out.width > 0 && left_out.ahead == Some(Beside::Text)
+            })
+    }
+
     /// The texts left out of the lines that the host's `range` is on, each with
     /// the host's range of it.
     fn left_out_near(&self, range: Range) -> impl Iterator<Item = (&LeftOutText, Range)> {

@@ -424,19 +424,27 @@ fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Positio
 /// translates to a host range that overruns the closing fence (or the rest of
 /// an inline region's host line), so containment must be checked explicitly.
 ///
-/// This only checks. It is for edits the editor does not apply as written —
-/// a completion item's own insertion, whose later lines the editor indents —
-/// where an edit that breaks a prefix cannot be rewritten into one that
-/// keeps it. Edits applied as written go through
-/// [`place_text_edits_in_region`] instead, but for a color presentation's,
-/// which are only checked.
+/// This only checks, and is for a color presentation's edits. Others that the
+/// editor applies as written go through [`place_text_edits_in_region`].
 pub(crate) fn text_edit_safe_in_region(
     e: &TextEdit,
     offset: &RegionOffset,
     region_end: Position,
 ) -> bool {
+    offset.spares_left_out_text(e) && insertion_safe_in_region(e, offset, region_end)
+}
+
+/// The same for a completion item's own insertion. The editor indents its later
+/// lines, so one that breaks a prefix cannot be rewritten into one that keeps
+/// it. Text left out of the region is looked after by
+/// [`RegionOffset::settle_at_caret`], for the caret tells on which side of it
+/// the insertion belongs.
+pub(crate) fn insertion_safe_in_region(
+    e: &TextEdit,
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
     range_within_region(&e.range, offset, region_end)
-        && offset.spares_left_out_text(e)
         && text_edit_preserves_line_prefixes(e, offset, region_end)
 }
 
