@@ -233,6 +233,16 @@ impl<'a> RegionLines<'a> {
             && (self.has_line_prefixes || first.prefix.is_empty() || !first.is_blank())
     }
 
+    /// What stands ahead of the region on the host line it opens on, for a
+    /// region that has a column for that line only. Empty otherwise.
+    pub(super) fn ahead(&self) -> &'a str {
+        if self.has_line_prefixes {
+            ""
+        } else {
+            self.lines[0].prefix
+        }
+    }
+
     /// The prefix a line added to the region takes.
     ///
     /// - Where every line has a column of its own, the one all lines of text

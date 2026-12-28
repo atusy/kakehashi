@@ -12,6 +12,7 @@ use super::line_prefixes::{RegionLines, is_blank};
 use crate::language::injection::ResolvedInjection;
 use crate::text::edge_layout::restore_edge_layout;
 use crate::text::lsp_lines;
+use crate::text::shared_indentation::{IndentationLost, restore_shared_indentation};
 
 /// Why a region cannot be replaced as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,7 @@ pub(crate) enum RegionReplacementRefusal {
     /// A line needs a prefix that is not known, or host text beside or behind
     /// the region would be overwritten or moved.
     OverwritesHostText,
+    LosesIndentation(IndentationLost),
 }
 
 impl std::fmt::Display for RegionReplacementRefusal {
@@ -28,18 +30,23 @@ impl std::fmt::Display for RegionReplacementRefusal {
                 "a line needs a host prefix that is not known, or host text beside or behind \
                  the region would be overwritten or moved",
             ),
+            Self::LosesIndentation(reason) => write!(
+                f,
+                "the indentation that the region's lines share cannot be kept safely: {reason}"
+            ),
         }
     }
 }
 
 /// The edit of `host_text` that gives `region` the text `formatted`, with the
-/// region's edge layout kept and every line behind its host prefix. `None`
-/// when that leaves the region as it is.
+/// region's edge layout and the indentation its lines share kept, and every
+/// line behind its host prefix. `None` when that leaves the region as it is.
 ///
 /// Refused when the region is not made of the host's own lines (a child
 /// excluded in the middle of one would be overwritten), when a line needs a
-/// prefix that the region's lines do not show, or when the host's text behind
-/// the region would move up onto a line of it.
+/// prefix that the region's lines do not show, when the host's text behind
+/// the region would move up onto a line of it, or when the shared indentation
+/// cannot be given back ([`restore_shared_indentation`]).
 pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,
@@ -55,7 +62,10 @@ pub(crate) fn region_replacement(
     let opens_mid_line = lines
         .as_ref()
         .is_none_or(RegionLines::open_after_a_delimiter);
+    let ahead = lines.as_ref().map_or("", RegionLines::ahead);
     let text = restore_edge_layout(original, formatted, opens_mid_line);
+    let text = restore_shared_indentation(original, ahead, &text)
+        .map_err(RegionReplacementRefusal::LosesIndentation)?;
     // The formatters may have changed only what the restore just put back:
     // nothing to refuse, whatever the region's lines are.
     if text == original {
@@ -514,8 +524,12 @@ c
     )]
     // Characters of one, two and three bytes, and of two UTF-16 code units.
     #[case::wide_characters("éあ𠮷 = ''«a é𠮷»''; e", "a  é𠮷", "éあ𠮷 = ''a  é𠮷''; e")]
-    #[case::several_lines("x = ''«\n  a\n  »'';\n", "\na\n  b\n  ", "x = ''\na\n  b\n  '';\n")]
-    #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\na\n  '';\n")]
+    #[case::several_lines(
+        "x = ''«\n  a\n  »'';\n",
+        "\na\n    b\n  ",
+        "x = ''\n  a\n      b\n  '';\n"
+    )]
+    #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\n  a\n  '';\n")]
     #[case::text_behind_the_delimiter("x([[«a\nb\n»]])\n", "a\nx\nb\n", "x([[a\nx\nb\n]])\n")]
     fn a_region_opening_after_a_delimiter_has_no_prefix(
         #[case] marked: &str,
@@ -559,6 +573,15 @@ c
             Some("<script\n  defer\n>\na;\nb;\n</script>\n")
         );
         assert_eq!(plain_after(host, ""), None);
+    }
+
+    /// Behind the item's own, the indentation of a fence's text is the code's.
+    #[test]
+    fn a_nested_fence_can_lose_the_indentation_of_its_code() {
+        assert_eq!(
+            fence_after("- ```lua\n      a\n      b\n  ```\n", "a\nb\n").as_deref(),
+            Some("- ```lua\n  a\n  b\n  ```\n")
+        );
     }
 
     /// What is ahead of the first line alone may be no prefix at all, so a line

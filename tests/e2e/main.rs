@@ -14,6 +14,7 @@
 
 mod helpers;
 
+mod e2e_block_indentation;
 mod e2e_bridge_peer;
 mod e2e_call_hierarchy;
 mod e2e_cancel_request;

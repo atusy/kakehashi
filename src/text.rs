@@ -11,6 +11,7 @@ mod hash;
 mod lines;
 mod lone_cr;
 pub(crate) mod position;
+pub(crate) mod shared_indentation;
 pub(crate) mod terminal;
 
 pub(crate) use char_boundary::clamped_slice;

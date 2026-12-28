@@ -17,6 +17,11 @@
 //!   insertion of `    pass` at the first blank line of the text, or no edit
 //!   when it has none. Used by `tests/e2e/e2e_prefixed_region_edits.rs` for
 //!   the blank lines of a nested fence, whose host prefix is a shorter one.
+//! - `reindent`, `reindent-by-line` — advertise full, range and on-type
+//!   formatting; lay a small shell-like text out from column 0 (see
+//!   `reindented`), as shfmt does. The first answers one edit of the whole
+//!   text, the second an edit for each changed line. Used by
+//!   `tests/e2e/e2e_block_indentation.rs`.
 //! - `range-upper` — advertises ONLY `documentRangeFormattingProvider`;
 //!   uppercases the text. Exercises the pipeline's capability-based
 //!   whole-region rangeFormatting fallback (concatenated-formatting-pipeline
@@ -570,6 +575,11 @@ fn main() {
                     "completion-no-resolve" | "completion-additional-line" => json!({
                         "completionProvider": {},
                         "textDocumentSync": 1
+                    }),
+                    "reindent" | "reindent-by-line" => json!({
+                        "documentFormattingProvider": true,
+                        "documentRangeFormattingProvider": true,
+                        "documentOnTypeFormattingProvider": { "firstTriggerCharacter": "i" },
                     }),
                     "on-type" => json!({
                         "documentOnTypeFormattingProvider": {
@@ -2877,7 +2887,10 @@ fn main() {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
                     .and_then(|uri| documents.get(uri))
-                    .map(|text| whole_document_edit(text, &mode, options.as_ref()))
+                    .map(|text| match mode.as_str() {
+                        "reindent-by-line" => reindenting_edits(text, &message),
+                        _ => whole_document_edit(text, &mode, options.as_ref()),
+                    })
                     .unwrap_or(Value::Null);
                 respond(&mut writer, id, result);
             }
@@ -2917,7 +2930,10 @@ fn main() {
                     .pointer("/params/textDocument/uri")
                     .and_then(Value::as_str)
                     .and_then(|uri| documents.get(uri))
-                    .map(|text| whole_document_edit(text, &mode, options.as_ref()))
+                    .map(|text| match mode.as_str() {
+                        "reindent-by-line" => reindenting_edits(text, &message),
+                        _ => whole_document_edit(text, &mode, options.as_ref()),
+                    })
                     .unwrap_or(Value::Null);
                 respond(&mut writer, id, result);
             }
@@ -3038,6 +3054,62 @@ fn cross_region_locations(
     json!(locations)
 }
 
+/// The lines of `text` as a shell formatter lays them out: without the
+/// indentation they share, four columns between `then` and `fi` or `end`, one space
+/// between words. A line that starts inside `[[ ]]` or `" "` is the string's,
+/// and stays as it is.
+fn reindented(text: &str) -> Vec<String> {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    text.split('\n')
+        .map(|line| {
+            let starts_in_string = in_string;
+            let ends = line.matches('"').count() + line.matches("[[").count();
+            in_string ^= (ends + line.matches("]]").count()) % 2 == 1;
+            if starts_in_string {
+                return line.to_string();
+            }
+            let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if words == "fi" || words == "end" {
+                depth = depth.saturating_sub(1);
+            }
+            let indentation = if words.is_empty() { 0 } else { depth * 4 };
+            if words.ends_with("then") {
+                depth += 1;
+            }
+            format!("{:indentation$}{words}", "")
+        })
+        .collect()
+}
+
+/// [`reindented`] as one edit for each line it changes, within the requested
+/// range if there is one.
+fn reindenting_edits(text: &str, message: &Value) -> Value {
+    let bound = |pointer, default| {
+        message
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or(default) as usize
+    };
+    let first = bound("/params/range/start/line", 0);
+    let last = bound("/params/range/end/line", u64::MAX);
+    let edits = text
+        .split('\n')
+        .zip(reindented(text))
+        .enumerate()
+        .filter(|(index, (old, new))| (first..=last).contains(index) && old != new)
+        .map(|(line, (old, new))| {
+            json!({
+                "range": {
+                    "start": { "line": line, "character": 0 },
+                    "end": { "line": line, "character": old.encode_utf16().count() }
+                },
+                "newText": new
+            })
+        });
+    Value::Array(edits.collect())
+}
+
 /// Apply the mode's transformation and wrap it in a single whole-document
 /// `TextEdit[]`. The end position stays within the document's real line
 /// count (the bridge drops edits past the virtual EOF).
@@ -3062,6 +3134,7 @@ fn whole_document_edit(text: &str, mode: &str, options: Option<&Value>) -> Value
                 .unwrap_or_else(|| "missing".to_string());
             format!("-- tabSize={tab_size} insertSpaces={insert_spaces}\n")
         }
+        "reindent" => format!("{}\n", reindented(text).join("\n").trim_matches('\n')),
         // "upper" and "range-upper"
         _ => text.to_uppercase(),
     };

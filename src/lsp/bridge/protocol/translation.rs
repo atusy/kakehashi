@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Position, Range};
 
-use super::line_prefixes::{LinePrefixSource, LinePrefixes};
+use super::line_prefixes::{LinePrefixSource, LinePrefixes, host_line_ahead};
 
 /// The starting offset of an injection region in the host document.
 ///
@@ -40,6 +40,9 @@ pub(crate) struct RegionOffset {
     columns: Vec<u32>,
     /// Where the text those columns skip is read from.
     line_prefixes: Option<Arc<LinePrefixSource>>,
+    /// What the host has on the region's first line ahead of it, when that is
+    /// the only line that starts inside one of the host's.
+    ahead: Option<Arc<str>>,
 }
 
 impl PartialEq for RegionOffset {
@@ -57,6 +60,7 @@ impl RegionOffset {
             line,
             columns: vec![column],
             line_prefixes: None,
+            ahead: None,
         }
     }
 
@@ -66,6 +70,7 @@ impl RegionOffset {
             line,
             columns,
             line_prefixes: None,
+            ahead: None,
         }
     }
 
@@ -78,10 +83,27 @@ impl RegionOffset {
         byte_range: std::ops::Range<usize>,
         virtual_content: impl Into<Arc<str>>,
     ) -> Self {
+        let virtual_content = virtual_content.into();
+        // A region with text left out of its first line has a column for each
+        // line, all of them 0 but the first.
+        if matches!(self.columns.as_slice(), [first, rest @ ..]
+            if *first > 0 && rest.iter().all(|&column| column == 0))
+            // Only lines behind the first have an indentation to share.
+            && virtual_content.contains(['\n', '\r'])
+        {
+            self.ahead = host_line_ahead(host_text, byte_range.start).map(Into::into);
+        }
         self.line_prefixes =
             LinePrefixSource::new(host_text, byte_range, virtual_content, &self.columns)
                 .map(Arc::new);
         self
+    }
+
+    /// The host's text ahead of a region of which only the first line starts
+    /// inside a host line. Empty for every other region, and where the host
+    /// text is not known.
+    pub(crate) fn ahead(&self) -> &str {
+        self.ahead.as_deref().unwrap_or_default()
     }
 
     /// What is known of the region's line prefixes: `None` when this offset
