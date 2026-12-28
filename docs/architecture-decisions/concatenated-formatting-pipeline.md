@@ -161,20 +161,21 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    result is known here and an edit of a server's own tells only its part:
 
    - **The line count is unchanged**: each line keeps the prefix of the line it
-     replaces, whether or not the region's lines have the same one. Where
-     prefixes are left out of every line, text that lands on a blank line takes
-     the prefix of an added line instead, for a list
-     item leaves its blank lines without indentation and a blockquote may write
-     `>` for `> `. Where the lines of text do not share a prefix, the region is
-     left unformatted for that, but not for whitespace landing there.
+     replaces, whether or not the region's lines have the same one. But a list
+     item leaves its blank lines without indentation, and a blockquote may write
+     `>` for `> `. So where prefixes are left out of every line, text that lands
+     on a blank line takes the prefix of an added line instead, unless the blank
+     line's own begins with the one all lines of text share. Where they do not
+     share one, the region is left unformatted; whitespace landing there is no
+     reason for that.
    - **The line count changed**: the pipeline computes no diff/alignment, so
      nothing tells which lines were added. Every line takes the prefix of an added
      line: the one all lines of text share, made of `>` markers and indentation
      only. Where they do not share one, the region is left unformatted, unless
      the result has one line of content and the first one held text: its prefix
-     is in the host. Their longest common
-     beginning would be shorter than what some of them have, and
-     can end the container: lines behind `> ` and ` > ` have no beginning in common.
+     is in the host. Their longest common beginning would be shorter than what
+     some of them have, and can end the container: lines behind `> ` and ` > `
+     have no beginning in common.
    - **An empty line** takes its prefix without trailing whitespace (`>`, or
      nothing in a list item), so the pipeline does not introduce
      trailing-whitespace violations. The last line keeps it whole where the
