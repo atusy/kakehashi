@@ -180,6 +180,12 @@ pub(super) fn compute_region_layout(
             };
         }
         let left_out = clamped_slice(host_text, covered_until..start);
+        // The two would be one line break of the region, but are two of the
+        // host's.
+        layout.skips_lines |= !left_out.is_empty()
+            && covered_until > byte_range.start
+            && bytes.get(covered_until - 1) == Some(&b'\r')
+            && bytes.get(start) == Some(&b'\n');
         if !left_out.is_empty() && !(opens_line && is_line_prefix(left_out)) {
             let neighbour =
                 |range, at: fn(&str) -> Option<char>| at(clamped_slice(host_text, range));
@@ -871,6 +877,7 @@ mod tests {
     #[rstest]
     #[case::inside("«a ‹$(b \\\n c)› d»")]
     #[case::opening("«‹$(b \\\n c)› d»")]
+    #[case::between_a_cr_and_an_lf("«a\r‹$x›\nb»")]
     fn a_line_break_left_out_ahead_of_text_leaves_no_position_to_tell(#[case] marked: &str) {
         let (_, region) = marked_region(marked);
         assert!(!region.contiguous);
