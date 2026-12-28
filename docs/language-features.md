@@ -284,6 +284,58 @@ longer share one prefix, and a later answer that adds lines to it, or puts text
 on a blank `>` line, is dropped. Write `> ` in front of the code to avoid all of
 this.
 
+#### The indentation of a block
+
+In a YAML `run: |` block, a `<script>` or `<style>` element or a Nix `''`
+string, the lines are usually indented as a whole. The formatter sees that
+indentation as part of the code and removes it. kakehashi puts it back, in full,
+range and on-type formatting and under both server strategies. (With
+`concatenated`, a block with a comment behind the `|` is left unformatted.) What
+the formatter changed relative to the indentation stays:
+
+```yaml
+- run: |
+    if true; then
+    echo   hi
+    fi
+```
+
+becomes
+
+```yaml
+- run: |
+    if true; then
+        echo hi
+    fi
+```
+
+The later lines of a string that spans lines stay as they are. To find them,
+kakehashi needs the parser of the block's language. The answer is dropped, and
+the block left as it was, when
+
+- the parser is not installed or takes too long, and a line comes out on a
+  column where the block had lines before. That is common in nested code, so
+  install the parser to have such blocks formatted;
+- the formatter also changed that string, or the string starts a line on the
+  column it had before. Nothing tells then whether the line was moved;
+- the formatter changes code on the line the block opens on, as in
+  `<script>f( )` with more lines below;
+- the block has a heredoc that ends in an indented word, as every heredoc in a
+  `run: |` block does. A shell formatter finds no end to it and adds one. This
+  includes `cat <<EOF >> "$GITHUB_STEP_SUMMARY"` in a workflow.
+
+Code that a comment tells the formatter to ignore, such as `// deno-fmt-ignore`,
+can move to the right each time such a block is formatted.
+
+The indentation of a block is what all its lines begin with, those of strings
+too. If a template literal in a `<script>` has a line at column 0, there is
+nothing to put back, and the script moves to where the formatter puts it.
+
+Blocks that a query combines into one, such as the two phases of a Nix
+derivation or a `''` string with `${...}` in it, are not formatted at all.
+
+Indentation in a Markdown fence is the code's own: a formatter may remove it.
+
 #### Host text on lines a formatter adds
 
 A custom injection query can leave part of a host line out of the region. For

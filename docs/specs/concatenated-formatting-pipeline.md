@@ -90,8 +90,11 @@ The region is left unformatted when
 - a line needs the shared prefix, but the lines of text do not share one;
 - removing a line would remove host text ahead of it that is not a prefix;
 - the host text behind the region, such as a closing fence, would move up onto a
-  line of text.
+  line of text;
+- the indentation that belongs to the region cannot be given back (see below).
 
-**Known limit**: a query can include the container's prefixes in the region, as
-for an HTML block in a list item. Formatters then see that indentation as part of
-the text and may remove it, which can move lines out of the container.
+A region can also have the indentation of its lines in its text: a YAML block
+scalar, or an HTML block in a list item. The formatters see it as the code's own and
+take it off. The pipeline gives it back to its final text, not after each step, by
+[the rules for every formatting answer](language-server-bridge-request-strategies.md#indentation-that-belongs-to-the-region).
+No prefix is added to the lines of such a region.
