@@ -120,7 +120,12 @@ target/debug/kakehashi: build-debug
 deps/tree-sitter/.installed: target/debug/kakehashi
 	@mkdir -p deps/tree-sitter
 	for lang in lua rust markdown markdown_inline yaml html; do \
-		./target/debug/kakehashi language install $$lang --data-dir deps/tree-sitter --force || exit 1; \
+		for pause in 1 3 ''; do \
+			./target/debug/kakehashi language install $$lang --data-dir deps/tree-sitter --force && break; \
+			[ -n "$$pause" ] || exit 1; \
+			echo "Trying '$$lang' again in $$pause s"; \
+			sleep $$pause; \
+		done; \
 	done
 	@touch $@
 
