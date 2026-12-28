@@ -647,13 +647,10 @@ fn transform_formatting_style_response(
         return Ok(Vec::new());
     }
 
-    // Keeping the edges can make one small edit of an answer that replaces all
-    // the text. It lands on one side of a text left out inside, but which one
-    // that is comes from comparing the texts, not from the formatter.
-    let guesses_side = keep_edges
-        && edits
-            .iter()
-            .any(|edit| offset.has_left_out_text_inside(edit.range));
+    // Keeping the edges can make a smaller edit of an answer, which lands on
+    // one side of a text left out. Where the answer did not tell the side, it
+    // comes from comparing the texts, not from the formatter.
+    let guesses_side = keep_edges && edits.iter().any(|edit| offset.is_on_no_side(edit.range));
     if keep_edges {
         edits = keep_edge_layout(edits, virtual_content, offset);
     }
@@ -751,6 +748,26 @@ mod tests {
         .unwrap();
         let after = (!edits.is_empty()).then(|| apply_text_edits(&host, &edits));
         assert_eq!(after.as_deref(), expected);
+    }
+
+    #[test]
+    fn an_insertion_at_left_out_text_that_reaches_the_edge_is_refused() {
+        let (_, region) = marked_region("«echo ‹$(T)›  »");
+        let offset = RegionOffset::of(&region);
+        let edits = transform_formatting_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [{
+                "range": {
+                    "start": { "line": 0, "character": 5 },
+                    "end": { "line": 0, "character": 5 }
+                },
+                "newText": " x\n"
+            }] }),
+            &offset,
+            &region.virtual_content,
+            region_host_end(&region.virtual_content, &offset),
+        )
+        .unwrap();
+        assert_eq!(edits, []);
     }
 
     #[test]

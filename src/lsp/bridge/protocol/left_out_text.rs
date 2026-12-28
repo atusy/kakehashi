@@ -60,11 +60,13 @@ impl RegionOffset {
             && ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
     }
 
-    /// Whether the server's `range` has text on both sides of one left out.
-    pub(crate) fn has_left_out_text_inside(&self, range: Range) -> bool {
+    /// Whether the server's `range` does not tell on which side of a text left
+    /// out it is: it has text on both, or is an insertion at its place.
+    pub(crate) fn is_on_no_side(&self, range: Range) -> bool {
         self.left_out_text().iter().any(|left_out| {
             let place = Position::new(left_out.line, left_out.character);
-            left_out.width > 0 && range.start < place && place < range.end
+            let is_inside = range.start < place && place < range.end;
+            left_out.width > 0 && (is_inside || (range.start == place && place == range.end))
         })
     }
 
