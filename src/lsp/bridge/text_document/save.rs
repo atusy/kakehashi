@@ -19,7 +19,7 @@ use url::Url;
 use crate::document::DiscoveredBridgeRegion;
 
 use super::super::pool::{
-    ConnectionHandle, ConnectionState, LanguageServerPool, NotificationSendResult,
+    BlockText, ConnectionHandle, ConnectionState, LanguageServerPool, NotificationSendResult,
 };
 use super::super::protocol::{JsonRpcNotification, VirtualDocumentUri};
 
@@ -81,13 +81,25 @@ impl LanguageServerPool {
         };
 
         for injection in injections {
-            self.record_latest_virtual_content(
-                host_uri,
-                incarnation,
-                &injection.language,
-                &injection.region_id,
-                &injection.content,
-            );
+            // The save of a block whose text the peer still prepares is not
+            // told: the text would come behind it.
+            let answer = match &injection.question {
+                Some(question) => match question.now_or_never() {
+                    Some(prepared) => prepared.answer,
+                    None => continue,
+                },
+                None => {
+                    self.record_latest_virtual_content(
+                        host_uri,
+                        incarnation,
+                        &injection.language,
+                        &injection.region_id,
+                        &injection.content,
+                    );
+                    None
+                }
+            };
+            let text = BlockText::of(&injection.content, answer.as_ref());
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
             let connection_keys = self.connections_opening_or_opened(&virtual_uri).await;
@@ -111,7 +123,9 @@ impl LanguageServerPool {
                 };
                 let transition = self.open_transition_lock(&virtual_uri, &connection_key);
                 let transition_guard = transition.lock().await;
-                if !self.is_document_opened_on_connection(&virtual_uri, &connection_key) {
+                if !self.is_document_opened_on_connection(&virtual_uri, &connection_key)
+                    || !self.may_send(host_uri, &virtual_uri, injection.question.as_ref())
+                {
                     drop(transition_guard);
                     self.remove_open_transition_lock_if_unshared(
                         &virtual_uri,
@@ -122,24 +136,20 @@ impl LanguageServerPool {
                 }
 
                 let did_change = if let Some(version) = self
-                    .increment_version_if_content_changed(
-                        &virtual_uri,
-                        &connection_key,
-                        &injection.content,
-                    )
+                    .increment_version_if_content_changed(&virtual_uri, &connection_key, text)
                     .await
                 {
                     let outcome = Self::send_didchange_for_virtual_doc(
                         &handle,
                         &virtual_uri.to_uri_string(),
-                        &injection.content,
+                        text,
                         version,
                     );
                     if matches!(outcome, NotificationSendResult::Queued) {
                         self.record_sent_content_fingerprint(
                             &virtual_uri,
                             &connection_key,
-                            &injection.content,
+                            text,
                             version,
                         )
                         .await;
@@ -151,7 +161,7 @@ impl LanguageServerPool {
 
                 let notification = virtual_did_save(
                     &virtual_uri.to_uri_string(),
-                    include_text.then_some(injection.content.as_str()),
+                    include_text.then_some(text.text()),
                 );
                 let _ = enqueue_did_save_if_content_synced(did_change, || {
                     handle.send_notification(notification)
@@ -329,6 +339,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: ulid::Ulid::generate().to_string(),
             content: "print(1)".to_string(),
+            question: None,
         };
         let host_uri_lsp = crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap();
         let virtual_uri =
@@ -518,6 +529,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: self.virtual_uri.region_id().to_string(),
                     content: content.to_string(),
+                    gaps: Default::default(),
                 }],
             );
         }

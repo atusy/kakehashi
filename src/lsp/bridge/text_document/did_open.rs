@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::super::RequestText;
 use super::super::pool::{
     ConnectionHandleSender, ConnectionKey, ConnectionState, INIT_TIMEOUT_SECS, LanguageServerPool,
 };
@@ -379,7 +380,31 @@ impl LanguageServerPool {
                     })
             })
         };
-        for injection in injections {
+        // Those that wait for their peer hold up no others.
+        let (pending, settled): (Vec<_>, Vec<_>) = injections.into_iter().partition(|injection| {
+            injection
+                .question
+                .as_ref()
+                .is_some_and(|question| question.is_pending())
+        });
+        for injection in settled.into_iter().chain(pending) {
+            // Before any lock is taken, because an edit needs those.
+            let prepared_text = match &injection.question {
+                Some(question) => match question.prepared().await {
+                    Ok(prepared) => Some(RequestText::prepared(
+                        injection.content.as_str().into(),
+                        crate::cancel::CancelToken::default(),
+                        Some(prepared),
+                    )),
+                    // Without a text there is nothing to open. If the block
+                    // changed, that is for the pass that saw it change.
+                    Err(_) => {
+                        enqueued_all &= question.has_failed();
+                        continue;
+                    }
+                },
+                None => None,
+            };
             // Hold the host cache guard through didOpen. didClose/reopen replaces
             // this entry, so it either linearizes after this open (and closes the
             // tracked virtual document) or wins first and makes this stale batch
@@ -490,7 +515,16 @@ impl LanguageServerPool {
                 return OpenOutcome::NotOpened;
             }
 
-            let opened = if revision.is_some() {
+            let opened = if let Some(text) = &prepared_text {
+                self.ensure_document_holds_request_text(
+                    &mut sender,
+                    host_uri,
+                    &virtual_uri,
+                    text,
+                    &connection_key,
+                )
+                .await
+            } else if revision.is_some() {
                 self.ensure_document_opened_from_snapshot(
                     &mut sender,
                     host_uri,
@@ -1048,6 +1082,7 @@ mod tests {
                     language: "lua".into(),
                     region_id: TEST_ULID_LUA_0.into(),
                     content: "print('old')".into(),
+                    question: None,
                 }],
             )
             .await;
@@ -1105,6 +1140,7 @@ mod tests {
                     language: "lua".into(),
                     region_id: TEST_ULID_LUA_0.into(),
                     content: "print('old')".into(),
+                    question: None,
                 }],
             ),
         )
@@ -1154,6 +1190,7 @@ mod tests {
                         language: "lua".into(),
                         region_id: TEST_ULID_LUA_0.into(),
                         content: "print('repaired')".into(),
+                        question: None,
                     }],
                 )
                 .await
@@ -1214,11 +1251,13 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: TEST_ULID_LUA_0.to_string(),
                 content: "print('hello')".to_string(),
+                question: None,
             },
             BridgeInjection {
                 language: "lua".to_string(),
                 region_id: TEST_ULID_LUA_1.to_string(),
                 content: "print('world')".to_string(),
+                question: None,
             },
         ];
 
@@ -1302,6 +1341,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('hello')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -1360,6 +1400,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('hello')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -1395,6 +1436,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: TEST_ULID_LUA_0.to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         }];
 
         // The key this host routes to (client-root fallback, no marker above
@@ -1474,6 +1516,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('hello')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -1522,6 +1565,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('hello')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -1561,6 +1605,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: TEST_ULID_LUA_0.to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         }];
 
         // First call - should open the document

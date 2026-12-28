@@ -2,7 +2,8 @@
 //! (`kakehashi/virtualDocument/prepare`).
 //!
 //! Each such block has one slot, which holds the question last asked for it.
-//! Whoever needs the text first asks, all others share the question.
+//! Whoever needs the text first asks, all others share the question. Whoever
+//! sends the text checks it against the slot by [`admit`].
 
 use std::collections::HashMap;
 use std::io;
@@ -11,8 +12,8 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use url::Url;
 
-use super::coordinator::ResolvedServerConfig;
-use super::pool::{ConnectionHandle, INIT_TIMEOUT_SECS, LanguageServerPool};
+use super::coordinator::{BridgeInjection, ResolvedServerConfig};
+use super::pool::{BlockText, ConnectionHandle, INIT_TIMEOUT_SECS, LanguageServerPool};
 use super::protocol::{
     Answer, JsonRpcNotification, JsonRpcRequest, PrepareHostTextDocument, PrepareParams,
     PrepareResult, PrepareTextDocument, RequestId, Segment, VirtualDocumentUri,
@@ -23,8 +24,7 @@ use crate::error::LockResultExt;
 use crate::language::injection::{ResolvedInjection, VirtualGap};
 use crate::text::terminal::escape_terminal_controls;
 
-/// How long the peer may take for an answer once it is up, and how long a
-/// request waits for one, whether it is up or not.
+/// How long the peer may take for an answer once it is up.
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which state of the document, the settings and the languages a block was read
@@ -188,18 +188,6 @@ impl Question {
         }
     }
 
-    /// [`Self::prepared`] for a request, which gives up in the end.
-    pub(crate) async fn prepared_in_time(self: &Arc<Self>) -> io::Result<Prepared> {
-        tokio::time::timeout(PREPARE_TIMEOUT, self.prepared())
-            .await
-            .unwrap_or_else(|_| {
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "bridge: the peer has not prepared this block yet",
-                ))
-            })
-    }
-
     async fn dropped(&self) {
         let mut state = self.state.subscribe();
         let _ = state
@@ -255,6 +243,59 @@ impl Slots {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.question.settle(State::Dropped);
+    }
+}
+
+/// What came of bringing a block's servers up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Forwarded {
+    Done,
+    /// Some server's queue was full.
+    NotQueued,
+    /// Another text of the block came first.
+    Overtaken,
+    /// The block has no text for servers, and is not open anywhere.
+    Closed,
+}
+
+/// What may be done with a text that a server is to have.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    /// It has it, and reads its positions as the sender does.
+    Held,
+    Send,
+    /// The text is not, or no longer, what the block's servers get.
+    Refuse,
+}
+
+/// The one rule for sending a block's text to a server, asked where nothing else
+/// can be sent for the block in between. `slot` is the block's present question,
+/// `asked` the one the text comes from: `None` for the block as it is.
+pub(super) fn admit(
+    slot: Option<&Arc<Question>>,
+    asked: Option<&Arc<Question>>,
+    held: bool,
+    superseded: bool,
+) -> Admission {
+    let current = match (slot, asked) {
+        (None, None) => true,
+        (Some(slot), Some(asked)) => Arc::ptr_eq(slot, asked),
+        _ => false,
+    };
+    if slot.is_some_and(|question| question.has_failed()) {
+        Admission::Refuse
+    } else if held {
+        Admission::Held
+    } else if current && !superseded {
+        Admission::Send
+    } else {
+        Admission::Refuse
+    }
+}
+
+impl Prepared {
+    pub(super) fn question(&self) -> &Arc<Question> {
+        &self.question
     }
 }
 
@@ -462,6 +503,55 @@ impl LanguageServerPool {
             .then(|| Arc::clone(&slot.question))
     }
 
+    /// Send the servers that have a prepared block open its text, once the
+    /// answer is in. Closes it there if the peer has failed.
+    pub(crate) async fn forward_prepared_block(
+        &self,
+        host_uri: &Url,
+        injection: &BridgeInjection,
+        question: &Arc<Question>,
+    ) -> Forwarded {
+        let Ok(host_uri_lsp) = crate::lsp::lsp_impl::url_to_uri(host_uri) else {
+            return Forwarded::NotQueued;
+        };
+        let virtual_uri =
+            VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
+        match question.prepared().await {
+            Ok(prepared) => {
+                let text = BlockText::of(&injection.content, prepared.answer.as_ref());
+                self.forward_block(host_uri, &virtual_uri, text, Some(question))
+                    .await
+            }
+            Err(_) if question.has_failed() => {
+                self.close_unprepared_docs(host_uri, &virtual_uri, question)
+                    .await;
+                if self.is_unprepared(host_uri, &injection.region_id, question) {
+                    Forwarded::Closed
+                } else {
+                    // The peer was asked again meanwhile. The block's servers may
+                    // have been taken for open then.
+                    Forwarded::Overtaken
+                }
+            }
+            Err(_) => Forwarded::Overtaken,
+        }
+    }
+
+    /// Whether the block has no text for servers because `question` has failed.
+    pub(crate) fn is_unprepared(
+        &self,
+        host_uri: &Url,
+        region_id: &str,
+        question: &Arc<Question>,
+    ) -> bool {
+        question.has_failed()
+            && self.host_virtual_contents(host_uri).is_some_and(|host| {
+                host.slots()
+                    .get(region_id)
+                    .is_some_and(|slot| Arc::ptr_eq(&slot.question, question))
+            })
+    }
+
     async fn consult(
         &self,
         question: &Question,
@@ -527,8 +617,12 @@ impl LanguageServerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::bridge::pool::test_helpers::url_to_uri;
+    use crate::cancel::CancelToken;
+    use crate::lsp::bridge::RequestText;
+    use crate::lsp::bridge::pool::test_helpers::{create_handle_with_key, url_to_uri};
+    use crate::lsp::bridge::pool::{ConnectionHandleSender, ConnectionKey, ConnectionState};
     use crate::lsp::bridge::protocol::answer_for_test;
+    use proptest::prelude::*;
     use rstest::rstest;
     use serde_json::json;
 
@@ -548,11 +642,12 @@ mod tests {
         }
     }
 
-    /// A host with one block.
+    /// A host with one block, open on one server.
     struct Bench {
         pool: Arc<LanguageServerPool>,
         host_uri: Url,
         virtual_uri: VirtualDocumentUri,
+        handle: Arc<ConnectionHandle>,
     }
 
     impl Bench {
@@ -560,10 +655,14 @@ mod tests {
             let pool = Arc::new(LanguageServerPool::new());
             let host_uri = Url::parse("file:///prepare/host.nix").unwrap();
             pool.open_host_incarnation(&host_uri, 1).await;
+            let key = ConnectionKey::for_server("server");
+            let handle = create_handle_with_key(ConnectionState::Ready, key).await;
+            pool.insert_connection(Arc::clone(&handle)).await;
             Self {
                 virtual_uri: VirtualDocumentUri::new(&url_to_uri(&host_uri), "bash", REGION),
                 pool,
                 host_uri,
+                handle,
             }
         }
 
@@ -588,6 +687,62 @@ mod tests {
 
         fn slot(&self) -> Option<Arc<Question>> {
             self.pool.prepare_slot(&self.host_uri, &self.virtual_uri)
+        }
+
+        /// Send `word`'s text ahead of a request, as `question` has it.
+        async fn request(
+            &self,
+            word: &str,
+            question: Option<&Arc<Question>>,
+            superseded: bool,
+        ) -> io::Result<()> {
+            let prepared = question.map(|question| question.now_or_never().expect("an answer"));
+            let superseded = if superseded {
+                CancelToken::already_cancelled()
+            } else {
+                CancelToken::default()
+            };
+            let text = RequestText::prepared(as_it_is(word).into(), superseded, prepared);
+            self.pool
+                .ensure_document_holds_request_text(
+                    &mut ConnectionHandleSender(&self.handle),
+                    &self.host_uri,
+                    &self.virtual_uri,
+                    &text,
+                    self.handle.key(),
+                )
+                .await
+        }
+
+        /// What the edit pass does with `word` for its question.
+        async fn pass(&self, word: &str, question: Option<&Arc<Question>>) -> Forwarded {
+            let prepared = question.map(|question| question.now_or_never().expect("an answer"));
+            let answer = prepared.and_then(|prepared| prepared.answer);
+            let text = as_it_is(word);
+            self.pool
+                .forward_block(
+                    &self.host_uri,
+                    &self.virtual_uri,
+                    BlockText::of(&text, answer.as_ref()),
+                    question,
+                )
+                .await
+        }
+
+        /// The version of the text last sent, and whether it is `text`.
+        fn sent(&self) -> Option<crate::lsp::bridge::SentContent> {
+            self.pool.last_sent(
+                &self.virtual_uri.to_uri_string(),
+                self.handle.key(),
+                self.pool.document_connection_generation(self.handle.key()),
+            )
+        }
+
+        fn holds(&self, word: &str, question: Option<&Arc<Question>>) -> bool {
+            let prepared = question.map(|question| question.now_or_never().expect("an answer"));
+            let text =
+                RequestText::prepared(as_it_is(word).into(), CancelToken::default(), prepared);
+            self.sent().is_some_and(|sent| sent.is_request_text(&text))
         }
     }
 
@@ -641,6 +796,10 @@ mod tests {
         let new = bench.ask("a", &peer(), stamp(3)).unwrap();
         let old = bench.ask("a", &peer(), stamp(1)).unwrap();
         assert!(Arc::ptr_eq(&old, &new));
+        // Its text is the current one, so it holds once somebody has sent it.
+        new.settle(answered("a"));
+        bench.request("a", Some(&new), false).await.unwrap();
+        assert!(bench.request("a", Some(&old), true).await.is_ok());
     }
 
     #[tokio::test]
@@ -659,6 +818,10 @@ mod tests {
             )
             .unwrap();
         assert!(new.is_pending());
+        assert!(
+            bench.request("a", Some(&old), false).await.is_err(),
+            "an answer does not outlive its settings"
+        );
     }
 
     #[tokio::test]
@@ -680,6 +843,47 @@ mod tests {
         let beside = bench.ask("a", &peer(), beside).unwrap();
         assert!(beside.prepared().await.is_err());
         assert!(new.is_pending());
+    }
+
+    #[tokio::test]
+    async fn naming_a_peer_stops_a_request_with_the_block_as_it_is() {
+        let bench = Bench::new().await;
+        bench.request("a", None, false).await.unwrap();
+        // The peer is named, and the text edited; the request is from before.
+        let question = bench.ask("b", &peer(), stamp(2)).unwrap();
+        assert!(bench.request("b", None, false).await.is_err());
+        question.settle(answered("b"));
+        bench.request("b", Some(&question), false).await.unwrap();
+        assert!(bench.holds("b", Some(&question)));
+        assert!(bench.request("b", None, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_block_that_loses_its_peer_or_gaps_goes_out_as_it_is() {
+        let bench = Bench::new().await;
+        let question = bench.ask("a", &peer(), stamp(2)).unwrap();
+        question.settle(answered("a"));
+        bench.request("a", Some(&question), false).await.unwrap();
+
+        // Read before the peer was named.
+        assert!(bench.ask("a", &Peer::Nobody, stamp(1)).is_none());
+        assert!(bench.request("a", None, false).await.is_err());
+
+        assert!(bench.ask("a", &Peer::Nobody, stamp(3)).is_none());
+        assert!(bench.request("a", Some(&question), false).await.is_ok());
+        assert_eq!(bench.pass("a", None).await, Forwarded::Done);
+        assert!(bench.holds("a", None));
+        assert!(bench.request("a", Some(&question), false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_old_request_does_not_take_the_slot_of_a_block_that_lost_its_gap() {
+        let bench = Bench::new().await;
+        assert!(bench.ask("b", &Peer::Nobody, stamp(2)).is_none());
+        let old = bench.ask("a", &peer(), stamp(1)).unwrap();
+        assert!(old.prepared().await.is_err());
+        // An open for the current text that comes last still goes out.
+        assert_eq!(bench.request("b", None, false).await.ok(), Some(()));
     }
 
     #[tokio::test]
@@ -711,6 +915,60 @@ mod tests {
         assert_eq!(!Arc::ptr_eq(&failed, &next), again);
     }
 
+    fn injection(word: &str, question: &Arc<Question>) -> BridgeInjection {
+        BridgeInjection {
+            language: "bash".to_string(),
+            region_id: REGION.to_string(),
+            content: as_it_is(word),
+            question: Some(Arc::clone(question)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_the_peer_failed_on_is_closed_and_asked_nothing() {
+        let bench = Bench::new().await;
+        bench.request("a", None, false).await.unwrap();
+        let failed = bench.ask("a", &peer(), stamp(2)).unwrap();
+        failed.settle(REFUSED);
+        assert!(bench.request("a", None, false).await.is_err());
+        let forwarded = bench
+            .pool
+            .forward_prepared_block(&bench.host_uri, &injection("a", &failed), &failed)
+            .await;
+        assert_eq!(forwarded, Forwarded::Closed);
+        assert!(bench.sent().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failure_closes_nothing_once_the_peer_was_asked_again() {
+        let bench = Bench::new().await;
+        bench.request("a", None, false).await.unwrap();
+        let failed = bench.ask("a", &peer(), stamp(2)).unwrap();
+        failed.settle(NO_ANSWER);
+        let retried = bench.ask("a", &peer(), stamp(3)).unwrap();
+        retried.settle(answered("a"));
+        bench.request("a", Some(&retried), false).await.unwrap();
+        let forwarded = bench
+            .pool
+            .forward_prepared_block(&bench.host_uri, &injection("a", &failed), &failed)
+            .await;
+        assert_eq!(forwarded, Forwarded::Overtaken);
+        assert!(bench.holds("a", Some(&retried)));
+    }
+
+    #[tokio::test]
+    async fn an_older_pass_does_not_overwrite_a_newer_one() {
+        let bench = Bench::new().await;
+        let old = bench.ask("a", &peer(), stamp(1)).unwrap();
+        old.settle(answered("a"));
+        bench.request("a", Some(&old), false).await.unwrap();
+        let new = bench.ask("b", &peer(), stamp(2)).unwrap();
+        new.settle(answered("b"));
+        assert_eq!(bench.pass("b", Some(&new)).await, Forwarded::Done);
+        assert_eq!(bench.pass("a", Some(&old)).await, Forwarded::Overtaken);
+        assert!(bench.holds("b", Some(&new)));
+    }
+
     #[rstest]
     #[case::cancelled(json!({ "error": { "code": -32800, "message": "" } }), Some(true))]
     #[case::content_modified(json!({ "error": { "code": -32801, "message": "" } }), Some(true))]
@@ -726,5 +984,215 @@ mod tests {
     ) {
         let failure = parse_response(&response).err();
         assert_eq!(failure.map(|failure| failure.unanswered), unanswered);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// The host gets a new text, or the one from before again.
+        Edit { undo: bool },
+        /// The settings name the peer, or nobody.
+        Name(bool),
+        /// A parser or a query is installed.
+        Install,
+        /// The block's slot is cleared away.
+        Forget,
+        /// Somebody reads the host; `true` if the last install came between
+        /// two of the reads.
+        Read(bool),
+        /// One of the readers asks.
+        Ask(usize),
+        /// The peer answers one of them, or fails.
+        Answer(usize, bool),
+        /// One of them sends its text, as a request or as the edit pass.
+        Send(usize, bool),
+        /// The last three at once, by one of them.
+        Through(usize, bool),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            1 => any::<bool>().prop_map(|undo| Step::Edit { undo }),
+            1 => any::<bool>().prop_map(Step::Name),
+            1 => Just(Step::Install),
+            1 => Just(Step::Forget),
+            3 => any::<bool>().prop_map(Step::Read),
+            4 => any::<usize>().prop_map(Step::Ask),
+            4 => (any::<usize>(), prop::bool::weighted(0.8))
+                .prop_map(|(who, ok)| Step::Answer(who, ok)),
+            6 => (any::<usize>(), any::<bool>()).prop_map(|(who, pass)| Step::Send(who, pass)),
+            6 => (any::<usize>(), any::<bool>()).prop_map(|(who, pass)| Step::Through(who, pass)),
+        ]
+    }
+
+    /// Somebody who read the host once and works with that.
+    #[derive(Clone)]
+    struct Reader {
+        word: String,
+        stamp: Stamp,
+        named: bool,
+        /// `Some(None)` if it may send the block as it is.
+        asked: Option<Option<Arc<Question>>>,
+    }
+
+    async fn no_text_goes_back(steps: Vec<Step>) {
+        let bench = Bench::new().await;
+        let mut now = Reader {
+            word: "w0".to_string(),
+            stamp: stamp(1),
+            named: true,
+            asked: None,
+        };
+        let mut before = now.word.clone();
+        let mut readers: Vec<Reader> = Vec::new();
+        // Whoever's text the server has.
+        let mut sender: Option<Reader> = None;
+        let steps = steps.into_iter().flat_map(|step| match step {
+            Step::Through(who, pass) => {
+                vec![
+                    Step::Ask(who),
+                    Step::Answer(who, true),
+                    Step::Send(who, pass),
+                ]
+            }
+            Step::Edit { .. } | Step::Name(_) | Step::Install => {
+                vec![step, Step::Read(false)]
+            }
+            step => vec![step],
+        });
+        for step in steps {
+            // One of the last few, so that what they do is about each other.
+            let pick = |who: usize| {
+                let few = readers.len().min(3);
+                (few > 0).then(|| readers.len() - 1 - who % few)
+            };
+            match step {
+                Step::Edit { undo } => {
+                    now.stamp.content_version += 1;
+                    let next = if undo {
+                        before.clone()
+                    } else {
+                        format!("w{}", now.stamp.content_version)
+                    };
+                    before = std::mem::replace(&mut now.word, next);
+                }
+                Step::Name(named) => {
+                    now.stamp.settings += 1;
+                    now.named = named;
+                }
+                Step::Through(..) => unreachable!("taken apart above"),
+                Step::Install => now.stamp.languages += 1,
+                Step::Forget => {
+                    let host = bench.pool.host_virtual_contents(&bench.host_uri).unwrap();
+                    host.slots().retain(|_| false);
+                }
+                Step::Read(torn) => {
+                    let mut reader = now.clone();
+                    reader.stamp.languages -= u64::from(torn);
+                    readers.push(reader);
+                }
+                Step::Ask(who) => {
+                    if let Some(who) = pick(who) {
+                        let reader = &mut readers[who];
+                        let peer = if reader.named { peer() } else { Peer::Nobody };
+                        let asked = bench.ask(&reader.word, &peer, reader.stamp);
+                        assert!(
+                            reader.stamp != now.stamp
+                                || asked.as_ref().is_none_or(|asked| !asked.was_too_late()),
+                            "who has read the newest is not too late"
+                        );
+                        reader.asked = Some(asked);
+                    }
+                }
+                Step::Answer(who, answers) => {
+                    if let Some(reader) = pick(who).map(|who| &readers[who])
+                        && let Some(Some(question)) = &reader.asked
+                    {
+                        question.settle(if answers {
+                            answered(&reader.word)
+                        } else {
+                            REFUSED
+                        });
+                    }
+                }
+                Step::Send(who, pass) => {
+                    let Some(reader) = pick(who).map(|who| readers[who].clone()) else {
+                        continue;
+                    };
+                    let Some(asked) = &reader.asked else {
+                        continue;
+                    };
+                    let asked = asked.as_ref();
+                    if asked.is_some_and(|question| question.now_or_never().is_none()) {
+                        continue;
+                    }
+                    let version = |bench: &Bench| bench.sent().map(|sent| sent.version());
+                    let had = version(&bench);
+                    let superseded = reader.stamp.content_version != now.stamp.content_version;
+                    if pass {
+                        if superseded && asked.is_none() {
+                            // Main orders these passes by the document's own lock.
+                            continue;
+                        }
+                        bench.pass(&reader.word, asked).await;
+                    } else if bench.request(&reader.word, asked, superseded).await.is_ok() {
+                        assert!(bench.holds(&reader.word, asked), "{reader:?}");
+                    }
+                    if version(&bench) != had {
+                        let slot = bench.slot();
+                        assert_eq!(
+                            slot.as_ref().map(Arc::as_ptr),
+                            asked.map(Arc::as_ptr),
+                            "sent beside the slot: {reader:?}"
+                        );
+                        if let Some(sender) = &sender {
+                            assert!(
+                                reader.stamp.content_version >= sender.stamp.content_version
+                                    || reader.word == now.word,
+                                "{reader:?} after {sender:?}"
+                            );
+                        }
+                        sender = Some(reader);
+                    }
+                }
+            }
+        }
+        // Whoever comes last has the newest text sent, whatever went before.
+        let peer = if now.named { peer() } else { Peer::Nobody };
+        let question = bench.ask(&now.word, &peer, now.stamp);
+        if let Some(question) = &question {
+            question.settle(answered(&now.word));
+        }
+        if question
+            .as_ref()
+            .is_none_or(|question| !question.has_failed())
+        {
+            let question = question.as_ref();
+            bench.request(&now.word, question, false).await.unwrap();
+            assert!(bench.holds(&now.word, question));
+        }
+    }
+
+    impl std::fmt::Debug for Reader {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{} read at {:?}, named: {}",
+                self.word, self.stamp, self.named
+            )
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn no_text_goes_back_whoever_asks_answers_and_sends_when(
+            steps in prop::collection::vec(step(), 1..60)
+        ) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(no_text_goes_back(steps));
+        }
     }
 }

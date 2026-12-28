@@ -4,6 +4,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::pool::content_fingerprint;
+use super::prepare::{Prepared, Question};
+use super::protocol::Answer;
 use crate::cancel::CancelToken;
 
 /// The text of the block a bridged request is about, as the request's
@@ -22,6 +24,8 @@ pub(crate) struct RequestText {
     /// server holds runs under a lock that all documents share.
     fingerprint: u64,
     superseded: CancelToken,
+    /// Where the text comes from if a peer prepares the block.
+    prepared: Option<Prepared>,
 }
 
 impl RequestText {
@@ -37,7 +41,35 @@ impl RequestText {
             fingerprint: content_fingerprint(&text),
             text,
             superseded,
+            prepared: None,
         }
+    }
+
+    /// The text servers get for a block of which `text` is the content, read as
+    /// for [`Self::new`].
+    pub(crate) fn prepared(
+        text: Arc<str>,
+        superseded: CancelToken,
+        prepared: Option<Prepared>,
+    ) -> Self {
+        let answer = prepared
+            .as_ref()
+            .and_then(|prepared| prepared.answer.as_ref());
+        let text = answer.map_or(text, |answer| answer.text().into());
+        Self {
+            prepared,
+            ..Self::new(text, superseded)
+        }
+    }
+
+    /// How the text differs from the block, if a peer changed it.
+    pub(crate) fn answer(&self) -> Option<&Arc<Answer>> {
+        self.prepared.as_ref()?.answer.as_ref()
+    }
+
+    /// What the text is an answer to, if a peer prepares the block.
+    pub(super) fn question(&self) -> Option<&Arc<Question>> {
+        self.prepared.as_ref().map(Prepared::question)
     }
 
     /// Text that is not a block of the host document, so that no edit

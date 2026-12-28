@@ -35,7 +35,6 @@ pub(crate) mod envelope;
 mod inbound_request_registry;
 mod peer;
 mod pool;
-#[expect(dead_code, reason = "used once blocks are prepared")]
 mod prepare;
 pub(crate) use pool::{HostLanguageAdmission, INIT_TIMEOUT_SECS};
 mod progress_registry;
@@ -78,7 +77,7 @@ pub(crate) use pool::test_helpers;
 pub(crate) use pool::{ConnectionHandle, ConnectionKey};
 pub(crate) use pool::{NavigationAnswer, SendReceipt, SentContent};
 pub(crate) use pool::{RecoveryDecision, Reservation};
-pub(crate) use prepare::{Block, Peer, Question, Stamp};
+pub(crate) use prepare::{Block, Forwarded, Peer, Question, Stamp};
 pub(crate) use progress_registry::{ProgressConnectionId, ProgressRegistry};
 pub(crate) use protocol::RegionEditRefusal;
 pub(crate) use protocol::RegionOffset;

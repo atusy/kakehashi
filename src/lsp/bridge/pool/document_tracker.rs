@@ -19,7 +19,7 @@ use url::Url;
 
 use super::ConnectionKey;
 use crate::lsp::bridge::RequestText;
-use crate::lsp::bridge::protocol::{DID_OPEN_VERSION, VirtualDocumentUri};
+use crate::lsp::bridge::protocol::{Answer, DID_OPEN_VERSION, VirtualDocumentUri};
 
 #[derive(Default)]
 struct VirtualUriProvenance {
@@ -127,16 +127,61 @@ pub(in crate::lsp::bridge) fn content_fingerprint(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// A document's text on its way to a server, and how it differs from the block
+/// it was made from.
+#[derive(Clone, Copy)]
+pub(in crate::lsp::bridge) struct BlockText<'a> {
+    text: &'a str,
+    answer: Option<&'a Arc<Answer>>,
+}
+
+impl<'a> BlockText<'a> {
+    /// The text servers get for a block of which `content` is the text.
+    pub(in crate::lsp::bridge) fn of(content: &'a str, answer: Option<&'a Arc<Answer>>) -> Self {
+        Self {
+            text: answer.map_or(content, |answer| answer.text()),
+            answer,
+        }
+    }
+
+    pub(in crate::lsp::bridge) fn text(self) -> &'a str {
+        self.text
+    }
+}
+
+impl<'a> From<&'a str> for BlockText<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, answer: None }
+    }
+}
+
+impl<'a> From<&'a String> for BlockText<'a> {
+    fn from(text: &'a String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl<'a> From<&'a RequestText> for BlockText<'a> {
+    fn from(text: &'a RequestText) -> Self {
+        Self {
+            answer: text.answer(),
+            text,
+        }
+    }
+}
+
 /// What a connection was last sent for one virtual document: the content's
 /// [`content_fingerprint`], the version it was sent with, and the
 /// [`DocumentTracker::sync_sequence`] value stamped when that send was
 /// recorded. One record, so that a reader never pairs a version with the text
 /// of another send.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SentContent {
     fingerprint: u64,
     version: i32,
     sequence: u64,
+    /// How the content differs from the block it was made from.
+    answer: Option<Arc<Answer>>,
 }
 
 impl SentContent {
@@ -159,14 +204,16 @@ impl SentContent {
     }
 
     /// Whether the content sent was exactly `content`, up to a collision of
-    /// [`content_fingerprint`].
+    /// [`content_fingerprint`]. A text that a peer changed is never the block's
+    /// own, even if both read the same: a placeholder can equal the blanks that
+    /// stand for its gap, and its positions still are others.
     pub(crate) fn is_text(&self, content: &str) -> bool {
-        self.fingerprint == content_fingerprint(content)
+        self.answer.is_none() && self.fingerprint == content_fingerprint(content)
     }
 
     /// [`Self::is_text`] for text whose fingerprint is known.
-    pub(super) fn is_request_text(&self, text: &RequestText) -> bool {
-        self.fingerprint == text.fingerprint()
+    pub(in crate::lsp::bridge) fn is_request_text(&self, text: &RequestText) -> bool {
+        self.fingerprint == text.fingerprint() && self.answer.as_ref() == text.answer()
     }
 }
 
@@ -671,7 +718,7 @@ impl DocumentTracker {
             .recover_poison("DocumentTracker::document_fingerprints")
             .get(connection_key)?
             .get(virtual_uri)
-            .copied()?;
+            .cloned()?;
         // Checked after the read: a purge bumps the generation before it clears
         // the records, so an unchanged one means that the record just read was
         // not left by a successor of the process asked about.
@@ -693,15 +740,17 @@ impl DocumentTracker {
     /// [`Self::record_sent_content_fingerprint`] only after the `didChange` is
     /// confirmed enqueued, keeping "fingerprint set ⟺ content sent". `None` is also
     /// returned when the document isn't registered for this connection (as for
-    /// `increment`).
-    pub(super) async fn increment_version_if_content_changed(
+    /// `increment`). If only the answer the content comes from is another one,
+    /// nothing is sent either, but the record takes the new one.
+    pub(super) async fn increment_version_if_content_changed<'a>(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
+        content: impl Into<BlockText<'a>>,
     ) -> Option<i32> {
         let uri_string = virtual_uri.to_uri_string();
-        let fp = content_fingerprint(content);
+        let content = content.into();
+        let fp = content_fingerprint(content.text);
 
         // Unchanged content (vs the last fingerprint **recorded as sent**) → skip the
         // re-send and the version bump. The new fingerprint is NOT recorded here (see
@@ -709,15 +758,21 @@ impl DocumentTracker {
         // briefly and released before the version lock (the two maps are never
         // locked together).
         {
-            let fingerprints = self
+            let mut fingerprints = self
                 .document_fingerprints
                 .lock()
                 .recover_poison("DocumentTracker::document_fingerprints");
-            if fingerprints
-                .get(connection_key)
-                .and_then(|docs| docs.get(&uri_string))
-                .is_some_and(|sent| sent.fingerprint == fp)
+            if let Some(sent) = fingerprints
+                .get_mut(connection_key)
+                .and_then(|docs| docs.get_mut(&uri_string))
+                .filter(|sent| sent.fingerprint == fp)
+                // Nobody can tell which own text of the block a push was made
+                // from. So if an answer reads the same, let the server push again.
+                .filter(|sent| sent.answer.is_some() == content.answer.is_some())
             {
+                if sent.answer.as_ref() != content.answer {
+                    sent.answer = content.answer.cloned();
+                }
                 return None;
             }
         }
@@ -756,15 +811,16 @@ impl DocumentTracker {
     /// `Queued` — recording before the send (or on a dropped send) would mark
     /// content the server never received, defeating the self-heal on the next
     /// edit or request.
-    pub(super) async fn record_sent_content_fingerprint(
+    pub(super) async fn record_sent_content_fingerprint<'a>(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
+        content: impl Into<BlockText<'a>>,
         version: i32,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
+        let sequence =
+            self.record_sent_content(&uri_string, connection_key, content.into(), version);
         // A purge clears this connection's records before it waits for the
         // sender's transition, so that may have happened between the send and
         // this record. It drops the version entries first, so a missing entry
@@ -815,30 +871,30 @@ impl DocumentTracker {
     /// purge bumps the generation before it clears the records, so either it
     /// clears this record or the check below sees the bump and takes the record
     /// back.
-    pub(super) fn record_opened_content(
+    pub(super) fn record_opened_content<'a>(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
+        content: impl Into<BlockText<'a>>,
         version: i32,
         expected_generation: u64,
     ) {
         let uri_string = virtual_uri.to_uri_string();
-        let sequence = self.record_sent_content(&uri_string, connection_key, content, version);
+        let sequence =
+            self.record_sent_content(&uri_string, connection_key, content.into(), version);
         if self.connection_generation(connection_key) != expected_generation {
             self.take_back_sent_content(&uri_string, connection_key, sequence);
         }
     }
 
-    /// Stamp and store `content` as last sent; returns the stamp.
     fn record_sent_content(
         &self,
         uri_string: &str,
         connection_key: &ConnectionKey,
-        content: &str,
+        content: BlockText<'_>,
         version: i32,
     ) -> u64 {
-        let fingerprint = content_fingerprint(content);
+        let fingerprint = content_fingerprint(content.text);
         let mut fingerprints = self
             .document_fingerprints
             .lock()
@@ -848,6 +904,7 @@ impl DocumentTracker {
             fingerprint,
             version,
             sequence,
+            answer: content.answer.cloned(),
         };
         // Clone the connection key only when first inserting it (common path: the
         // connection is already present, so look up by borrow).
@@ -896,7 +953,7 @@ impl DocumentTracker {
             .recover_poison("DocumentTracker::document_fingerprints")
             .get(connection)
             .and_then(|docs| docs.get(virtual_uri))
-            .copied();
+            .cloned();
         sent.is_some_and(|sent| sent.sequence <= sent_by && sent.is_text(content))
     }
 
@@ -2016,6 +2073,31 @@ mod tests {
                 .await,
             Some(3),
             "changed content sends and bumps"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_reads_like_the_text_sent_as_it_was_is_sent() {
+        let tracker = DocumentTracker::new();
+        let host_uri = Url::parse("file:///test/default.nix").unwrap();
+        let virtual_uri = VirtualDocumentUri::new(&url_to_uri(&host_uri), "bash", TEST_ULID_LUA_0);
+        let conn = ConnectionKey::for_server("bash");
+        tracker
+            .register_opened_document(&host_uri, &virtual_uri, &conn)
+            .await;
+        tracker
+            .record_sent_content_fingerprint(&virtual_uri, &conn, "a_", DID_OPEN_VERSION)
+            .await;
+        let changed = async |text: BlockText<'_>| {
+            tracker
+                .increment_version_if_content_changed(&virtual_uri, &conn, text)
+                .await
+        };
+        assert_eq!(changed("a_".into()).await, None);
+        let answer = crate::lsp::bridge::protocol::answer_for_test("a    ", 1..5, "${x}", "_");
+        assert_eq!(
+            changed(BlockText::of("a    ", Some(&answer))).await,
+            Some(DID_OPEN_VERSION + 1)
         );
     }
 

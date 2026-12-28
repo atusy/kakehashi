@@ -36,6 +36,8 @@ pub(crate) struct BridgeInjection {
     pub(crate) region_id: String,
     /// The text content of the bridge virtual document
     pub(crate) content: String,
+    /// What a peer was asked about it, if one prepares its text for the others.
+    pub(crate) question: Option<Arc<super::Question>>,
 }
 
 /// One server's share of an eager-open batch: its spawn config plus the
@@ -406,7 +408,6 @@ impl BridgeCoordinator {
     /// serves the language.
     ///
     /// [`VIRTUAL_DOCUMENT_PREPARE_METHOD`]: crate::config::settings::VIRTUAL_DOCUMENT_PREPARE_METHOD
-    #[expect(dead_code, reason = "used once blocks are prepared")]
     pub(crate) fn ask_to_prepare(
         &self,
         settings: &crate::lsp::settings_manager::SettingsSnapshot,
@@ -2895,6 +2896,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: "region-0".to_string(),
                 content: "print(1)\n".to_string(),
+                question: None,
             }]
         };
         // Decide routing up front, so no candidate server is asked (the
@@ -2959,6 +2961,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: "region-0".to_string(),
                 content: "print(1)\n".to_string(),
+                question: None,
             }]
         };
         let key = ConnectionKey::new("test-server", None);
@@ -3517,6 +3520,7 @@ mod tests {
             language: "python".to_string(),
             region_id: "region-0".to_string(),
             content: "import os\n".to_string(),
+            question: None,
         }];
 
         for (name, cmd) in [("ruff", "ruff"), ("pyright", "pyright")] {
@@ -3581,6 +3585,7 @@ mod tests {
             language: "python".to_string(),
             region_id: "region-0".to_string(),
             content: "import os\n".to_string(),
+            question: None,
         }];
 
         // `python` bridges to "ruff", not "other-server" → no match → no-op.
@@ -3619,6 +3624,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: "region-0".to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         };
         let virtual_uri = crate::lsp::bridge::protocol::VirtualDocumentUri::new(
             &host_uri_lsp,
@@ -4002,6 +4008,7 @@ mod tests {
             language: language.to_string(),
             region_id: region_id.to_string(),
             content: String::new(),
+            question: None,
         }
     }
 

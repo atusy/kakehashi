@@ -134,6 +134,7 @@ pub mod test_support {
         "lua",
         "markdown",
         "markdown_inline",
+        "nix",
         "python",
         "rust",
         "yaml",

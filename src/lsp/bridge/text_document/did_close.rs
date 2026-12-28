@@ -15,6 +15,7 @@ use super::super::pool::{
     ConnectionHandle, ConnectionKey, ConnectionState, LanguageServerPool, NotificationSendResult,
     OpenedVirtualDoc,
 };
+use super::super::prepare::Question;
 use super::super::protocol::{VirtualDocumentUri, build_didclose_notification};
 
 /// Which routing decisions a close forgets.
@@ -179,6 +180,10 @@ impl LanguageServerPool {
                 }
             }
         }
+        self.close_doc_keeping_routing(doc).await;
+    }
+
+    async fn close_doc_keeping_routing(&self, doc: &OpenedVirtualDoc) {
         let handle = self.connection_for_didclose(&doc.connection_key).await;
         let transition = self.open_transition_lock(&doc.virtual_uri, &doc.connection_key);
         let transition_guard = transition.lock().await;
@@ -333,6 +338,25 @@ impl LanguageServerPool {
             self.close_single_virtual_doc(&doc).await;
         }
         orphaned
+    }
+
+    /// Close a block that has no text for servers, because `question` has failed.
+    pub(in crate::lsp::bridge) async fn close_unprepared_docs(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+        question: &Arc<Question>,
+    ) {
+        let to_close = self
+            .take_host_virtual_docs_where(host_uri, |doc| {
+                doc.virtual_uri == *virtual_uri
+                    && self.is_unprepared(host_uri, virtual_uri.region_id(), question)
+            })
+            .await;
+        for doc in &to_close {
+            // Its servers stay routed to it, for the next answer.
+            self.close_doc_keeping_routing(doc).await;
+        }
     }
 
     /// Close the host's virtual documents whose connection's server is no

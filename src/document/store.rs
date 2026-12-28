@@ -635,19 +635,23 @@ impl DocumentStore {
         current_generation: u64,
     ) -> Option<std::sync::Arc<Vec<crate::language::injection::ResolvedInjection>>> {
         self.current_region_views(uri, current_generation, None)
-            .map(|regions| regions.whole_document)
+            .map(|(_, regions)| regions.whole_document)
     }
 
     /// The same currency/generation gate for bridge lifecycle readers, also
-    /// bound to the host language the caller screened before resolution.
+    /// bound to the host language the caller screened before resolution. With
+    /// the snapshot they belong to.
     pub(crate) fn current_bridge_regions(
         &self,
         uri: &Url,
         host_language: &str,
         current_generation: u64,
-    ) -> Option<Arc<Vec<super::DiscoveredBridgeRegion>>> {
+    ) -> Option<(
+        Arc<super::snapshot::ParseSnapshot>,
+        Arc<Vec<super::DiscoveredBridgeRegion>>,
+    )> {
         self.current_region_views(uri, current_generation, Some(host_language))
-            .map(|regions| regions.bridge)
+            .map(|(snapshot, regions)| (snapshot, regions.bridge))
     }
 
     fn current_region_views(
@@ -655,7 +659,10 @@ impl DocumentStore {
         uri: &Url,
         current_generation: u64,
         host_language: Option<&str>,
-    ) -> Option<super::snapshot::ResolvedRegions> {
+    ) -> Option<(
+        Arc<super::snapshot::ParseSnapshot>,
+        super::snapshot::ResolvedRegions,
+    )> {
         let view = self.latest_snapshot(uri)?;
         let snapshot = view.slot.snapshot?;
         if snapshot.incarnation != view.slot.current_incarnation
@@ -664,7 +671,10 @@ impl DocumentStore {
         {
             return None;
         }
-        snapshot.regions_for_generation(current_generation).cloned()
+        let regions = snapshot
+            .regions_for_generation(current_generation)
+            .cloned()?;
+        Some((snapshot, regions))
     }
 
     /// Subscribe to `uri`'s snapshot-slot changes for a **bounded** wait (the
@@ -1385,6 +1395,7 @@ mod tests {
             store
                 .current_bridge_regions(&uri, "markdown", 1)
                 .unwrap()
+                .1
                 .is_empty()
         );
         assert!(store.current_resolved_regions(&uri, 1).unwrap().is_empty());
