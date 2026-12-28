@@ -13,7 +13,8 @@ use crate::language::injection::ResolvedInjection;
 use crate::text::edge_layout::restore_edge_layout;
 use crate::text::lsp_lines;
 use crate::text::shared_indentation::{
-    IndentationLost, IndentationOwners, restore_shared_indentation, shared_indentation,
+    FormattedLines, IndentationLost, IndentationOwners, restore_shared_indentation,
+    shared_indentation,
 };
 
 /// Why a region cannot be replaced as a whole.
@@ -68,7 +69,7 @@ pub(crate) fn region_replacement(
         .is_none_or(RegionLines::open_after_a_delimiter);
     let ahead = lines.as_ref().map_or("", RegionLines::ahead);
     let text = restore_edge_layout(original, formatted, opens_mid_line);
-    let text = restore_shared_indentation(original, ahead, &text, owners)
+    let text = restore_shared_indentation(original, ahead, &text, &FormattedLines::All, owners)
         .map_err(RegionReplacementRefusal::LosesIndentation)?;
     // The formatters may have changed only what the restore just put back:
     // nothing to refuse, whatever the region's lines are.

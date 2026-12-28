@@ -13,6 +13,16 @@ use std::ops::Range;
 
 use super::lsp_lines;
 
+/// Which lines of a formatted text the formatter had a say in.
+pub(crate) enum FormattedLines<'a> {
+    /// All of them.
+    All,
+    /// Those the function picks: it is given where a line starts and where its
+    /// text does. The others stand as they stood. Of lines without text only
+    /// one with blanks is asked for: what is typed next goes there.
+    Some(&'a dyn Fn(Range<usize>) -> bool),
+}
+
 /// The token that blanks at a line's start are text of, such as a string that
 /// goes on over the line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,8 +96,9 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 ///
 /// - **When every line still has it**, nothing was taken off.
 /// - **Otherwise** the formatter laid the text out from a column of its own,
-///   and every line is moved from there. A line that belongs to a token it left
-///   alone, such as the rest of a string, was not laid out and stays.
+///   and every line it had a say in is moved from there. A line that belongs
+///   to a token it left alone, such as the rest of a string, was not laid out
+///   and stays.
 /// - **The first line** behind a delimiter is the delimiter's: YAML's `|-`
 ///   leaves the `-` in the region, and a comment there needs its space.
 ///
@@ -105,6 +116,7 @@ pub(crate) fn restore_shared_indentation(
     original: &str,
     ahead: &str,
     formatted: &str,
+    lines: &FormattedLines<'_>,
     owners: IndentationOwners<'_>,
 ) -> Result<String, IndentationLost> {
     let Some(shared) = shared_indentation(original, ahead) else {
@@ -123,15 +135,26 @@ pub(crate) fn restore_shared_indentation(
         return Ok(formatted.to_string());
     }
     let mut later = Vec::new();
+    let mut is_behind_text = false;
     let mut start = first.len() + first_break.len();
     for (text, line_break) in lsp_lines(formatted).skip(1) {
         let indentation = start..start + indentation_of(text).len();
+        let is_the_formatters = match lines {
+            FormattedLines::All => !is_blank(text),
+            // YAML allows no blank line ahead of the text that is deeper than it.
+            FormattedLines::Some(is_one) => {
+                !text.is_empty()
+                    && (is_behind_text || !is_blank(text))
+                    && is_one(indentation.clone())
+            }
+        };
+        is_behind_text |= !is_blank(text);
         start += text.len() + line_break.len();
         later.push(Line {
             text,
             line_break,
             indentation,
-            moves: !is_blank(text),
+            moves: is_the_formatters,
         });
     }
     if later
@@ -147,12 +170,14 @@ pub(crate) fn restore_shared_indentation(
     }
 
     // Where a formatter keeps some indentation of its own on all lines, such
-    // as tabs for the spaces, that takes the place of the shared one.
-    let from = if behind_a_delimiter {
-        common_indentation(later.iter().filter(|line| line.moves).map(|line| line.text))
-            .unwrap_or_default()
-    } else {
-        ""
+    // as tabs for the spaces, that takes the place of the shared one. A part of
+    // the text does not tell.
+    let from = match lines {
+        FormattedLines::All if behind_a_delimiter => {
+            common_indentation(later.iter().filter(|line| line.moves).map(|line| line.text))
+                .unwrap_or_default()
+        }
+        _ => "",
     };
     let moved = later.iter().filter(|line| line.moves).count();
     let mut restored = String::with_capacity(formatted.len() + moved * shared.len());
@@ -448,7 +473,7 @@ fn common_indentation<'a>(mut lines: impl Iterator<Item = &'a str>) -> Option<&'
     }))
 }
 
-fn indentation_of(line: &str) -> &str {
+pub(crate) fn indentation_of(line: &str) -> &str {
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
@@ -496,7 +521,7 @@ mod tests {
     }
 
     fn restored(original: &str, ahead: &str, formatted: &str) -> Option<String> {
-        restore_shared_indentation(original, ahead, formatted, &strings).ok()
+        restore_shared_indentation(original, ahead, formatted, &FormattedLines::All, &strings).ok()
     }
 
     #[rstest]
@@ -641,7 +666,8 @@ mod tests {
         #[case] formatted: &str,
         #[case] expected: Option<&str>,
     ) {
-        let restored = restore_shared_indentation(original, "x: |", formatted, &unknown);
+        let restored =
+            restore_shared_indentation(original, "x: |", formatted, &FormattedLines::All, &unknown);
         assert_eq!(restored.ok().as_deref(), expected);
     }
 
@@ -751,6 +777,39 @@ mod tests {
             refused
         );
         assert_eq!(restored(original, "x: |", formatted).is_none(), refused);
+    }
+
+    #[test]
+    fn a_blank_line_ahead_of_the_text_is_not_moved() {
+        assert_eq!(
+            restore_shared_indentation(
+                "\n\n    a\n",
+                "x: |",
+                "\n  \n    a\n",
+                &FormattedLines::Some(&|indentation| indentation.start == 1),
+                &unknown
+            )
+            .as_deref(),
+            Ok("\n  \n    a\n")
+        );
+    }
+
+    #[test]
+    fn only_the_formatters_lines_are_moved() {
+        let original = "\n    a\n    b\n    c\n";
+        let formatted = "\n    a\n  b\n    c\n";
+        let is_written = |indentation: Range<usize>| indentation.start == 7;
+        assert_eq!(
+            restore_shared_indentation(
+                original,
+                "x: |",
+                formatted,
+                &FormattedLines::Some(&is_written),
+                &unknown
+            )
+            .as_deref(),
+            Ok("\n    a\n      b\n    c\n")
+        );
     }
 
     /// A block's lines: how deep each is behind the shared indentation, and

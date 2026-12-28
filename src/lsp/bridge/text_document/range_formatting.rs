@@ -3,7 +3,8 @@
 //! Unlike full formatting, range formatting carries a host-coordinate `Range`
 //! in the request. The bridge translates that range into virtual coordinates
 //! before forwarding. The response has the shape of a full formatting one and
-//! goes through the same steps ([`transform_range_formatting_response_to_host`]).
+//! goes through the same steps ([`transform_range_formatting_response_to_host`]);
+//! the range tells which lines the server had a say in.
 //!
 //! # Single-Writer Loop (ls-bridge-message-ordering)
 //!
@@ -78,6 +79,8 @@ impl LanguageServerPool {
         }
         let region_end = region_host_end(virtual_content, &offset);
         let offset_for_request = offset.clone();
+        let mut requested = host_range;
+        translate_host_range_to_virtual(&mut requested, &offset);
         self.execute_bridge_request_observed(
             handle,
             host_uri,
@@ -106,6 +109,7 @@ impl LanguageServerPool {
                     ctx.offset,
                     virtual_content,
                     region_end,
+                    requested,
                 )
                 .map(Some)
             },

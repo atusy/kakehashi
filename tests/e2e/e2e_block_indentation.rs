@@ -196,3 +196,65 @@ fn e2e_a_line_of_a_string_stays_where_it_is(#[case] mode: &str, #[case] strategy
     );
     shutdown_client(&mut client);
 }
+
+/// The answer writes `y()` as it stands, or leaves it out: it is the grammar
+/// again that tells it from the string's line.
+#[rstest]
+#[case::range("textDocument/rangeFormatting", json!({ "range": {
+    "start": { "line": 1, "character": 0 },
+    "end": { "line": 6, "character": 10 }
+}}), "        y()")]
+// All it writes on that line is what was there, and it was not asked about it.
+#[case::on_type("textDocument/onTypeFormatting", json!({
+    "position": { "line": 5, "character": 6 }, "ch": "i"
+}), "    y()")]
+fn e2e_the_grammar_is_asked_about_a_part_as_well(
+    #[case] method: &str,
+    #[case] more: Value,
+    #[case] call: &str,
+) {
+    let (mut client, _config_dir) = start("reindent-by-line", "preferred", "lua");
+    open(&mut client, STRING);
+    assert_eq!(
+        edited(&mut client, method, &more, STRING),
+        STRING_FORMATTED.replace("        y()", call)
+    );
+    shutdown_client(&mut client);
+}
+
+#[test]
+fn e2e_range_formatting_keeps_the_indentation_of_the_block() {
+    let (mut client, _config_dir) = start("reindent-by-line", "preferred", "bash");
+    open(&mut client, WORKFLOW);
+    let range = json!({ "range": {
+        "start": { "line": 5, "character": 0 },
+        "end": { "line": 6, "character": 19 }
+    }});
+    assert_eq!(
+        edited(
+            &mut client,
+            "textDocument/rangeFormatting",
+            &range,
+            WORKFLOW
+        ),
+        WORKFLOW.replace("          echo hi", "              echo hi")
+    );
+    shutdown_client(&mut client);
+}
+
+#[test]
+fn e2e_on_type_formatting_keeps_the_indentation_of_the_block() {
+    let (mut client, _config_dir) = start("reindent-by-line", "preferred", "bash");
+    open(&mut client, WORKFLOW);
+    let typed = json!({ "position": { "line": 8, "character": 12 }, "ch": "i" });
+    assert_eq!(
+        edited(
+            &mut client,
+            "textDocument/onTypeFormatting",
+            &typed,
+            WORKFLOW
+        ),
+        WORKFLOW_FORMATTED
+    );
+    shutdown_client(&mut client);
+}

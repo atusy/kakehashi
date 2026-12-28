@@ -12,6 +12,7 @@ use tower_lsp_server::ls_types::{
 };
 
 use super::super::Kakehashi;
+use crate::language::BlockGrammar;
 use crate::lsp::aggregation::server::dispatch_preferred;
 use crate::lsp::lsp_impl::bridge_context::parse_host_verbatim;
 
@@ -60,12 +61,14 @@ impl Kakehashi {
 
         let pool = self.bridge.pool_arc();
         let position = ctx.position;
+        let grammar = BlockGrammar::new(&self.language, &ctx.document.resolved.injection_language);
         let result = dispatch_preferred(
             &ctx.document,
             pool.clone(),
             move |t| {
                 let ch = ch.to_string();
                 let options = options.clone();
+                let grammar = grammar.clone();
                 async move {
                     t.pool
                         .send_on_type_formatting_request(
@@ -78,7 +81,7 @@ impl Kakehashi {
                             options,
                             &t.injection_language,
                             &t.region_id,
-                            t.offset,
+                            t.offset.with_grammar(grammar),
                             &t.virtual_content,
                             t.upstream_id,
                         )
