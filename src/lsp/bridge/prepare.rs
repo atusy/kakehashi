@@ -698,7 +698,9 @@ impl LanguageServerPool {
             request: Some(request_id),
         };
         let response = handle
-            .wait_for_response_until(
+            // Leaves it to `unanswered` to take the request back. Done twice, that
+            // would hide a peer that stopped reading from the liveness timer.
+            .wait_for_peer_response_until(
                 request_id,
                 response,
                 tokio::time::Instant::now() + PREPARE_TIMEOUT,
