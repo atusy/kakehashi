@@ -30,6 +30,8 @@ struct Setup {
     /// `KAKEHASHI_EXPERIMENTAL`
     experimental: bool,
     capabilities: Value,
+    /// What the peer puts in place of a gap.
+    placeholder: &'static str,
     /// Where the mocks write the methods and documents they get.
     wire_log: Option<std::path::PathBuf>,
 }
@@ -41,6 +43,7 @@ impl Default for Setup {
             prepare_priorities: json!(["peer"]),
             experimental: true,
             capabilities: json!({}),
+            placeholder: "_____",
             wire_log: None,
         }
     }
@@ -58,7 +61,7 @@ impl Setup {
                 "KAKEHASHI_EXPERIMENTAL",
                 if self.experimental { "true" } else { "false" },
             )
-            .env("MOCK_PREPARE_PLACEHOLDER", "_____");
+            .env("MOCK_PREPARE_PLACEHOLDER", self.placeholder);
         if let Some(path) = &self.wire_log {
             builder = builder.env("MOCK_LSP_WIRE_LOG", path.to_string_lossy());
         }
@@ -352,22 +355,50 @@ fn a_lens_and_a_link_of_a_prepared_block_stay_unresolved() {
     ] {
         let mut client = Setup {
             echo: mode,
+            placeholder: "     ",
             ..Setup::default()
         }
         .start();
-        open(&mut client, NIX);
+        open(
+            &mut client,
+            "{\n  buildPhase = ''x=${pkgs.hello}/bin'';\n}\n",
+        );
         let deadline = Instant::now() + Duration::from_secs(30);
-        let item = loop {
+        let first_item = |client: &mut LspClient| loop {
             let response = client.send_request(list, json!({ "textDocument": { "uri": URI } }));
             if let Some(item) = response["result"].get(0) {
                 break item.clone();
             }
             assert!(Instant::now() < deadline, "{mode}: {response}");
         };
+        let item = first_item(&mut client);
         // The item itself is placed.
-        assert_eq!(item["range"]["start"], json!({ "line": 2, "character": 4 }));
+        assert_eq!(
+            item["range"]["start"],
+            json!({ "line": 1, "character": 17 })
+        );
         let resolved = client.send_request(resolve, item.clone());
         assert!(resolved["result"].is_object(), "{mode}: {resolved}");
+        assert!(resolved["result"][lazy].is_null(), "{mode}: {resolved}");
+
+        // Now the block is by itself what the peer had made of it, with five blanks
+        // for the gap.
+        client.send_notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": URI, "version": 2 },
+                "contentChanges": [{ "range": range((1, 21), (1, 31)), "text": "ab" }]
+            }),
+        );
+        loop {
+            let new = first_item(&mut client);
+            let resolved = client.send_request(resolve, new);
+            if !resolved["result"][lazy].is_null() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{mode}: {resolved}");
+        }
+        let resolved = client.send_request(resolve, item);
         assert!(resolved["result"][lazy].is_null(), "{mode}: {resolved}");
     }
 }

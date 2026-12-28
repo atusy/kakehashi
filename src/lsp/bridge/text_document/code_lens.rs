@@ -268,7 +268,9 @@ impl LanguageServerPool {
                 build_code_lens_request(virtual_uri, request_id, client_progress_token)
             },
             |response, ctx| {
-                let text_stamp = block_text_stamp(virtual_content);
+                // A peer's text can be equal to a later one of the block itself.
+                let is_the_block = virtual_content.answer().is_none();
+                let text_stamp = is_the_block.then(|| block_text_stamp(virtual_content));
                 let envelope_ctx = CodeLensEnvelopeContext {
                     server_name,
                     host_uri: &host_uri_string,
@@ -278,7 +280,7 @@ impl LanguageServerPool {
                     connection_generation: Some(connection_generation),
                     connection_key: Some(&connection_key),
                     offset: ctx.offset,
-                    text_stamp: Some(&text_stamp),
+                    text_stamp: text_stamp.as_deref(),
                     host_layer: false,
                 };
                 transform_code_lens_response_to_host(
