@@ -73,7 +73,9 @@ impl LanguageServerPool {
                 let linked = transform_linked_editing_range_response_to_host(
                     response, ctx.offset, region_end,
                 )?;
-                is_linked_at(&linked, host_position, ctx.offset).then_some(linked)
+                ctx.offset
+                    .answers_for(host_position, &linked.ranges)
+                    .then_some(linked)
             },
         )
         .await
@@ -150,17 +152,6 @@ fn transform_linked_editing_range_response_to_host(
     }
 
     Some(linked)
-}
-
-/// Whether the host's `position` is in one of the `linked` ranges. To the server
-/// both sides of a text left out are one place, so it can answer for a name on
-/// the other one.
-fn is_linked_at(linked: &LinkedEditingRanges, position: Position, offset: &RegionOffset) -> bool {
-    offset.left_out_text().is_empty()
-        || linked
-            .ranges
-            .iter()
-            .any(|range| (range.start..=range.end).contains(&position))
 }
 
 #[cfg(test)]
@@ -437,7 +428,7 @@ mod tests {
             transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
                 .unwrap();
         assert_eq!(
-            is_linked_at(&linked, Position::new(0, caret), &offset),
+            offset.answers_for(Position::new(0, caret), &linked.ranges),
             expected
         );
     }

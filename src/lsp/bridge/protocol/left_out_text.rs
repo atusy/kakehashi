@@ -77,6 +77,15 @@ impl RegionOffset {
             .any(|(_, place)| range.start < place.start && place.end < range.end)
     }
 
+    /// Whether the host-translated `ranges` answer for the `caret` that the
+    /// server was asked about: one of them has it. To the server both sides of a
+    /// text left out are one place, so it can answer for a name on the other.
+    pub(crate) fn answers_for(&self, caret: Position, ranges: &[Range]) -> bool {
+        let mut ranges = ranges.iter();
+        self.left_out_text().is_empty()
+            || ranges.any(|range| (range.start..=range.end).contains(&caret))
+    }
+
     /// Bring the host-translated `range` of a completion's own insertion to the
     /// side of a text left out that the `caret` is on. `false` if the insertion
     /// cannot be made there: its range takes such a text in, or is not around
