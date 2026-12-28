@@ -194,6 +194,10 @@ mod tests {
     #[case::the_space_ahead_of_it("«echo  ‹$(T)›»", (0, 0), (0, 6), "echo")]
     #[case::a_space_put_behind_it("«‹$(T)›x»", (0, 0), (0, 1), " x")]
     #[case::a_line_break_ahead_of_it("«a ‹$x› b»", (0, 1), (0, 2), "\n")]
+    // Whitespace of its own keeps it apart from other text, not from a line.
+    #[case::the_text_between_it_and_a_line_break("«foo\nbar‹ $x›»", (1, 0), (1, 3), "")]
+    #[case::a_line_break_ahead_of_its_whitespace("«a‹ # b ›c»", (0, 0), (0, 1), "b\n")]
+    #[case::inserted_between_two_halves_of_a_word("«fo‹$x›o»", (0, 2), (0, 2), "x")]
     #[case::the_line_break_behind_it("''«\na ‹$x›\nb»''", (1, 2), (2, 0), " ")]
     #[case::behind_the_end_of_its_line("''«\na ‹$x›\nb»''", (1, 9), (1, 9), "c")]
     #[case::a_line_it_is_on("''«\na ‹$x› b\nc»''", (1, 0), (2, 0), "")]

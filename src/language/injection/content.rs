@@ -82,13 +82,11 @@ impl Beside {
     }
 
     /// Whether `now`, the character that an edit leaves beside a text left out,
-    /// is of the kind that `was` there. Not where nothing tells what comes to
-    /// stand there: the edit only takes text away.
+    /// is of the kind that `was` there. Not when the edit only takes text away:
+    /// nothing tells what comes to stand there then, and it may be a line break.
     pub(crate) fn is_kept(was: Option<Self>, now: Option<char>) -> bool {
-        match (was, now.map(Self::of)) {
-            (None, now) => now != Some(Self::LineBreak),
-            (was, now) => was == now,
-        }
+        now.map(Self::of)
+            .is_some_and(|now| was.map_or(now != Self::LineBreak, |was| was == now))
     }
 
     /// The kind of `neighbour`, the region's character next to the `own` edge
