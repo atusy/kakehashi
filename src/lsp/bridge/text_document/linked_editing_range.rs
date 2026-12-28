@@ -70,7 +70,10 @@ impl LanguageServerPool {
                 build_linked_editing_range_request(virtual_uri, host_position, &offset, request_id)
             },
             |response, ctx| {
-                transform_linked_editing_range_response_to_host(response, ctx.offset, region_end)
+                let linked = transform_linked_editing_range_response_to_host(
+                    response, ctx.offset, region_end,
+                )?;
+                is_linked_at(&linked, host_position, ctx.offset).then_some(linked)
             },
         )
         .await
@@ -147,6 +150,17 @@ fn transform_linked_editing_range_response_to_host(
     }
 
     Some(linked)
+}
+
+/// Whether the host's `position` is in one of the `linked` ranges. To the server
+/// both sides of a text left out are one place, so it can answer for a name on
+/// the other one.
+fn is_linked_at(linked: &LinkedEditingRanges, position: Position, offset: &RegionOffset) -> bool {
+    offset.left_out_text().is_empty()
+        || linked
+            .ranges
+            .iter()
+            .any(|range| (range.start..=range.end).contains(&position))
 }
 
 #[cfg(test)]
@@ -402,5 +416,29 @@ mod tests {
         };
         assert_eq!(answer([(0, 3), (4, 7)]), None);
         assert_eq!(answer([(0, 2), (4, 6)]), Some(2));
+    }
+
+    #[rstest]
+    #[case::ahead_of_the_text_left_out(1, false)]
+    #[case::behind_it(3, true)]
+    fn ranges_are_linked_only_from_inside_one_of_them(#[case] caret: u32, #[case] expected: bool) {
+        let (_, region) = marked_region("«<‹$x›foo></foo>»");
+        let offset = RegionOffset::of(&region);
+        let range = |start: u32, end: u32| {
+            json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            })
+        };
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1, "result": { "ranges": [range(1, 4), range(7, 10)] }
+        });
+        let linked =
+            transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
+                .unwrap();
+        assert_eq!(
+            is_linked_at(&linked, Position::new(0, caret), &offset),
+            expected
+        );
     }
 }
