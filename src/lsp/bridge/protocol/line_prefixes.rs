@@ -275,11 +275,16 @@ impl<'a> RegionLines<'a> {
 
     /// Whether nothing but container markers and indentation stands ahead of
     /// the region's lines and behind its last one.
-    pub(super) fn stands_behind_containers(&self) -> bool {
+    fn stands_behind_containers(&self) -> bool {
+        self.has_container_prefixes() && self.ends_behind_a_prefix()
+    }
+
+    /// Whether nothing but container markers and indentation stands ahead of
+    /// the region's lines.
+    pub(super) fn has_container_prefixes(&self) -> bool {
         self.lines
             .iter()
             .all(|line| is_container_prefix(line.prefix))
-            && self.ends_behind_a_prefix()
     }
 
     /// Whether the region's range holds nothing behind its last line, unless

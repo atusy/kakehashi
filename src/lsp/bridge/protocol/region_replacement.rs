@@ -91,7 +91,7 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     }
     let same_count = new_lines.len() == region.lines.len();
     // Removing a line would take the host's own text ahead of it along.
-    if !same_count && region.has_line_prefixes && !region.stands_behind_containers() {
+    if !same_count && region.has_line_prefixes && !region.has_container_prefixes() {
         return None;
     }
     let added = region.added_line_prefix();
@@ -580,6 +580,7 @@ c
         assert_eq!(replaced(&host, &region, "x\ny; "), None);
         let (host, region) = marked_region("«a\nb $x»\n", "a\nb ", &[0, 0]);
         assert_eq!(replaced(&host, &region, "a\nb\nc "), None);
+        assert_eq!(replaced(&host, &region, "ab ").as_deref(), Some("ab $x\n"));
     }
 
     #[test]

@@ -154,8 +154,9 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    region that is not — a query left out something in the middle of a line, such
    as a Make recipe's `$(T)` — is left unformatted, for the replacement would
    overwrite that text. Text left out ahead of every line or behind the last one
-   stays where it is, but no line is added or removed beside it. Ahead of the
-   first line alone it is a delimiter's line, and lines are added after it.
+   stays where it is, but the number of lines must stay the same — or become one,
+   where the text is behind. Ahead of the first line alone it is a delimiter's
+   line, and lines are added after it.
    How the prefixes are put back is the pipeline's own, because every line of the
    result is known here and an edit of a server's own tells only its part:
 
