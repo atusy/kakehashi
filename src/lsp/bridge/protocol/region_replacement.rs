@@ -47,8 +47,10 @@ pub(crate) fn region_replacement(
 /// is `first_line` of the host.
 ///
 /// - **When the number of lines stays the same**, each line keeps the prefix
-///   of the one it replaces — but text that lands on a blank line, whose
-///   prefix may be a shorter one, takes that of an added line.
+///   of the one it replaces. But a blank line's prefix may be a shorter one:
+///   text that lands there, whitespace included, takes that of an added line.
+///   Where that is not known, the blank line's own will do if every line of
+///   text has the same, or if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
 ///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
 /// - **An empty line** takes its prefix without trailing whitespace.
@@ -74,16 +76,27 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     }
     let same_count = new_lines.len() == region.lines.len();
     let added = region.added_line_prefix();
+    let every_text_line_has = |prefix: &str| {
+        region
+            .lines
+            .iter()
+            .all(|line| line.is_blank() || line.prefix == prefix)
+    };
     let prefix_of = |index: usize, line: &str| {
         if index + 1 == new_lines.len() && line.is_empty() && last.text.is_empty() {
             // Not an added line, but where the region ends.
             return Some(last.prefix);
         }
-        let replaced = region
-            .lines
-            .get(index)
-            .filter(|replaced| same_count && (!replaced.is_blank() || is_blank(line)));
-        let prefix = replaced.map(|replaced| replaced.prefix).or(added)?;
+        let replaced = region.lines.get(index).filter(|_| same_count);
+        let prefix = replaced
+            .filter(|old| !old.is_blank() || line.is_empty() || line == old.text)
+            .map(|old| old.prefix)
+            .or(added)
+            .or_else(|| {
+                replaced
+                    .map(|old| old.prefix)
+                    .filter(|prefix| is_blank(line) || every_text_line_has(prefix))
+            })?;
         Some(if line.is_empty() {
             prefix.trim_end()
         } else {
@@ -288,6 +301,73 @@ mod tests {
         // of the prefixes may be none at all, and would end the container.
         assert_eq!(fence_after(host, "a\nx\nb\n\n"), None);
         assert_eq!(fence_after(host, "a\nb\nx\n"), None);
+    }
+
+    /// Behind the blank line's own prefix, whitespace would be read as the rest
+    /// of the item's indentation.
+    #[test]
+    fn whitespace_on_a_blank_line_takes_the_whole_prefix() {
+        assert_eq!(
+            fence_after("- ```lua\n  a\n\n  b\n  ```\n", "a\n  \nc\n").as_deref(),
+            Some("- ```lua\n  a\n    \n  c\n  ```\n")
+        );
+    }
+
+    /// The blank line's prefix is a whole one, though of a kind that is not
+    /// given to added lines.
+    #[test]
+    fn text_on_a_blank_line_keeps_a_prefix_that_all_lines_have() {
+        let (host, region) = marked_region(
+            "// «a
+// 
+// b»
+",
+            "a
+
+b",
+            &[3, 3, 3],
+        );
+        assert_eq!(
+            replaced(
+                &host, &region, "a
+x
+b"
+            )
+            .as_deref(),
+            Some(
+                "// a
+// x
+// b
+"
+            )
+        );
+    }
+
+    #[test]
+    fn whitespace_on_a_blank_line_is_no_reason_to_refuse() {
+        let host = "> ```lua
+> a
+>
+>b
+> ```
+";
+        assert_eq!(
+            fence_after(
+                host, "a
+ 
+c
+"
+            )
+            .as_deref(),
+            Some(
+                "> ```lua
+> a
+> 
+>c
+> ```
+"
+            )
+        );
     }
 
     #[test]

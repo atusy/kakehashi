@@ -254,9 +254,10 @@ when a line ends in a lone CR. The same rules cover range and on-type
 formatting.
 
 The `concatenated` server strategy replaces the block as a whole, so it can do
-with less: a line that ends in a lone CR is no obstacle, and neither are
-different prefixes as long as the number of lines stays the same. Each line then
-keeps the prefix it had.
+with less: a line that ends in a lone CR is no obstacle. Neither are different
+prefixes as long as the number of lines stays the same, for each line then keeps
+the prefix it had. Only text put on a blank line of such a block is still an
+obstacle: the prefix it needs is not known.
 
 A block written right behind its marker (`>a` rather than `> a`) has the
 prefix `>`, and added lines are written the same way. Markdown counts the first

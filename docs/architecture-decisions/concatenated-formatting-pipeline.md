@@ -160,7 +160,8 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
      replaces, whether or not the region's lines have the same one. Text that
      lands on a blank line takes the prefix of an added line instead, for a list
      item leaves its blank lines without indentation and a blockquote may write
-     `>` for `> `.
+     `>` for `> `. Where the lines of text do not share a prefix, the region is
+     left unformatted.
    - **The line count changed**: the pipeline computes no diff/alignment, so
      nothing tells which lines were added. Every line takes the prefix of an added
      line: the one all lines of text share, made of `>` markers and indentation
