@@ -215,6 +215,7 @@ mod tests {
 
     #[rstest]
     #[case::top_level("```lua\na\nb\n```\n", "a\n\nx\n", "```lua\na\n\nx\n```\n")]
+    #[case::top_level_leading_blank("```lua\n\na\n```\n", "a\n", "```lua\na\n```\n")]
     #[case::quote(
         "> ```lua\n> a\n> ```\n",
         "a\n\n  x\n",
@@ -310,10 +311,33 @@ mod tests {
     fn a_line_that_stays_in_its_place_keeps_its_own_prefix(#[case] host: &str) {
         let expected = host.replace("a\n", "x\n").replace("```lux", "```lua");
         assert_eq!(fence_after(host, "x\nb\n\n"), Some(expected));
-        // What a line without a place takes is not known: a common beginning
-        // of the prefixes may be none at all, and would end the container.
-        assert_eq!(fence_after(host, "a\nx\nb\n\n"), None);
-        assert_eq!(fence_after(host, "a\nb\nx\n"), None);
+    }
+
+    /// A common beginning of the prefixes may be none at all, and would end
+    /// the container.
+    #[rstest]
+    #[case::line_added("a\nx\nb\n\n")]
+    #[case::line_removed("a\nb\n")]
+    #[case::text_on_a_blank_line("a\nb\nx\n")]
+    fn different_prefixes_say_nothing_about_a_line_without_a_place(#[case] formatted: &str) {
+        let host = "> ```lua\n> a\n>b\n>\n> ```\n";
+        assert_eq!(fence_after(host, formatted), None);
+    }
+
+    #[test]
+    fn the_first_line_has_its_place_whatever_follows() {
+        assert_eq!(
+            fence_after("> ```lua\n> a\n>b\n> ```\n", "ab\n").as_deref(),
+            Some("> ```lua\n> ab\n> ```\n")
+        );
+    }
+
+    #[test]
+    fn an_emptied_line_keeps_no_trailing_whitespace() {
+        assert_eq!(
+            fence_after("> ```lua\n> a\n> b\n> c\n> ```\n", "a\n\nc\n").as_deref(),
+            Some("> ```lua\n> a\n>\n> c\n> ```\n")
+        );
     }
 
     /// Behind the blank line's own prefix, whitespace would be read as the rest
@@ -403,6 +427,11 @@ c
     fn a_closing_fence_stays_on_its_own_line() {
         assert_eq!(fence_after("> ```lua\n> a\n> ```\n", " "), None);
         assert_eq!(fence_after("> ```lua\n> a\n> ```\n", "\n "), None);
+        // A line break of its own keeps it there.
+        assert_eq!(
+            fence_after("> ```lua\n> a\n> b\n> ```\n", "\n").as_deref(),
+            Some("> ```lua\n>\n> ```\n")
+        );
     }
 
     /// The line behind the region would move up behind the text ahead of it,
@@ -442,6 +471,8 @@ c
         "{\n  \"a\": 1\n}",
         "d = ''{\n  \"a\": 1\n}''; e"
     )]
+    // Characters of one, two and three bytes, and of two UTF-16 code units.
+    #[case::wide_characters("éあ𠮷 = ''«a é𠮷»''; e", "a  é𠮷", "éあ𠮷 = ''a  é𠮷''; e")]
     #[case::several_lines("x = ''«\n  a\n  »'';\n", "\na\n  b\n  ", "x = ''\na\n  b\n  '';\n")]
     #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\na\n  '';\n")]
     #[case::text_behind_the_delimiter("x([[«a\nb\n»]])\n", "a\nx\nb\n", "x([[a\nx\nb\n]])\n")]
@@ -519,6 +550,8 @@ c
             Some("a:\n\tx y; $(T)\n")
         );
         assert_eq!(replaced(&host, &region, "x\ny; "), None);
+        let (host, region) = marked_region("«a\nb $x»\n", "a\nb ", &[0, 0]);
+        assert_eq!(replaced(&host, &region, "a\nb\nc "), None);
     }
 
     #[test]
@@ -593,16 +626,17 @@ c
                 let host = host_of(&container, &lines, line_break);
                 let region = resolve(&host).expect("the fence resolves");
                 let after = replaced(&host, &region, &formatted);
-                // All lines of text of these fences have the same prefix.
-                prop_assert!(
-                    after.is_some() || formatted.trim().is_empty(),
-                    "refused for {host:?}"
-                );
+                let mut expected =
+                    restore_edge_layout(&region.virtual_content, &formatted, false);
+                // All lines of text of these fences have the same prefix, so
+                // only the closing fence can be in the way.
+                let keeps_the_fence_off = expected.is_empty()
+                    || expected.ends_with(['\n', '\r'])
+                    || expected == region.virtual_content;
+                prop_assert_eq!(after.is_some(), keeps_the_fence_off, "for {:?}", host);
                 prop_assume!(after.is_some());
                 let after = after.expect("checked");
 
-                let mut expected =
-                    restore_edge_layout(&region.virtual_content, &formatted, false);
                 if container.prefix == BARE_MARKER && expected != region.virtual_content {
                     let first_line = region.region.line_range.start as usize;
                     expected = read_behind_bare_markers(&expected, &after, first_line);
