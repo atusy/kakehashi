@@ -151,8 +151,10 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    What a line prefix is, and that a region is made of the host's own lines
    behind their prefixes, is read as for every other edit
    (language-server-bridge-request-strategies "Line prefixes in edits"). A
-   region that is not — a query left out part of a line, such as a Make recipe's
-   `$(T)` — is left unformatted, for the replacement would overwrite that text.
+   region that is not — a query left out something in the middle of a line, such
+   as a Make recipe's `$(T)` — is left unformatted, for the replacement would
+   overwrite that text. Text left out ahead of the lines or behind the last one
+   stays where it is, but no line is added beside it.
    How the prefixes are put back is the pipeline's own, because every line of the
    result is known here and an edit of a server's own tells only its part:
 
@@ -165,8 +167,9 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    - **The line count changed**: the pipeline computes no diff/alignment, so
      nothing tells which lines were added. Every line takes the prefix of an added
      line: the one all lines of text share, made of `>` markers and indentation
-     only. Where they do not share one, the region is left unformatted. Their
-     longest common beginning would be shorter than what some of them have, and
+     only. Where they do not share one, the region is left unformatted, unless
+     the result is one line, whose prefix is in the host. Their longest common
+     beginning would be shorter than what some of them have, and
      can end the container: lines behind `> ` and ` > ` have no beginning in common.
    - **An empty line** takes its prefix without trailing whitespace (`>`, or
      nothing in a list item), so the pipeline does not introduce
@@ -186,7 +189,7 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    offset) has no prefix on the others. The text ahead of it is a delimiter's
    line, which is not repeated — unless it is made of markers and indentation and
    no later line holds text: that is a nested fence of one line which nothing
-   closes, and its prefix. A query can also include the prefixes in a nested
+   closes, or a recipe of one line behind its tab, and it is their prefix. A query can also include the prefixes in a nested
    region (an HTML block in a list item). The formatters then see the
    container's indentation on every line but the first, as if it were the text's
    own, and take it away with the rest. Where any line of text lost it, every line
@@ -216,8 +219,8 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    throwing away formatting already produced. (One exception is not a failure of a
    server: a result that cannot be put back into the host, point 4.) This mirrors
    the partial-results philosophy of ls-bridge-server-pool-coordination (return
-   what succeeded rather than fail the whole request). Each step's deadline is the **remaining** share
-   of the overall pipeline budget (`overall − elapsed`), not a fixed per-step
+   what succeeded rather than fail the whole request). Each step's deadline is
+   the **remaining** share of the overall pipeline budget (`overall − elapsed`), not a fixed per-step
    timeout, so a slow early step cannot let the cumulative latency overrun the
    client's request timeout — it just exhausts the budget and the rest are
    skipped. Below a small floor (e.g. < 50 ms remaining) the pipeline skips the
