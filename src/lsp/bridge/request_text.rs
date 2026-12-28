@@ -52,19 +52,19 @@ impl RequestText {
         superseded: CancelToken,
         prepared: Option<Prepared>,
     ) -> Self {
-        let answer = prepared
-            .as_ref()
-            .and_then(|prepared| prepared.answer.as_ref());
-        let text = answer.map_or(text, |answer| answer.text().into());
+        let text = match &prepared {
+            Some(prepared) => prepared.answer.text().into(),
+            None => text,
+        };
         Self {
             prepared,
             ..Self::new(text, superseded)
         }
     }
 
-    /// How the text differs from the block, if a peer changed it.
+    /// How the text differs from the block, if a peer prepares that.
     pub(crate) fn answer(&self) -> Option<&Arc<Answer>> {
-        self.prepared.as_ref()?.answer.as_ref()
+        self.prepared.as_ref().map(|prepared| &prepared.answer)
     }
 
     /// What the text is an answer to, if a peer prepares the block.

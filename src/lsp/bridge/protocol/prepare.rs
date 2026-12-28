@@ -102,28 +102,33 @@ pub(crate) enum PrepareError {
 // Applying an answer
 // =============================================================================
 
-/// Apply the peer's answer to the virtual document it was asked about. `None` if
-/// nothing is changed by it, and the servers get V as it is.
+/// Apply the peer's answer to the virtual document it was asked about.
 pub(crate) fn apply_prepare_result(
     virtual_text: &str,
     segments: &[Segment],
     result: Option<PrepareResult>,
-) -> Result<Option<Answer>, PrepareError> {
-    let Some(result) = result else {
-        return Ok(None);
-    };
-    let (text, runs) = rewrite(virtual_text, segments, result)?;
-    if fuses_a_line_break(&text, &runs, virtual_text) {
-        return Err(PrepareError::FusedLineBreak);
+) -> Result<Answer, PrepareError> {
+    let (mut text, mut runs) = (virtual_text.to_string(), Vec::new());
+    if let Some(result) = result {
+        (text, runs) = rewrite(virtual_text, segments, result)?;
+        if fuses_a_line_break(&text, &runs, virtual_text) {
+            return Err(PrepareError::FusedLineBreak);
+        }
     }
-    let changes_nothing = runs
-        .iter()
-        .all(|run| text[run.prepared.clone()] == virtual_text[run.virtual_.clone()]);
-    Ok((!changes_nothing).then(|| Answer {
+    // Also if a gap has got the blanks that stand for it anyway.
+    let is_unchanged = |run: &Run| text[run.prepared.clone()] == virtual_text[run.virtual_.clone()];
+    if runs.iter().all(is_unchanged) {
+        runs = vec![Run {
+            kind: RunKind::Identity,
+            prepared: 0..text.len(),
+            virtual_: 0..text.len(),
+        }];
+    }
+    Ok(Answer {
         virtual_lines: LineMap::new(virtual_text.to_string()),
         prepared_lines: LineMap::new(text),
         runs,
-    }))
+    })
 }
 
 /// The text the answer makes of V, and the runs both are made of.
@@ -398,6 +403,11 @@ impl Answer {
     /// The text the servers get.
     pub(crate) fn text(&self) -> &str {
         &self.prepared_lines.text
+    }
+
+    /// Whether the servers get V as it is.
+    pub(crate) fn changes_nothing(&self) -> bool {
+        self.runs.iter().all(|run| run.kind == RunKind::Identity)
     }
 
     /// Translate a position in P to V.
@@ -741,7 +751,7 @@ pub(crate) fn answer_for_test(
         &self::segments(virtual_text, &host, &gaps),
         Some(serde_json::from_value(serde_json::json!({ "segments": answers })).unwrap()),
     );
-    std::sync::Arc::new(answer.unwrap().expect("a changed text"))
+    std::sync::Arc::new(answer.unwrap())
 }
 
 #[cfg(test)]
@@ -862,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_changes_nothing_is_none() {
+    fn an_answer_can_change_nothing() {
         let (text, layout) = interpolated();
         let unchanged = |answer: serde_json::Value| {
             super::apply_prepare_result(
@@ -871,7 +881,7 @@ mod tests {
                 serde_json::from_value(answer).unwrap(),
             )
             .unwrap()
-            .is_none()
+            .changes_nothing()
         };
         assert!(unchanged(serde_json::Value::Null));
         let mut kept = serde_json::json!({ "segments": layout.segments.iter().map(|segment| {

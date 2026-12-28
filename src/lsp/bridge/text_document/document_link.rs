@@ -203,7 +203,8 @@ impl LanguageServerPool {
             build_document_link_request,
             |response, ctx| {
                 // A peer's text can be equal to a later one of the block itself.
-                let is_the_block = virtual_content.answer().is_none();
+                let answer = virtual_content.answer();
+                let is_the_block = answer.is_none_or(|answer| answer.changes_nothing());
                 let text_stamp = is_the_block.then(|| block_text_stamp(virtual_content));
                 transform_document_link_response_to_host(
                     response,

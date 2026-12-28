@@ -111,8 +111,7 @@ struct Key {
 #[derive(Clone, Debug)]
 enum State {
     Pending,
-    /// `None` if the servers get the block as it is.
-    Ready(Option<Arc<Answer>>),
+    Ready(Arc<Answer>),
     Failed {
         /// The peer gave no answer, or one that says to ask again, which the next
         /// edit does. Any other failure stands for its key.
@@ -130,11 +129,11 @@ pub(crate) struct Question {
     state: watch::Sender<State>,
 }
 
-/// A block's text as the peer wants it: with an [`Answer`], or as it is.
+/// A block's text as the peer wants it.
 #[derive(Clone, Debug)]
 pub(crate) struct Prepared {
     pub(super) question: Arc<Question>,
-    pub(crate) answer: Option<Arc<Answer>>,
+    pub(crate) answer: Arc<Answer>,
 }
 
 impl Question {
@@ -188,7 +187,7 @@ impl Question {
         }
     }
 
-    fn with(self: &Arc<Self>, answer: Option<Arc<Answer>>) -> Prepared {
+    fn with(self: &Arc<Self>, answer: Arc<Answer>) -> Prepared {
         Prepared {
             question: Arc::clone(self),
             answer,
@@ -468,7 +467,7 @@ impl LanguageServerPool {
             let key = asked.key.as_ref().expect("asked with a key");
             match answer {
                 Ok(answer) => {
-                    asked.settle(State::Ready(answer.map(Arc::new)));
+                    asked.settle(State::Ready(Arc::new(answer)));
                 }
                 Err(failure) => {
                     let settled = asked.settle(State::Failed {
@@ -559,7 +558,7 @@ impl LanguageServerPool {
             VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
         match question.prepared().await {
             Ok(prepared) => {
-                let text = BlockText::of(&injection.content, prepared.answer.as_ref());
+                let text = BlockText::of(&injection.content, Some(&prepared.answer));
                 self.forward_block(host_uri, &virtual_uri, text, Some(question))
                     .await
             }
@@ -611,9 +610,8 @@ impl LanguageServerPool {
 
     /// The answer that servers get the block's text from now, if it is in.
     pub(crate) fn current_answer(&self, host_uri: &Url, region_id: &str) -> Option<Arc<Answer>> {
-        self.slot_question(host_uri, region_id)?
-            .now_or_never()?
-            .answer
+        let prepared = self.slot_question(host_uri, region_id)?.now_or_never()?;
+        Some(prepared.answer)
     }
 
     /// Whether the text servers have of the block may be another than its own,
@@ -623,7 +621,7 @@ impl LanguageServerPool {
             .is_some_and(|question| {
                 question
                     .now_or_never()
-                    .is_none_or(|prepared| prepared.answer.is_some())
+                    .is_none_or(|prepared| !prepared.answer.changes_nothing())
             })
     }
 
@@ -634,7 +632,7 @@ impl LanguageServerPool {
         host_uri: &Url,
         region_id: &str,
         stamp: Stamp,
-    ) -> Result<Option<Answer>, Failure> {
+    ) -> Result<Answer, Failure> {
         let key = question.key.as_ref().expect("asked with a key");
         let config = config.ok_or_else(|| {
             // Only other settings help, and they ask anew.
@@ -795,7 +793,7 @@ mod tests {
         /// What the edit pass does with `word` for its question.
         async fn pass(&self, word: &str, question: Option<&Arc<Question>>) -> Forwarded {
             let prepared = question.map(|question| question.now_or_never().expect("an answer"));
-            let answer = prepared.and_then(|prepared| prepared.answer);
+            let answer = prepared.map(|prepared| prepared.answer);
             let text = as_it_is(word);
             self.pool
                 .forward_block(
@@ -832,7 +830,7 @@ mod tests {
     /// The block with a placeholder.
     fn answered(word: &str) -> State {
         let gap = word.len()..word.len() + 4;
-        State::Ready(Some(answer_for_test(&as_it_is(word), gap, "${x}", "_")))
+        State::Ready(answer_for_test(&as_it_is(word), gap, "${x}", "_"))
     }
 
     const NO_ANSWER: State = State::Failed { unanswered: true };
@@ -1057,7 +1055,7 @@ mod tests {
         let version = bench.sent().unwrap().version();
         let new = bench.ask("b", &peer(), stamp(2)).unwrap();
         let grown = answer_for_test("a      ", 1..7, "${xyz}", "_");
-        new.settle(State::Ready(Some(grown)));
+        new.settle(State::Ready(grown));
         assert_eq!(bench.pass("b", Some(&new)).await, Forwarded::Done);
         assert!(bench.holds("b", Some(&new)));
         assert!(!bench.holds("a", Some(&old)));

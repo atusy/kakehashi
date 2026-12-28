@@ -706,6 +706,38 @@ fn an_editor_that_pulls_is_told_when_an_answer_moves_a_pushed_diagnostic() {
     assert_eq!(before.first(), Some(&first_line()));
 }
 
+/// The peer's five blanks are what stands for `${ab}` anyway.
+#[test]
+fn a_pushed_diagnostic_moves_when_the_peer_begins_or_ceases_to_change_the_text() {
+    let mut client = Setup {
+        echo: "echo-document-push-changes",
+        placeholder: "     ",
+        ..Setup::default()
+    }
+    .start();
+    open(
+        &mut client,
+        "{\n  buildPhase = ''x=${pkgs.hello}/bin'';\n}\n",
+    );
+    let published_up_to = |client: &mut LspClient, end| {
+        let expected = range((1, 17), (1, end));
+        published(client, |items| {
+            items.iter().any(|item| item["range"] == expected)
+        });
+    };
+    published_up_to(&mut client, 36);
+    for (version, old_end, name, end) in [(2, 31, "ab", 28), (3, 23, "pkgs.hello", 36)] {
+        client.send_notification(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": URI, "version": version },
+                "contentChanges": [{ "range": range((1, 21), (1, old_end)), "text": name }]
+            }),
+        );
+        published_up_to(&mut client, end);
+    }
+}
+
 /// Whether `message` is a refresh. No other follows an unanswered one.
 fn answer_refresh(client: &mut LspClient, message: &Value) -> bool {
     let is_refresh = message["method"] == "workspace/diagnostic/refresh";

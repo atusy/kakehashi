@@ -85,7 +85,7 @@ impl LanguageServerPool {
             // told: the text would come behind it.
             let answer = match &injection.question {
                 Some(question) => match question.now_or_never() {
-                    Some(prepared) => prepared.answer,
+                    Some(prepared) => Some(prepared.answer),
                     None => continue,
                 },
                 None => {
