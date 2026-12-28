@@ -86,6 +86,15 @@ impl RegionOffset {
             || ranges.any(|range| (range.start..=range.end).contains(&caret))
     }
 
+    /// Whether the host's `caret` is at a text left out, with the region's own
+    /// on both sides.
+    pub(crate) fn has_left_out_text_at(&self, caret: Position) -> bool {
+        self.left_out_near(Range::new(caret, caret))
+            .any(|(left_out, place)| {
+                left_out.width > 0 && (place.start..=place.end).contains(&caret)
+            })
+    }
+
     /// Bring the host-translated `range` of a completion's own insertion to the
     /// side of a text left out that the `caret` is on. `false` if the insertion
     /// cannot be made there: its range takes such a text in, or is not around

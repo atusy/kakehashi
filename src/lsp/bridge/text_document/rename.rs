@@ -1021,23 +1021,31 @@ mod tests {
         assert_eq!(edit.changes.unwrap()[&host_uri][0].new_text, "new\n> name");
     }
 
-    #[test]
-    fn a_rename_is_for_the_side_of_left_out_text_that_the_caret_is_on() {
+    #[rstest]
+    #[case::the_name_on_the_other_side((2, 5), 2, false)]
+    #[case::the_name_at_the_caret((2, 5), 4, true)]
+    // Only `s` is added, and the caret is inside the name.
+    #[case::a_part_away_from_the_caret((5, 5), 5, true)]
+    fn a_rename_is_for_the_side_of_left_out_text_that_the_caret_is_on(
+        #[case] (start, end): (u32, u32),
+        #[case] caret: u32,
+        #[case] expected: bool,
+    ) {
         let (_, region) = marked_region("«a ‹$x›foo»");
         let offset = RegionOffset::of(&region);
         let virtual_uri = make_virtual_uri_string();
         let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "changes": { &virtual_uri: [{
             "range": {
-                "start": { "line": 0, "character": 2 },
-                "end": { "line": 0, "character": 5 }
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
             },
-            "newText": "bar"
+            "newText": "s"
         }] } } });
         let host_uri = make_host_uri();
         let edit =
             transform_workspace_edit_response_to_host(response, &virtual_uri, &host_uri, &offset)
                 .unwrap();
-        assert!(!renames_at(&edit, &host_uri, Position::new(0, 2), &offset));
-        assert!(renames_at(&edit, &host_uri, Position::new(0, 4), &offset));
+        let caret = Position::new(0, caret);
+        assert_eq!(renames_at(&edit, &host_uri, caret, &offset), expected);
     }
 }

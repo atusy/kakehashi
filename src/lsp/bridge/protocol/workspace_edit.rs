@@ -144,12 +144,17 @@ pub(crate) fn transform_workspace_edit_into_region(
 
 /// Whether the `edit` that a rename brought is about the name at the host's
 /// `caret` ([`RegionOffset::answers_for`]). It is in host coordinates by now.
+/// Asked only of a caret at a text left out: elsewhere the server knows which
+/// name is meant, and may change less of it than the caret is at.
 pub(crate) fn renames_at(
     edit: &WorkspaceEdit,
     host_uri: &Uri,
     caret: Position,
     offset: &RegionOffset,
 ) -> bool {
+    if !offset.has_left_out_text_at(caret) {
+        return true;
+    }
     let mut ranges = Vec::new();
     host_uri_text_edits_all(edit, host_uri, |e| {
         ranges.push(e.range);
