@@ -87,8 +87,9 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
             .all(|line| line.is_blank() || line.prefix == prefix)
     };
     let prefix_of = |index: usize, line: &str| {
-        if index + 1 == new_lines.len() && line.is_empty() && last.text.is_empty() {
-            // Not an added line, but where the region ends.
+        if index + 1 == new_lines.len() && is_blank(line) && line == last.text {
+            // Not an added line, but where the region ends: at the start of
+            // the host's next line, or behind its indentation.
             return Some(last.prefix);
         }
         let replaced = region.lines.get(index).filter(|_| same_count || index == 0);
@@ -485,6 +486,16 @@ c
     ) {
         let (host, region) = marked_region(marked, virtual_content, columns);
         assert_eq!(region_replacement(&host, &region, formatted), Ok(None));
+    }
+
+    /// The indentation of the host's next line can be in the region, and is no
+    /// line of its own.
+    #[test]
+    fn the_line_behind_the_region_stays_where_it_is() {
+        assert_eq!(
+            plain_after("- a\n\n  «<b>\n  x</b>\n  »next\n", "<b>\n  x\n</b>\n").as_deref(),
+            Some("- a\n\n  <b>\n    x\n  </b>\n  next\n")
+        );
     }
 
     /// A tag's `>` on a line of its own is no quote marker.
