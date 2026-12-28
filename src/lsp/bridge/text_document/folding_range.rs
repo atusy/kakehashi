@@ -270,4 +270,15 @@ mod tests {
         assert_eq!(ranges[0].start_character, Some(4));
         assert_eq!(ranges[0].end_character, Some(8));
     }
+
+    #[test]
+    fn a_fold_up_to_text_that_opens_a_line_ends_ahead_of_it() {
+        let (_, region) = marked_region("«a\n‹$(T)›b»");
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 0, "endLine": 1, "endCharacter": 0 }
+        ] });
+        let offset = RegionOffset::of(&region);
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].end_character, Some(0));
+    }
 }

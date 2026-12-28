@@ -192,6 +192,11 @@ impl RegionOffset {
     /// The host column of `character` on `virtual_line`: on the given `side` of
     /// the text left out there, if any.
     pub(crate) fn host_character(&self, virtual_line: u32, character: u32, side: Side) -> u32 {
+        if character == 0 && side == Side::Ahead {
+            return self
+                .column_for_line(virtual_line)
+                .saturating_sub(self.width_left_out_ahead_of(virtual_line));
+        }
         self.left_out_inside(virtual_line)
             .take_while(|left_out| match side {
                 Side::Ahead => left_out.character < character,
@@ -260,14 +265,8 @@ pub(crate) fn translate_virtual_range_to_host(range: &mut Range, offset: &Region
     } else {
         Side::Ahead
     };
-    let opening_width = if end_side == Side::Ahead && range.end.character == 0 {
-        offset.width_left_out_ahead_of(range.end.line)
-    } else {
-        0
-    };
     translate_to_side(&mut range.start, offset, Side::Behind);
     translate_to_side(&mut range.end, offset, end_side);
-    range.end.character = range.end.character.saturating_sub(opening_width);
 }
 
 /// The same for the range of an item and the `selection` in it, such as the name
