@@ -16,6 +16,8 @@
 use tower_lsp_server::ls_types::TextDocumentSaveReason;
 use url::Url;
 
+use crate::document::DiscoveredBridgeRegion;
+
 use super::super::pool::{
     ConnectionHandle, ConnectionState, LanguageServerPool, NotificationSendResult,
 };
@@ -29,6 +31,17 @@ fn enqueue_did_save_if_content_synced(
         return None;
     }
     Some(enqueue_did_save())
+}
+
+fn virtual_did_save(
+    virtual_uri: &str,
+    included_text: Option<&str>,
+) -> JsonRpcNotification<serde_json::Value> {
+    let mut params = serde_json::json!({ "textDocument": { "uri": virtual_uri } });
+    if let Some(text) = included_text {
+        params["text"] = text.into();
+    }
+    JsonRpcNotification::new("textDocument/didSave", params)
 }
 
 impl LanguageServerPool {
@@ -136,21 +149,81 @@ impl LanguageServerPool {
                     None
                 };
 
-                let virtual_uri = virtual_uri.to_uri_string();
-                let params = if include_text {
-                    serde_json::json!({
-                        "textDocument": { "uri": virtual_uri },
-                        "text": injection.content,
-                    })
-                } else {
-                    serde_json::json!({ "textDocument": { "uri": virtual_uri } })
-                };
-                let notification = JsonRpcNotification::new("textDocument/didSave", params);
+                let notification = virtual_did_save(
+                    &virtual_uri.to_uri_string(),
+                    include_text.then_some(injection.content.as_str()),
+                );
                 let _ = enqueue_did_save_if_content_synced(did_change, || {
                     handle.send_notification(notification)
                 });
                 drop(transition_guard);
                 drop(connections);
+            }
+        }
+    }
+
+    /// Enqueue the didSave of a text that is no longer the document's current
+    /// one, for each region whose server was last sent exactly the saved content.
+    ///
+    /// Sends no content, so it cannot take a server back to an older one. Whoever
+    /// sends content holds the document's transition until that is recorded, so
+    /// under the transition the record is what the didSave will follow.
+    ///
+    /// The next edit and the requests behind it wait for the caller. This
+    /// therefore waits neither for the connections nor for a transition, which
+    /// others keep while they wait themselves: a region for which one of them is
+    /// taken is left out.
+    /// Requests of other documents need the connections as well, so they are
+    /// given back after each region.
+    pub(crate) fn forward_did_save_to_docs_holding_saved_content(
+        &self,
+        host_uri: &Url,
+        saved_regions: &[DiscoveredBridgeRegion],
+    ) {
+        let Ok(host_uri_lsp) = crate::lsp::lsp_impl::url_to_uri(host_uri) else {
+            return;
+        };
+        let accepts_save = |handle: &&std::sync::Arc<ConnectionHandle>| {
+            handle.state() == ConnectionState::Ready && handle.did_save_include_text().is_some()
+        };
+        let has_recipient = self
+            .try_connections()
+            .is_some_and(|connections| connections.values().any(|handle| accepts_save(&handle)));
+        if !has_recipient {
+            return;
+        }
+        for region in saved_regions {
+            let virtual_uri =
+                VirtualDocumentUri::new(&host_uri_lsp, &region.language, &region.region_id);
+            // Held over the check and the send, so that the connection is not
+            // replaced in between.
+            let Some(connections) = self.try_connections() else {
+                continue;
+            };
+            for connection_key in self.get_all_connections_for_virtual_uri(&virtual_uri) {
+                let Some(handle) = connections.get(&connection_key).filter(accepts_save) else {
+                    continue;
+                };
+                let transition = self.open_transition_lock(&virtual_uri, &connection_key);
+                if let Ok(_transition_guard) = transition.try_lock() {
+                    let uri = virtual_uri.to_uri_string();
+                    let generation = self.document_connection_generation(&connection_key);
+                    if self
+                        .last_sent(&uri, &connection_key, generation)
+                        .is_some_and(|sent| sent.is_text(&region.content))
+                    {
+                        let include_text = handle.did_save_include_text() == Some(true);
+                        handle.send_notification(virtual_did_save(
+                            &uri,
+                            include_text.then_some(region.content.as_str()),
+                        ));
+                    }
+                }
+                self.remove_open_transition_lock_if_unshared(
+                    &virtual_uri,
+                    &connection_key,
+                    &transition,
+                );
             }
         }
     }
@@ -304,5 +377,169 @@ mod tests {
                 .is_ok(),
             "connection guard must release after the combined save transition"
         );
+    }
+
+    /// What the server was sent before a save that a later edit overtook.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::the_saved_text(&["saved"], true)]
+    #[case::the_saved_text_after_an_older_one(&["older", "saved"], true)]
+    #[case::an_older_text(&["older"], false)]
+    #[case::a_newer_text(&["saved", "newer"], false)]
+    #[tokio::test]
+    async fn an_overtaken_save_follows_only_the_saved_text(
+        #[case] sent: &[&str],
+        #[case] expected: bool,
+    ) {
+        let server = RecordingServer::holding(sent).await;
+        assert_eq!(server.save_overtaken("saved").await, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_skips_a_text_whose_send_failed() {
+        let server = RecordingServer::holding(&["saved"]).await;
+        let (virtual_uri, key) = (&server.virtual_uri, &server.key);
+        // Counted up for a send that is never recorded.
+        server
+            .pool
+            .increment_version_if_content_changed(virtual_uri, key, "newer")
+            .await
+            .expect("a new content");
+
+        assert!(!server.save_overtaken("saved").await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_skips_a_replaced_process_until_it_has_the_saved_text() {
+        let server = RecordingServer::holding(&["saved"]).await;
+        server.pool.replace_process_for_test(&server.key).await;
+        assert!(!server.save_overtaken("saved").await);
+
+        server.open("saved").await;
+        assert!(server.save_overtaken("saved").await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_waits_for_no_lock() {
+        let server = RecordingServer::holding(&["saved"]).await;
+
+        let connections = server.pool.connections().await;
+        server.forward_overtaken("saved");
+        drop(connections);
+        let transition = server
+            .pool
+            .open_transition_lock(&server.virtual_uri, &server.key);
+        let transitioning = transition.lock().await;
+        server.forward_overtaken("saved");
+        drop(transitioning);
+        assert!(!server.has_received_a_save().await);
+
+        assert!(server.save_overtaken("saved").await);
+    }
+
+    /// A server with one open virtual document that records what it is sent.
+    #[cfg(unix)]
+    struct RecordingServer {
+        pool: LanguageServerPool,
+        host_uri: Url,
+        virtual_uri: VirtualDocumentUri,
+        key: ConnectionKey,
+        handle: Arc<ConnectionHandle>,
+        received: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl RecordingServer {
+        async fn holding(contents: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let received = dir.path().join("received");
+            let key = ConnectionKey::for_server("save");
+            let command = ["sh", "-c", "cat > \"$0\"; :", received.to_str().unwrap()];
+            let (handle, _pid) = test_helpers::create_handle_with_command(
+                ConnectionState::Ready,
+                key.clone(),
+                command.map(str::to_string).to_vec(),
+                Some(
+                    serde_json::from_value(
+                        serde_json::json!({ "textDocumentSync": { "save": true } }),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .await;
+            let pool = LanguageServerPool::new();
+            pool.insert_connection(Arc::clone(&handle)).await;
+            let host_uri = test_helpers::test_host_uri("overtaken");
+            let virtual_uri = VirtualDocumentUri::new(
+                &test_helpers::url_to_uri(&host_uri),
+                "lua",
+                test_helpers::TEST_ULID_LUA_0,
+            );
+            let server = Self {
+                pool,
+                host_uri,
+                virtual_uri,
+                key,
+                handle,
+                received,
+                _dir: dir,
+            };
+            let (opened, changes) = contents.split_first().unwrap();
+            server.open(opened).await;
+            for content in changes {
+                server
+                    .pool
+                    .forward_content_for_test(&server.virtual_uri, &server.key, content)
+                    .await
+                    .expect("a new content");
+            }
+            server
+        }
+
+        async fn open(&self, content: &str) {
+            self.pool
+                .open_document_with_content_for_test(
+                    &self.host_uri,
+                    &self.virtual_uri,
+                    &self.key,
+                    content,
+                )
+                .await;
+        }
+
+        fn forward_overtaken(&self, content: &str) {
+            self.pool.forward_did_save_to_docs_holding_saved_content(
+                &self.host_uri,
+                &[DiscoveredBridgeRegion {
+                    language: "lua".to_string(),
+                    region_id: self.virtual_uri.region_id().to_string(),
+                    content: content.to_string(),
+                }],
+            );
+        }
+
+        async fn save_overtaken(&self, content: &str) -> bool {
+            self.forward_overtaken(content);
+            self.has_received_a_save().await
+        }
+
+        async fn has_received_a_save(&self) -> bool {
+            let end = ulid::Ulid::generate().to_string();
+            self.handle
+                .send_notification(JsonRpcNotification::new("test/end", &end));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let received = std::fs::read_to_string(&self.received).unwrap_or_default();
+                if received.contains(&end) {
+                    return received.contains("textDocument/didSave");
+                }
+                assert!(tokio::time::Instant::now() < deadline, "nothing arrives");
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
     }
 }

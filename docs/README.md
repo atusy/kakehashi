@@ -57,7 +57,7 @@ Current bridge-backed requests include:
 - **Requests while you type**: an edit counts from the moment it arrives, and a request right before it can feel that:
   - Formatting, rename, prepare-rename, code actions and some other requests wait until a save before them is handled. If an edit follows right behind such a request, it is answered for the text with that edit.
   - In a very large document, a hover or another bridged request can come back empty if the next key comes too soon. Seen with 13,000 code blocks (400 KB) and a key every 50 to 80 ms. The next request after a pause is answered.
-  - A language server for a code block may not hear of a save if you type on right away. Keys that come before the saved text is parsed always have this effect; later ones can have it while kakehashi waits to pass the save on to the server. The server gets the next save that is not followed so quickly.
+  - A language server for a code block may not hear of a save if you type on right away. This happens if the next key comes before kakehashi has parsed the saved text, or, for a block that you changed, before it has started to send that text to the server. That usually takes a few milliseconds, but can take 100 ms or more in a very large document or on a busy machine. A later key can still have this effect, but rarely does. The server gets the next save that is not followed so quickly.
 
 See [Bridge Configuration](#bridge-configuration) for setup instructions.
 

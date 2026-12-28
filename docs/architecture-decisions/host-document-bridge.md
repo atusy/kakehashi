@@ -229,27 +229,45 @@ Partially implemented:
     Virtual forwarding binds the parse snapshot and projected content to the
     exact incarnation/content version observed at save time, revalidates that
     version under the side effect lock, and queues a required injection `didChange`
-    before `didSave` under the virtual document's transition lock. If the 200ms
-    settle expires, the document advances, or the `didChange` enqueue fails, it
-    drops the virtual `didSave` instead of running a save hook on stale or later
-    unsaved fragment text. The saved text and version are captured as the
-    message arrives, before a later `didChange` is looked at, or, behind a `didOpen`
-    that has not stored its text, as soon as it has. A save does not
-    hold back the text of that `didChange`: a request behind it would then be
-    answered for the text without it. **A `didChange` that arrives before the saved
-    text is parsed, or while the pass over its regions right after the parse still
-    keeps the save waiting, therefore costs the virtual `didSave`**; the server
-    gets the next one. In a document at rest, nothing normally keeps the save
-    waiting, and it arrives even with an edit right behind it. This is not
-    guaranteed: **a save that has to wait for the document's lock or for the
-    connections to the servers, because other work holds them, can be overtaken by
-    an edit there as well, and is then lost too**. Measured with
-    up to 1,501 blocks and an edit right before the save: always lost with the next edit in the same write,
-    0 to 7 of 20 lost after 5 ms, none from 10 ms on. In a document of
-    400 KB with 13,000 blocks, where holding back the next edit still lost 10 to
-    30%, all are lost after 20 ms, and with full-text sync after 50 ms, too; from
-    100 ms on it makes no difference. On a busy machine these times grow, for full-text sync to more
-    than 200 ms.
+    before `didSave` under the virtual document's transition lock. If that enqueue
+    fails, it drops the virtual `didSave` instead of running a save hook on stale
+    fragment text. If a later `didChange` is stored by then, or the 200ms settle
+    expires, it sends no `didChange` any more, and the `didSave` only for a virtual
+    document whose server was last sent exactly the saved text. The saved text and
+    version are captured as the message arrives, before a later `didChange` is
+    looked at, or, behind a `didOpen` that has not stored its text, as soon as it
+    has. A save does not hold back the text of that `didChange`: a request behind it
+    would then be answered for the text without it. **A `didChange` that arrives before the saved
+    text is parsed therefore costs the virtual `didSave`. One that arrives before the
+    pass that sends the saved text has started costs it for the blocks whose text
+    still has to be sent**; the server gets the next one. Once that
+    pass runs, a `didChange` normally does not cost it any more. The save then waits
+    behind the pass, mostly because the pass is still sending the edit right before
+    the save, rarely because it waits for a connection. This is not guaranteed: the
+    save is dropped if the next edit is parsed before its turn comes, and it does
+    not wait for a connection or a virtual document that is in use at that moment,
+    because the next edit would wait with it. In a document at rest, it arrives even
+    with an edit right behind it.
+
+    Measured on a machine with ten cores, about 80% or more of them idle, as lost
+    saves of the edited block:
+
+    | Messages | Blocks | Lost |
+    |---|---|---|
+    | edit, save and next edit in one write | 1 to 1,501 | all |
+    | edit and save, 5 ms, next edit | 1 and 301 | none of 20 each |
+    | the same | 1,501 | 7 of 200 |
+    | edit, 2 ms, save and next edit | 300 | 6 of 200; 174 if an overtaken save is always dropped |
+    | edit, 5 ms, save and next edit | 1,500 | 7 of 200; 111 if an overtaken save is always dropped |
+    | document at rest, save and next edit | 301 and 1,501 | none of 20 each |
+    | edit and save, 20 ms, next edit | 13,000 (400 KB) | all |
+    | the same after 50 ms | 13,000 | 2 of 20; with full-text sync all |
+    | the same after 100 ms | 13,000 | 2 of 20; with full-text sync none of 10 in one run, 9 of 10 in another |
+    | the same after 200 ms, full-text sync | 13,000 | none of 10 |
+
+    With 13,000 blocks, parsing takes about as long as the 100 ms, so the result
+    changes from run to run. On a busy machine these times grow.
+
     Synthetic diagnostic collection registers an abortable background waiter
     for that exact saved incarnation/version and snapshots only after its tree
     is ready; parse or parser-install latency therefore neither blocks the
