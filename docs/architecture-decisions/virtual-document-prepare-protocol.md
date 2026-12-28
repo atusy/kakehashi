@@ -78,9 +78,9 @@ type VirtualDocumentPrepareResult = {
 - A block with a peer is sent only as its peer prepared it. Until the answer is
   in, servers keep the text they have.
 - If the peer fails, the block is sent to nobody. It is closed where it is open,
-  its diagnostics are taken back, and one warning says why. An error or an
-  invalid answer (`RequestFailed` as well) stands until the block or the settings
-  change. If the peer did not answer, or answered `RequestCancelled`,
+  its diagnostics are taken back, and a warning says why, once for each reason. An
+  error or an invalid answer (`RequestFailed` as well) stands until the block or
+  the settings change, and so does a peer that is not configured or is disabled. If the peer did not answer, or answered `RequestCancelled`,
   `ContentModified` or `ServerCancelled`, the next edit of the host asks again.
 - A request of the editor waits up to 5 seconds for the answer. A server's command
   that follows an edit waits for it within the time it waits for any edit.

@@ -504,6 +504,30 @@ fn a_block_the_peer_cannot_prepare_is_closed_until_an_edit() {
     assert_eq!(first_hover(&mut client, 3, 4)["contents"], PREPARED);
 }
 
+#[test]
+fn a_warning_says_why_a_block_reaches_no_server() {
+    for (peer, last_line, reason) in [
+        ("peeer", "b", "not configured"),
+        ("peer", "FAIL", "refusing to prepare"),
+    ] {
+        let mut client = Setup {
+            prepare_priorities: json!([peer]),
+            ..Setup::default()
+        }
+        .start();
+        open(
+            &mut client,
+            &NIX.replace("    b", &format!("    {last_line}")),
+        );
+        assert!(
+            client.wait_for_log_message(reason, Duration::from_secs(10)),
+            "{peer}"
+        );
+        let hover = at(&mut client, "textDocument/hover", 3, 4);
+        assert_eq!(hover["result"], Value::Null, "{peer}");
+    }
+}
+
 /// The block itself stays the same, so only the edit makes the peer be asked
 /// again.
 #[test]

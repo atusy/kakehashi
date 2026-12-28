@@ -28,6 +28,14 @@ use crate::text::terminal::escape_terminal_controls;
 /// request waits for one, whether it is up or not.
 const PREPARE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How much of a peer's reason a warning repeats: an error can hold a whole stack
+/// trace.
+const MAX_REASON_BYTES: usize = 500;
+
+/// A reason can hold anything, a position for instance, and be another one each
+/// time.
+const MAX_REPORTED_FAILURES: usize = 100;
+
 /// Which state of the document, the settings and the languages a block was read
 /// under.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -480,14 +488,13 @@ impl LanguageServerPool {
             match answer {
                 Ok(answer) => {
                     asked.settle(State::Ready(answer.map(Arc::new)));
-                    pool.forget_prepare_warning(&key.peer);
                 }
                 Err(failure) => {
                     let settled = asked.settle(State::Failed {
                         unanswered: failure.unanswered,
                     });
                     if settled {
-                        pool.warn_of_prepare_failure(&key.peer, &failure.reason);
+                        pool.warn_of_prepare_failure(key, &failure.reason);
                     }
                 }
             }
@@ -495,30 +502,32 @@ impl LanguageServerPool {
         Some(question)
     }
 
-    fn warn_of_prepare_failure(&self, peer: &str, reason: &str) {
-        let new = self
-            .failed_peers
-            .lock()
-            .recover_poison("LanguageServerPool::failed_peers")
-            .insert(peer.to_string());
+    /// Say why servers do not get a block, once for each reason. Typing in one
+    /// that the peer refuses would repeat it otherwise.
+    fn warn_of_prepare_failure(&self, key: &Key, reason: &str) {
+        let shown = &reason[..reason.floor_char_boundary(MAX_REASON_BYTES)];
         let message = format!(
-            "{} could not prepare a code block, so no other language server gets it: {}",
-            escape_terminal_controls(peer),
-            escape_terminal_controls(reason)
+            "{} could not prepare a block of {} in {}, so no other language server gets it: {}{}",
+            escape_terminal_controls(&key.peer),
+            escape_terminal_controls(&key.language),
+            escape_terminal_controls(&key.host_language),
+            escape_terminal_controls(shown),
+            if shown.len() < reason.len() {
+                "…"
+            } else {
+                ""
+            },
         );
-        if new {
+        let mut reported = self
+            .reported_prepare_failures
+            .lock()
+            .recover_poison("LanguageServerPool::reported_prepare_failures");
+        if reported.len() < MAX_REPORTED_FAILURES && reported.insert(message.clone()) {
             log::warn!(target: "kakehashi::bridge::prepare", "{message}");
             self.warn_to_editor(message);
         } else {
             log::debug!(target: "kakehashi::bridge::prepare", "{message}");
         }
-    }
-
-    fn forget_prepare_warning(&self, peer: &str) {
-        self.failed_peers
-            .lock()
-            .recover_poison("LanguageServerPool::failed_peers")
-            .remove(peer);
     }
 
     /// Count a block that waits for its peer until the guard is dropped.
@@ -635,7 +644,8 @@ impl LanguageServerPool {
     ) -> Result<Option<Answer>, Failure> {
         let key = question.key.as_ref().expect("asked with a key");
         let config = config.ok_or_else(|| {
-            Failure::unanswered("it is disabled, has no command, or is not configured")
+            // Only other settings help, and they ask anew.
+            Failure::invalid("it is disabled, has no command, or is not configured")
         })?;
         let host_uri_lsp =
             crate::lsp::lsp_impl::url_to_uri(host_uri).map_err(Failure::unanswered)?;
@@ -1094,6 +1104,40 @@ mod tests {
     ) {
         let failure = parse_response(&response).err();
         assert_eq!(failure.map(|failure| failure.unanswered), unanswered);
+    }
+
+    #[test]
+    fn a_failure_is_reported_once_for_each_reason_and_not_at_length() {
+        let pool = LanguageServerPool::new();
+        let mut upstream = pool.take_window_rx().expect("the first to take it");
+        let key = Key {
+            peer: "peer".to_string(),
+            config: Arc::default(),
+            settings: 1,
+            host_language: "nix".to_string(),
+            language: "bash".to_string(),
+            virtual_text: String::new(),
+            segments: Vec::new(),
+        };
+        let mut warned = |reason: &str| {
+            pool.warn_of_prepare_failure(&key, reason);
+            match upstream.try_recv().ok()? {
+                crate::lsp::bridge::actor::UpstreamNotification::LogMessage { message, .. } => {
+                    Some(message)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let first = warned("no\u{1b}[31m").expect("a warning");
+        assert!(first.contains("peer could not prepare a block of bash in nix"));
+        assert!(!first.contains('\u{1b}'), "{first:?}");
+        assert_eq!(warned("no\u{1b}[31m"), None);
+        let long = warned(&"é".repeat(100_000)).expect("another reason");
+        assert!(long.len() < 1000 && long.ends_with('…'));
+        for reason in 0..200 {
+            warned(&reason.to_string());
+        }
+        assert_eq!(warned("one more"), None);
     }
 
     #[derive(Clone, Copy, Debug)]
