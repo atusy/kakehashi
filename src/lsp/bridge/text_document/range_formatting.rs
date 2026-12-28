@@ -2,8 +2,8 @@
 //!
 //! Unlike full formatting, range formatting carries a host-coordinate `Range`
 //! in the request. The bridge translates that range into virtual coordinates
-//! before forwarding, and the response transformer ([`transform_formatting_response_to_host`])
-//! is shared with full formatting since the payload shape is identical.
+//! before forwarding. The response has the shape of a full formatting one and
+//! goes through the same steps ([`transform_range_formatting_response_to_host`]).
 //!
 //! # Single-Writer Loop (ls-bridge-message-ordering)
 //!
@@ -32,7 +32,7 @@ use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, region_host_end,
     translate_host_range_to_virtual,
 };
-use super::formatting::transform_formatting_response_to_host;
+use super::formatting::transform_range_formatting_response_to_host;
 
 impl LanguageServerPool {
     /// Send a `textDocument/rangeFormatting` request and wait for the response.
@@ -101,7 +101,7 @@ impl LanguageServerPool {
             // malformed payloads to `Err` (request failure) — only the
             // no-capability early return above yields `Ok(None)`.
             |response, ctx| {
-                transform_formatting_response_to_host(
+                transform_range_formatting_response_to_host(
                     response,
                     ctx.offset,
                     virtual_content,

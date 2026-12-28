@@ -2,9 +2,10 @@
 //! `TextEdit` range from virtual coordinates back to the host document, applying
 //! the injection's [`RegionOffset`] (including per-line column for the first line).
 //!
-//! [`transform_formatting_response_to_host`] is `pub(super)` so
-//! [`super::range_formatting`], which shares the same virtual→host hazards,
-//! can reuse it; [`super::on_type_formatting`] uses
+//! [`super::range_formatting`] and [`super::on_type_formatting`] have the same
+//! virtual→host hazards, and variants of
+//! [`transform_formatting_response_to_host`] that say what was asked:
+//! [`transform_range_formatting_response_to_host`] and
 //! [`transform_on_type_formatting_response_to_host`].
 //!
 //! # Multi-line edits in prefixed regions
@@ -551,7 +552,23 @@ pub(super) fn transform_formatting_response_to_host(
     virtual_content: &str,
     region_end: Position,
 ) -> io::Result<Vec<TextEdit>> {
-    transform_formatting_style_response(response, offset, virtual_content, region_end, true)
+    transform_formatting_style_response(response, offset, virtual_content, region_end, Answer::Full)
+}
+
+/// [`transform_formatting_response_to_host`] for range formatting.
+pub(super) fn transform_range_formatting_response_to_host(
+    response: serde_json::Value,
+    offset: &RegionOffset,
+    virtual_content: &str,
+    region_end: Position,
+) -> io::Result<Vec<TextEdit>> {
+    transform_formatting_style_response(
+        response,
+        offset,
+        virtual_content,
+        region_end,
+        Answer::Range,
+    )
 }
 
 /// [`transform_formatting_response_to_host`] for on-type formatting, whose
@@ -564,7 +581,21 @@ pub(super) fn transform_on_type_formatting_response_to_host(
     virtual_content: &str,
     region_end: Position,
 ) -> io::Result<Vec<TextEdit>> {
-    transform_formatting_style_response(response, offset, virtual_content, region_end, false)
+    transform_formatting_style_response(
+        response,
+        offset,
+        virtual_content,
+        region_end,
+        Answer::OnType,
+    )
+}
+
+/// What a formatting answer is an answer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Full,
+    Range,
+    OnType,
 }
 
 fn transform_formatting_style_response(
@@ -572,7 +603,7 @@ fn transform_formatting_style_response(
     offset: &RegionOffset,
     virtual_content: &str,
     region_end: Position,
-    keep_edges: bool,
+    answer: Answer,
 ) -> io::Result<Vec<TextEdit>> {
     let virtual_line_count = count_lines(virtual_content);
     if response_has_jsonrpc_error(&response, "formatting-style request") {
@@ -647,7 +678,7 @@ fn transform_formatting_style_response(
         return Ok(Vec::new());
     }
 
-    if keep_edges {
+    if answer != Answer::OnType {
         edits = keep_edge_layout(edits, virtual_content, offset);
     }
 
