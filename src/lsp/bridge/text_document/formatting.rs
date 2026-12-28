@@ -291,7 +291,7 @@ fn keep_shared_indentation(
         ahead,
         &applied.formatted,
         &lines,
-        &|text, indentations| offset.grammar()?.indentation_owners(text, indentations),
+        &|text, indentations| offset.grammar()?.line_syntax(text, indentations),
     )?;
     let leaves_the_first_line =
         |edit: &TextEdit| edit.range.start.line == 0 && edit.range.end.line > 0;

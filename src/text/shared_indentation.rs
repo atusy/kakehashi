@@ -33,11 +33,17 @@ pub(crate) struct IndentationOwner {
     pub(crate) is_extra: bool,
 }
 
-/// Finds the owners of the indentations in the given ranges, in text order and
-/// each at a line's start. An indentation between two tokens has none. `None`
-/// when that is not known, for want of the text's grammar or of time.
-pub(crate) type IndentationOwners<'a> =
-    &'a dyn Fn(&str, &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>>;
+/// What a grammar tells about the lines of a text.
+pub(crate) struct LineSyntax {
+    /// The owner of each indentation that was asked for. One between two tokens
+    /// has none.
+    pub(crate) owners: Vec<Option<IndentationOwner>>,
+}
+
+/// Reads the given text, and finds the owners of the indentations in the given
+/// ranges, which are in text order and each at a line's start. `None` when that
+/// is not known, for want of the text's grammar or of time.
+pub(crate) type ReadSyntax<'a> = &'a dyn Fn(&str, &[Range<usize>]) -> Option<LineSyntax>;
 
 /// Why a formatted text cannot be given its indentation back safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +123,7 @@ pub(crate) fn restore_shared_indentation(
     ahead: &str,
     formatted: &str,
     lines: &FormattedLines<'_>,
-    owners: IndentationOwners<'_>,
+    read_syntax: ReadSyntax<'_>,
 ) -> Result<String, IndentationLost> {
     let Some(shared) = shared_indentation(original, ahead) else {
         return Ok(formatted.to_string());
@@ -164,7 +170,7 @@ pub(crate) fn restore_shared_indentation(
         if repeats_a_line_left_alone(original, formatted, shared) {
             return Err(IndentationLost::TextFinished);
         }
-        keep_untouched_tokens(original, formatted, shared, &mut later, owners)?;
+        keep_untouched_tokens(original, formatted, shared, &mut later, read_syntax)?;
     } else {
         later.iter_mut().for_each(|line| line.moves = false);
     }
@@ -234,7 +240,7 @@ fn keep_untouched_tokens(
     formatted: &str,
     shared: &str,
     lines: &mut [Line<'_>],
-    owners: IndentationOwners<'_>,
+    read_syntax: ReadSyntax<'_>,
 ) -> Result<(), IndentationLost> {
     let candidates: Vec<usize> = (0..lines.len())
         .filter(|&index| lines[index].moves && lines[index].text.starts_with(shared))
@@ -255,7 +261,7 @@ fn keep_untouched_tokens(
     let is_on_an_old_column =
         |index: usize| columns_before.contains(indentation_of(lines[index].text));
 
-    let Some(owners) = owners(formatted, &indentations) else {
+    let Some(syntax) = read_syntax(formatted, &indentations) else {
         return if candidates.iter().any(|&index| is_on_an_old_column(index)) {
             Err(IndentationLost::MayBeUntouched)
         } else {
@@ -267,7 +273,7 @@ fn keep_untouched_tokens(
     let mut left_alone = Vec::new();
     let mut tokens = TokensBefore::new(original);
     let mut last: Option<(Range<usize>, TokenBefore)> = None;
-    for (index, owner) in candidates.into_iter().zip(owners) {
+    for (index, owner) in candidates.into_iter().zip(syntax.owners) {
         let Some(owner) = owner else { continue };
         let before = match &last {
             Some((bytes, before)) if *bytes == owner.bytes => *before,
@@ -497,13 +503,13 @@ mod tests {
     use rstest::rstest;
 
     /// Without a grammar.
-    fn unknown(_: &str, _: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+    fn unknown(_: &str, _: &[Range<usize>]) -> Option<LineSyntax> {
         None
     }
 
     /// Strings between `"` go on over lines, as do comments between `#`;
     /// nothing else does.
-    fn strings(text: &str, indentations: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+    fn strings(text: &str, indentations: &[Range<usize>]) -> Option<LineSyntax> {
         let owner = |indentation: &Range<usize>| {
             ['"', '#'].into_iter().find_map(|sign| {
                 let signs: Vec<_> = text.match_indices(sign).map(|(at, _)| at).collect();
@@ -517,7 +523,9 @@ mod tests {
                     })
             })
         };
-        Some(indentations.iter().map(owner).collect())
+        Some(LineSyntax {
+            owners: indentations.iter().map(owner).collect(),
+        })
     }
 
     fn restored(original: &str, ahead: &str, formatted: &str) -> Option<String> {

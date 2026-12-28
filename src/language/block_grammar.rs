@@ -8,7 +8,7 @@ use tree_sitter::Tree;
 
 use super::LanguageCoordinator;
 use super::injection::parse_with_deadline;
-use crate::text::shared_indentation::IndentationOwner;
+use crate::text::shared_indentation::{IndentationOwner, LineSyntax};
 
 /// How long one parse and the look at its tree may take. It is part of
 /// answering a formatting request, and done without if it takes longer.
@@ -48,11 +48,11 @@ impl BlockGrammar {
     /// The token of `text` that owns each of the `indentations`, which are in
     /// text order, each at a line's start. `None` when the language has no
     /// grammar here, or `text` cannot be parsed in time.
-    pub(crate) fn indentation_owners(
+    pub(crate) fn line_syntax(
         &self,
         text: &str,
         indentations: &[Range<usize>],
-    ) -> Option<Vec<Option<IndentationOwner>>> {
+    ) -> Option<LineSyntax> {
         off_the_async_worker(|| {
             let (language, _) = self
                 .coordinator
@@ -63,7 +63,9 @@ impl BlockGrammar {
                 .acquire(&language)?;
             let deadline = Instant::now() + PARSE_BUDGET;
             let tree = parse_with_deadline(&mut parser, text, None, deadline)?;
-            owners_in(&tree, text, indentations, deadline)
+            Some(LineSyntax {
+                owners: owners_in(&tree, text, indentations, deadline)?,
+            })
         })
     }
 }
@@ -288,7 +290,9 @@ mod tests {
     fn blanks_where_the_text_does_not_parse_are_not_known() {
         let grammar = BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
         let owner = |text, indentation| {
-            grammar.indentation_owners(text, std::slice::from_ref(&indentation))
+            grammar
+                .line_syntax(text, std::slice::from_ref(&indentation))
+                .map(|syntax| syntax.owners)
         };
         assert_eq!(owner("a(\n  b)\n", 3..5), Some(vec![None]));
         assert_eq!(owner("a ( = \n  ] b\n", 7..9), None);
@@ -298,9 +302,10 @@ mod tests {
     fn a_language_without_a_grammar_is_not_known() {
         let grammar = BlockGrammar::new(&Arc::new(LanguageCoordinator::new()), "nothing");
         let indentation = 2..4;
-        assert_eq!(
-            grammar.indentation_owners("a\n  b\n", std::slice::from_ref(&indentation)),
-            None
+        assert!(
+            grammar
+                .line_syntax("a\n  b\n", std::slice::from_ref(&indentation))
+                .is_none()
         );
     }
 }
