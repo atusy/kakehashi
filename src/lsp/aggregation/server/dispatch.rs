@@ -140,9 +140,10 @@ pub(crate) fn effective_priorities_from(
 /// `Err` if there is no text to ask them about.
 async fn prepared_region<T>(
     ctx: &DocumentRequestContext,
+    selected: &[ResolvedServerConfig],
     cancel_rx: &mut Option<CancelReceiver>,
 ) -> Result<Option<Prepared>, FanInResult<T>> {
-    let Some(question) = &ctx.question else {
+    let Some(question) = ctx.question.as_ref().filter(|_| !selected.is_empty()) else {
         return Ok(None);
     };
     let cancelled = async {
@@ -192,14 +193,14 @@ where
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
-    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
-        Ok(prepared) => prepared,
-        Err(result) => return result,
-    };
     let entries = expanded_entries(ctx);
     // Compute the selected servers once and share it with both client-progress
     // setup and fan-out (avoids a second `select_servers` on the dispatch path).
     let selected = select_servers(&ctx.configs, &entries);
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
     // `setup_client_progress` bridges client progress for the tracked source only
     // (sole server at N=1, named anchor at N>1) when the request carries a
     // `workDoneToken`; every other candidate is suppressed (handed no token).
@@ -239,12 +240,12 @@ where
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
-    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
+    let entries = expanded_entries(ctx);
+    let selected = select_servers(&ctx.configs, &entries);
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
         Ok(prepared) => prepared,
         Err(result) => return result,
     };
-    let entries = expanded_entries(ctx);
-    let selected = select_servers(&ctx.configs, &entries);
     let mut join_set = fan_out(ctx, prepared, pool, f, &selected, Some(&tokens));
     preferred::preferred(&mut join_set, is_nonempty, &entries, cancel_rx).await
 }
@@ -290,7 +291,10 @@ where
     F: Fn(FanOutTask) -> Fut,
     Fut: Future<Output = io::Result<T>> + Send + 'static,
 {
-    let prepared = match prepared_region(ctx, &mut cancel_rx).await {
+    let entries = expanded_entries(ctx);
+    let ordering = entry_names(&entries);
+    let selected = select_servers(&ctx.configs, &entries);
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
         Ok(prepared) => prepared,
         Err(result) => {
             if let (FanInResult::NoResult { errors }, Some(sink)) = (&result, panic_sink) {
@@ -299,9 +303,6 @@ where
             return result;
         }
     };
-    let entries = expanded_entries(ctx);
-    let ordering = entry_names(&entries);
-    let selected = select_servers(&ctx.configs, &entries);
     // Client progress under concatenated is a later stage; pass no tokens so
     // downstream `$/progress` is dropped (non-regressing).
     let mut join_set = fan_out(ctx, prepared, pool, f, &selected, None);
@@ -437,10 +438,19 @@ mod tests {
         ] {
             let ctx = ctx_with_question(question);
             let started = tokio::time::Instant::now();
-            let result = prepared_region::<()>(&ctx, &mut None).await;
+            let result = prepared_region::<()>(&ctx, &[config("a")], &mut None).await;
             assert!(matches!(result, Err(FanInResult::NoResult { errors }) if errors == expected));
             assert_eq!(started.elapsed().as_secs(), 5 * expected as u64);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_peer_is_waited_for_if_no_server_is_to_be_asked() {
+        let ctx = ctx_with_question(crate::lsp::bridge::Question::pending_for_test());
+        let started = tokio::time::Instant::now();
+        let result = prepared_region::<()>(&ctx, &[], &mut None).await;
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(started.elapsed().as_secs(), 0);
     }
 
     #[tokio::test]
@@ -448,7 +458,7 @@ mod tests {
         let ctx = ctx_with_question(crate::lsp::bridge::Question::pending_for_test());
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         cancel.send(()).unwrap();
-        let result = prepared_region::<()>(&ctx, &mut Some(cancelled)).await;
+        let result = prepared_region::<()>(&ctx, &[config("a")], &mut Some(cancelled)).await;
         assert!(matches!(result, Err(FanInResult::Cancelled)));
     }
 
