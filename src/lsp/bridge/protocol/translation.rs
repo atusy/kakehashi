@@ -3,6 +3,7 @@
 //! All translation functions use in-place `&mut` mutation and saturating arithmetic
 //! for race-condition safety (stale region data after document edits).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{Position, Range};
@@ -84,16 +85,16 @@ impl RegionOffset {
     /// This offset for positions in the text that `answer` made, or in the
     /// region's own. If the answer of this one has the same text, that one's
     /// positions are the newer ones: the server had no reason to tell them again.
-    pub(crate) fn for_text_of(&self, answer: Option<Arc<Answer>>) -> Self {
-        let has_the_same_text = self
-            .answer
-            .as_ref()
-            .zip(answer.as_ref())
-            .is_some_and(|(now, then)| now.text() == then.text());
+    pub(crate) fn for_text_of(&self, answer: Option<Arc<Answer>>) -> Cow<'_, Self> {
+        let has_the_same_text = match (&self.answer, &answer) {
+            (None, None) => true,
+            (Some(now), Some(then)) => now.text() == then.text(),
+            _ => false,
+        };
         if has_the_same_text {
-            self.clone()
+            Cow::Borrowed(self)
         } else {
-            self.clone().with_answer(answer)
+            Cow::Owned(self.clone().with_answer(answer))
         }
     }
 

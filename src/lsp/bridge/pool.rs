@@ -496,6 +496,8 @@ pub struct LanguageServerPool {
     document_tracker: Arc<DocumentTracker>,
     /// How many blocks wait for their peer before their servers are sent them.
     pub(super) prepared_blocks_underway: Arc<tokio::sync::watch::Sender<usize>>,
+    /// Whether a peer was ever asked about a block.
+    pub(super) has_prepare_slots: AtomicBool,
     /// The warnings about blocks that a peer could not prepare.
     pub(super) reported_prepare_failures: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Serializes didOpen enqueue/promotion, rollback, and didClose per exact
@@ -673,6 +675,7 @@ impl LanguageServerPool {
             shutting_down: AtomicBool::new(false),
             document_tracker,
             prepared_blocks_underway: Arc::default(),
+            has_prepare_slots: AtomicBool::new(false),
             reported_prepare_failures: std::sync::Mutex::default(),
             open_transition_locks: Arc::new(DashMap::new()),
             host_lifecycle_locks: DashMap::new(),

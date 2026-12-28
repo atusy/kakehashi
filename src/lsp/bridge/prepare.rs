@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use tokio::sync::watch;
 use url::Url;
@@ -239,7 +240,7 @@ impl Question {
 }
 
 /// The question a block's servers get their text from.
-pub(in crate::lsp::bridge) struct Slot {
+struct Slot {
     question: Arc<Question>,
     /// The newest version of the host that it was asked for.
     content_version: u64,
@@ -256,10 +257,6 @@ pub(in crate::lsp::bridge) struct Slots {
 }
 
 impl Slots {
-    pub(in crate::lsp::bridge) fn get(&self, region_id: &str) -> Option<&Slot> {
-        self.by_region.get(region_id)
-    }
-
     pub(in crate::lsp::bridge) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.by_region.retain(|region_id, _| keep(region_id));
     }
@@ -462,6 +459,7 @@ impl LanguageServerPool {
             _ if !is_newest => return Some(Question::new(None, State::Dropped)),
             _ => {}
         }
+        self.has_prepare_slots.store(true, Ordering::SeqCst);
         let question = Question::new(Some(key), State::Pending);
         let slot = Slot {
             question: Arc::clone(&question),
@@ -549,12 +547,23 @@ impl LanguageServerPool {
         host_uri: &Url,
         virtual_uri: &VirtualDocumentUri,
     ) -> Option<Arc<Question>> {
+        self.slot_question(host_uri, virtual_uri.region_id())
+            // Formatting has scratch documents of its own beside the block's.
+            .filter(|question| {
+                let key = question.key.as_ref();
+                key.is_some_and(|key| key.language == virtual_uri.language())
+            })
+    }
+
+    fn slot_question(&self, host_uri: &Url, region_id: &str) -> Option<Arc<Question>> {
+        // Asked for each block that is sent, also where nobody names a peer.
+        if !self.has_prepare_slots.load(Ordering::SeqCst) {
+            return None;
+        }
         let host = self.host_virtual_contents(host_uri)?;
         let slots = host.slots();
-        let slot = slots.get(virtual_uri.region_id())?;
-        // Formatting has scratch documents of its own beside the block's.
-        (slot.question.key.as_ref()?.language == virtual_uri.language())
-            .then(|| Arc::clone(&slot.question))
+        let slot = slots.by_region.get(region_id)?;
+        Some(Arc::clone(&slot.question))
     }
 
     /// Send the servers that have a prepared block open its text, once the
@@ -599,11 +608,9 @@ impl LanguageServerPool {
         question: &Arc<Question>,
     ) -> bool {
         question.has_failed()
-            && self.host_virtual_contents(host_uri).is_some_and(|host| {
-                host.slots()
-                    .get(region_id)
-                    .is_some_and(|slot| Arc::ptr_eq(&slot.question, question))
-            })
+            && self
+                .slot_question(host_uri, region_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, question))
     }
 
     #[cfg(test)]
@@ -626,21 +633,20 @@ impl LanguageServerPool {
 
     /// The answer that servers get the block's text from now, if it is in.
     pub(crate) fn current_answer(&self, host_uri: &Url, region_id: &str) -> Option<Arc<Answer>> {
-        let host = self.host_virtual_contents(host_uri)?;
-        let slots = host.slots();
-        slots.get(region_id)?.question.now_or_never()?.answer
+        self.slot_question(host_uri, region_id)?
+            .now_or_never()?
+            .answer
     }
 
     /// Whether the text servers have of the block may be another than its own,
     /// so that what they made for the one does not fit the other.
     pub(crate) fn may_be_changed(&self, host_uri: &Url, region_id: &str) -> bool {
-        self.host_virtual_contents(host_uri).is_some_and(|host| {
-            host.slots().get(region_id).is_some_and(|slot| {
-                slot.question
+        self.slot_question(host_uri, region_id)
+            .is_some_and(|question| {
+                question
                     .now_or_never()
                     .is_none_or(|prepared| prepared.answer.is_some())
             })
-        })
     }
 
     async fn consult(
