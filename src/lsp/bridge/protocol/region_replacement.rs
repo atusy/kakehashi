@@ -31,14 +31,18 @@ pub(crate) fn region_replacement(
         region.region.byte_range.clone(),
         original,
         &region.line_column_offsets,
-    )
-    .ok_or(RegionEditRefusal::BreaksLinePrefixes)?;
-    let text = restore_edge_layout(original, formatted, lines.open_after_a_delimiter());
-    // The formatters may have changed only what the restore just put back.
+    );
+    let opens_mid_line = lines
+        .as_ref()
+        .is_none_or(RegionLines::open_after_a_delimiter);
+    let text = restore_edge_layout(original, formatted, opens_mid_line);
+    // The formatters may have changed only what the restore just put back:
+    // nothing to refuse, whatever the region's lines are.
     if text == original {
         return Ok(None);
     }
-    replace_lines(&lines, region.region.line_range.start, &text)
+    lines
+        .and_then(|lines| replace_lines(&lines, region.region.line_range.start, &text))
         .map(Some)
         .ok_or(RegionEditRefusal::BreaksLinePrefixes)
 }
@@ -440,13 +444,27 @@ c
     #[case::several_lines("x = ''«\n  a\n  »'';\n", "\na\n  b\n  ", "x = ''\na\n  b\n  '';\n")]
     #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\na\n  '';\n")]
     #[case::text_behind_the_delimiter("x([[«a\nb\n»]])\n", "a\nx\nb\n", "x([[a\nx\nb\n]])\n")]
-    #[case::only_the_layout_changed("x = ''«\n  a\n  »'';\n", "  a\n  ", "x = ''\n  a\n  '';\n")]
     fn a_region_opening_after_a_delimiter_has_no_prefix(
         #[case] marked: &str,
         #[case] formatted: &str,
         #[case] expected: &str,
     ) {
         assert_eq!(plain_after(marked, formatted).as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case::behind_a_delimiter("x = ''«\n  a\n  »'';\n", "\n  a\n  ", &[6], "  a\n  ")]
+    #[case::behind_a_prefix("> «a\n> »b\n", "a\n", &[2, 2], "a\n\n")]
+    // A child excluded from the middle of the line: any change is refused.
+    #[case::with_host_text_left_out("a:\n\t«x  $(T) y»\n", "x   y", &[1], "x   y\n")]
+    fn a_change_of_the_edges_alone_is_none(
+        #[case] marked: &str,
+        #[case] virtual_content: &str,
+        #[case] columns: &[u32],
+        #[case] formatted: &str,
+    ) {
+        let (host, region) = marked_region(marked, virtual_content, columns);
+        assert_eq!(region_replacement(&host, &region, formatted), Ok(None));
     }
 
     /// The later lines of a Make recipe have their tab in the region's text.
