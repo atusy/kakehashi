@@ -653,7 +653,7 @@ fn an_editor_that_pulls_is_told_when_an_answer_moves_a_pushed_diagnostic() {
     }
     .start();
     open(&mut client, &NIX.replace("    b", "    SLOW"));
-    // A pull that meets the first push can miss it, with or without a peer.
+    // A pull at the moment of the first push has been seen to miss it.
     loop {
         let message = client
             .receive_any_message(Duration::from_secs(10))
