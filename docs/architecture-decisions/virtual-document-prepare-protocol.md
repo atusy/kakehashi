@@ -178,4 +178,8 @@ and to `workspace/applyEdit`.
 - If the last gap of a block is replaced by exactly what the peer had put there, its
   servers keep their text while the peer is no longer asked. Pushed diagnostics
   behind that place stay where they were until the server pushes again.
+- If a block is closed for a failure and opened again by the edit right after it, a
+  diagnostic pushed before the failure can still come in and be shown, and the
+  clean-up of the failure can take one pushed after it. Either lasts until the
+  server pushes again.
 - The closed methods are to be opened one by one, once edits are translated.
