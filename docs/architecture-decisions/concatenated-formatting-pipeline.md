@@ -186,7 +186,11 @@ opt-in to a sequential formatter pipeline driven by `priorities`.
    offset) has no prefix on the others. The text ahead of it is a delimiter's
    line, which is not repeated — unless it is made of markers and indentation and
    no later line holds text: that is a nested fence of one line which nothing
-   closes, and its prefix.
+   closes, and its prefix. A query can also include the prefixes in a nested
+   region (an HTML block in a list item). The formatters then see the
+   container's indentation on every line but the first, as if it were the text's
+   own, and take it away with the rest. Where any line of text lost it, every line
+   after the first gets it back.
 
 5. **Range formatting stays on `preferred`.** Although `textDocument/rangeFormatting`
    shares this aggregation config (it resolves `strategy`/`priorities` under the

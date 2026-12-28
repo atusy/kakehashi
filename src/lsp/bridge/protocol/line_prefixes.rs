@@ -250,6 +250,24 @@ impl<'a> RegionLines<'a> {
         Some(if is_a_prefix { first } else { "" })
     }
 
+    /// The first line's prefix, where the other lines of text have it in their
+    /// own text: nothing is left out of a nested region whose query includes
+    /// the prefixes, such as an HTML block in a list item.
+    pub(super) fn prefix_in_text(&self) -> Option<&'a str> {
+        let first = self.lines[0].prefix;
+        let mut others = self.lines[1..]
+            .iter()
+            .filter(|line| !line.is_blank())
+            .peekable();
+        (!self.has_line_prefixes
+            && !first.is_empty()
+            && is_container_prefix(first)
+            && self.ends_behind_a_prefix()
+            && others.peek().is_some()
+            && others.all(|line| line.text.starts_with(first)))
+        .then_some(first)
+    }
+
     /// Whether nothing but container markers and indentation stands ahead of
     /// the region's lines and behind its last one.
     fn stands_behind_containers(&self) -> bool {
