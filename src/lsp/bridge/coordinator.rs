@@ -441,6 +441,7 @@ impl BridgeCoordinator {
     ) -> super::Peer {
         let named = settings
             .resolve_host_language_settings(host_language)
+            .filter(|host| host.is_language_bridgeable(language))
             .and_then(|host| host.bridge.as_ref())
             .and_then(|bridge| {
                 resolve_with_wildcard(
@@ -460,13 +461,12 @@ impl BridgeCoordinator {
             if let Some(server) = serving.iter().find(|server| server.server_name == name) {
                 return super::Peer::Server(server.clone());
             }
-            let startable = resolve_with_wildcard(
-                &settings.language_servers,
-                &name,
-                merge_bridge_server_configs,
-            )
-            .is_some_and(|config| config.is_spawnable());
-            if !startable || !settings.language_servers.contains_key(&name) {
+            let servers = &settings.language_servers;
+            let was_meant = !servers.contains_key(&name)
+                || !crate::config::is_server_spawnable(servers, &name)
+                    && resolve_with_wildcard(servers, &name, merge_bridge_server_configs)
+                        .is_some_and(|config| config.handles_language(language));
+            if was_meant {
                 missing.get_or_insert(name);
             }
         }
@@ -4838,6 +4838,48 @@ mod tests {
         // Should not panic
         coordinator.abort_all_eager_open();
         assert!(coordinator.eager_open_tasks.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::nobody_named(&[], "bash", "nobody")]
+    #[case::the_first_that_serves_the_language(&["python-only", "all", "bash"], "bash", "all")]
+    #[case::only_others_languages(&["python-only"], "bash", "nobody")]
+    #[case::a_misspelt_name(&["al"], "bash", "al is missing")]
+    #[case::a_misspelt_name_before_a_good_one(&["al", "all"], "bash", "all")]
+    #[case::a_disabled_server(&["off"], "bash", "off is missing")]
+    #[case::a_disabled_server_of_another_language(&["off"], "python", "nobody")]
+    #[case::a_language_that_is_not_bridged(&["al"], "lua", "nobody")]
+    fn the_peer_is_the_first_named_server_of_the_language(
+        #[case] priorities: &[&str],
+        #[case] language: &str,
+        #[case] expected: &str,
+    ) {
+        let settings: crate::config::RawWorkspaceSettings =
+            serde_json::from_value(serde_json::json!({
+                "languageServers": {
+                    "python-only": { "cmd": ["x"], "languages": ["python"] },
+                    "all": { "cmd": ["x"], "languages": ["*"] },
+                    "bash": { "cmd": ["x"], "languages": ["bash"] },
+                    "off": { "cmd": ["x"], "languages": ["bash"], "enabled": false }
+                },
+                "languages": { "nix": { "bridge": {
+                    "_": { "aggregation": {
+                        "kakehashi/virtualDocument/prepare": { "priorities": priorities }
+                    } },
+                    "lua": { "enabled": false }
+                } } }
+            }))
+            .unwrap();
+        let settings = Arc::new(
+            WorkspaceSettings::try_from_settings(&settings, None, |_| None)
+                .expect("settings expand"),
+        );
+        let peer = match BridgeCoordinator::new().peer_that_prepares(&settings, "nix", language) {
+            crate::lsp::bridge::Peer::Nobody => "nobody".to_string(),
+            crate::lsp::bridge::Peer::Missing(name) => format!("{name} is missing"),
+            crate::lsp::bridge::Peer::Server(server) => server.server_name,
+        };
+        assert_eq!(peer, expected);
     }
 
     #[test]
