@@ -9,6 +9,8 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
+
+use crate::lsp::bridge::protocol::Answer;
 use tower_lsp_server::ls_types::{TextDocumentIdentifier, WorkspaceFolder};
 
 use super::pool::{
@@ -77,6 +79,22 @@ impl PeerDirectory {
                 handle: Arc::downgrade(handle),
             },
         );
+    }
+
+    /// See [`DocumentTracker::push_made_from`].
+    pub(in crate::lsp::bridge) fn push_made_from(
+        &self,
+        virtual_uri: &str,
+        connection_key: &ConnectionKey,
+        connection_generation: u64,
+        version: Option<i32>,
+    ) -> Option<Option<Arc<Answer>>> {
+        self.document_tracker.push_made_from(
+            virtual_uri,
+            connection_key,
+            connection_generation,
+            version,
+        )
     }
 
     fn prune_dead(&self) {

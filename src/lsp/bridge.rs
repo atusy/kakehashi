@@ -79,6 +79,7 @@ pub(crate) use pool::{NavigationAnswer, SendReceipt, SentContent};
 pub(crate) use pool::{RecoveryDecision, Reservation};
 pub(crate) use prepare::{Block, Forwarded, Peer, Prepared, Question, Stamp};
 pub(crate) use progress_registry::{ProgressConnectionId, ProgressRegistry};
+pub(crate) use protocol::Answer;
 pub(crate) use protocol::RegionEditRefusal;
 pub(crate) use protocol::RegionOffset;
 pub(crate) use protocol::RequestId;

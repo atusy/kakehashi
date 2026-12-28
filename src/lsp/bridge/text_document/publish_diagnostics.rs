@@ -64,6 +64,28 @@ pub(in crate::lsp::bridge) fn forward_push(
     let Some(serde_json::Value::String(uri)) = params.remove("uri") else {
         return;
     };
+    let answer = if deps.experimental_enabled {
+        let version = params
+            .get("version")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|version| i32::try_from(version).ok());
+        let Some(answer) = deps.peer_directory.push_made_from(
+            &uri,
+            &deps.connection_key,
+            deps.connection_generation,
+            version,
+        ) else {
+            log::debug!(
+                target: "kakehashi::bridge::reader",
+                "dropping diagnostics for {uri} from {server_name}: the text of version \
+                 {version:?} is not known any more"
+            );
+            return;
+        };
+        answer
+    } else {
+        None
+    };
     // Deserialize the moved-out diagnostics value (no clone) — `from_value` moves
     // the diagnostics' owned strings. A parse failure (including an absent or
     // non-array `diagnostics`) is *dropped* (not treated as an empty/clearing push,
@@ -91,6 +113,7 @@ pub(in crate::lsp::bridge) fn forward_push(
             server: server_name.to_owned(),
             connection_id: deps.progress_connection_id,
             diagnostics,
+            answer,
         },
     );
 }

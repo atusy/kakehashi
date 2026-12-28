@@ -565,6 +565,13 @@ impl LanguageServerPool {
             })
     }
 
+    /// The answer that servers get the block's text from now, if it is in.
+    pub(crate) fn current_answer(&self, host_uri: &Url, region_id: &str) -> Option<Arc<Answer>> {
+        let host = self.host_virtual_contents(host_uri)?;
+        let slots = host.slots();
+        slots.get(region_id)?.question.now_or_never()?.answer
+    }
+
     /// Whether the text servers have of the block may be another than its own,
     /// so that what they made for the one does not fit the other.
     pub(crate) fn may_be_changed(&self, host_uri: &Url, region_id: &str) -> bool {
@@ -992,6 +999,26 @@ mod tests {
         assert_eq!(bench.pass("b", Some(&new)).await, Forwarded::Done);
         assert_eq!(bench.pass("a", Some(&old)).await, Forwarded::Overtaken);
         assert!(bench.holds("b", Some(&new)));
+    }
+
+    #[tokio::test]
+    async fn a_push_from_a_replaced_process_is_placed_nowhere() {
+        let bench = Bench::new().await;
+        let question = bench.ask("a", &peer(), stamp(1)).unwrap();
+        question.settle(answered("a"));
+        bench.request("a", Some(&question), false).await.unwrap();
+        let key = bench.handle.key();
+        let generation = bench.pool.document_connection_generation(key);
+        let uri = bench.virtual_uri.to_uri_string();
+        let made_from = || {
+            bench
+                .pool
+                .peer_directory
+                .push_made_from(&uri, key, generation, None)
+        };
+        assert!(made_from().is_some_and(|answer| answer.is_some()));
+        bench.pool.replace_process_for_test(key).await;
+        assert!(made_from().is_none());
     }
 
     #[rstest]

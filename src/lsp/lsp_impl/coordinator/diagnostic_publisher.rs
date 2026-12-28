@@ -22,7 +22,7 @@ use crate::document::DocumentStore;
 use crate::error::LockResultExt;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
-    BridgeCoordinator, ProgressConnectionId, RegionOffset, VirtualDocumentUri,
+    Answer, BridgeCoordinator, ProgressConnectionId, RegionOffset, VirtualDocumentUri,
 };
 use crate::lsp::diagnostic_cache::{
     DiagnosticAggregator, DiagnosticSource, merge_cached_diagnostics,
@@ -45,6 +45,7 @@ pub(crate) struct DiagnosticPush {
     pub(crate) server: String,
     pub(crate) connection_id: ProgressConnectionId,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) answer: Option<Arc<Answer>>,
 }
 
 /// Outcome of one [`DiagnosticPublisher::republish`] pass.
@@ -654,25 +655,6 @@ impl DiagnosticPublisher {
             .is_some_and(crate::lsp::client::check_diagnostic_refresh_support)
     }
 
-    /// Route a downstream `publishDiagnostics` push into the cache, classifying by
-    /// its URI: a virtual injection URI becomes a region push; anything else is
-    /// treated as a candidate `_self` host-layer push for the real host document.
-    pub(crate) async fn publish_push(
-        &self,
-        uri: String,
-        server: String,
-        connection_id: ProgressConnectionId,
-        diagnostics: Vec<Diagnostic>,
-    ) {
-        self.publish_push_batch(vec![DiagnosticPush {
-            uri,
-            server,
-            connection_id,
-            diagnostics,
-        }])
-        .await;
-    }
-
     /// Record a drained run of downstream pushes, then publish each affected
     /// host's final aggregate once. Distinct virtual URIs can all map to the
     /// same host, so batching at this resolved-host boundary avoids serializing
@@ -687,6 +669,7 @@ impl DiagnosticPublisher {
                     push.server,
                     push.connection_id,
                     push.diagnostics,
+                    push.answer,
                 )
                 .await
             } else {
@@ -789,6 +772,7 @@ impl DiagnosticPublisher {
             server,
             connection_id,
             diagnostics,
+            None,
         ))
     }
 
@@ -803,11 +787,17 @@ impl DiagnosticPublisher {
         server: String,
         connection_id: ProgressConnectionId,
         diagnostics: Vec<Diagnostic>,
+        answer: Option<Arc<Answer>>,
     ) -> RecordedPush {
         let slot = (source.clone(), server.clone());
-        let changed =
-            self.aggregator
-                .record(&host, source, server, Some(connection_id), diagnostics);
+        let changed = self.aggregator.record_prepared(
+            &host,
+            source,
+            server,
+            Some(connection_id),
+            diagnostics,
+            answer,
+        );
         RecordedPush {
             host,
             changed: changed.then_some(slot),
@@ -972,7 +962,7 @@ impl DiagnosticPublisher {
         diagnostics: Vec<Diagnostic>,
     ) {
         if let Some(RecordedPush { host, changed }) = self
-            .record_region_push(virtual_uri, server, connection_id, diagnostics)
+            .record_region_push(virtual_uri, server, connection_id, diagnostics, None)
             .await
         {
             self.publish_recorded_hosts(vec![(host, changed.into_iter().collect())])
@@ -986,6 +976,7 @@ impl DiagnosticPublisher {
         server: String,
         connection_id: ProgressConnectionId,
         diagnostics: Vec<Diagnostic>,
+        answer: Option<Arc<Answer>>,
     ) -> Option<RecordedPush> {
         let Some((host, region_id)) = self.bridge.resolve_virtual_uri(virtual_uri).await else {
             log::debug!(
@@ -1018,6 +1009,7 @@ impl DiagnosticPublisher {
             server,
             connection_id,
             diagnostics,
+            answer,
         ))
     }
 
@@ -2040,6 +2032,11 @@ impl DiagnosticPublisher {
                 RegionOffset::with_per_line_offsets(
                     resolved.region.line_range.start,
                     resolved.line_column_offsets.clone(),
+                )
+                .with_answer(
+                    self.bridge
+                        .pool()
+                        .current_answer(host, &resolved.region.region_id),
                 ),
             );
         }
@@ -3511,12 +3508,14 @@ mod tests {
                     server: "rust_ls".to_string(),
                     connection_id: ProgressConnectionId::for_test(1),
                     diagnostics: vec![diag("superseded")],
+                    answer: None,
                 },
                 DiagnosticPush {
                     uri: uri.to_string(),
                     server: "rust_ls".to_string(),
                     connection_id: ProgressConnectionId::for_test(1),
                     diagnostics: vec![diag("latest")],
+                    answer: None,
                 },
             ])
             .await;

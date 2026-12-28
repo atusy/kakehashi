@@ -1167,11 +1167,13 @@ async fn deliver_upstream_batch(
                 server,
                 connection_id,
                 diagnostics,
+                answer,
             } => pushes.push(DiagnosticPush {
                 uri,
                 server,
                 connection_id,
                 diagnostics,
+                answer,
             }),
             barrier => {
                 if !pushes.is_empty() {
@@ -1270,6 +1272,7 @@ fn coalesce_upstream_batch(
                 server,
                 connection_id,
                 diagnostics,
+                answer,
             } => {
                 let idx = output.len();
                 let by_uri = pending.entry(connection_id).or_default();
@@ -1286,6 +1289,7 @@ fn coalesce_upstream_batch(
                     server,
                     connection_id,
                     diagnostics,
+                    answer,
                 }));
             }
             // Any non-publish notification is a barrier: the pending publishes are
@@ -2259,6 +2263,7 @@ async fn deliver_upstream_notification(
             server,
             connection_id,
             diagnostics,
+            answer,
         } => {
             // Cache the downstream push and republish the merged host set
             // (push-propagation-diagnostic-forwarding). The publisher classifies the
@@ -2270,7 +2275,13 @@ async fn deliver_upstream_notification(
                 delivery_context.map(|context| context.diagnostic_publisher.as_ref())
             {
                 publisher
-                    .publish_push(uri, server, connection_id, diagnostics)
+                    .publish_push_batch(vec![crate::lsp::lsp_impl::coordinator::DiagnosticPush {
+                        uri,
+                        server,
+                        connection_id,
+                        diagnostics,
+                        answer,
+                    }])
                     .await;
             }
         }
@@ -3464,6 +3475,7 @@ mod tests {
                     message: msg.to_string(),
                     ..Default::default()
                 }],
+                answer: None,
             }
         }
 
@@ -3474,6 +3486,7 @@ mod tests {
                 server: "srv".to_string(),
                 connection_id: ProgressConnectionId::for_test(conn),
                 diagnostics: vec![],
+                answer: None,
             }
         }
 

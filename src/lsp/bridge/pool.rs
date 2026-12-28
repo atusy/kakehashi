@@ -22,6 +22,7 @@ mod handshake;
 mod liveness_timeout;
 mod message_sender;
 mod pending_reopen;
+mod sent_answers;
 mod shutdown;
 mod shutdown_timeout;
 #[cfg(test)]
@@ -473,7 +474,7 @@ pub struct LanguageServerPool {
     #[cfg(test)]
     after_resolve: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Weak directory exposed to downstream `kakehashi/bridge/peer*` requests.
-    peer_directory: Arc<super::peer::PeerDirectory>,
+    pub(super) peer_directory: Arc<super::peer::PeerDirectory>,
     /// Gate that rejects **new** connection spawns once shutdown has begun.
     ///
     /// `shutdown_all` snapshots the live connections and tears them down, but a
@@ -3075,6 +3076,12 @@ impl LanguageServerPool {
         let sent = if refused {
             Err(superseded_request_text(virtual_uri, connection_key))
         } else {
+            self.document_tracker.record_answer_to_open(
+                virtual_uri,
+                connection_key,
+                version,
+                answer,
+            );
             sender
                 .send_notification(build_didopen_notification(
                     virtual_uri,

@@ -191,6 +191,32 @@ fn pulled_diagnostics_come_back_in_the_host() {
 }
 
 #[test]
+fn pushed_diagnostics_come_back_in_the_host_and_follow_an_edit() {
+    let mut client = Setup {
+        echo: "echo-document-push",
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    let items = published(&mut client, |items| !items.is_empty());
+    assert_eq!(items[0]["message"], PREPARED);
+    assert_eq!(items[0]["range"], first_line());
+
+    // Two more columns of indentation, and one more character in the line.
+    let edited = NIX
+        .replace("    x=", "      xy=")
+        .replace("    b", "      b");
+    change(&mut client, 2, &edited);
+    let items = published(&mut client, |items| {
+        items
+            .iter()
+            .any(|item| item["message"] == "xy=_____/bin; a\nb\n  ")
+    });
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["range"], range((2, 6), (2, 29)));
+}
+
+#[test]
 fn without_a_named_peer_or_the_experiment_the_block_goes_out_as_it_is() {
     for setup in [
         Setup {
@@ -478,6 +504,34 @@ fn a_block_the_peer_cannot_prepare_is_closed_until_an_edit() {
     assert_eq!(first_hover(&mut client, 3, 4)["contents"], PREPARED);
 }
 
+/// The block itself stays the same, so only the edit makes the peer be asked
+/// again.
+#[test]
+fn an_edit_elsewhere_asks_a_peer_again_that_did_not_answer() {
+    let mut client = Setup {
+        echo: "echo-document-push",
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    published(&mut client, |items| !items.is_empty());
+    let hanging = NIX.replace("    b", "    HANG");
+    change(&mut client, 2, &hanging);
+    // Closed, once the limit has passed.
+    published(&mut client, |items| items.is_empty());
+
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": URI, "version": 3 },
+            "contentChanges": [{ "range": range((0, 0), (0, 0)), "text": "# above\n" }]
+        }),
+    );
+    let items = published(&mut client, |items| !items.is_empty());
+    assert_eq!(items[0]["message"], PREPARED.replace("b\n", "HANG\n"));
+    assert_eq!(items[0]["range"]["start"]["line"], 3);
+}
+
 #[test]
 fn a_peer_that_died_is_started_again_for_the_next_edit() {
     let mut client = Setup {
@@ -493,6 +547,52 @@ fn a_peer_that_died_is_started_again_for_the_next_edit() {
     change(&mut client, 3, &NIX.replace("    b", "    c"));
     let items = published(&mut client, |items| !items.is_empty());
     assert_eq!(items[0]["message"], PREPARED.replace("b\n", "c\n"));
+}
+
+#[test]
+fn a_pushed_diagnostic_stays_over_an_edit_its_server_has_nothing_to_say_about() {
+    let mut client = Setup {
+        echo: "echo-document-push-changes",
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    let before = published(&mut client, |items| !items.is_empty());
+    assert_eq!(before[0]["range"], first_line());
+    change(
+        &mut client,
+        2,
+        &format!("# above\n{}", NIX.replace("    b", "    c")),
+    );
+    let after = published(&mut client, |items| {
+        items.iter().all(|item| item["range"] != first_line())
+    });
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0]["range"], range((3, 4), (3, 26)));
+}
+
+/// The interpolation grows by a line, and its placeholder stays the same.
+#[test]
+fn a_pushed_diagnostic_moves_with_an_edit_that_leaves_the_prepared_text_alone() {
+    let mut client = Setup {
+        echo: "echo-document-push-changes",
+        ..Setup::default()
+    }
+    .start();
+    open(&mut client, NIX);
+    let before = published(&mut client, |items| !items.is_empty());
+    assert_eq!(before[0]["range"], first_line());
+    client.send_notification(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": URI, "version": 2 },
+            "contentChanges": [{ "range": range((2, 8), (2, 8)), "text": "\n      " }]
+        }),
+    );
+    let moved = range((2, 4), (3, 24));
+    published(&mut client, |items| {
+        items.iter().any(|item| item["range"] == moved)
+    });
 }
 
 #[test]

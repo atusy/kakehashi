@@ -18,6 +18,7 @@ use crate::error::LockResultExt;
 use url::Url;
 
 use super::ConnectionKey;
+use super::sent_answers::SentAnswers;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::protocol::{Answer, DID_OPEN_VERSION, VirtualDocumentUri};
 
@@ -275,6 +276,7 @@ pub(crate) struct DocumentTracker {
     /// `DiagnosticAggregator::last_published`). Poisoning is recovered via
     /// `LockResultExt::recover_poison`.
     document_fingerprints: std::sync::Mutex<HashMap<ConnectionKey, HashMap<String, SentContent>>>,
+    sent_answers: SentAnswers,
     /// Stamps each recorded content send, so a reader can tell whether a
     /// virtual document was re-sent after a given point (see
     /// [`Self::downstream_holds`]). Advanced under the `document_fingerprints`
@@ -318,6 +320,7 @@ impl DocumentTracker {
         Self {
             document_versions: Mutex::new(HashMap::new()),
             document_fingerprints: std::sync::Mutex::new(HashMap::new()),
+            sent_answers: SentAnswers::default(),
             sync_sequence: Arc::default(),
             host_to_virtual: Mutex::new(HashMap::new()),
             opened_documents: DashMap::new(),
@@ -772,6 +775,12 @@ impl DocumentTracker {
             {
                 if sent.answer.as_ref() != content.answer {
                     sent.answer = content.answer.cloned();
+                    self.sent_answers.record(
+                        connection_key,
+                        &uri_string,
+                        sent.version,
+                        content.answer,
+                    );
                 }
                 return None;
             }
@@ -800,6 +809,8 @@ impl DocumentTracker {
         {
             docs.remove(&uri_string);
         }
+        self.sent_answers
+            .record(connection_key, &uri_string, version, content.answer);
         Some(version)
     }
 
@@ -887,6 +898,42 @@ impl DocumentTracker {
         }
     }
 
+    /// The `didOpen` counterpart of what
+    /// [`Self::increment_version_if_content_changed`] notes before a send.
+    pub(super) fn record_answer_to_open(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        version: i32,
+        answer: Option<&Arc<Answer>>,
+    ) {
+        self.sent_answers.record(
+            connection_key,
+            &virtual_uri.to_uri_string(),
+            version,
+            answer,
+        );
+    }
+
+    /// See [`SentAnswers::made_from`]. `None` as well if the push comes from a
+    /// process that has been replaced.
+    pub(in crate::lsp::bridge) fn push_made_from(
+        &self,
+        virtual_uri: &str,
+        connection_key: &ConnectionKey,
+        connection_generation: u64,
+        version: Option<i32>,
+    ) -> Option<Option<Arc<Answer>>> {
+        let made_from = self
+            .sent_answers
+            .made_from(connection_key, virtual_uri, version);
+        // After the read, as in `last_sent`.
+        (self.connection_generation(connection_key) == connection_generation)
+            .then_some(made_from)
+            .flatten()
+    }
+
+    /// Stamp and store `content` as last sent; returns the stamp.
     fn record_sent_content(
         &self,
         uri_string: &str,
@@ -991,6 +1038,7 @@ impl DocumentTracker {
         {
             docs.remove(&uri_string);
         }
+        self.sent_answers.close(connection_key, &uri_string);
 
         self.decrement_opened(&uri_string);
         self.remove_from_reverse_index(&uri_string, connection_key);
@@ -1038,6 +1086,7 @@ impl DocumentTracker {
             .lock()
             .recover_poison("DocumentTracker::document_fingerprints")
             .remove(connection_key);
+        self.sent_answers.purge(connection_key);
         for uri in &uris {
             self.decrement_opened(uri);
             self.remove_from_reverse_index(uri, connection_key);

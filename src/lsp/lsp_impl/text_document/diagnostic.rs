@@ -641,7 +641,8 @@ impl Kakehashi {
                 }
             };
             if push_fallback {
-                region_offsets.insert(region_id, offset);
+                let answer = self.bridge.pool().current_answer(host, &region_id);
+                region_offsets.insert(region_id, offset.with_answer(answer));
             }
         }
 

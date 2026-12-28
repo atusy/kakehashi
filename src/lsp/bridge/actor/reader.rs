@@ -87,6 +87,8 @@ pub(crate) enum UpstreamNotification {
         /// The pushed diagnostics, in the published document's own coordinates
         /// (virtual for a region push, host for a `_self` push).
         diagnostics: Vec<tower_lsp_server::ls_types::Diagnostic>,
+        /// What a peer had made of the block for them, if it changed it.
+        answer: Option<Arc<crate::lsp::bridge::Answer>>,
     },
     /// Forward a downstream `window/logMessage` to the editor.
     /// `message` is already prefixed with the originating server name.
@@ -3574,6 +3576,7 @@ mod tests {
                 server,
                 connection_id,
                 diagnostics,
+                answer: _,
             } => {
                 assert_eq!(connection_id, deps.progress_connection_id);
                 assert!(uri.contains("kakehashi-virtual-uri-REGION"));

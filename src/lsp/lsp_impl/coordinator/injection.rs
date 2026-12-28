@@ -662,6 +662,7 @@ impl InjectionCoordinator {
         injections: &[BridgeInjection],
     ) -> bool {
         let mut synchronized = true;
+        let mut any_answered = false;
         for injection in injections {
             let Some(question) = &injection.question else {
                 continue;
@@ -674,12 +675,33 @@ impl InjectionCoordinator {
                 Arc::clone(question),
             );
             if question.is_pending() {
-                tokio::spawn(block);
+                let republish = self.republish_moved_diagnostics(uri);
+                tokio::spawn(async move {
+                    block.await;
+                    republish.await;
+                });
             } else {
                 synchronized &= block.await;
+                any_answered = true;
             }
         }
+        if any_answered {
+            tokio::spawn(self.republish_moved_diagnostics(uri));
+        }
         synchronized
+    }
+
+    /// The text of a block's servers can stay the same over an edit while its
+    /// places in the host move. They then have nothing new to push.
+    fn republish_moved_diagnostics(&self, uri: &Url) -> impl Future<Output = ()> + Send + 'static {
+        let publisher = self.publisher.clone();
+        let diagnostics = Arc::clone(&self.diagnostics);
+        let uri = uri.clone();
+        async move {
+            if diagnostics.has_region_slots(&uri) {
+                publisher.republish(&uri).await;
+            }
+        }
     }
 
     fn forward_prepared_block(

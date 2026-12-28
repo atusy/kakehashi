@@ -81,6 +81,22 @@ impl RegionOffset {
         self
     }
 
+    /// This offset for positions in the text that `answer` made, or in the
+    /// region's own. If the answer of this one has the same text, that one's
+    /// positions are the newer ones: the server had no reason to tell them again.
+    pub(crate) fn for_text_of(&self, answer: Option<Arc<Answer>>) -> Self {
+        let has_the_same_text = self
+            .answer
+            .as_ref()
+            .zip(answer.as_ref())
+            .is_some_and(|(now, then)| now.text() == then.text());
+        if has_the_same_text {
+            self.clone()
+        } else {
+            self.clone().with_answer(answer)
+        }
+    }
+
     pub(crate) fn is_prepared(&self) -> bool {
         self.answer.is_some()
     }
