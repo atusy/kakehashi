@@ -75,8 +75,15 @@ pub(crate) fn transform_workspace_edit_into_region(
     if !workspace_edit_within_region(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::OutsideRegion);
     }
-    if !host_uri_text_edits_all(edit, host_uri, |e| offset.spares_left_out_text(e)) {
-        return Err(RegionEditRefusal::TouchesLeftOutText);
+    if !offset.left_out_text().is_empty() {
+        let mut ranges = Vec::new();
+        let all_spare_it = host_uri_text_edits_all(edit, host_uri, |e| {
+            ranges.push(e.range);
+            offset.spares_left_out_text(e)
+        });
+        if !all_spare_it || any_overlap(ranges) {
+            return Err(RegionEditRefusal::TouchesLeftOutText);
+        }
     }
     if !workspace_edit_preserves_line_prefixes(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::BreaksLinePrefixes);
@@ -561,7 +568,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
             if !offset.spares_left_out_text(e) {
                 return Err(RegionEditRefusal::TouchesLeftOutText);
             }
-            ranges.push((e.range.start, e.range.end));
+            ranges.push(e.range);
         }
         let (start, end) = (e.range.start, e.range.end);
         let ends_a_line = e.new_text.ends_with(['\n', '\r'])
@@ -584,10 +591,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
         }
         touched_lines.push((start.line, end.line, ends_a_line && start == end));
     }
-    // Overlapping edits are malformed. An editor that applies them all the same
-    // moves the later ones over what is behind them.
-    ranges.sort();
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+    if any_overlap(ranges) {
         return Err(RegionEditRefusal::TouchesLeftOutText);
     }
     if needs_its_line.is_empty() && empty_first_lines.is_empty() {
@@ -624,6 +628,14 @@ pub(crate) fn place_text_edits_in_region<'a>(
         }
     }
     Ok(())
+}
+
+/// Whether any of the `ranges` of one array of edits overlap. Such edits are
+/// malformed. An editor that applies them all the same moves the later ones
+/// over what is behind them.
+fn any_overlap(mut ranges: Vec<Range>) -> bool {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
 }
 
 /// The prefix of the line `e` starts on, without its trailing whitespace, if
@@ -1030,15 +1042,15 @@ fn host_line_has_prefix(host_line: u32, offset: &RegionOffset, region_end: Posit
 fn host_uri_text_edits_all(
     edit: &WorkspaceEdit,
     host_uri: &Uri,
-    pred: impl Fn(&TextEdit) -> bool,
+    mut pred: impl FnMut(&TextEdit) -> bool,
 ) -> bool {
     if let Some(changes) = &edit.changes
         && let Some(edits) = changes.get(host_uri)
-        && !edits.iter().all(&pred)
+        && !edits.iter().all(&mut pred)
     {
         return false;
     }
-    let doc_edits_all = |edits: &[OneOf<TextEdit, AnnotatedTextEdit>]| {
+    let mut doc_edits_all = |edits: &[OneOf<TextEdit, AnnotatedTextEdit>]| {
         edits.iter().all(|one_of| {
             let text_edit = match one_of {
                 OneOf::Left(text_edit) => text_edit,

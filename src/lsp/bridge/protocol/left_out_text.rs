@@ -316,6 +316,33 @@ mod tests {
         );
     }
 
+    /// Such edits are relayed as they come, so nothing else looks at them.
+    #[rstest]
+    #[case::overlapping((0, 1), Err(RegionEditRefusal::TouchesLeftOutText))]
+    #[case::side_by_side((0, 3), Ok(()))]
+    fn overlapping_edits_addressed_to_the_host_are_refused(
+        #[case] second: (u32, u32),
+        #[case] expected: Result<(), RegionEditRefusal>,
+        #[values("changes", "documentChanges")] held_in: &str,
+    ) {
+        let (_, region) = marked_region("«abcd‹$(T)›ef»");
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let host: Uri = "file:///Makefile".parse().unwrap();
+        let block = VirtualDocumentUri::new(&host, "test", "region").to_uri_string();
+        let edits = [edit((0, 0), (0, 3), "x"), edit(second, (0, 4), "x")];
+        let held = match held_in {
+            "changes" => serde_json::json!({ host.as_str(): edits }),
+            _ => serde_json::json!([{ "textDocument": { "uri": host }, "edits": edits }]),
+        };
+        let mut edit: WorkspaceEdit =
+            serde_json::from_value(serde_json::json!({ held_in: held })).unwrap();
+        assert_eq!(
+            transform_workspace_edit_into_region(&mut edit, &block, &host, &offset, region_end),
+            expected
+        );
+    }
+
     /// Characters that nothing but text left out has, the last one whitespace.
     fn is_left_out(c: char) -> bool {
         ('①'..='⑪').contains(&c) || c == '🄰' || c == '\u{2003}'
