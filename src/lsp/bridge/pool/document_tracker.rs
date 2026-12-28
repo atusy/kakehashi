@@ -853,7 +853,7 @@ impl DocumentTracker {
         }
     }
 
-    /// The change to `version` could not be queued, so the server keeps its text.
+    /// The change to `version`, or the open with it, could not be queued.
     pub(super) fn take_back_unsent_version(
         &self,
         virtual_uri: &VirtualDocumentUri,

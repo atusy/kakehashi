@@ -3101,6 +3101,9 @@ impl LanguageServerPool {
                 .await
         };
         if let Err(e) = sent {
+            if !refused {
+                self.take_back_unsent_version(virtual_uri, connection_key, version);
+            }
             self.document_tracker
                 .rollback_open_claim_if(host_uri, virtual_uri, connection_key, &claim)
                 .await;

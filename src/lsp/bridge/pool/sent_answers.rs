@@ -84,7 +84,12 @@ impl SentAnswers {
         else {
             return Some(None);
         };
-        let version = version.unwrap_or(i32::MAX);
+        let Some(version) = version else {
+            let answer = history.back().map(|(_, answer)| answer.clone());
+            // The last one may be taken back yet.
+            history.drain(..history.len().saturating_sub(2));
+            return answer;
+        };
         let index = history.iter().rposition(|(from, _)| *from <= version)?;
         history.drain(..index);
         history.front().map(|(_, answer)| answer.clone())
@@ -158,6 +163,8 @@ mod tests {
         let [first, second] = [answer("_"), answer("__")];
         records.sent(1, Some(&first));
         records.sent(2, Some(&second));
+        // One that comes in between must not cost the first its place.
+        records.made_from(None);
         records.answers.take_back(&records.connection, URI, 2);
         assert_eq!(records.made_from(None), Some(Some(first)));
     }
