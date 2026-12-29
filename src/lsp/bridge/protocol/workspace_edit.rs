@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 
 use tower_lsp_server::ls_types::{
-    AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Position, ResourceOp,
-    TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
+    AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Position, Range,
+    ResourceOp, TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
 };
 
 use super::line_prefixes::LinePrefixes;
@@ -95,7 +95,7 @@ pub(crate) fn transform_workspace_edit_into_region(
             place_text_edits_in_region(edits, offset, region_end).err()
         } else if !edits
             .iter()
-            .all(|e| text_edit_within_region(e, offset, region_end))
+            .all(|e| range_within_region(&e.range, offset, region_end))
         {
             Some(RegionEditRefusal::OutsideRegion)
         } else if !edits
@@ -381,21 +381,22 @@ fn workspace_edit_within_region(
     region_end: Position,
 ) -> bool {
     host_uri_text_edits_all(edit, host_uri, |e| {
-        text_edit_within_region(e, offset, region_end)
+        range_within_region(&e.range, offset, region_end)
     })
 }
 
-/// Whether a single already-host-translated text edit stays inside the region
-/// (see [`workspace_edit_within_region`]). Response transforms use this to
+/// Whether a single already-host-translated range — a text edit's, or one
+/// the editor replaces itself — stays inside the region (see
+/// [`workspace_edit_within_region`]). Response transforms use this to
 /// reject a downstream range that — via a stale/malformed virtual range —
 /// lands past the region's content end (the closing fence, or the rest of an
 /// inline region's host line), which range translation alone cannot prevent.
-fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Position) -> bool {
+fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Position) -> bool {
     // A REVERSED range (start after end) is malformed; some clients would
     // normalize it by swapping, turning it into an edit the checks below (and
     // the prefix/boundary rules, which assume start <= end) never inspected —
     // reject it outright.
-    if position_after(e.range.start, e.range.end) {
+    if position_after(range.start, range.end) {
         return false;
     }
     // A host position is in-region iff it's at/after the region's start line, at
@@ -406,7 +407,7 @@ fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Posi
             p.character >= offset.column_for_line(virtual_line) && !position_after(p, region_end)
         }
     };
-    in_region(e.range.start) && in_region(e.range.end)
+    in_region(range.start) && in_region(range.end)
 }
 
 /// Combined per-edit safety check for response transforms: an
@@ -428,8 +429,36 @@ pub(crate) fn text_edit_safe_in_region(
     offset: &RegionOffset,
     region_end: Position,
 ) -> bool {
-    text_edit_within_region(e, offset, region_end)
+    range_within_region(&e.range, offset, region_end)
         && text_edit_preserves_line_prefixes(e, offset, region_end)
+}
+
+/// Whether a host-translated range the editor replaces with text of its own
+/// — a linked editing range, a rename selection — is safe to hand over.
+/// Nothing is applied through the bridge, so it cannot rewrite the range or
+/// check the text that replaces it: the range must stay inside the region
+/// ([`range_within_region`]), take no host prefix with it
+/// ([`range_crosses_line_prefixes`]), and end before the closing fence's
+/// row, or it is declined, never clamped.
+pub(crate) fn range_safe_in_region(
+    range: &Range,
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
+    // A region ending at column 0 (content ending with a line break, or
+    // none) ends where the closing fence's row begins. Text typed over a
+    // range reaching that point ends without a line break and joins the row
+    // to the content ("y```"), even in a block without prefixes. An edit's
+    // own new text can be checked for the line break
+    // (`text_edit_preserves_line_prefixes`); the editor's cannot. An
+    // unclosed block at the end of the document has no such row, but the
+    // offsets cannot tell it from one, so the range is declined there too,
+    // as the edit check does: a block still being written loses an answer,
+    // a closed one keeps its fence.
+    let reaches_fence_row = region_end.character == 0 && range.end == region_end;
+    range_within_region(range, offset, region_end)
+        && !reaches_fence_row
+        && !range_crosses_line_prefixes(range, offset, region_end)
 }
 
 /// Why an edit produced against a virtual document — a `WorkspaceEdit`, or a
@@ -440,7 +469,7 @@ pub(crate) enum RegionEditRefusal {
     /// A file operation (create/rename/delete) references a virtual URI.
     VirtualFileOperation,
     /// An edit of the host document reaches outside the injection region
-    /// ([`text_edit_within_region`]).
+    /// ([`range_within_region`]).
     OutsideRegion,
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the
@@ -491,7 +520,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
     // and that prefix without it.
     let mut empty_first_lines = Vec::new();
     for e in edits {
-        if !text_edit_within_region(e, offset, region_end) {
+        if !range_within_region(&e.range, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
         }
         let (start, end) = (e.range.start, e.range.end);
@@ -883,49 +912,70 @@ fn text_edit_preserves_line_prefixes(
     if columns.iter().all(|&column| column == 0) {
         return true;
     }
-    let content_prefixed = columns.len() > 1;
-    let boundary_at = |host_line: u32| {
-        content_prefixed && region_end.character == 0 && host_line >= region_end.line
-    };
-    let prefix_at = |host_line: u32| {
-        boundary_at(host_line)
-            || host_line
-                .checked_sub(offset.line())
-                .is_some_and(|v| offset.column_for_line(v) > 0)
-    };
-    {
-        let (start, end) = (e.range.start, e.range.end);
-        // The boundary row's real prefix is unrecorded (0), so the per-line
-        // floor can't protect it: even a same-line, no-newline insertion at
-        // (fence, 0) lands before the `> `. Reject anything touching it.
-        let touches_boundary = boundary_at(start.line) || boundary_at(end.line);
-        // end.line at character 0 still counts as spanned — deliberately
-        // conservative (REJECT, never clamp): deleting up to (end, 0) removes
-        // the previous line's newline and merges the prefixed line upward.
-        //
-        // The scan is CLAMPED to the explicit per-line array: every line past
-        // it classifies via `boundary_at`, which is monotone in the line
-        // number, so the range's largest line (`end.line`) decides for all of
-        // them — the scan is O(columns.len()), never O(end.line), even for a
-        // malformed edit claiming a huge range.
-        let last_explicit = offset
-            .line()
-            .saturating_add((columns.len() as u32).saturating_sub(1));
-        let spans_prefixed_line = end.line > start.line
-            && ((start.line.saturating_add(1)..=end.line.min(last_explicit)).any(prefix_at)
-                || boundary_at(end.line));
-        // Single-element MULTI-LINE regions are exempt from the newline check:
-        // later lines are designed unprefixed and line 0's region content runs
-        // to end-of-line, so an inserted newline splits nothing. For a
-        // SINGLE-LINE region (region end on the start line — e.g. inline code)
-        // the host line continues past the region and a newline would split
-        // it, so line 0's offset still rejects there.
-        let newline_splits_nothing = columns.len() == 1 && region_end.line > offset.line();
-        let inserts_unprefixed_line = !newline_splits_nothing
-            && (e.new_text.contains('\n') || e.new_text.contains('\r'))
-            && (prefix_at(start.line) || prefix_at(start.line.saturating_add(1)));
-        !touches_boundary && !spans_prefixed_line && !inserts_unprefixed_line
+    if range_crosses_line_prefixes(&e.range, offset, region_end) {
+        return false;
     }
+    let start = e.range.start;
+    let prefix_at = |host_line: u32| host_line_has_prefix(host_line, offset, region_end);
+    // Single-element MULTI-LINE regions are exempt from the newline check:
+    // later lines are designed unprefixed and line 0's region content runs
+    // to end-of-line, so an inserted newline splits nothing. For a
+    // SINGLE-LINE region (region end on the start line — e.g. inline code)
+    // the host line continues past the region and a newline would split
+    // it, so line 0's offset still rejects there.
+    let newline_splits_nothing = columns.len() == 1 && region_end.line > offset.line();
+    let inserts_unprefixed_line = !newline_splits_nothing
+        && (e.new_text.contains('\n') || e.new_text.contains('\r'))
+        && (prefix_at(start.line) || prefix_at(start.line.saturating_add(1)));
+    !inserts_unprefixed_line
+}
+
+/// Whether replacing a host-translated range — an edit's, or one the editor
+/// replaces itself — would consume host prefixes. The translated start is
+/// already *after* its own prefix, but every following line through the end
+/// counts, even when the virtual range ends at column zero: its host end is
+/// after that line's prefix, and replacing up to it removes the previous
+/// line's line break and the prefix both. Never clamp an unsafe range.
+fn range_crosses_line_prefixes(range: &Range, offset: &RegionOffset, region_end: Position) -> bool {
+    let columns = offset.columns();
+    let (start, end) = (range.start.line, range.end.line);
+    // The closing fence's actual prefix isn't in `columns` (recorded as 0),
+    // so the per-line floor cannot protect it: even a same-line insertion at
+    // (fence, 0) lands ahead of its `> `. Protect that row, but only in a
+    // prefixed region.
+    if host_line_is_boundary(start, offset, region_end)
+        || host_line_is_boundary(end, offset, region_end)
+    {
+        return columns.iter().any(|&column| column != 0);
+    }
+    // Lines past the explicit offsets record no prefix: they are the
+    // boundary row's, decided above (the test is monotone in the line, so
+    // `end` decides for all of them), or outside the region, which
+    // containment rejects. So the scan stays bounded by the offsets, even
+    // for a malformed range.
+    let first = start.saturating_add(1).max(offset.line());
+    let last = offset
+        .line()
+        .saturating_add((columns.len() as u32).saturating_sub(1));
+    end > start
+        && (first..=end.min(last)).any(|line| offset.column_for_line(line - offset.line()) > 0)
+}
+
+/// Whether `host_line` is the closing fence's row of a region whose lines
+/// have prefixes, when the region's content ends with a line break: a row
+/// with a prefix the offsets do not record.
+fn host_line_is_boundary(host_line: u32, offset: &RegionOffset, region_end: Position) -> bool {
+    offset.columns().len() > 1 && region_end.character == 0 && host_line >= region_end.line
+}
+
+/// Whether `host_line` has a host prefix ahead of the region's text on it:
+/// a recorded column past 0, or the boundary row
+/// ([`host_line_is_boundary`]).
+fn host_line_has_prefix(host_line: u32, offset: &RegionOffset, region_end: Position) -> bool {
+    host_line_is_boundary(host_line, offset, region_end)
+        || host_line
+            .checked_sub(offset.line())
+            .is_some_and(|v| offset.column_for_line(v) > 0)
 }
 
 /// Whether every text edit targeting `host_uri` (across both the `changes` map
@@ -1640,6 +1690,73 @@ mod tests {
             ] }
         }));
         assert!(check(&starts_at_floor), "start == column floor must pass");
+    }
+
+    #[test]
+    fn range_safe_in_region_keeps_ranges_inside_the_region() {
+        let p = |line: u32, character: u32| Position { line, character };
+        let range = |start: Position, end: Position| Range { start, end };
+
+        // Inline region on host line 3, columns 10..15: the rest of the host
+        // line is not the region's, though no prefix is crossed.
+        let inline = RegionOffset::new(3, 10);
+        assert!(range_safe_in_region(
+            &range(p(3, 10), p(3, 15)),
+            &inline,
+            p(3, 15)
+        ));
+        assert!(!range_safe_in_region(
+            &range(p(3, 10), p(3, 30)),
+            &inline,
+            p(3, 15)
+        ));
+
+        // Plain fenced block on host lines 1-2, closing fence on line 3.
+        let fenced = RegionOffset::new(1, 0);
+        assert!(!range_safe_in_region(
+            &range(p(2, 0), p(3, 3)),
+            &fenced,
+            p(3, 0)
+        ));
+
+        // A reversed range would cover line 6's `> ` once a client swaps
+        // its ends.
+        let quoted = RegionOffset::with_per_line_offsets(5, vec![2, 2, 2]);
+        assert!(!range_safe_in_region(
+            &range(p(7, 3), p(5, 3)),
+            &quoted,
+            p(7, 5)
+        ));
+        assert!(range_safe_in_region(
+            &range(p(6, 2), p(6, 5)),
+            &quoted,
+            p(7, 5)
+        ));
+    }
+
+    #[test]
+    fn range_safe_in_region_keeps_the_fence_rows_line_break() {
+        let p = |line: u32, character: u32| Position { line, character };
+        let range = |start: Position, end: Position| Range { start, end };
+        // Plain fenced block on host lines 3-4, closing fence on line 5.
+        let fenced = RegionOffset::new(3, 0);
+        let region_end = p(5, 0);
+        // Typing over either range joins the fence to the content.
+        assert!(!range_safe_in_region(
+            &range(p(4, 2), p(5, 0)),
+            &fenced,
+            region_end
+        ));
+        assert!(!range_safe_in_region(
+            &range(p(5, 0), p(5, 0)),
+            &fenced,
+            region_end
+        ));
+        assert!(range_safe_in_region(
+            &range(p(4, 0), p(4, 3)),
+            &fenced,
+            region_end
+        ));
     }
 
     #[test]

@@ -220,6 +220,20 @@ to OTHER regions' virtual URIs are filtered out; edits to other real files
 (e.g. a cross-file rename from a project-aware server) pass through. An edit
 the server addresses to the host document itself must stay inside the block
 and keep its line prefixes as it comes, or the whole rename is refused.
+A prepare-rename range that would take host text with it — a line prefix,
+or text outside the block — or join the closing fence's line to the block's
+text is not offered.
+Default combine strategy: `preferred`.
+
+### Linked editing range
+
+[`textDocument/linkedEditingRange`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_linkedEditingRange)
+
+Edits matching occurrences in an embedded block together, such as an HTML
+tag's start and end names. The editor edits the ranges itself, so if any of
+them would take host text with it — a line prefix, or text outside the
+block — or join the closing fence's line to the block's text, none are
+offered.
 Default combine strategy: `preferred`.
 
 ### Formatting
