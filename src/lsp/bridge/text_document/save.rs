@@ -183,6 +183,8 @@ impl LanguageServerPool {
 
     /// Enqueue the didSave of a text that is no longer the document's current
     /// one, for each region whose server was last sent exactly the saved content.
+    /// A prepared text stands for it through an answer not revoked since, and
+    /// is the text a didSave asking for one carries.
     ///
     /// Sends no content, so it cannot take a server back to an older one. Whoever
     /// sends content holds the document's transition until that is recorded, so
@@ -227,14 +229,22 @@ impl LanguageServerPool {
                 if let Ok(_transition_guard) = transition.try_lock() {
                     let uri = virtual_uri.to_uri_string();
                     let generation = self.document_connection_generation(&connection_key);
-                    if self
+                    // A version counted past the record is of a send not
+                    // recorded yet, or never: what the server holds is not
+                    // known.
+                    let sent = self
                         .last_sent(&uri, &connection_key, generation)
-                        .is_some_and(|sent| sent.is_text(&region.content))
+                        .filter(|sent| {
+                            self.try_document_version(&uri, &connection_key) == Some(sent.version())
+                        });
+                    if let Some(text) = sent
+                        .as_ref()
+                        .and_then(|sent| sent.saved_text(&region.content))
                     {
                         let include_text = handle.did_save_include_text() == Some(true);
                         handle.send_notification(virtual_did_save(
                             &uri,
-                            include_text.then_some(region.content.as_str()),
+                            include_text.then_some(text),
                         ));
                     }
                 }
@@ -558,6 +568,74 @@ mod tests {
         assert_eq!(server.save_overtaken("saved").await, expected);
     }
 
+    /// An overtaken save to a server asking for the text carries the saved
+    /// text it was sent as is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_carries_the_saved_text_sent_as_is() {
+        let server = RecordingServer::holding_with_save(
+            serde_json::json!({ "includeText": true }),
+            &["saved"],
+        )
+        .await;
+        server.forward_overtaken("saved");
+        let received = server.received().await;
+        assert!(received.contains("textDocument/didSave"), "{received}");
+        assert!(received.contains(r#""text":"saved""#), "{received}");
+    }
+
+    /// A server last sent a text prepared from the saved content holds the
+    /// prepared text, not the saved one: an overtaken save asking for the
+    /// text carries the prepared text, and none follows an answer revoked
+    /// since.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::with_text(serde_json::json!({ "includeText": true }), false, Some(r#""text":"x = 1""#))]
+    #[case::without_text(serde_json::json!(true), false, Some("textDocument/didSave"))]
+    #[case::with_text_of_a_revoked_answer(serde_json::json!({ "includeText": true }), true, None)]
+    #[case::without_text_of_a_revoked_answer(serde_json::json!(true), true, None)]
+    #[tokio::test]
+    async fn an_overtaken_save_of_a_prepared_text_follows_the_prepared_text(
+        #[case] save: serde_json::Value,
+        #[case] revoked: bool,
+        #[case] expected: Option<&str>,
+    ) {
+        use crate::lsp::bridge::protocol::{Revocation, VirtualLayout, apply_prepare_result};
+        let saved = "  x = 1";
+        let with_text = save.get("includeText").is_some();
+        let server = RecordingServer::holding_with_save(save, &[saved]).await;
+        let dedent = serde_json::from_value(serde_json::json!({"segments": [{"type": "content", "changes": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+        ]}]}))
+        .unwrap();
+        let mut prepared =
+            apply_prepare_result(saved, &VirtualLayout::single(saved), Some(dedent)).unwrap();
+        let revocation = Arc::new(Revocation::default());
+        Arc::get_mut(&mut prepared.map)
+            .unwrap()
+            .set_revocation(Arc::clone(&revocation));
+        server.pool.record_sent_for_test(
+            &server.virtual_uri,
+            &server.key,
+            crate::lsp::bridge::pool::SentText {
+                text: &prepared.text,
+                map: Some(&prepared.map),
+            },
+        );
+        if revoked {
+            revocation.revoke(u64::MAX);
+        }
+
+        server.forward_overtaken(saved);
+        let received = server.received().await;
+        match expected {
+            Some(expected) => assert!(received.contains(expected), "{received}"),
+            None => assert!(!received.contains("textDocument/didSave"), "{received}"),
+        }
+        assert!(!received.contains(r#""text":"  x = 1""#), "{received}");
+        assert!(with_text || !received.contains(r#""text":"#), "{received}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn an_overtaken_save_skips_a_text_whose_send_failed() {
@@ -618,6 +696,11 @@ mod tests {
     #[cfg(unix)]
     impl RecordingServer {
         async fn holding(contents: &[&str]) -> Self {
+            Self::holding_with_save(serde_json::json!(true), contents).await
+        }
+
+        /// [`Self::holding`] for a server whose `save` sync option is `save`.
+        async fn holding_with_save(save: serde_json::Value, contents: &[&str]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let received = dir.path().join("received");
             let key = ConnectionKey::for_server("save");
@@ -628,7 +711,7 @@ mod tests {
                 command.map(str::to_string).to_vec(),
                 Some(
                     serde_json::from_value(
-                        serde_json::json!({ "textDocumentSync": { "save": true } }),
+                        serde_json::json!({ "textDocumentSync": { "save": save } }),
                     )
                     .unwrap(),
                 ),
@@ -692,6 +775,11 @@ mod tests {
         }
 
         async fn has_received_a_save(&self) -> bool {
+            self.received().await.contains("textDocument/didSave")
+        }
+
+        /// Everything the server was sent so far.
+        async fn received(&self) -> String {
             let end = ulid::Ulid::generate().to_string();
             self.handle
                 .send_notification(JsonRpcNotification::new("test/end", &end));
@@ -699,7 +787,7 @@ mod tests {
             loop {
                 let received = std::fs::read_to_string(&self.received).unwrap_or_default();
                 if received.contains(&end) {
-                    return received.contains("textDocument/didSave");
+                    return received;
                 }
                 assert!(tokio::time::Instant::now() < deadline, "nothing arrives");
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;

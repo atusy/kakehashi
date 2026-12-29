@@ -710,7 +710,7 @@ mod tests {
             &region.region_id,
         )
         .unwrap();
-        let block_text = resolved.virtual_content.clone();
+        let block_text = resolved.resolved.virtual_content.clone();
         let live = resolved_region_geometry(resolved).0;
         let as_is = EnvelopeOffset::from(&live);
         let from_prepared = EnvelopeOffset {

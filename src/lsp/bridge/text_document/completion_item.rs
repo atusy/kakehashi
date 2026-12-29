@@ -664,6 +664,7 @@ fn re_envelope_item(item: &mut CompletionItem, envelope: &KakehashiEnvelope) {
 mod tests {
     use super::*;
     use crate::lsp::bridge::envelope::ENVELOPE_KEY;
+    use crate::lsp::bridge::pool::SentText;
     use crate::lsp::bridge::text_document::completion::envelope_host_item;
     use serde_json::json;
     use tower_lsp_server::ls_types::CompletionItem;

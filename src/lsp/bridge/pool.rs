@@ -2207,6 +2207,18 @@ impl LanguageServerPool {
             .last_sent(virtual_uri, connection_key, connection_generation)
     }
 
+    /// The version of a virtual document's last send or of the one about to
+    /// go out, unless that is not known without waiting. See
+    /// [`DocumentTracker::try_document_version`].
+    pub(super) fn try_document_version(
+        &self,
+        virtual_uri: &str,
+        connection_key: &ConnectionKey,
+    ) -> Option<i32> {
+        self.document_tracker
+            .try_document_version(virtual_uri, connection_key)
+    }
+
     /// Find ALL connections (`(server, root)` keys) that have opened a given
     /// virtual document URI.
     ///
@@ -2793,7 +2805,7 @@ impl LanguageServerPool {
         virtual_uri: &VirtualDocumentUri,
     ) -> Option<Arc<str>> {
         self.latest_virtual_content(host_uri, virtual_uri)
-            .map(|latest| Arc::from(latest.text.as_str()))
+            .map(|latest| Arc::from(latest.as_sent().text))
     }
 
     /// Whether a `didOpen` of the document is claimed but not yet confirmed.

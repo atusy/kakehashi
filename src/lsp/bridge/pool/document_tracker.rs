@@ -327,6 +327,21 @@ impl SentContent {
         }
     }
 
+    /// The text a didSave of the virtual text `content` following this send
+    /// carries, if it asks for one: `content` sent as is, or the prepared
+    /// text sent for it, since a didSave's text describes what was sent.
+    /// `None` unless [`Self::is_text`], and for a prepared text of an answer
+    /// its peer revoked since.
+    pub(crate) fn saved_text<'a>(&'a self, content: &'a str) -> Option<&'a str> {
+        if !self.is_text(content) {
+            return None;
+        }
+        match &self.map {
+            None => Some(content),
+            Some(map) => (!map.revoked()).then(|| map.prepared_text()),
+        }
+    }
+
     /// Whether a peer prepared the text sent.
     pub(super) fn is_prepared(&self) -> bool {
         self.map.is_some()
@@ -637,6 +652,17 @@ impl DocumentTracker {
         let versions = self.document_versions.lock().await;
         let docs = versions.get(connection_key)?;
         docs.get(&virtual_uri.to_uri_string()).copied()
+    }
+
+    /// [`Self::document_version`] for a caller that may not wait: `None`
+    /// while another holds the versions, too.
+    pub(super) fn try_document_version(
+        &self,
+        virtual_uri: &str,
+        connection_key: &ConnectionKey,
+    ) -> Option<i32> {
+        let versions = self.document_versions.try_lock().ok()?;
+        versions.get(connection_key)?.get(virtual_uri).copied()
     }
 
     pub(super) fn is_document_opened_on_connection(
