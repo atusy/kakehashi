@@ -40,6 +40,7 @@ mod folding_range;
 mod formatting;
 pub(super) mod host;
 mod hover;
+pub(crate) use hover::WireHover;
 mod implementation;
 mod inlay_hint;
 pub(crate) use inlay_hint::{

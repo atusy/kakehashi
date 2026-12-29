@@ -91,6 +91,7 @@ pub(crate) use protocol::transform_workspace_edit_into_region;
 pub(crate) use protocol::translate_virtual_range_to_host;
 pub(crate) use protocol::workspace_edit_has_effect;
 pub(crate) use request_text::RequestText;
+pub(crate) use text_document::WireHover;
 pub(crate) use text_document::completion_item::{CompletionResolveDocument, LifecycleBusy};
 pub(crate) use text_document::host::HostResolveSnapshot;
 pub(crate) use text_document::host::{HostDocument, HostTextReader, normalize_host_goto_result};

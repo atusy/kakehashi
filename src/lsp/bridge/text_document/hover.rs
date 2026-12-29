@@ -12,7 +12,7 @@ use std::io;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
-use tower_lsp_server::ls_types::{Hover, Position};
+use tower_lsp_server::ls_types::{Hover, HoverContents, MarkedString, Position, Range};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
@@ -91,6 +91,33 @@ fn build_hover_request(
     )
 }
 
+/// A [`Hover`] decoded so that an array of `contents` stays an array.
+///
+/// `HoverContents` tries a scalar first, and serde reads a two-string
+/// sequence as the fields of a `LanguageString`, so arrays are decoded
+/// before the scalar and markup forms are tried.
+pub(crate) struct WireHover(pub(crate) Hover);
+
+impl<'de> serde::Deserialize<'de> for WireHover {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            contents: serde_json::Value,
+            range: Option<Range>,
+        }
+        let Raw { contents, range } = Raw::deserialize(deserializer)?;
+        let contents = if contents.is_array() {
+            Vec::<MarkedString>::deserialize(contents).map(HoverContents::Array)
+        } else {
+            HoverContents::deserialize(contents)
+        }
+        .map_err(D::Error::custom)?;
+        Ok(Self(Hover { contents, range }))
+    }
+}
+
 /// Parse a JSON-RPC hover response and transform coordinates to host document space.
 ///
 /// Deserializes into `Option<Hover>` (not a modified JSON envelope) with
@@ -108,10 +135,7 @@ fn transform_hover_response_to_host(
         return None;
     }
 
-    // Deserialize into typed Hover
-    let Ok(mut hover) = serde_json::from_value::<Hover>(result) else {
-        return None;
-    };
+    let WireHover(mut hover) = serde_json::from_value(result).ok()?;
 
     // Transform range if present
     if let Some(range) = &mut hover.range {
@@ -126,6 +150,7 @@ mod tests {
     use super::super::test_helpers::*;
     use super::*;
     use rstest::rstest;
+    use tower_lsp_server::ls_types::LanguageString;
 
     // ==========================================================================
     // Hover request tests
@@ -253,6 +278,54 @@ mod tests {
         assert!(transformed.is_some());
         let hover = transformed.unwrap();
         assert!(hover.range.is_none());
+    }
+
+    #[test]
+    fn hover_response_keeps_two_string_array_as_array_in_order() {
+        // A two-element array must not be mistaken for `{language, value}`.
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "contents": ["first", "second"],
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 4 }
+                }
+            }
+        });
+
+        let hover = transform_hover_response_to_host(response, &RegionOffset::new(3, 0)).unwrap();
+
+        assert_eq!(
+            hover.contents,
+            HoverContents::Array(vec![
+                MarkedString::String("first".to_string()),
+                MarkedString::String("second".to_string()),
+            ])
+        );
+        let range = hover.range.unwrap();
+        assert_eq!((range.start.line, range.start.character), (3, 1));
+        assert_eq!((range.end.line, range.end.character), (3, 4));
+    }
+
+    #[test]
+    fn hover_response_keeps_scalar_language_string() {
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": { "contents": { "language": "lua", "value": "local x" } }
+        });
+
+        let hover = transform_hover_response_to_host(response, &RegionOffset::new(3, 0)).unwrap();
+
+        assert_eq!(
+            hover.contents,
+            HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
+                language: "lua".to_string(),
+                value: "local x".to_string(),
+            }))
+        );
     }
 
     #[rstest]
