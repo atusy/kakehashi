@@ -183,7 +183,8 @@ No position information in response—pass through directly.
 `textDocument/rename`, `textDocument/codeAction`, `textDocument/formatting`,
 `textDocument/rangeFormatting`, `textDocument/onTypeFormatting`,
 `textDocument/inlayHint` and `inlayHint/resolve` (their `textEdits`),
-`textDocument/colorPresentation`
+`textDocument/colorPresentation`, `textDocument/linkedEditingRange` and
+`textDocument/prepareRename` (their ranges)
 
 These methods return edits that must be carefully validated.
 
@@ -276,6 +277,17 @@ refused whole, never clamped:
   default is the client's, so no rewritten text is right for every client. An
   insertion of one line is relayed as it is, also on a blank line with a shorter
   prefix, where it lands like text typed at the cursor.
+- **A range without new text**: the ranges of `linkedEditingRange`, and the
+  range `prepareRename` offers for renaming. The editor types into linked
+  ranges itself, so their text never passes through the bridge to be
+  rewritten or checked. A rename's edits do pass through it, but the range
+  offered beforehand tells the editor what the rename replaces, and is the
+  name it offers without a placeholder. Either range must stay inside the
+  region, take no prefix with it, and end before the closing fence's row,
+  which typed text without a line break would join to the content; in this
+  one rule the region needs no prefix. Otherwise there is no answer, for
+  linked editing not even for the other ranges: editing only some
+  occurrences would let them drift apart.
 - **An edit a server addressed to the host document itself.** It is in host
   coordinates, and nothing tells whether its text already carries the
   prefixes.
