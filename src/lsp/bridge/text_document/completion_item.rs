@@ -36,9 +36,9 @@ use super::super::pool::{
 };
 use super::super::protocol::{
     JsonRpcRequest, PreparedMap, RegionOffset, RequestId, place_text_edits_in_region,
-    response_has_jsonrpc_error, rewritten_text_edits, text_edit_safe_in_region,
-    text_edits_as_written, translate_host_range_to_virtual,
-    translate_virtual_edits_beside_host_mains, translate_virtual_range_to_host,
+    response_has_jsonrpc_error, rewritten_text_edits, text_edits_as_written,
+    translate_host_range_to_virtual, translate_virtual_edits_beside_host_mains,
+    translate_virtual_range_to_host,
 };
 use super::completion::{KakehashiEnvelope, strip_envelope, transform_completion_item};
 use super::did_open::LifecycleCleanup;
@@ -794,7 +794,8 @@ struct ListedText {
 /// - it has no main edit: the editor inserts its text over a range it
 ///   picks, which nothing can be checked beside;
 /// - the map refuses them beside the main edit, or a member is unsafe for
-///   the injection region.
+///   the injection region: it cannot be placed behind the region's line
+///   prefixes (see `place_text_edits_in_region`), as at listing.
 ///
 /// On a document the peer left as it is (see
 /// `PreparedMap::changes_nothing`) only the first and the region's checks
@@ -854,11 +855,11 @@ fn place_added_edits(
             .collect(),
         None => Vec::new(),
     };
+    // Placed behind the region's line prefixes, as the additional edits of
+    // an item listed there are.
     if !mains.is_empty()
         && translate_virtual_edits_beside_host_mains(&mut added, &mains, offset)
-        && added
-            .iter()
-            .all(|edit| text_edit_safe_in_region(edit, offset, region_end))
+        && place_text_edits_in_region(added.iter_mut(), offset, region_end).is_ok()
     {
         item.additional_text_edits = Some(added);
         return;
@@ -1072,6 +1073,32 @@ mod tests {
         ));
         place_added_edits(&mut item, Some(vec![import]), &offset, region_end);
         assert_eq!(item.additional_text_edits, Some(placed));
+    }
+
+    /// In a line-prefixed region the edits a resolve adds on a prepared
+    /// document are placed behind the region's prefixes, as the additional
+    /// edits of an item listed there are: an import line takes the `> `.
+    #[test]
+    fn edits_a_resolve_adds_on_a_prepared_document_take_the_region_prefixes() {
+        let offset = RegionOffset::with_per_line_offsets(10, vec![2, 2, 0])
+            .with_line_prefixes_for_test("> ", &[])
+            .with_prepared(dedented("  a\n  pa\n").map);
+        let region_end = Position::new(12, 0);
+        let mut item = CompletionItem {
+            label: "Path".to_string(),
+            text_edit: Some(CompletionTextEdit::Edit(text_edit(
+                (11, 4),
+                (11, 6),
+                "Path",
+            ))),
+            ..Default::default()
+        };
+        let import = text_edit((0, 0), (0, 0), "import a\n");
+        place_added_edits(&mut item, Some(vec![import]), &offset, region_end);
+        assert_eq!(
+            item.additional_text_edits,
+            Some(vec![text_edit((10, 4), (10, 4), "import a\n>   ")])
+        );
     }
 
     /// On a document the peer left as it is (`null`, or an answer changing
