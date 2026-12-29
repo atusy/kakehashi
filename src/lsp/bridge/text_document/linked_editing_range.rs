@@ -103,6 +103,11 @@ fn build_linked_editing_range_request(
 /// region, so each one is translated by the region offset. `wordPattern`
 /// carries no coordinates and passes through unchanged.
 ///
+/// The editor edits the ranges itself, so each translated range must be
+/// safe to replace ([`range_safe_in_region`]). One that is not declines the
+/// whole set: editing only the other occurrences would let them drift
+/// apart.
+///
 /// An empty `ranges` list normalizes to `None`: the preferred fan-in treats
 /// any `Some` as a winning result, so passing it through would let one
 /// server's "nothing here" mask another server's actual ranges and would

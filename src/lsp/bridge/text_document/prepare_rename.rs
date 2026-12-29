@@ -116,7 +116,12 @@ fn build_prepare_rename_request(
 /// 2. `{ range, placeholder }` - range plus suggested name
 /// 3. `{ defaultBehavior: true }` - use client default behavior
 ///
-/// For variants 1 and 2, the range must be translated from virtual to host coordinates.
+/// For variants 1 and 2, the range must be translated from virtual to host coordinates,
+/// and the result is `None` unless the translated range is safe to replace
+/// ([`range_safe_in_region`]). The range tells the editor what the rename
+/// replaces, in either form: one taking host text with it misstates that,
+/// and without a placeholder the editor offers its text, host text and all,
+/// as the name to rename.
 /// Variant 3 has no coordinates to transform.
 fn transform_prepare_rename_response_to_host(
     mut response: serde_json::Value,
