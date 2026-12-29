@@ -930,21 +930,29 @@ fn text_edit_preserves_line_prefixes(
     !inserts_unprefixed_line
 }
 
-/// A range to replace (including a linked edit or a rename) must not
-/// consume host prefixes. The translated start is already *after* its own
-/// prefix, but every following line through the end counts, even when the
-/// virtual range ends at column zero. Never clamp an unsafe range.
+/// Whether replacing a host-translated range — an edit's, or one the editor
+/// replaces itself — would consume host prefixes. The translated start is
+/// already *after* its own prefix, but every following line through the end
+/// counts, even when the virtual range ends at column zero: its host end is
+/// after that line's prefix, and replacing up to it removes the previous
+/// line's line break and the prefix both. Never clamp an unsafe range.
 fn range_crosses_line_prefixes(range: &Range, offset: &RegionOffset, region_end: Position) -> bool {
     let columns = offset.columns();
     let (start, end) = (range.start.line, range.end.line);
-    // The closing fence's actual prefix isn't in `columns`. Protect that
-    // row even for same-line edits, but only in a prefixed region.
+    // The closing fence's actual prefix isn't in `columns` (recorded as 0),
+    // so the per-line floor cannot protect it: even a same-line insertion at
+    // (fence, 0) lands ahead of its `> `. Protect that row, but only in a
+    // prefixed region.
     if host_line_is_boundary(start, offset, region_end)
         || host_line_is_boundary(end, offset, region_end)
     {
         return columns.iter().any(|&column| column != 0);
     }
-    // Bound the scan by the explicit offsets, even for a malformed range.
+    // Lines past the explicit offsets record no prefix: they are the
+    // boundary row's, decided above (the test is monotone in the line, so
+    // `end` decides for all of them), or outside the region, which
+    // containment rejects. So the scan stays bounded by the offsets, even
+    // for a malformed range.
     let first = start.saturating_add(1).max(offset.line());
     let last = offset
         .line()
