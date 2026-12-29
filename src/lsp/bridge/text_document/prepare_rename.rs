@@ -429,4 +429,32 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn prepare_rename_keeps_a_range_on_one_line_but_not_one_ending_behind_a_prefix() {
+        // Blockquoted block: content on host lines 5-7 behind `> `, the
+        // closing fence's row 8.
+        let offset = RegionOffset::with_per_line_offsets(5, vec![2, 2, 2, 0]);
+        let region_end = Position {
+            line: 8,
+            character: 0,
+        };
+        let transform = |range: serde_json::Value| {
+            let ranges = [
+                range.clone(),
+                serde_json::json!({"range":range,"placeholder":"foo"}),
+            ];
+            ranges.map(|result| {
+                let response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result});
+                transform_prepare_rename_response_to_host(response, &offset, region_end).unwrap()
+            })
+        };
+        // Ending at column zero, the host range still takes line 6's `> `.
+        let crossing =
+            serde_json::json!({"start": {"line":0,"character":1}, "end": {"line":1,"character":0}});
+        assert!(transform(crossing).iter().all(Option::is_none));
+        let on_one_line =
+            serde_json::json!({"start": {"line":1,"character":0}, "end": {"line":1,"character":3}});
+        assert!(transform(on_one_line).iter().all(Option::is_some));
+    }
 }

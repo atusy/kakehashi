@@ -332,4 +332,42 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn linked_editing_rejects_the_set_whatever_member_crosses_a_prefix() {
+        // Blockquoted block: content on host lines 1-4 behind `> `, the
+        // closing fence's row 5. Only the FIRST range spans a prefix.
+        let offset = RegionOffset::with_per_line_offsets(1, vec![2, 2, 2, 2, 0]);
+        let region_end = Position {
+            line: 5,
+            character: 0,
+        };
+        let response = |first_end_line: u32| {
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": [
+                {"start": {"line":0,"character":0}, "end": {"line":first_end_line,"character":3}},
+                {"start": {"line":2,"character":0}, "end": {"line":2,"character":3}}
+            ]}})
+        };
+        assert!(
+            transform_linked_editing_range_response_to_host(response(1), &offset, region_end)
+                .is_none()
+        );
+        let linked =
+            transform_linked_editing_range_response_to_host(response(0), &offset, region_end)
+                .expect("ranges within single prefixed lines are safe");
+        assert_eq!(
+            linked.ranges[0].start,
+            Position {
+                line: 1,
+                character: 2
+            }
+        );
+        assert_eq!(
+            linked.ranges[1].end,
+            Position {
+                line: 3,
+                character: 5
+            }
+        );
+    }
 }
