@@ -3467,7 +3467,11 @@ mod tests {
             let mut item = item_with(new_text);
             let written = text_edits_as_written(item.additional_text_edits.as_ref(), offset);
             assert!(transform_completion_item(
-                &mut item, offset, region_end, None
+                &mut item,
+                offset,
+                region_end,
+                None,
+                ClientInsertMode::default(),
             ));
             rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset)
         };

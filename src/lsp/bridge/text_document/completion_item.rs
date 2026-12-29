@@ -507,7 +507,7 @@ impl LanguageServerPool {
                     "completion origin was replaced or retired",
                 ));
             }
-            if let Some(virtual_uri) = virtual_uri
+            if let Some(virtual_uri) = &virtual_uri
                 && envelope.offset.prepared
             {
                 // An item minted from a prepared document resolves from the
@@ -517,7 +517,7 @@ impl LanguageServerPool {
                 // so until it is, the item stays unresolved.
                 self.queue_if_holding_text_prepared_from(
                     &document.host_uri,
-                    &virtual_uri,
+                    virtual_uri,
                     connection_key,
                     &document.text,
                     || handle.send_request(request, request_id),
@@ -725,6 +725,7 @@ fn re_envelope_item(item: &mut CompletionItem, envelope: &KakehashiEnvelope) {
         inner: None,
         offset,
         region_end: envelope.region_end,
+        written_additional_text_edits: envelope.written_additional_text_edits.clone(),
         host_layer: envelope.host_layer,
     };
     let inner = item.data.take();
@@ -784,6 +785,26 @@ mod tests {
         let back = extract_envelope(&item).expect("re-enveloped");
         assert!(!back.offset.prepared);
         assert_eq!(back.offset.line_column_offsets, Some(vec![0]));
+    }
+
+    #[test]
+    fn a_re_envelope_keeps_the_edits_as_the_server_wrote_them() {
+        let mut envelope = test_envelope();
+        envelope.written_additional_text_edits = Some(vec![tower_lsp_server::ls_types::TextEdit {
+            range: Default::default(),
+            new_text: "import\n".to_string(),
+        }]);
+        let mut item = CompletionItem {
+            label: "x".to_string(),
+            data: Some(json!({"resolve_id": 99})),
+            ..Default::default()
+        };
+        re_envelope_item(&mut item, &envelope);
+        let back = extract_envelope(&item).expect("re-enveloped");
+        assert_eq!(
+            back.written_additional_text_edits,
+            envelope.written_additional_text_edits
+        );
     }
 
     #[cfg(unix)]
@@ -1178,7 +1199,7 @@ mod tests {
             let side_effect_lock = Arc::clone(&side_effect_lock);
             let host_uri = uri.clone();
             let language_id = envelope.injection_language.clone();
-            let text = Arc::from(text);
+            let text = RequestText::detached(text);
             async move {
                 CompletionResolveDocument {
                     host_uri,

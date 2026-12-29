@@ -133,6 +133,14 @@ where
         ctx.resolved.virtual_content.as_str(),
         ctx.superseded.clone(),
     );
+    // Line prefixes are read where the host's lines hold the region's text:
+    // in the virtual document, not in the prepared one sent downstream, whose
+    // lines the peer may have rewritten (a dedented block matches no host
+    // line, and every prefix would go unknown).
+    let region_text: Arc<str> = match &ctx.prepared {
+        Some(map) => map.virtual_text().into(),
+        None => virtual_content.text_arc(),
+    };
     for config in selected {
         let server_name = config.server_name.clone();
         let task = FanOutTask {
@@ -150,7 +158,7 @@ where
                 .with_host_text(
                     &ctx.host_text,
                     ctx.resolved.region.byte_range.clone(),
-                    virtual_content.text_arc(),
+                    Arc::clone(&region_text),
                 );
                 match &ctx.prepared {
                     Some(map) => offset.with_prepared(std::sync::Arc::clone(map)),
@@ -244,5 +252,122 @@ mod tests {
         let entries = vec![server("ghost"), server("alpha")];
         let result = select_servers(&configs, &entries);
         assert_eq!(names(&result), &["alpha"]);
+    }
+
+    /// The offset a task gets for the region of `host_text` behind `> `
+    /// whose content is sent downstream as `sent`.
+    async fn task_offset(
+        host_text: &str,
+        sent: &str,
+        prepared: Option<Arc<crate::lsp::bridge::PreparedMap>>,
+    ) -> RegionOffset {
+        let start = host_text.find("  a").unwrap();
+        let end = host_text.rfind("> ```").unwrap() + "> ".len();
+        let ctx = DocumentRequestContext {
+            superseded: crate::cancel::CancelToken::default(),
+            prepared,
+            uri: url::Url::parse("file:///test.md").unwrap(),
+            resolved: crate::language::injection::ResolvedInjection {
+                region: crate::language::injection::CacheableInjectionRegion {
+                    language: "lua".to_string(),
+                    byte_range: start..end,
+                    line_range: 1..3,
+                    start_column: 2,
+                    region_id: "region-0".to_string(),
+                    content_hash: 0,
+                },
+                injection_language: "lua".to_string(),
+                virtual_content: sent.to_string(),
+                line_column_offsets: vec![2, 2, 0],
+                contiguous: true,
+                gaps: Default::default(),
+            },
+            host_text: host_text.into(),
+            region_end: None,
+            configs: Vec::new(),
+            upstream_request_id: None,
+            priorities: vec!["*".to_string()],
+            strategy: crate::config::settings::AggregationStrategy::Preferred,
+            max_fan_out: None,
+            client_progress_token: None,
+        };
+        let mut join_set = fan_out(
+            &ctx,
+            Arc::new(LanguageServerPool::new()),
+            |task| async move { Ok(task.offset) },
+            &[make_config("alpha")],
+            None,
+        );
+        let tagged = join_set.join_next().await.unwrap().unwrap();
+        tagged.value.unwrap()
+    }
+
+    /// An edit adding a line at `position` of the document the server holds,
+    /// placed in the host through `offset`: the new texts it ends up with.
+    fn place_an_added_line(
+        offset: &RegionOffset,
+        virtual_content: &str,
+        position: (u32, u32),
+    ) -> Result<Vec<String>, crate::lsp::bridge::RegionEditRefusal> {
+        let host_uri =
+            crate::lsp::lsp_impl::url_to_uri(&url::Url::parse("file:///test.md").unwrap()).unwrap();
+        let virtual_uri = crate::lsp::bridge::VirtualDocumentUri::new(&host_uri, "lua", "region-0")
+            .to_uri_string();
+        let at = serde_json::json!({"line": position.0, "character": position.1});
+        let mut edit: tower_lsp_server::ls_types::WorkspaceEdit =
+            serde_json::from_value(serde_json::json!({ "changes": {
+                virtual_uri.clone(): [{ "range": {"start": at, "end": at}, "newText": "\nc" }]
+            } }))
+            .unwrap();
+        crate::lsp::bridge::transform_workspace_edit_into_region(
+            &mut edit,
+            &virtual_uri,
+            &host_uri,
+            offset,
+            crate::lsp::bridge::region_host_end(virtual_content, offset),
+        )?;
+        Ok(edit.changes.unwrap()[&host_uri]
+            .iter()
+            .map(|e| e.new_text.clone())
+            .collect())
+    }
+
+    /// A dedented block behind `> ` is sent as text no host line holds; its
+    /// tasks still know the prefixes the host gives the region's lines, as
+    /// those of a block sent as it is do, so a line added to it gets `> `.
+    #[tokio::test]
+    async fn a_prepared_documents_tasks_know_the_hosts_line_prefixes() {
+        use crate::lsp::bridge::{VirtualLayout, apply_prepare_result};
+        let host_text = "> ```lua\n>   a\n>   b\n> ```\n";
+        let virtual_content = "  a\n  b\n";
+        let dedent = serde_json::from_value(serde_json::json!({"segments": [{
+            "type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""},
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": ""}
+            ]
+        }]}))
+        .unwrap();
+        let prepared = apply_prepare_result(
+            virtual_content,
+            &VirtualLayout::single(virtual_content),
+            Some(dedent),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "a\nb\n");
+
+        let as_is = task_offset(host_text, virtual_content, None).await;
+        let as_is = place_an_added_line(&as_is, virtual_content, (1, 3));
+        assert!(
+            as_is
+                .as_ref()
+                .is_ok_and(|texts| texts[0].starts_with("\n> ")),
+            "{as_is:?}"
+        );
+        let dedented =
+            task_offset(host_text, &prepared.text, Some(Arc::clone(&prepared.map))).await;
+        assert_eq!(
+            place_an_added_line(&dedented, virtual_content, (1, 1)),
+            as_is
+        );
     }
 }

@@ -2727,6 +2727,7 @@ mod tests {
                 contiguous: true,
                 gaps: Default::default(),
             },
+            host_text: "a\n".into(),
             region_end: None,
             configs: Vec::new(),
             upstream_request_id: None,
