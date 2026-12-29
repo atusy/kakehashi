@@ -1,6 +1,6 @@
 [package]
 name = "kakehashi"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 # Tracks the latest stable toolchain (the Nix dev shell and CI both build with
 # it). Declared so an older toolchain fails with a clear MSRV message instead of
