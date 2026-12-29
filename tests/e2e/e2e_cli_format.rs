@@ -898,6 +898,34 @@ languages = ["lua"]
 }
 
 #[test]
+fn e2e_format_counts_a_failed_prepare_peer_whose_span_a_later_pipeline_answers_unplaceably() {
+    // The step answers, but adds a line to a fence whose lines of text
+    // stand behind different markers (`> ` and `>`): the added line's
+    // prefix is not known, so the answer is dropped. The span is left
+    // without an answer, so its peer's failure counts, and the run exits 2.
+    let markdown = "> ```lua\n> print('FAIL')\n>b\n>\n> ```\n";
+    let (output, ws) = format_after_a_failed_prepare_alternative(
+        markdown,
+        r#"[languages.markdown.bridge.lua.aggregation."textDocument/formatting"]
+strategy = "concatenated"
+priorities = ["mock-append"]
+
+[languageServers.mock-append]
+cmd = ['{bin}', 'append']
+languages = ["lua"]
+"#,
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a span whose pipeline answer cannot be placed must count its \
+         peer's failure; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read(ws.path(), "doc.md"), markdown);
+}
+
+#[test]
 fn e2e_format_does_not_count_a_failed_prepare_peer_whose_span_a_later_pipeline_finds_formatted() {
     // The pipeline's step answers, but the span is already formatted, so
     // it changes nothing: an answer all the same, and the run exits 0.

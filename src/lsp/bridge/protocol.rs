@@ -40,6 +40,7 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use line_prefixes::region_line_prefixes;
 #[cfg(test)]
 pub(crate) use prepare::AnswerOrigin;
 pub(crate) use prepare::{

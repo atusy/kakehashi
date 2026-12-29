@@ -98,6 +98,7 @@ pub(crate) use protocol::host_position_within_region_bounds;
 pub(crate) use protocol::host_range_selects_nothing;
 pub(crate) use protocol::location_link_to_location;
 pub(crate) use protocol::region_host_end;
+pub(crate) use protocol::region_line_prefixes;
 pub(crate) use protocol::region_replacement;
 pub(crate) use protocol::strip_bridge_local_versions;
 pub(crate) use protocol::transform_workspace_edit_into_region;

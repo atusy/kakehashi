@@ -1740,34 +1740,30 @@ async fn dispatch_concatenated_formatting(
     if cancelled {
         return None;
     }
-    // A step's answer the map refuses is no answer for the span: an earlier
-    // alternative's failure still counts beside its own.
+    // A step's answer the map refuses, or the host cannot take, is no answer
+    // for the span: an earlier alternative's failure still counts beside it.
     let mut refused = false;
     let edits = final_text.and_then(|final_text| {
         if offset.prepared().is_some() {
-            // The prefixes are per host line: counted over the virtual
+            // The prefixes are per host line, read over the virtual
             // document, which a prepared one may have more lines of than its
             // prepared text (edge blank lines deleted).
-            let virtual_line_count = lsp_line_count(
+            let host_line_prefixes = crate::lsp::bridge::region_line_prefixes(
+                &region_ctx.host_text,
+                region_ctx.resolved.region.byte_range.clone(),
                 region_ctx
                     .prepared
                     .as_deref()
                     .map_or(&region_ctx.resolved.virtual_content, |map| {
                         map.virtual_text()
                     }),
-            );
-            let host_line_prefixes = extract_host_line_prefixes(
-                &crate::text::PositionMapper::new(&region_ctx.host_text),
-                &region_ctx.host_text,
-                region_ctx.resolved.region.line_range.start,
                 &region_ctx.resolved.line_column_offsets,
-                virtual_line_count,
             );
             return prepared_pipeline_edits(
                 &region_ctx.resolved.virtual_content,
                 &final_text,
                 &offset,
-                &host_line_prefixes,
+                host_line_prefixes.as_deref(),
                 &region_ctx.uri,
                 &prepared_failure_sink,
             )
@@ -1779,6 +1775,7 @@ async fn dispatch_concatenated_formatting(
         match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text) {
             Ok(edit) => edit.map(|edit| vec![edit]),
             Err(_) => {
+                refused = true;
                 log::warn!(
                     target: "kakehashi::formatting",
                     "dropped the concatenated formatting of the {} region at line {} of {}: \
@@ -2010,77 +2007,28 @@ fn whole_text_range(text: &str) -> Option<Range> {
     })
 }
 
-/// Extract the host-text prefix of every line of an injection region.
-///
-/// `prefixes[i]` is the host text that precedes the region's content on
-/// virtual line `i` — the blockquote `> ` markers and/or indentation that the
-/// injection extraction stripped. `line_column_offsets` carries the UTF-16
-/// column where content starts on each line (`ResolvedInjection`
-/// semantics: a single-entry list means only line 0 is offset; missing
-/// entries default to column 0, i.e. no prefix).
-///
-/// An unresolvable position (stale offsets racing a host edit) degrades to an
-/// empty prefix for that line rather than failing the whole region — the same
-/// saturating posture the position translation code takes.
-///
-/// `mapper` must be built over the same `host_text`. Only a prepared region's
-/// pipeline result reads them (see [`prepared_pipeline_edits`]); every other
-/// one is placed by `region_replacement`.
-fn extract_host_line_prefixes(
-    mapper: &crate::text::PositionMapper,
-    host_text: &str,
-    region_start_line: u32,
-    line_column_offsets: &[u32],
-    virtual_line_count: usize,
-) -> Vec<String> {
-    (0..virtual_line_count)
-        .map(|i| {
-            let column = line_column_offsets.get(i).copied().unwrap_or(0);
-            if column == 0 {
-                return String::new();
-            }
-            let Some(line) = u32::try_from(i)
-                .ok()
-                .and_then(|i| region_start_line.checked_add(i))
-            else {
-                return String::new();
-            };
-            let start = mapper.position_to_byte(Position { line, character: 0 });
-            let end = mapper.position_to_byte(Position {
-                line,
-                character: column,
-            });
-            // `get` instead of indexing: the offsets come from the same
-            // snapshot so they always land on char boundaries, but if that
-            // invariant were ever violated, degrading to "no prefix" beats
-            // both a panic and a fabricated misaligned prefix.
-            match (start, end) {
-                (Some(start), Some(end)) if start <= end => host_text
-                    .get(start..end)
-                    .map(str::to_string)
-                    .unwrap_or_default(),
-                _ => String::new(),
-            }
-        })
-        .collect()
-}
-
 /// The edits a concatenated pipeline's result over a prepared document makes
 /// to the host: the result keeps the prepared text's edge layout, then goes
 /// back through the prepared map as one formatting answer, which restores
 /// the indentation the peer removed and keeps the host text it hid. Host
 /// line prefixes are not re-applied on this path: a prefixed region fails
-/// closed, as does a result the map refuses: both count as request errors
-/// and are [`Refused`]. `Ok(None)` when the result changes nothing.
+/// closed, as do a region whose lines are not the host's
+/// (`host_line_prefixes` is `None`, see
+/// [`crate::lsp::bridge::region_line_prefixes`]) and a result the map
+/// refuses: each counts as a request error and is [`Refused`]. `Ok(None)`
+/// when the result changes nothing.
 fn prepared_pipeline_edits(
     prepared: &str,
     final_text: &str,
     offset: &RegionOffset,
-    host_line_prefixes: &[String],
+    host_line_prefixes: Option<&[String]>,
     uri: &url::Url,
     failure_sink: &RequestErrorSink,
 ) -> std::result::Result<Option<Vec<TextEdit>>, Refused> {
-    let opens_after_a_delimiter = opens_after_a_delimiter(offset, host_line_prefixes);
+    // As `region_replacement` reads a region it cannot read: its leading
+    // line break is layout.
+    let opens_after_a_delimiter =
+        host_line_prefixes.is_none_or(|prefixes| opens_after_a_delimiter(offset, prefixes));
     let restored = crate::text::edge_layout::restore_edge_layout(
         prepared,
         final_text,
@@ -2089,6 +2037,15 @@ fn prepared_pipeline_edits(
     if restored == prepared {
         return Ok(None);
     }
+    let Some(host_line_prefixes) = host_line_prefixes else {
+        log::warn!(
+            target: "kakehashi::formatting",
+            "concatenated formatting result for {} dropped: the region's lines are not the host's, whose text left out of them would be overwritten",
+            uri
+        );
+        count_request_errors(failure_sink, 1);
+        return Err(Refused);
+    };
     let prefixed = host_line_prefixes
         .iter()
         .skip(usize::from(opens_after_a_delimiter))
@@ -2142,19 +2099,6 @@ fn opens_after_a_delimiter(offset: &RegionOffset, host_line_prefixes: &[String])
         && host_line_prefixes
             .first()
             .is_some_and(|text| text.chars().any(|c| !(c == '>' || c.is_whitespace())))
-}
-
-/// The number of LSP lines in `text` (1 for empty text): one more than its
-/// line ends (LF, CRLF, or a lone CR), counted without collecting.
-fn lsp_line_count(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    1 + bytes
-        .iter()
-        .enumerate()
-        .filter(|&(index, &byte)| {
-            byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
-        })
-        .count()
 }
 
 /// Sort `edits` in place by `range.start` (line, then character).
@@ -2632,10 +2576,16 @@ mod tests {
         assert_eq!(prepared, "a; b\n");
         let uri = url::Url::parse("file:///doc.md").unwrap();
         let failures_sink = sink();
-        let edits =
-            prepared_pipeline_edits(&prepared, "a\nb\n", &offset, &[], &uri, &failures_sink)
-                .unwrap()
-                .unwrap();
+        let edits = prepared_pipeline_edits(
+            &prepared,
+            "a\nb\n",
+            &offset,
+            Some(&[]),
+            &uri,
+            &failures_sink,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             crate::text::edit::apply_text_edits(virtual_text, &edits),
             "  a\n  b\n"
@@ -2643,7 +2593,14 @@ mod tests {
         assert_eq!(failures(&failures_sink), 0);
         // A result changing nothing is no edit and no failure.
         assert_eq!(
-            prepared_pipeline_edits(&prepared, &prepared, &offset, &[], &uri, &failures_sink),
+            prepared_pipeline_edits(
+                &prepared,
+                &prepared,
+                &offset,
+                Some(&[]),
+                &uri,
+                &failures_sink
+            ),
             Ok(None)
         );
         assert_eq!(failures(&failures_sink), 0);
@@ -2664,7 +2621,7 @@ mod tests {
             &prepared,
             "{\n  \"a\": 1\n}",
             &offset,
-            &prefixes,
+            Some(&prefixes),
             &uri,
             &sink(),
         )
@@ -2688,7 +2645,7 @@ mod tests {
                 &prepared,
                 "A\nB\n",
                 &offset,
-                &prefixes,
+                Some(&prefixes),
                 &uri,
                 &failures_sink
             ),
@@ -2698,7 +2655,14 @@ mod tests {
         // A line created where the removed indents differ: refused.
         let (offset, prepared) = prepared_region("  a\n    b\n", &[2, 4]);
         assert_eq!(
-            prepared_pipeline_edits(&prepared, "a\nb\nc\n", &offset, &[], &uri, &failures_sink),
+            prepared_pipeline_edits(
+                &prepared,
+                "a\nb\nc\n",
+                &offset,
+                Some(&[]),
+                &uri,
+                &failures_sink
+            ),
             Err(Refused)
         );
         assert_eq!(failures(&failures_sink), 2);
@@ -2712,13 +2676,69 @@ mod tests {
                 &prepared,
                 "a\nb\n",
                 &offset,
-                &prefixes,
+                Some(&prefixes),
                 &uri,
                 &failures_sink
             ),
             Err(Refused)
         );
         assert_eq!(failures(&failures_sink), 3);
+    }
+
+    #[test]
+    fn a_prepared_pipeline_result_leaves_host_text_out_of_the_region_alone() {
+        // A Make recipe's line with an expansion in its middle, which the
+        // query leaves out: the region's text is not the host's line, and an
+        // edit placed at a column of it would overwrite the expansion.
+        let host = "  x  $(T) y";
+        let virtual_text = "  x   y";
+        let (offset, prepared) = prepared_region(virtual_text, &[2]);
+        assert_eq!(prepared, "x   y");
+        let uri = url::Url::parse("file:///Makefile").unwrap();
+        let prefixes =
+            crate::lsp::bridge::region_line_prefixes(host, 0..host.len(), virtual_text, &[0]);
+        let failures_sink = sink();
+        assert_eq!(
+            prepared_pipeline_edits(
+                &prepared,
+                "x   Y",
+                &offset,
+                prefixes.as_deref(),
+                &uri,
+                &failures_sink
+            ),
+            Err(Refused)
+        );
+        assert_eq!(failures(&failures_sink), 1);
+        // A result changing nothing is no edit and no failure there either.
+        assert_eq!(
+            prepared_pipeline_edits(
+                &prepared,
+                &prepared,
+                &offset,
+                prefixes.as_deref(),
+                &uri,
+                &failures_sink
+            ),
+            Ok(None)
+        );
+        assert_eq!(failures(&failures_sink), 1);
+        // The host's own line, dedented by the peer, takes the result.
+        let host = "  x   y";
+        let prefixes =
+            crate::lsp::bridge::region_line_prefixes(host, 0..host.len(), virtual_text, &[0]);
+        let edits = prepared_pipeline_edits(
+            &prepared,
+            "x   Y",
+            &offset,
+            prefixes.as_deref(),
+            &uri,
+            &failures_sink,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(crate::text::edit::apply_text_edits(host, &edits), "  x   Y");
+        assert_eq!(failures(&failures_sink), 1);
     }
 
     #[test]
