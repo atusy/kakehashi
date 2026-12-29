@@ -12,7 +12,7 @@ use std::io;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
-use tower_lsp_server::ls_types::{Hover, HoverContents, Position, Range};
+use tower_lsp_server::ls_types::{Hover, HoverContents, MarkedString, Position, Range};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
@@ -91,6 +91,33 @@ fn build_hover_request(
     )
 }
 
+/// A [`Hover`] decoded so that an array of `contents` stays an array.
+///
+/// `HoverContents` tries a scalar first, and serde reads a two-string
+/// sequence as the fields of a `LanguageString`, so arrays are decoded
+/// before the scalar and markup forms are tried.
+struct WireHover(Hover);
+
+impl<'de> serde::Deserialize<'de> for WireHover {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            contents: serde_json::Value,
+            range: Option<Range>,
+        }
+        let Raw { contents, range } = Raw::deserialize(deserializer)?;
+        let contents = if contents.is_array() {
+            Vec::<MarkedString>::deserialize(contents).map(HoverContents::Array)
+        } else {
+            HoverContents::deserialize(contents)
+        }
+        .map_err(D::Error::custom)?;
+        Ok(Self(Hover { contents, range }))
+    }
+}
+
 /// Parse a JSON-RPC hover response and transform coordinates to host document space.
 ///
 /// Deserializes into `Option<Hover>` (not a modified JSON envelope) with
@@ -108,20 +135,7 @@ fn transform_hover_response_to_host(
         return None;
     }
 
-    // `HoverContents` tries a scalar first. Serde can read a two-string
-    // sequence as a LanguageString struct, so disambiguate arrays first.
-    #[derive(serde::Deserialize)]
-    struct WireHover {
-        contents: serde_json::Value,
-        range: Option<Range>,
-    }
-    let WireHover { contents, range } = serde_json::from_value(result).ok()?;
-    let contents = if contents.is_array() {
-        HoverContents::Array(serde_json::from_value(contents).ok()?)
-    } else {
-        serde_json::from_value(contents).ok()?
-    };
-    let mut hover = Hover { contents, range };
+    let WireHover(mut hover) = serde_json::from_value(result).ok()?;
 
     // Transform range if present
     if let Some(range) = &mut hover.range {
@@ -136,7 +150,7 @@ mod tests {
     use super::super::test_helpers::*;
     use super::*;
     use rstest::rstest;
-    use tower_lsp_server::ls_types::{LanguageString, MarkedString};
+    use tower_lsp_server::ls_types::LanguageString;
 
     // ==========================================================================
     // Hover request tests
