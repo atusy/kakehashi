@@ -538,6 +538,7 @@ impl LanguageServerPool {
                 offset: &offset,
                 text: virtual_content,
                 incarnation: Some(revision.incarnation),
+                held_generation,
             };
             self.eager_resolve_lazy_actions(&handle, &region, &mut actions, upstream_request_id)
                 .await;
@@ -987,6 +988,10 @@ impl LanguageServerPool {
             offset: &offset,
             text: &text,
             incarnation: envelope.incarnation,
+            // The text the action was listed on, still at the reply: the
+            // one its map was read for, not one a reopen sent after the
+            // read (the text as is, recorded through the same map).
+            held_generation: held_map.as_ref().and(envelope.held_generation),
         };
         let Some(resolved) = self
             .send_virtual_code_action_resolve(&handle, &region, outgoing, upstream_id)
@@ -1188,6 +1193,10 @@ struct ResolveRegion<'a> {
     offset: &'a RegionOffset,
     text: &'a RequestText,
     incarnation: Option<u64>,
+    /// The generation of the text the resolve must be answered on, when it
+    /// is one prepared (see [`CodeActionEnvelope::held_generation`]): held
+    /// still as the reply arrives, nothing recorded for the document since.
+    held_generation: Option<u64>,
 }
 
 impl LanguageServerPool {
@@ -1251,6 +1260,7 @@ impl LanguageServerPool {
         action: CodeAction,
         upstream_id: Option<UpstreamId>,
     ) -> Option<CodeAction> {
+        let listed_generation = region.held_generation;
         let resolved = self
             .execute_bridge_request_observed(
                 Arc::clone(handle),
@@ -1270,10 +1280,18 @@ impl LanguageServerPool {
                     // another text was recorded for the document (a prepared
                     // one, once its pair gained a peer, then the text as is
                     // again) is not in the coordinates of `region`'s offset.
+                    //
+                    // One for a prepared text: on that very text, the one
+                    // the action was listed on, as generations only grow.
+                    // A text recorded before the send (a reopen's) is
+                    // older than the receipt yet not that one.
                     let recorded_since = self.prepares()
                         && self
                             .held_text(&ctx.virtual_uri_string, &ctx.receipt.connection)
-                            .is_none_or(|held| held.generation > ctx.receipt.sent_by);
+                            .is_none_or(|held| match listed_generation {
+                                Some(listed) => held.generation != listed,
+                                None => held.generation > ctx.receipt.sent_by,
+                            });
                     if recorded_since {
                         return None;
                     }
@@ -2251,6 +2269,7 @@ mod tests {
                             offset: &RegionOffset::new(0, 0),
                             text: &RequestText::detached("  a"),
                             incarnation: Some(1),
+                            held_generation: None,
                         },
                         CodeAction {
                             title: "lazy".into(),
@@ -2346,6 +2365,7 @@ mod tests {
                     offset: &RegionOffset::new(0, 0),
                     text: &RequestText::detached("  a"),
                     incarnation: Some(1),
+                    held_generation: None,
                 },
                 CodeAction {
                     title: "lazy".into(),
@@ -2356,6 +2376,124 @@ mod tests {
             .await;
 
         assert!(resolved.is_none());
+    }
+
+    /// A resolve for a prepared action is answered only on the very text
+    /// the action was listed on. Its document closed and opened again
+    /// before the send, the open records the text as is through the map
+    /// that was read for the listed text, ahead of the resolve: the reply
+    /// is dropped, though nothing was recorded after it was queued.
+    #[tokio::test]
+    async fn a_prepared_resolve_sent_behind_a_reopen_of_its_document_is_dropped() {
+        use crate::lsp::bridge::pool::SentText;
+        use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
+        let region_id = "01JPMQ8ZYYQA1W3AVPW4JDRZFR";
+        // Whether the document was closed, to be opened again by the
+        // resolve, after the action was listed.
+        for reopened in [false, true] {
+            let pool = Arc::new(LanguageServerPool::preparing());
+            let key = ConnectionKey::for_server("ruff");
+            let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+            pool.insert_connection(Arc::clone(&handle)).await;
+            let host = Url::parse("file:///test.md").unwrap();
+            pool.open_host_incarnation(&host, 1).await;
+            let virtual_uri = VirtualDocumentUri::new(
+                &crate::lsp::lsp_impl::url_to_uri(&host).unwrap(),
+                "lua",
+                region_id,
+            );
+            if !reopened {
+                pool.register_opened_document(&host, &virtual_uri, &key)
+                    .await;
+            }
+            let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+            ]}]}))
+            .unwrap();
+            let listed =
+                apply_prepare_result("  a", &VirtualLayout::single("  a"), Some(answer)).unwrap();
+            pool.record_sent_for_test(
+                &virtual_uri,
+                &key,
+                SentText {
+                    text: &listed.text,
+                    map: Some(&listed.map),
+                },
+            );
+            let listed_generation = pool
+                .held_text(&virtual_uri.to_uri_string(), &key)
+                .unwrap()
+                .generation;
+            let upstream_id = UpstreamId::Number(81);
+            let request = {
+                let pool = Arc::clone(&pool);
+                let handle = Arc::clone(&handle);
+                let upstream_id = upstream_id.clone();
+                let host = host.clone();
+                let map = Arc::clone(&listed.map);
+                tokio::spawn(async move {
+                    pool.send_virtual_code_action_resolve(
+                        &handle,
+                        &ResolveRegion {
+                            host_uri: &host,
+                            injection_language: "lua",
+                            region_id,
+                            // As the resolve reads its region: the text as
+                            // is, through the map read for the listed text.
+                            offset: &RegionOffset::new(0, 0).with_prepared(map),
+                            text: &RequestText::detached("  a"),
+                            incarnation: Some(1),
+                            held_generation: Some(listed_generation),
+                        },
+                        CodeAction {
+                            title: "lazy".into(),
+                            ..Default::default()
+                        },
+                        Some(upstream_id),
+                    )
+                    .await
+                })
+            };
+            let downstream_id = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(id) = handle
+                        .router()
+                        .lookup_downstream_ids(&upstream_id)
+                        .into_iter()
+                        .next()
+                    {
+                        break id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resolve request must be admitted");
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !handle.router().is_sent(downstream_id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resolve request must be sent");
+            assert_eq!(
+                pool.held_text(&virtual_uri.to_uri_string(), &key)
+                    .map(|held| held.generation)
+                    != Some(listed_generation),
+                reopened,
+                "a text recorded before the send only by the reopen"
+            );
+            let _ = handle.router().route(json!({
+                "jsonrpc": "2.0",
+                "id": downstream_id.as_i64(),
+                "result": { "title": "resolved" }
+            }));
+            assert_eq!(
+                request.await.unwrap().is_some(),
+                !reopened,
+                "document reopened before the resolve was sent: {reopened}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2381,6 +2519,7 @@ mod tests {
                         offset: &RegionOffset::new(0, 0),
                         text: &RequestText::detached("local x = 1"),
                         incarnation: Some(1),
+                        held_generation: None,
                     },
                     CodeAction {
                         title: "old".into(),
