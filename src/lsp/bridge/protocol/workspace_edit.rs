@@ -95,7 +95,7 @@ pub(crate) fn transform_workspace_edit_into_region(
             place_text_edits_in_region(edits, offset, region_end).err()
         } else if !edits
             .iter()
-            .all(|e| text_edit_within_region(e, offset, region_end))
+            .all(|e| range_within_region(&e.range, offset, region_end))
         {
             Some(RegionEditRefusal::OutsideRegion)
         } else if !edits
@@ -381,21 +381,22 @@ fn workspace_edit_within_region(
     region_end: Position,
 ) -> bool {
     host_uri_text_edits_all(edit, host_uri, |e| {
-        text_edit_within_region(e, offset, region_end)
+        range_within_region(&e.range, offset, region_end)
     })
 }
 
-/// Whether a single already-host-translated text edit stays inside the region
-/// (see [`workspace_edit_within_region`]). Response transforms use this to
+/// Whether a single already-host-translated range — a text edit's, or one
+/// the editor replaces itself — stays inside the region (see
+/// [`workspace_edit_within_region`]). Response transforms use this to
 /// reject a downstream range that — via a stale/malformed virtual range —
 /// lands past the region's content end (the closing fence, or the rest of an
 /// inline region's host line), which range translation alone cannot prevent.
-fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Position) -> bool {
+fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Position) -> bool {
     // A REVERSED range (start after end) is malformed; some clients would
     // normalize it by swapping, turning it into an edit the checks below (and
     // the prefix/boundary rules, which assume start <= end) never inspected —
     // reject it outright.
-    if position_after(e.range.start, e.range.end) {
+    if position_after(range.start, range.end) {
         return false;
     }
     // A host position is in-region iff it's at/after the region's start line, at
@@ -406,7 +407,7 @@ fn text_edit_within_region(e: &TextEdit, offset: &RegionOffset, region_end: Posi
             p.character >= offset.column_for_line(virtual_line) && !position_after(p, region_end)
         }
     };
-    in_region(e.range.start) && in_region(e.range.end)
+    in_region(range.start) && in_region(range.end)
 }
 
 /// Combined per-edit safety check for response transforms: an
@@ -428,7 +429,7 @@ pub(crate) fn text_edit_safe_in_region(
     offset: &RegionOffset,
     region_end: Position,
 ) -> bool {
-    text_edit_within_region(e, offset, region_end)
+    range_within_region(&e.range, offset, region_end)
         && text_edit_preserves_line_prefixes(e, offset, region_end)
 }
 
@@ -440,7 +441,7 @@ pub(crate) enum RegionEditRefusal {
     /// A file operation (create/rename/delete) references a virtual URI.
     VirtualFileOperation,
     /// An edit of the host document reaches outside the injection region
-    /// ([`text_edit_within_region`]).
+    /// ([`range_within_region`]).
     OutsideRegion,
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the
@@ -491,7 +492,7 @@ pub(crate) fn place_text_edits_in_region<'a>(
     // and that prefix without it.
     let mut empty_first_lines = Vec::new();
     for e in edits {
-        if !text_edit_within_region(e, offset, region_end) {
+        if !range_within_region(&e.range, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
         }
         let (start, end) = (e.range.start, e.range.end);
