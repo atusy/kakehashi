@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 
 use tower_lsp_server::ls_types::{
-    AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Position, ResourceOp,
-    TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
+    AnnotatedTextEdit, DocumentChangeOperation, DocumentChanges, OneOf, Position, Range,
+    ResourceOp, TextDocumentEdit, TextEdit, Uri, WorkspaceEdit,
 };
 
 use super::line_prefixes::LinePrefixes;
@@ -883,49 +883,66 @@ fn text_edit_preserves_line_prefixes(
     if columns.iter().all(|&column| column == 0) {
         return true;
     }
-    let content_prefixed = columns.len() > 1;
-    let boundary_at = |host_line: u32| {
-        content_prefixed && region_end.character == 0 && host_line >= region_end.line
-    };
-    let prefix_at = |host_line: u32| {
-        boundary_at(host_line)
-            || host_line
-                .checked_sub(offset.line())
-                .is_some_and(|v| offset.column_for_line(v) > 0)
-    };
-    {
-        let (start, end) = (e.range.start, e.range.end);
-        // The boundary row's real prefix is unrecorded (0), so the per-line
-        // floor can't protect it: even a same-line, no-newline insertion at
-        // (fence, 0) lands before the `> `. Reject anything touching it.
-        let touches_boundary = boundary_at(start.line) || boundary_at(end.line);
-        // end.line at character 0 still counts as spanned — deliberately
-        // conservative (REJECT, never clamp): deleting up to (end, 0) removes
-        // the previous line's newline and merges the prefixed line upward.
-        //
-        // The scan is CLAMPED to the explicit per-line array: every line past
-        // it classifies via `boundary_at`, which is monotone in the line
-        // number, so the range's largest line (`end.line`) decides for all of
-        // them — the scan is O(columns.len()), never O(end.line), even for a
-        // malformed edit claiming a huge range.
-        let last_explicit = offset
-            .line()
-            .saturating_add((columns.len() as u32).saturating_sub(1));
-        let spans_prefixed_line = end.line > start.line
-            && ((start.line.saturating_add(1)..=end.line.min(last_explicit)).any(prefix_at)
-                || boundary_at(end.line));
-        // Single-element MULTI-LINE regions are exempt from the newline check:
-        // later lines are designed unprefixed and line 0's region content runs
-        // to end-of-line, so an inserted newline splits nothing. For a
-        // SINGLE-LINE region (region end on the start line — e.g. inline code)
-        // the host line continues past the region and a newline would split
-        // it, so line 0's offset still rejects there.
-        let newline_splits_nothing = columns.len() == 1 && region_end.line > offset.line();
-        let inserts_unprefixed_line = !newline_splits_nothing
-            && (e.new_text.contains('\n') || e.new_text.contains('\r'))
-            && (prefix_at(start.line) || prefix_at(start.line.saturating_add(1)));
-        !touches_boundary && !spans_prefixed_line && !inserts_unprefixed_line
+    if range_crosses_line_prefixes(&e.range, offset, region_end) {
+        return false;
     }
+    let start = e.range.start;
+    let prefix_at = |host_line: u32| host_line_has_prefix(host_line, offset, region_end);
+    // Single-element MULTI-LINE regions are exempt from the newline check:
+    // later lines are designed unprefixed and line 0's region content runs
+    // to end-of-line, so an inserted newline splits nothing. For a
+    // SINGLE-LINE region (region end on the start line — e.g. inline code)
+    // the host line continues past the region and a newline would split
+    // it, so line 0's offset still rejects there.
+    let newline_splits_nothing = columns.len() == 1 && region_end.line > offset.line();
+    let inserts_unprefixed_line = !newline_splits_nothing
+        && (e.new_text.contains('\n') || e.new_text.contains('\r'))
+        && (prefix_at(start.line) || prefix_at(start.line.saturating_add(1)));
+    !inserts_unprefixed_line
+}
+
+/// A range to replace (including a linked edit or a rename) must not
+/// consume host prefixes. The translated start is already *after* its own
+/// prefix, but every following line through the end counts, even when the
+/// virtual range ends at column zero. Never clamp an unsafe range.
+pub(crate) fn range_crosses_line_prefixes(
+    range: &Range,
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
+    let columns = offset.columns();
+    let (start, end) = (range.start.line, range.end.line);
+    // The closing fence's actual prefix isn't in `columns`. Protect that
+    // row even for same-line edits, but only in a prefixed region.
+    if host_line_is_boundary(start, offset, region_end)
+        || host_line_is_boundary(end, offset, region_end)
+    {
+        return columns.iter().any(|&column| column != 0);
+    }
+    // Bound the scan by the explicit offsets, even for a malformed range.
+    let first = start.saturating_add(1).max(offset.line());
+    let last = offset
+        .line()
+        .saturating_add((columns.len() as u32).saturating_sub(1));
+    end > start
+        && (first..=end.min(last)).any(|line| offset.column_for_line(line - offset.line()) > 0)
+}
+
+/// Whether `host_line` is the closing fence's row of a region whose lines
+/// have prefixes, when the region's content ends with a line break: a row
+/// with a prefix the offsets do not record.
+fn host_line_is_boundary(host_line: u32, offset: &RegionOffset, region_end: Position) -> bool {
+    offset.columns().len() > 1 && region_end.character == 0 && host_line >= region_end.line
+}
+
+/// Whether `host_line` has a host prefix ahead of the region's text on it:
+/// a recorded column past 0, or the boundary row
+/// ([`host_line_is_boundary`]).
+fn host_line_has_prefix(host_line: u32, offset: &RegionOffset, region_end: Position) -> bool {
+    host_line_is_boundary(host_line, offset, region_end)
+        || host_line
+            .checked_sub(offset.line())
+            .is_some_and(|v| offset.column_for_line(v) > 0)
 }
 
 /// Whether every text edit targeting `host_uri` (across both the `changes` map

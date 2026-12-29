@@ -17,11 +17,11 @@ use tower_lsp_server::ls_types::{LinkedEditingRanges, Position, TextDocumentPosi
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
-use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
     response_has_jsonrpc_error,
 };
+use super::super::protocol::{range_crosses_line_prefixes, translate_virtual_range_to_host};
 
 impl LanguageServerPool {
     /// Send a linkedEditingRange request and wait for the response.
@@ -69,7 +69,9 @@ impl LanguageServerPool {
             |virtual_uri, request_id| {
                 build_linked_editing_range_request(virtual_uri, host_position, &offset, request_id)
             },
-            |response, ctx| transform_linked_editing_range_response_to_host(response, ctx.offset),
+            |response, ctx| {
+                transform_linked_editing_range_response_to_host(response, ctx.offset, region_end)
+            },
         )
         .await
     }
@@ -108,6 +110,7 @@ fn build_linked_editing_range_request(
 fn transform_linked_editing_range_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
+    region_end: Position,
 ) -> Option<LinkedEditingRanges> {
     if response_has_jsonrpc_error(&response, "textDocument/linkedEditingRange") {
         return None;
@@ -124,6 +127,10 @@ fn transform_linked_editing_range_response_to_host(
 
     for range in &mut linked.ranges {
         translate_virtual_range_to_host(range, offset);
+        // Linked edits must update every occurrence together, never a subset.
+        if range_crosses_line_prefixes(range, offset, region_end) {
+            return None;
+        }
     }
 
     Some(linked)
@@ -189,8 +196,11 @@ mod tests {
             }
         });
 
-        let result =
-            transform_linked_editing_range_response_to_host(response, &RegionOffset::new(10, 0));
+        let result = transform_linked_editing_range_response_to_host(
+            response,
+            &RegionOffset::new(10, 0),
+            TEST_REGION_END,
+        );
 
         let linked = result.expect("Should parse LinkedEditingRanges");
         assert_eq!(linked.ranges.len(), 2);
@@ -218,8 +228,11 @@ mod tests {
             }
         });
 
-        let result =
-            transform_linked_editing_range_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_linked_editing_range_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
 
         let linked = result.expect("Should parse LinkedEditingRanges");
         assert_eq!(linked.ranges[0].start.line, 6);
@@ -233,8 +246,11 @@ mod tests {
     #[case::malformed_result(json!({"jsonrpc": "2.0", "id": 42, "result": "not_an_object"}))]
     #[case::empty_ranges(json!({"jsonrpc": "2.0", "id": 42, "result": {"ranges": []}}))]
     fn linked_editing_range_response_returns_none_for_invalid(#[case] response: serde_json::Value) {
-        let result =
-            transform_linked_editing_range_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_linked_editing_range_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
         assert!(result.is_none());
     }
 
@@ -253,14 +269,43 @@ mod tests {
             }
         });
 
-        let result =
-            transform_linked_editing_range_response_to_host(response, &RegionOffset::new(10, 0));
+        let result = transform_linked_editing_range_response_to_host(
+            response,
+            &RegionOffset::new(10, 0),
+            TEST_REGION_END,
+        );
 
         let linked = result.expect("Should parse LinkedEditingRanges");
         assert_eq!(
             linked.ranges[0].start.line,
             u32::MAX,
             "Should saturate, not panic"
+        );
+    }
+
+    #[test]
+    fn linked_editing_rejects_a_set_crossing_a_prefix() {
+        // The second range ends at column zero, behind the next host prefix.
+        let response = json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": [
+            {"start": {"line":0,"character":0}, "end": {"line":0,"character":2}},
+            {"start": {"line":1,"character":0}, "end": {"line":2,"character":0}}
+        ]}});
+        let offset = RegionOffset::with_per_line_offsets(5, vec![2, 0, 2]);
+        assert!(
+            transform_linked_editing_range_response_to_host(
+                response.clone(),
+                &offset,
+                TEST_REGION_END
+            )
+            .is_none()
+        );
+        let offset = RegionOffset::with_per_line_offsets(5, vec![2, 2, 0]);
+        assert_eq!(
+            transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
+                .unwrap()
+                .ranges
+                .len(),
+            2
         );
     }
 }

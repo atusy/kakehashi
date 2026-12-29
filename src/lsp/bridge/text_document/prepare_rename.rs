@@ -16,11 +16,11 @@ use tower_lsp_server::ls_types::{Position, PrepareRenameResponse, TextDocumentPo
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
-use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
     host_position_within_region_bounds, response_has_jsonrpc_error,
 };
+use super::super::protocol::{range_crosses_line_prefixes, translate_virtual_range_to_host};
 
 impl LanguageServerPool {
     /// Send a prepareRename request and wait for the response.
@@ -82,7 +82,9 @@ impl LanguageServerPool {
             |virtual_uri, request_id| {
                 build_prepare_rename_request(virtual_uri, host_position, &offset, request_id)
             },
-            |response, ctx| transform_prepare_rename_response_to_host(response, ctx.offset),
+            |response, ctx| {
+                transform_prepare_rename_response_to_host(response, ctx.offset, region_end)
+            },
         )
         .await?
     }
@@ -119,6 +121,7 @@ fn build_prepare_rename_request(
 fn transform_prepare_rename_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
+    region_end: Position,
 ) -> io::Result<Option<PrepareRenameResponse>> {
     if response_has_jsonrpc_error(&response, "textDocument/prepareRename") {
         return Ok(None);
@@ -143,11 +146,12 @@ fn transform_prepare_rename_response_to_host(
 
     // Transform range coordinates for variants that contain a Range
     match &mut prepare_rename {
-        PrepareRenameResponse::Range(range) => {
+        PrepareRenameResponse::Range(range)
+        | PrepareRenameResponse::RangeWithPlaceholder { range, .. } => {
             translate_virtual_range_to_host(range, offset);
-        }
-        PrepareRenameResponse::RangeWithPlaceholder { range, .. } => {
-            translate_virtual_range_to_host(range, offset);
+            if range_crosses_line_prefixes(range, offset, region_end) {
+                return Ok(None);
+            }
         }
         PrepareRenameResponse::DefaultBehavior { .. } => {
             // No coordinates to transform
@@ -208,7 +212,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(10, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(10, 0),
+            TEST_REGION_END,
+        );
 
         let result = result
             .expect("Should not fail")
@@ -238,7 +246,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
 
         let result = result
             .expect("Should not fail")
@@ -265,7 +277,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
 
         let result = result
             .expect("Should not fail")
@@ -281,7 +297,11 @@ mod tests {
     #[test]
     fn prepare_rename_response_returns_none_for_null_result() {
         let response = json!({"jsonrpc": "2.0", "id": 42, "result": null});
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
         assert!(result.unwrap().is_none());
     }
 
@@ -296,7 +316,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
 
         assert!(result.unwrap().is_none());
     }
@@ -304,7 +328,11 @@ mod tests {
     #[test]
     fn prepare_rename_response_errors_on_missing_result_success() {
         let response = json!({"jsonrpc": "2.0", "id": 42});
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
         assert!(result.is_err());
     }
 
@@ -321,7 +349,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(5, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(5, 0),
+            TEST_REGION_END,
+        );
 
         assert!(result.is_err());
     }
@@ -337,7 +369,11 @@ mod tests {
             }
         });
 
-        let result = transform_prepare_rename_response_to_host(response, &RegionOffset::new(10, 0));
+        let result = transform_prepare_rename_response_to_host(
+            response,
+            &RegionOffset::new(10, 0),
+            TEST_REGION_END,
+        );
 
         let result = result
             .expect("Should not fail")
@@ -348,6 +384,24 @@ mod tests {
                 assert_eq!(range.end.line, u32::MAX, "Should saturate, not panic");
             }
             _ => panic!("Expected Range variant"),
+        }
+    }
+
+    #[test]
+    fn prepare_rename_rejects_prefixes_in_either_range_form() {
+        let offset = RegionOffset::with_per_line_offsets(5, vec![2, 2, 0]);
+        let range =
+            serde_json::json!({"start": {"line":0,"character":0}, "end": {"line":2,"character":1}});
+        for result in [
+            range.clone(),
+            serde_json::json!({"range":range,"placeholder":"foo"}),
+        ] {
+            let response = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result});
+            assert!(
+                transform_prepare_rename_response_to_host(response, &offset, TEST_REGION_END)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 }
