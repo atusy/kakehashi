@@ -1946,6 +1946,7 @@ mod tests {
             Arc::clone(&server.documents),
             Arc::clone(&server.language),
             Arc::clone(&server.bridge),
+            false,
         );
         let params = || {
             params_with_edit(json!({ "changes": { uri_string.clone(): [{

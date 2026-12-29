@@ -2422,12 +2422,16 @@ mod tests {
                 "edits": wrap
             }]
         }));
-        assert!(transform_workspace_edit_to_host(
-            &mut edit,
-            &virtual_uri,
-            &host_uri,
-            &prepared_offset()
-        ));
+        assert_eq!(
+            transform_workspace_edit_into_region(
+                &mut edit,
+                &virtual_uri,
+                &host_uri,
+                &prepared_offset(),
+                Position::new(12, 0),
+            ),
+            Ok(())
+        );
         let expected = "  if x:\n    def f(a):\n      return a\n";
         let changes = edit.changes.unwrap();
         assert_eq!(changes.len(), 1);
@@ -2548,14 +2552,14 @@ mod tests {
             );
         }
         // Meeting it at its start from inside: kept, beside the mapped edits.
-        for range in [range_json((10, 0), (10, 0))] {
-            let mut edit = with_direct(range.clone());
-            assert!(
-                transform_prepared_edit(&mut edit, &virtual_uri, &host_uri, &prepared_offset()),
-                "{range}"
-            );
-            assert_eq!(edit.changes.unwrap()[&host_uri].len(), 2, "{range}");
-        }
+        let mut edit = with_direct(range_json((10, 0), (10, 0)));
+        assert!(transform_prepared_edit(
+            &mut edit,
+            &virtual_uri,
+            &host_uri,
+            &prepared_offset()
+        ));
+        assert_eq!(edit.changes.unwrap()[&host_uri].len(), 2);
     }
 
     #[test]

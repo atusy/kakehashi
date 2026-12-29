@@ -562,6 +562,8 @@ mod tests {
         .unwrap();
         let offset =
             RegionOffset::with_per_line_offsets(3, vec![2, 2, 0]).with_prepared(prepared.map);
+        // Content on host lines 3-4, the closing fence's row 5.
+        let region_end = Position::new(5, 0);
         let response = |end: (u32, u32)| {
             json!({"jsonrpc": "2.0", "id": 1, "result": {
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.0, "character": end.1}},
@@ -571,13 +573,14 @@ mod tests {
         // In the host it would cover `a\n> b`: the new name would replace
         // the next line's `> ` too.
         assert!(
-            transform_prepare_rename_response_to_host(response((1, 1)), &offset)
+            transform_prepare_rename_response_to_host(response((1, 1)), &offset, region_end)
                 .unwrap()
                 .is_none()
         );
         // Within its line it maps, after the `> `.
         let Some(PrepareRenameResponse::RangeWithPlaceholder { range, .. }) =
-            transform_prepare_rename_response_to_host(response((0, 1)), &offset).unwrap()
+            transform_prepare_rename_response_to_host(response((0, 1)), &offset, region_end)
+                .unwrap()
         else {
             panic!("mapped");
         };

@@ -2095,13 +2095,14 @@ mod tests {
             create_handle_advertising_resolve_methods, devnull_config, wait_for_sent_request,
         };
         use crate::lsp::bridge::protocol::{Revocation, VirtualLayout, apply_prepare_result};
+        let source = "  a";
         for revoked in [false, true] {
             let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
             ]}]}))
             .unwrap();
             let mut listed =
-                apply_prepare_result("  a", &VirtualLayout::single("  a"), Some(answer)).unwrap();
+                apply_prepare_result(source, &VirtualLayout::single(source), Some(answer)).unwrap();
             let revocation = Arc::new(Revocation::default());
             Arc::get_mut(&mut listed.map)
                 .unwrap()
@@ -2110,8 +2111,16 @@ mod tests {
             let key = ConnectionKey::for_server("ruff");
             let handle = create_handle_advertising_resolve_methods(key.clone()).await;
             pool.insert_connection(Arc::clone(&handle)).await;
+            // The host open, under the envelope's incarnation, and its
+            // region's document open on the connection with the listed text,
+            // as a lifecycle pass leaves them: a resolve is sent only for an
+            // open host, onto the text its connection already holds.
+            let host = Url::parse("file:///test.md").unwrap();
+            pool.open_host_incarnation(&host, 1).await;
             let virtual_uri =
                 VirtualDocumentUri::new(&make_host_uri(), "lua", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
+            pool.register_opened_document(&host, &virtual_uri, &key)
+                .await;
             pool.record_sent_for_test(
                 &virtual_uri,
                 &key,
@@ -2134,8 +2143,6 @@ mod tests {
                 &mut action,
                 &CodeActionEnvelopeContext {
                     held_generation: Some(generation),
-                    // No host lifetime tracked in this pool.
-                    incarnation: None,
                     ..envelope_ctx_for_test(&offset)
                 },
             );
@@ -2153,7 +2160,13 @@ mod tests {
                         &settings,
                         caps_resolve(),
                         Some(upstream_id),
-                        Position::new(4, 0),
+                        // The live region: its text as is and its offset,
+                        // the bridge mapping the latter through the held map.
+                        &|| {
+                            let offset = RegionOffset::new(3, 0);
+                            let end = crate::lsp::bridge::region_host_end(source, &offset);
+                            Some((RequestText::detached(source), offset, end))
+                        },
                         &|_| None,
                     )
                     .await

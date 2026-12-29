@@ -452,6 +452,8 @@ mod tests {
     #[test]
     fn a_prepared_linked_range_across_a_quoted_line_break_maps_to_none() {
         let offset = prepared_blockquote_offset("foo\nbar\nfoo\nbar\n");
+        // Content on host lines 5-8, the closing fence's row 9.
+        let region_end = Position::new(9, 0);
         let response = |ranges: serde_json::Value| json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": ranges}});
         // In the host each would cover `foo\n> bar`: typing into it would
         // delete the next line's `> `.
@@ -462,6 +464,7 @@ mod tests {
                     {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 3}}
                 ])),
                 &offset,
+                region_end,
             )
             .is_none()
         );
@@ -473,6 +476,7 @@ mod tests {
                     {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}}
                 ])),
                 &offset,
+                region_end,
             )
             .is_none()
         );
@@ -483,6 +487,7 @@ mod tests {
                 {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 3}}
             ])),
             &offset,
+            region_end,
         )
         .expect("within their lines");
         assert_eq!(
@@ -514,6 +519,8 @@ mod tests {
         .unwrap();
         let offset =
             RegionOffset::with_per_line_offsets(5, vec![0, 0, 2, 0]).with_prepared(prepared.map);
+        // Content on host lines 5-7, the closing fence's row 8.
+        let region_end = Position::new(8, 0);
         let response = |ranges: serde_json::Value| json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": ranges}});
         // Prepared `foo\nbar` is host lines 6-7: typing into it would delete
         // line 7's prefix. Read at the prepared lines (0-1), no prefix would
@@ -524,6 +531,7 @@ mod tests {
                     {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 3}}
                 ])),
                 &offset,
+                region_end,
             )
             .is_none()
         );
