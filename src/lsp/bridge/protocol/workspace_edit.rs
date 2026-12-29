@@ -437,14 +437,27 @@ pub(crate) fn text_edit_safe_in_region(
 /// — a linked editing range, a rename selection — is safe to hand over.
 /// Nothing is applied through the bridge, so it cannot rewrite the range or
 /// check the text that replaces it: the range must stay inside the region
-/// ([`range_within_region`]) and take no host prefix with it
-/// ([`range_crosses_line_prefixes`]), or it is declined, never clamped.
+/// ([`range_within_region`]), take no host prefix with it
+/// ([`range_crosses_line_prefixes`]), and end before the closing fence's
+/// row, or it is declined, never clamped.
 pub(crate) fn range_safe_in_region(
     range: &Range,
     offset: &RegionOffset,
     region_end: Position,
 ) -> bool {
+    // A region ending at column 0 (content ending with a line break, or
+    // none) ends where the closing fence's row begins. Text typed over a
+    // range reaching that point ends without a line break and joins the row
+    // to the content ("y```"), even in a block without prefixes. An edit's
+    // own new text can be checked for the line break
+    // (`text_edit_preserves_line_prefixes`); the editor's cannot. An
+    // unclosed block at the end of the document has no such row, but the
+    // offsets cannot tell it from one, so the range is declined there too,
+    // as the edit check does: a block still being written loses an answer,
+    // a closed one keeps its fence.
+    let reaches_fence_row = region_end.character == 0 && range.end == region_end;
     range_within_region(range, offset, region_end)
+        && !reaches_fence_row
         && !range_crosses_line_prefixes(range, offset, region_end)
 }
 
@@ -1710,6 +1723,31 @@ mod tests {
             &range(p(6, 2), p(6, 5)),
             &quoted,
             p(7, 5)
+        ));
+    }
+
+    #[test]
+    fn range_safe_in_region_keeps_the_fence_rows_line_break() {
+        let p = |line: u32, character: u32| Position { line, character };
+        let range = |start: Position, end: Position| Range { start, end };
+        // Plain fenced block on host lines 3-4, closing fence on line 5.
+        let fenced = RegionOffset::new(3, 0);
+        let region_end = p(5, 0);
+        // Typing over either range joins the fence to the content.
+        assert!(!range_safe_in_region(
+            &range(p(4, 2), p(5, 0)),
+            &fenced,
+            region_end
+        ));
+        assert!(!range_safe_in_region(
+            &range(p(5, 0), p(5, 0)),
+            &fenced,
+            region_end
+        ));
+        assert!(range_safe_in_region(
+            &range(p(4, 0), p(4, 3)),
+            &fenced,
+            region_end
         ));
     }
 
