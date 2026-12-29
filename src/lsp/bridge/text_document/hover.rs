@@ -96,7 +96,7 @@ fn build_hover_request(
 /// `HoverContents` tries a scalar first, and serde reads a two-string
 /// sequence as the fields of a `LanguageString`, so arrays are decoded
 /// before the scalar and markup forms are tried.
-struct WireHover(Hover);
+pub(crate) struct WireHover(pub(crate) Hover);
 
 impl<'de> serde::Deserialize<'de> for WireHover {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {

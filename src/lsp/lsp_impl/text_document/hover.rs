@@ -11,6 +11,7 @@ use tower_lsp_server::ls_types::{Hover, HoverParams, Position, Uri};
 
 use super::super::Kakehashi;
 use crate::lsp::aggregation::server::dispatch_preferred;
+use crate::lsp::bridge::WireHover;
 use crate::lsp::lsp_impl::bridge_context::parse_host_verbatim;
 
 const METHOD: &str = "textDocument/hover";
@@ -28,7 +29,7 @@ impl Kakehashi {
             METHOD,
             raw_params,
             virt,
-            parse_host_verbatim::<Hover>,
+            parse_host_hover,
             |_| true,
         )
         .await
@@ -72,5 +73,41 @@ impl Kakehashi {
         )
         .await;
         result.handle(&self.notifier(), "hover", None, Ok).await
+    }
+}
+
+/// Host layer: the response keeps its coordinates, but its `contents` must
+/// be decoded the way [`WireHover`] does, or a two-string array becomes one
+/// `LanguageString`.
+fn parse_host_hover(value: serde_json::Value) -> Option<Hover> {
+    parse_host_verbatim::<WireHover>(value).map(|WireHover(hover)| hover)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower_lsp_server::ls_types::{HoverContents, MarkedString};
+
+    #[test]
+    fn host_hover_keeps_two_string_array_and_range() {
+        let hover = parse_host_hover(serde_json::json!({
+            "contents": ["first", "second"],
+            "range": {
+                "start": { "line": 2, "character": 1 },
+                "end": { "line": 2, "character": 4 }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            hover.contents,
+            HoverContents::Array(vec![
+                MarkedString::String("first".to_string()),
+                MarkedString::String("second".to_string()),
+            ])
+        );
+        let range = hover.range.unwrap();
+        assert_eq!((range.start.line, range.start.character), (2, 1));
+        assert_eq!((range.end.line, range.end.character), (2, 4));
     }
 }
