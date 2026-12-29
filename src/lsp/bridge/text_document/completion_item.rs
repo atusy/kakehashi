@@ -32,7 +32,7 @@ use url::Url;
 
 use super::super::pool::{
     ConnectionHandle, ConnectionHandleSender, ConnectionKey, ConnectionState, LanguageServerPool,
-    SentText, UpstreamId,
+    UpstreamId,
 };
 use super::super::protocol::{
     JsonRpcRequest, PreparedMap, RegionOffset, RequestId, place_text_edits_in_region,

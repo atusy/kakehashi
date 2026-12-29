@@ -2802,14 +2802,14 @@ mod tests {
             generation: 12,
         };
         let mut item = item(json!({"label": "Path", "data": 1}));
-        envelope_item_data(&mut item, &ctx(Some(listed_on)));
+        envelope_item_data(&mut item, &ctx(Some(listed_on)), None);
         assert_eq!(
             item.data.as_ref().unwrap()[ENVELOPE_KEY]["listed_on"],
             json!({"content_version": 7, "generation": 12})
         );
         assert_eq!(extract_envelope(&item).unwrap().listed_on, Some(listed_on));
         let mut bare = self::item(json!({"label": "Path", "data": 1}));
-        envelope_item_data(&mut bare, &ctx(None));
+        envelope_item_data(&mut bare, &ctx(None), None);
         assert!(
             bare.data.as_ref().unwrap()[ENVELOPE_KEY]
                 .get("listed_on")
@@ -4112,6 +4112,7 @@ mod tests {
             offset: &offset,
             region_end: None,
             host_layer: false,
+            listed_on: None,
         };
         let written: Vec<TextEdit> = serde_json::from_value(json!([
             { "range": { "start": { "line": 0, "character": 0 },
