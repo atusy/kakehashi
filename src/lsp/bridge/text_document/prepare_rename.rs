@@ -20,7 +20,7 @@ use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
     host_position_within_region_bounds, response_has_jsonrpc_error,
 };
-use super::super::protocol::{range_crosses_line_prefixes, translate_virtual_range_to_host};
+use super::super::protocol::{range_safe_in_region, translate_virtual_range_to_host};
 
 impl LanguageServerPool {
     /// Send a prepareRename request and wait for the response.
@@ -149,7 +149,7 @@ fn transform_prepare_rename_response_to_host(
         PrepareRenameResponse::Range(range)
         | PrepareRenameResponse::RangeWithPlaceholder { range, .. } => {
             translate_virtual_range_to_host(range, offset);
-            if range_crosses_line_prefixes(range, offset, region_end) {
+            if !range_safe_in_region(range, offset, region_end) {
                 return Ok(None);
             }
         }
@@ -403,5 +403,30 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn prepare_rename_rejects_a_range_leaving_the_region() {
+        // Plain fenced block on host lines 6-7, closing fence on line 8.
+        let offset = RegionOffset::new(6, 0);
+        let response = |end_line: u32| {
+            serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
+                "start": {"line":1,"character":0}, "end": {"line":end_line,"character":3}
+            }})
+        };
+        let region_end = Position {
+            line: 8,
+            character: 0,
+        };
+        assert!(
+            transform_prepare_rename_response_to_host(response(2), &offset, region_end)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            transform_prepare_rename_response_to_host(response(1), &offset, region_end)
+                .unwrap()
+                .is_some()
+        );
     }
 }

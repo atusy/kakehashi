@@ -433,6 +433,21 @@ pub(crate) fn text_edit_safe_in_region(
         && text_edit_preserves_line_prefixes(e, offset, region_end)
 }
 
+/// Whether a host-translated range the editor replaces with text of its own
+/// — a linked editing range, a rename selection — is safe to hand over.
+/// Nothing is applied through the bridge, so it cannot rewrite the range or
+/// check the text that replaces it: the range must stay inside the region
+/// ([`range_within_region`]) and take no host prefix with it
+/// ([`range_crosses_line_prefixes`]), or it is declined, never clamped.
+pub(crate) fn range_safe_in_region(
+    range: &Range,
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
+    range_within_region(range, offset, region_end)
+        && !range_crosses_line_prefixes(range, offset, region_end)
+}
+
 /// Why an edit produced against a virtual document — a `WorkspaceEdit`, or a
 /// bare array of text edits — cannot be handed to the editor as an edit of
 /// the host document.
@@ -906,11 +921,7 @@ fn text_edit_preserves_line_prefixes(
 /// consume host prefixes. The translated start is already *after* its own
 /// prefix, but every following line through the end counts, even when the
 /// virtual range ends at column zero. Never clamp an unsafe range.
-pub(crate) fn range_crosses_line_prefixes(
-    range: &Range,
-    offset: &RegionOffset,
-    region_end: Position,
-) -> bool {
+fn range_crosses_line_prefixes(range: &Range, offset: &RegionOffset, region_end: Position) -> bool {
     let columns = offset.columns();
     let (start, end) = (range.start.line, range.end.line);
     // The closing fence's actual prefix isn't in `columns`. Protect that
@@ -1658,6 +1669,48 @@ mod tests {
             ] }
         }));
         assert!(check(&starts_at_floor), "start == column floor must pass");
+    }
+
+    #[test]
+    fn range_safe_in_region_keeps_ranges_inside_the_region() {
+        let p = |line: u32, character: u32| Position { line, character };
+        let range = |start: Position, end: Position| Range { start, end };
+
+        // Inline region on host line 3, columns 10..15: the rest of the host
+        // line is not the region's, though no prefix is crossed.
+        let inline = RegionOffset::new(3, 10);
+        assert!(range_safe_in_region(
+            &range(p(3, 10), p(3, 15)),
+            &inline,
+            p(3, 15)
+        ));
+        assert!(!range_safe_in_region(
+            &range(p(3, 10), p(3, 30)),
+            &inline,
+            p(3, 15)
+        ));
+
+        // Plain fenced block on host lines 1-2, closing fence on line 3.
+        let fenced = RegionOffset::new(1, 0);
+        assert!(!range_safe_in_region(
+            &range(p(2, 0), p(3, 3)),
+            &fenced,
+            p(3, 0)
+        ));
+
+        // A reversed range would cover line 6's `> ` once a client swaps
+        // its ends.
+        let quoted = RegionOffset::with_per_line_offsets(5, vec![2, 2, 2]);
+        assert!(!range_safe_in_region(
+            &range(p(7, 3), p(5, 3)),
+            &quoted,
+            p(7, 5)
+        ));
+        assert!(range_safe_in_region(
+            &range(p(6, 2), p(6, 5)),
+            &quoted,
+            p(7, 5)
+        ));
     }
 
     #[test]

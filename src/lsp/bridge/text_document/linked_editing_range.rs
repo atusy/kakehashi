@@ -21,7 +21,7 @@ use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
     response_has_jsonrpc_error,
 };
-use super::super::protocol::{range_crosses_line_prefixes, translate_virtual_range_to_host};
+use super::super::protocol::{range_safe_in_region, translate_virtual_range_to_host};
 
 impl LanguageServerPool {
     /// Send a linkedEditingRange request and wait for the response.
@@ -128,7 +128,7 @@ fn transform_linked_editing_range_response_to_host(
     for range in &mut linked.ranges {
         translate_virtual_range_to_host(range, offset);
         // Linked edits must update every occurrence together, never a subset.
-        if range_crosses_line_prefixes(range, offset, region_end) {
+        if !range_safe_in_region(range, offset, region_end) {
             return None;
         }
     }
@@ -306,6 +306,30 @@ mod tests {
                 .ranges
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn linked_editing_rejects_a_set_leaving_the_region() {
+        // Inline region on host line 3, columns 10..15: the second range
+        // runs over the rest of the host line.
+        let response = json!({"jsonrpc": "2.0", "id": 1, "result": {"ranges": [
+            {"start": {"line":0,"character":0}, "end": {"line":0,"character":2}},
+            {"start": {"line":0,"character":3}, "end": {"line":0,"character":8}}
+        ]}});
+        let offset = RegionOffset::new(3, 10);
+        let region_end = |character| Position { line: 3, character };
+        assert!(
+            transform_linked_editing_range_response_to_host(
+                response.clone(),
+                &offset,
+                region_end(15)
+            )
+            .is_none()
+        );
+        assert!(
+            transform_linked_editing_range_response_to_host(response, &offset, region_end(18))
+                .is_some()
         );
     }
 }
