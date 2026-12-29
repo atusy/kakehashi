@@ -993,6 +993,11 @@ impl PreparedMap {
         &self.prepared_lines.text
     }
 
+    /// Whether `line` exists in P, including an empty final line.
+    pub(crate) fn has_prepared_line(&self, line: u32) -> bool {
+        self.prepared_lines.index.0.line(line).is_some()
+    }
+
     /// Translate a position in P to V.
     pub(crate) fn to_virtual(&self, position: Position, bias: Bias) -> Position {
         let offset = self.prepared_lines.offset_clamped(position);

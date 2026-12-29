@@ -319,6 +319,37 @@ pub(super) fn transform_completion_item(
     }
 }
 
+/// A map that changes nothing still clamps positions. Check the range
+/// before a missing line or reversed endpoints can become an insertion
+/// at the document end. A column past its line still means the line end.
+fn translate_as_is_edit_range(
+    range: &mut tower_lsp_server::ls_types::Range,
+    offset: &RegionOffset,
+) -> bool {
+    if range.start > range.end
+        || offset
+            .prepared()
+            .is_some_and(|map| !map.has_prepared_line(range.end.line))
+    {
+        return false;
+    }
+    translate_virtual_range_to_host(range, offset);
+    true
+}
+
+/// Place one additional edit set, whether sent at listing or on resolve.
+/// On failure the caller discards the entire set.
+pub(super) fn place_as_is_additional_edits(
+    edits: &mut [TextEdit],
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
+    edits
+        .iter_mut()
+        .all(|edit| translate_as_is_edit_range(&mut edit.range, offset))
+        && place_text_edits_in_region(edits, offset, region_end).is_ok()
+}
+
 /// [`transform_completion_item`] on a document as is.
 fn transform_unprepared_completion_item(
     item: &mut CompletionItem,
@@ -356,16 +387,19 @@ fn transform_unprepared_completion_item(
     if let Some(ref mut text_edit) = item.text_edit {
         match text_edit {
             tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit) => {
-                translate_virtual_range_to_host(&mut edit.range, offset);
-                if !text_edit_safe_in_region(edit, offset, region_end)
+                if !translate_as_is_edit_range(&mut edit.range, offset)
+                    || !text_edit_safe_in_region(edit, offset, region_end)
                     || snippet_unsafe(&edit.new_text, Some(edit.range.start.line))
                 {
                     return false;
                 }
             }
             tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(edit) => {
-                translate_virtual_range_to_host(&mut edit.insert, offset);
-                translate_virtual_range_to_host(&mut edit.replace, offset);
+                if !translate_as_is_edit_range(&mut edit.insert, offset)
+                    || !translate_as_is_edit_range(&mut edit.replace, offset)
+                {
+                    return false;
+                }
                 // Check both ranges through one probe edit, moving new_text in
                 // and out instead of cloning it per range.
                 let mut probe = tower_lsp_server::ls_types::TextEdit {
@@ -418,18 +452,15 @@ fn transform_unprepared_completion_item(
     // drop the whole array. The item is kept: its primary insertion still
     // applies, though possibly semantically incomplete (e.g. without its
     // auto-import) — availability over fidelity, never corruption.
-    if let Some(ref mut additional_edits) = item.additional_text_edits {
-        for edit in additional_edits.iter_mut() {
-            translate_virtual_range_to_host(&mut edit.range, offset);
-        }
-        if place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err() {
-            log::warn!(
-                target: "kakehashi::bridge",
-                "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
-                additional_edits.len()
-            );
-            item.additional_text_edits = None;
-        }
+    if let Some(ref mut additional_edits) = item.additional_text_edits
+        && !place_as_is_additional_edits(additional_edits, offset, region_end)
+    {
+        log::warn!(
+            target: "kakehashi::bridge",
+            "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
+            additional_edits.len()
+        );
+        item.additional_text_edits = None;
     }
     true
 }
@@ -1698,6 +1729,25 @@ mod tests {
         .unwrap()
         .map;
         let left_as_it_is = RegionOffset::new(10, 0).with_prepared(map);
+        // An edit on a missing line would fit if clamped to the empty
+        // last line. Refuse it before translation, in either main range.
+        let past =
+            json!({"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 0}});
+        let end = json!({"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 0}});
+        for edit in [
+            json!({"range": past, "newText": "x\n"}),
+            json!({"insert": end, "replace": past, "newText": "x\n"}),
+            json!({"insert": past, "replace": end, "newText": "x\n"}),
+        ] {
+            let mut completed = item(json!({"label": "x", "textEdit": edit}));
+            assert!(!transform_completion_item(
+                &mut completed,
+                &left_as_it_is,
+                Position::new(12, 0),
+                Some(Position::new(11, 2)),
+                ClientInsertMode::AsIs,
+            ));
+        }
         let items = [
             // A snippet breaking a line, asking to be adjusted, its range
             // short of the caret.
@@ -1718,6 +1768,11 @@ mod tests {
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
                     "newText": "import y\n"
                 }]
+            }),
+            // An additional edit past the end drops out, not its item.
+            json!({
+                "label": "x",
+                "additionalTextEdits": [{"range": past, "newText": "import x\n"}]
             }),
             // A snippet inserted at the caret, with a choice and a variable.
             json!({

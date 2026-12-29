@@ -38,9 +38,10 @@ use super::super::protocol::{
     JsonRpcRequest, PreparedMap, RegionOffset, RequestId, place_text_edits_in_region,
     response_has_jsonrpc_error, rewritten_text_edits, text_edits_as_written,
     translate_host_range_to_virtual, translate_virtual_edits_beside_host_mains,
-    translate_virtual_range_to_host,
 };
-use super::completion::{KakehashiEnvelope, strip_envelope, transform_completion_item};
+use super::completion::{
+    KakehashiEnvelope, place_as_is_additional_edits, strip_envelope, transform_completion_item,
+};
 use super::did_open::LifecycleCleanup;
 use super::host::{HostDocument, sync_host_document};
 use crate::config::settings::WorkspaceSettings;
@@ -828,12 +829,7 @@ fn place_added_edits(
         .prepared()
         .is_some_and(|prepared| prepared.changes_nothing())
     {
-        for edit in added.iter_mut() {
-            translate_virtual_range_to_host(&mut edit.range, offset);
-        }
-        // Placed behind the region's line prefixes, as a document as is
-        // places the edits its editor applies verbatim.
-        if place_text_edits_in_region(added.iter_mut(), offset, region_end).is_ok() {
+        if place_as_is_additional_edits(&mut added, offset, region_end) {
             item.additional_text_edits = Some(added);
         } else {
             warn!(
@@ -1149,15 +1145,37 @@ mod tests {
         place_added_edits(&mut item, Some(vec![import.clone()]), &offset, region_end);
         assert_eq!(item.additional_text_edits, placed);
 
-        // One member past the region drops them all, the item kept.
+        // Line 2 is the empty last line. A column past its end still
+        // means the end of that line, where a whole line fits.
         let mut item = served.clone();
         place_added_edits(
             &mut item,
-            Some(vec![import, text_edit((7, 0), (7, 0), "x")]),
+            Some(vec![text_edit((2, 9), (2, 9), "x\n")]),
             &offset,
             region_end,
         );
-        assert_eq!(item, served);
+        assert_eq!(
+            item.additional_text_edits,
+            Some(vec![text_edit((12, 0), (12, 0), "x\n")])
+        );
+
+        // A missing line must not become the document end, even when
+        // the edit would fit there. One bad member drops the whole set.
+        for bad in [
+            text_edit((7, 0), (7, 0), "x"),
+            text_edit((3, 0), (3, 0), "x\n"),
+            text_edit((1, 0), (3, 0), ""),
+            text_edit((2, 9), (2, 0), "x\n"),
+        ] {
+            let mut item = served.clone();
+            place_added_edits(
+                &mut item,
+                Some(vec![import.clone(), bad]),
+                &offset,
+                region_end,
+            );
+            assert_eq!(item, served);
+        }
     }
 
     /// What a resolve adds stays out, the item kept as it was served, when
