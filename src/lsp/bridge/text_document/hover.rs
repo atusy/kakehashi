@@ -12,7 +12,7 @@ use std::io;
 
 use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
-use tower_lsp_server::ls_types::{Hover, Position};
+use tower_lsp_server::ls_types::{Hover, HoverContents, Position, Range};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
@@ -108,10 +108,20 @@ fn transform_hover_response_to_host(
         return None;
     }
 
-    // Deserialize into typed Hover
-    let Ok(mut hover) = serde_json::from_value::<Hover>(result) else {
-        return None;
+    // `HoverContents` tries a scalar first. Serde can read a two-string
+    // sequence as a LanguageString struct, so disambiguate arrays first.
+    #[derive(serde::Deserialize)]
+    struct WireHover {
+        contents: serde_json::Value,
+        range: Option<Range>,
+    }
+    let WireHover { contents, range } = serde_json::from_value(result).ok()?;
+    let contents = if contents.is_array() {
+        HoverContents::Array(serde_json::from_value(contents).ok()?)
+    } else {
+        serde_json::from_value(contents).ok()?
     };
+    let mut hover = Hover { contents, range };
 
     // Transform range if present
     if let Some(range) = &mut hover.range {
@@ -126,6 +136,7 @@ mod tests {
     use super::super::test_helpers::*;
     use super::*;
     use rstest::rstest;
+    use tower_lsp_server::ls_types::{LanguageString, MarkedString};
 
     // ==========================================================================
     // Hover request tests
@@ -253,6 +264,54 @@ mod tests {
         assert!(transformed.is_some());
         let hover = transformed.unwrap();
         assert!(hover.range.is_none());
+    }
+
+    #[test]
+    fn hover_response_keeps_two_string_array_as_array_in_order() {
+        // A two-element array must not be mistaken for `{language, value}`.
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "contents": ["first", "second"],
+                "range": {
+                    "start": { "line": 0, "character": 1 },
+                    "end": { "line": 0, "character": 4 }
+                }
+            }
+        });
+
+        let hover = transform_hover_response_to_host(response, &RegionOffset::new(3, 0)).unwrap();
+
+        assert_eq!(
+            hover.contents,
+            HoverContents::Array(vec![
+                MarkedString::String("first".to_string()),
+                MarkedString::String("second".to_string()),
+            ])
+        );
+        let range = hover.range.unwrap();
+        assert_eq!((range.start.line, range.start.character), (3, 1));
+        assert_eq!((range.end.line, range.end.character), (3, 4));
+    }
+
+    #[test]
+    fn hover_response_keeps_scalar_language_string() {
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": { "contents": { "language": "lua", "value": "local x" } }
+        });
+
+        let hover = transform_hover_response_to_host(response, &RegionOffset::new(3, 0)).unwrap();
+
+        assert_eq!(
+            hover.contents,
+            HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
+                language: "lua".to_string(),
+                value: "local x".to_string(),
+            }))
+        );
     }
 
     #[rstest]
