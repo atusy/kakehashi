@@ -1,39 +1,27 @@
 # Base Language Inheritance
 
-Let a language variant name a single parent with `base` and inherit its parser,
-queries, bridge settings, and other fields. The variant stays a language in its own
-right and overrides only what differs.
+Variants such as `rmd` and `qmd` were once `aliases` listed by `markdown`. That put
+the relationship in the wrong place: two parents could claim the same alias, adding
+a variant meant editing its parent, and a variant had no entry of its own to hold
+different bridge settings.
 
-Variants such as `rmd` and `qmd` used to be `aliases` of `markdown`. Two languages
-could claim the same alias, an alias could not have its own bridge settings, and
-adding a variant meant editing the parent. With `base`, the variant owns the
-declaration, and language names are unique keys.
+Let the variant own the relationship. Each variant is a language in its own right,
+names a single parent with `base`, and overrides only what differs. Because language
+names are unique keys, conflicting claims cannot be expressed.
 
-Chains may have several levels. Merge configuration layers first, resolve the base
-chain in phase 2, and only then apply the `_` entries inside the result. Otherwise
-a default can mask a more specific inherited value. `_` is also the usual last base of a chain. A language that names
-itself ends the chain there and so opts out of `_`. An empty string could have
-marked the end, but is easily confused with an omitted `base`.
+Inherited values are more specific than general defaults, so the base chain must be
+resolved before `_` fills the gaps. A broken chain must stay a local problem: a
+cycle is reported and cut, and unrelated languages keep working.
 
-A cycle is reported and cut instead of preventing startup, so that one mistake does
-not take down unrelated languages.
+Several parents would need precedence rules that are hard to follow. Keeping
+`aliases` alongside `base` would preserve the conflicts.
 
-## Trade-offs
+Simple aliases become more verbose, and long chains obscure where a value came from.
+A variant's identity also no longer matches its parser's: the library exports a
+symbol named after its own language, so loading it requires knowing the base.
 
-A plain alias takes more to write, and long chains make the origin of a value harder
-to see. Loading a parser for a variant also requires knowing the base, because the
-library exports a symbol named after its own language.
-
-Keeping `aliases` next to `base` would have preserved the conflicts and left two
-mechanisms for one concept. Several parents would need precedence rules that are
-hard to follow, and `bridge` already covers embedded languages.
-
-`aliases` no longer has any effect. The key is accepted until its removal only to point
-users to the migration.
-
-The [specification](../specs/configuration-merging-strategy.md#base-languages)
-defines chains, parser and query lookup, and migration from `aliases`. The
-[user guide](../README.md) covers the setting.
+See the [specification](../specs/configuration-merging-strategy.md#base-languages) and
+the [user guide](../README.md).
 
 ## Related Decisions
 

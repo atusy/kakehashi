@@ -1,35 +1,28 @@
 # Injection Token Cache Reuse
 
-Cache semantic tokens per injected region, so that an edit in one block does not
-retokenize the others. Reuse region discovery only for the tree it came from.
+An edit in one code block should not retokenize every other block, but a cache of
+the whole document's tokens misses on every keystroke. A finer cache risks
+something worse than slowness: a stale hit shows wrong colors.
 
-A whole-document token cache misses on every keystroke. For a one-character edit
-in Markdown with 150 blocks, tokenizing the regions took 1.7 ms of 4.9 ms. A
-stale hit shows wrong colors, which is worse than a slow answer, so each cached
-result is bound to exactly what it was derived from.
+Tokens are therefore cached per injected region, between tokenization and overlap
+resolution. Entries use region-relative coordinates, so a region can move without
+losing its tokens. Caching final tokens instead would lose the priorities needed
+to resolve overlaps at region edges.
 
-- **Cache before overlap resolution, in region-relative coordinates.** Final
-  tokens have lost the priorities needed to resolve overlaps at region edges.
-- **Key by content and resolved language, valid for one query and settings
-  generation.** Clearing the cache on reload is not enough, because a computation
-  already running could store its old result afterwards.
-- **Reuse only regions that move as a whole.** Their content starts at column 0,
-  has no host prefix such as `> `, and is not part of an `injection.combined`
-  group. Combined regions are parsed together, so an edit in one can change the
-  tokens of another whose text is unchanged.
-- **Rediscover regions for every new tree.** Discovery is what notices added,
-  removed, or split blocks. Matching by a text hash would not identify the tree
-  that the ranges came from.
-- **Never reuse incomplete results.** A grammar or query that is not loaded looks
-  like a region without tokens; caching that would leave it uncolored after the
-  grammar arrives.
+Each entry is bound to everything it was derived from: the content, the resolved
+language, and the generation of queries and settings. Clearing the cache on
+reload would not be enough, because a computation already running could store its
+old result afterwards. Results computed without a needed grammar or query are not
+cached, since they look the same as a region that has no tokens.
 
-## Trade-offs
+Region discovery stays outside this cache and belongs to a single tree. Only
+discovery can notice that blocks were added, removed, or split, and a matching
+text hash does not show that old ranges fit the new tree.
 
-Host tokens, discovery, and overlap resolution are still computed for every edit,
-so the gain matters mostly in documents with many blocks. Quoted, indented, and
-combined regions do not benefit. Cached data takes memory while the document is
-open.
+Reuse requires that a region's tokens depend on that region alone and move with
+it as a whole. Quoted, indented, and combined regions do not qualify and are
+always recomputed. Host tokens, discovery, and overlap resolution also remain a
+cost of every edit, so the gain is mostly in documents with many blocks.
 
 ## Related Decisions
 

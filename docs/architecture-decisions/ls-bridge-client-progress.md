@@ -1,38 +1,34 @@
 # LS Bridge Client Progress
 
-Show the editor one progress lifecycle per request, produced the same way as the
-result: follow a single server under `preferred`, and let the bridge report for
-all of them under `concatenated`.
+One editor request may fan out to several servers, but its progress token allows
+only one lifecycle. If every server reported to it directly, the editor would see
+competing `Begin`s, an `End` while others still work, and partial results out of
+order.
 
-An editor request may carry tokens for progress and for partial results, yet fan
-out to several servers. Relaying everything would mix several `Begin`/`End`
-pairs and deliver result chunks out of order.
+Let the component that combines the results also own the editor's tokens. Servers
+report to it, never straight to the editor. Only it knows whose answer counts, so
+only it can keep progress consistent with the final result:
 
-- **`preferred`** follows the top-priority server if it is named, and moves to
-  the next named server when that one returns nothing. The `"*"` group is a
-  race, so nobody knows in advance whose title would be right, and it supplies
-  no progress. A lone server is always relayed.
-- **`concatenated`** shows a neutral title and how many servers have answered,
-  and only when some results arrive before others. Borrowing one server's title
-  would mislead once that server finished first.
-- **Every `Begin` gets exactly one `End`**, from the bridge if necessary.
-- **Partial results are translated and ordered like final ones.** Results already
-  shown are never replaced by another server's. If the winner fails after
-  streaming, what it sent becomes the result, even if incomplete.
+- When one server's answer is selected, progress follows that selection. Where
+  servers race, no one can be followed until the race is over, so none is shown.
+- When answers are combined, no server speaks for the whole, so the bridge reports
+  its own neutral progress.
+- Partial results pass through the same translation and ordering as final ones.
+  Once shown, they commit the request to that server, even if it later fails.
 
-Only `workDoneToken` for a fixed server in injected regions is supported today.
-Moving to the next server, `concatenated` progress, partial results, and host
-documents remain proposals. See the
-[client progress specification](../specs/ls-bridge-client-progress.md).
+Following the first server to report needs less coordination, but may show the work
+of one whose answer is discarded. Stripping the tokens avoids the conflict by
+losing progress the editor asked for.
 
-## Trade-offs
+The bridge must therefore close every lifecycle it opens, even when a server does
+not. Combined progress hides detail from individual servers, and a title already
+shown cannot change when the selection moves on. Streaming can also leave the
+editor with an incomplete result.
 
-LSP cannot change a title after `Begin`, so an earlier server's title remains
-after a fall-through, and `concatenated` hides details such as "indexing 45%".
+**Proposed beyond the fixed-server case:** changing the selected server,
+combining progress and streaming partial results.
 
-Stripping the tokens would be simplest, but loses progress the editor asked for.
-Following the first responder or the first `Begin` may show the wrong server's
-work, and merging unrelated titles and percentages yields nothing meaningful.
+See [Client progress and availability](../specs/ls-bridge-client-progress.md).
 
 ## Related Decisions
 

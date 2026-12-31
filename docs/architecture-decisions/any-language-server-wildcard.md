@@ -1,20 +1,26 @@
 # Any-Language Server Wildcard
 
-Let language-independent servers declare a wildcard capability. Grammar
-checkers and typo linters can then see injected languages that are not even
-known until the document opens.
+Grammar checkers and typo linters work on any language, but a server that must list
+its languages cannot cover injected ones that are unknown until a document opens.
+Simply matching such a server to everything would expose documents that the user
+never agreed to share.
 
-Keep capability separate from consent and selection. A wildcard must neither
-opt a host document into bridging nor override a language exclusion. Use an
-explicit marker: omission already means inheritance, and treating an empty
-list as universal could expose every document when the last entry is removed.
+Keep three kinds of knowledge apart. The server's entry says what it can handle,
+and only there does the wildcard apply. The host language's settings say whether
+its document may be bridged and which languages are excluded. Server selection then
+works within those limits. A wildcard therefore widens capability without granting
+consent.
 
-Open matching regions eagerly so servers that only push diagnostics can do
-their work without waiting for a request. This can mean hundreds of virtual
-documents for one host. Close them when the user disables the language.
+The wildcard must be explicit. Omission already means inheritance, and if an empty
+list meant "everything", removing its last entry would silently expose every
+document.
 
-The [specification](../specs/any-language-server-wildcard.md) covers changes to open
-documents, and the [user guide](../README.md) covers the bridge settings.
+Virtual documents follow the matching regions rather than requests, because a
+server that only pushes diagnostics would otherwise never see them. The cost is
+potentially hundreds of open virtual documents for one host.
+
+See the [specification](../specs/any-language-server-wildcard.md) and
+the [user guide](../README.md).
 
 ## Related Decisions
 

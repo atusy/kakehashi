@@ -106,3 +106,9 @@ Edits that would break a prefix are refused instead of rewritten for
 - An edit can produce a line that closes the fence early. This is not checked.
 - A fence that is never closed and holds a single line looks like a region without
   prefixes, so lines added there get none.
+
+## Possible extensions, not implemented
+
+Editors with refresh support could show Tree-sitter tokens first and later
+refine them with server results. Combining several servers' answers for
+completion, hover or references is also a possible extension.

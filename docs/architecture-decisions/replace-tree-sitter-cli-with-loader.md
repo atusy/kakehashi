@@ -1,20 +1,22 @@
 # Replace tree-sitter-cli with Loader
 
-Compile parsers with the `tree-sitter-loader` library, so that users need a C compiler
-but neither `tree-sitter-cli` nor a Rust toolchain.
+Compiling parsers through `tree-sitter-cli` made users install a developer tool,
+typically with a Rust toolchain, just to use an LSP server. It also left kakehashi
+to interpret failures from command output.
 
-The CLI was typically installed with `cargo install`, which is a lot to ask of someone
-who only wants an LSP server. The library is maintained by the tree-sitter project,
-handles headers, external scanners, and platform flags, and reports structured errors
-instead of output to parse.
+Depend on the `tree-sitter-loader` library instead. Knowledge of headers, external
+scanners, and platform flags stays with the tree-sitter project, while kakehashi
+receives structured errors. Users need only a C compiler.
 
-It exposes neither the compiler process nor a timeout. Compilation therefore has to
-run where kakehashi can end it together with the compiler, so that a hung compile
-cannot block an installation forever.
+The library does not expose the compiler process or offer a timeout, so a hung
+compile could block an installation forever. kakehashi must therefore own the
+lifetime of the compilation: it runs behind a boundary where kakehashi can end both
+the library call and the compiler it started.
 
-The library also brings in highlighting and tags dependencies that kakehashi does not
-use. Calling the C compiler directly would avoid them, but kakehashi would have to
-keep up with tree-sitter's headers, scanners, and platform flags itself.
+Calling the C compiler directly would give that control without the extra boundary,
+but kakehashi would have to track tree-sitter's build conventions itself. The price
+of delegating them is the extra isolation, along with highlighting and tags
+dependencies that kakehashi does not use.
 
 ## Related Decisions
 

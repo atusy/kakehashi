@@ -1,39 +1,30 @@
 # Bridge Peer Protocol
 
-Let a downstream server discover other running downstream connections and send
-them requests through kakehashi. The API stays behind the experimental opt-in
-until its shape settles; see the
-[specification](../specs/bridge-peer-protocol.md).
+**Experimental.** A meta-server such as tsudoi may choose denols to format one TypeScript file and
+`oxfmt --lsp` for another. Both are private connections of kakehashi, so
+tsudoi can neither see nor call them. Going through the editor would require every
+editor to understand bridge connections and virtual documents.
 
-A meta-server such as tsudoi may inspect a project and choose denols to format
-one TypeScript file and `oxfmt --lsp` for another, but both are kakehashi's
-private connections. Routing through the editor would require support in every
-editor and expose connection and virtual-document details to it.
+Make kakehashi the broker between its downstream servers. It owns the
+connections, so it handles discovery, forwarding and cancellation; the calling
+server owns the choice of peer and speaks in the target's own document
+identities and coordinates. Peers are connection slots, since a server name is
+ambiguous when each root has its own connection.
 
-Only live connections are peers. Discovery starts no server and opens no
-document, so it does not become a second routing or spawn policy. Starting
-servers on request is rejected for now because discovery cannot supply the
-required root, settings, and lifecycle decision. Peers are connection slots,
-since a server name is ambiguous when each root has its own connection.
+Brokering stays separate from routing and spawning. Only live connections are
+peers, and discovery neither starts servers nor opens documents. Starting them
+on request is rejected for now because discovery cannot supply the required
+root, settings and lifecycle decision. Lifecycle control also stays out of
+peers' reach, so one server cannot shut down another through the broker.
 
-Requests are forwarded untranslated: the caller uses the target's document
-identities and coordinates. Methods that control the connection's lifecycle are
-refused, as are partial results, which could never reach the caller. Editor-facing
-control methods stay unavailable to downstream servers, and peer methods to
-editors.
+Peers share the connection the editor uses, so the broker must bound each
+caller's outstanding work and distinguish a stalled target from a busy one.
+Even so, a stalled peer write can fail the connection for the editor too.
+Every configured server can reach every other running one and may
+desynchronize it, so users must trust them all. Dormant servers cannot be
+selected.
 
-Unlike the pass-through proposed in bridge-client-control-protocol, peer requests
-have a deadline and count toward liveness. A per-caller limit bounds work left by
-silent targets. Cancellation must reach the matching inner request even while it
-is being sent. A stalled write may fail the target only after the write itself
-has had a full deadline; counting queue time would kill busy but healthy
-connections.
-
-## Trade-offs
-
-Every configured server can reach every other running one, so users must trust
-them all. A caller can desynchronize a target, and a stalled peer write can fail
-the connection for the editor too. Dormant servers cannot be selected.
+See the [specification](../specs/bridge-peer-protocol.md).
 
 ## Related Decisions
 

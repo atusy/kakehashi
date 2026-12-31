@@ -1,47 +1,28 @@
 # LS Bridge Message Ordering
 
-Send everything on a connection through a single FIFO queue and a single writer,
-and queue a virtual-document request only right behind the text it was made for.
-Leave the handling of superseded requests to clients and servers.
+When a hover overtakes an edit, the server answers for the wrong text. The
+answer can look perfectly plausible. Separate paths for notifications and
+requests allow this race, and a startup delay cannot establish readiness.
 
-A server answers for the text it holds, so a request that overtakes its edit gets
-a wrong answer that looks right. An earlier design had separate paths for
-notifications and requests, which allowed overtaking, and startup timers that
-said nothing about readiness.
+Serialize outgoing messages through one bounded FIFO and one writer per
+connection. Ordering writes alone is insufficient: the bridge must also
+queue a virtual document's text before the request that depends on it. If
+that would roll the server back, prefer losing the answer.
 
-- **Text before request.** FIFO alone is not enough, because a request can be
-  queued before its edit. The bridge first sends the current text if needed, and
-  fails an outdated request that would take the server back to older text.
-- **A broken writer fails the connection.** Its stdin is lost, so restarting only
-  the writer would leave the connection hanging silently.
-- **The queue is bounded and never blocks senders.** When it is full, requests
-  fail and notifications are dropped; later text repairs a lost edit. A request
-  from the server must be refused at once or stay answerable, because dropping
-  its answer would leave the server waiting forever. If even the refusal cannot be
-  sent in time, the connection fails.
-- **Connection state decides what may be sent.** Only handshake traffic precedes
-  the `initialize` response. Becoming `Ready`, sending `initialized`, and
-  releasing held notifications form one step. Competing ways out of
-  `Initializing` are conditional, and the first to commit wins.
-- **Edits and settings are not held for startup.** `didOpen` carries the text of
-  the time it is sent, and only the latest settings are sent.
-- **Errors use `RequestFailed`, not `ServerNotInitialized`**, because kakehashi,
-  the server the editor talks to, is initialized.
-- **Cancellation** skips a queued request. Once writing has started, it is
-  forwarded through the same queue.
+The connection owns admission as well as ordering. A failed writer makes
+the connection unusable. A full queue must not stall unrelated work, and
+accepting a server request must leave a way to reply. Otherwise the bridge
+can strand its peer by dropping the answer.
 
-Three parts are not implemented: the single `Ready` step with held notifications,
-refusing server requests up front (or failing the connection if that is
-impossible), and conditional transitions for handshake timeouts and failures. The [message ordering specification](../specs/ls-bridge-message-ordering.md)
-covers current behavior and the limits of the text rule.
+This trades some answers during rapid edits for consistency. The bridge
+cannot tell when an editor has moved on, so it may still do obsolete work.
 
-## Trade-offs
+**Proposed:** make readiness and release of held notifications one transition,
+with competing handshake outcomes unable to overwrite it. Refuse server
+requests up front if a reply cannot be guaranteed; fail the connection if
+even the refusal cannot be sent.
 
-Fast typing in a very large document can leave requests unanswered, and clients
-that do not cancel cause extra work. Dropping superseded requests in the bridge
-would mean guessing what is stale; it can be added if profiling shows overload.
-Queueing requests during startup was deferred, since they may be stale by the
-time the server is ready.
+See the [specification](../specs/ls-bridge-message-ordering.md).
 
 ## Related Decisions
 

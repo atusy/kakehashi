@@ -1,21 +1,24 @@
 # Aggregation Priorities Wildcard
 
-Use ordered allowlists for both servers and layers. Only the server list
-needs a wildcard: the set of installed servers is open-ended, whereas the
-layer choices are fixed.
+The same priority list used to mean two things. Where it expressed a preference,
+unlisted servers still took part as fallbacks. In a formatting pipeline, unlisted
+servers were excluded. The list alone could not tell a user which servers would
+see a document.
 
-A preference used to admit fallback servers, while a formatting pipeline
-excluded everything it did not name. Reusing the same list for both made it
-hard to predict who would see a document. An exclusion list would add another
-setting to reconcile without saying where the remaining servers belong.
+Make the list the sole authority on participation, for servers and for layers.
+A strategy decides how to combine the participants, but cannot admit one that the
+list leaves out. Installed servers are an open-ended set, so the server list has a
+wildcard for "the rest". Layers are a fixed set and need none.
 
-The trade-off is a change for existing preference lists. Reproducible formatting
-also requires explicit ordering: a wildcard cannot tell us how to order its
-members.
+A separate exclusion list would split participation between two settings, and
+still not say where the remaining servers rank.
 
-The [specification](../specs/aggregation-priorities-wildcard.md) defines expansion
-and how each strategy reads the list. The [user guide](../README.md) covers the
-bridge settings.
+Existing lists written as preferences now exclude the servers they omit. The
+wildcard also carries no order among its members, so reproducible formatting still
+requires naming servers explicitly.
+
+See the [specification](../specs/aggregation-priorities-wildcard.md) and
+the [user guide](../README.md).
 
 ## Related Decisions
 

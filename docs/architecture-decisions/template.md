@@ -1,17 +1,19 @@
-# Title Matching the Slug
+# Name the architectural choice
 
-State the architectural choice and what it should achieve in one or two sentences.
-Explain the problem that led to it, why the choice fits, and what it costs.
-Include alternatives only if they were actually considered.
+Describe a concrete failure or constraint. What goes wrong, and why can't
+we fix it within the existing design?
+
+State the architecture to aim for. Explain how the choice prevents the
+failure, what it costs, and why other options fell short if considered.
 
 <!--
-Use a descriptive filename. Mark proposals clearly; do not infer acceptance.
-Describe the target, not an implementation walkthrough or a progress report.
-Link to existing user documentation for behavior. Only if details would be
-lost, put them in docs/specs/<same-slug>.md and link there. Distinguish
-proposals from available behavior in that document.
+One record per decision, not per feature. Could we change the behavior
+without revisiting this choice? If so, leave that behavior to the guide or,
+only if needed, a descriptive note in docs/specs/. Link rather than repeat.
+If two records would always change together, consider combining them.
 
-Use bare slugs in prose. List a few relevant links under “Related Decisions”
-at the end if useful. When superseding a decision, remove the old file and
-explain why in the commit message, naming its replacement.
+Give the file a descriptive slug. Mark proposals; do not infer acceptance
+or present a goal as an existing guarantee. Keep implementation status in
+the linked note. Link related decisions by slug where useful. When replacing
+a decision, remove the old record and name its successor in the commit.
 -->

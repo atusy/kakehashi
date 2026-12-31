@@ -105,8 +105,9 @@ the result is dropped and the response is `null`.
 - a delta cannot determine its mode;
 - a newer request took over the computation.
 
-After `null` from `full/delta`, call `full`. If `full` returns `null`, try again after
-the next change instead of immediately, since the kind may simply not exist.
+After `null` from `full/delta`, call `full`. If `full` returns `null`, a parse
+may finish without another edit. Schedule a bounded retry with a delay; there
+is no server-side refresh. Avoid a tight loop: the kind may not exist.
 
 Only a malformed `kind` (`InvalidParams`) and a request cancelled by the client
 (`RequestCancelled`) are reported as errors by these rules.

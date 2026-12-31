@@ -34,6 +34,7 @@ For the design rationale, follow the link in each note to its decision record.
 - [Settings updates](downstream-settings-propagation.md)
 - [Diagnostic forwarding](push-propagation-diagnostic-forwarding.md)
 - [Client-requested progress](ls-bridge-client-progress.md)
+- [Server-initiated progress and disconnects](ls-bridge-progress-disconnect-cleanup.md)
 - [Message ordering](ls-bridge-message-ordering.md)
 - [Connection pooling](ls-bridge-server-pool-coordination.md)
 - [Timeouts](ls-bridge-timeout-hierarchy.md)

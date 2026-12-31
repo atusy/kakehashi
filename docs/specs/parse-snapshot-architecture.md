@@ -18,8 +18,10 @@ may then not be applied yet when they are answered.
 
 ## Waiting for a parse
 
-If a document has never been parsed, requests that need a tree wait up to 15 seconds for its first parse. After
-that, the wait and the answer depend on the request:
+Requests that need a tree generally wait up to 15 seconds for the first parse.
+`selectionRange` instead shares one 500 ms deadline across language loading
+and snapshot waiting, even for the first parse. After the first parse, the
+wait and the answer depend on the request:
 
 | Request | Wait for a current snapshot | Otherwise |
 |---|---|---|

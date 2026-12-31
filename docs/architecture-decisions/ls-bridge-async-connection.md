@@ -1,31 +1,32 @@
 # LS Bridge Async Connection
 
-Run each downstream server through `tokio::process`, with one async reader task
-and one async writer task per connection. The reader waits for messages,
-shutdown, and timeouts at once, so a silent server can always be interrupted.
+A language server can fall silent at any time, even halfway through a message. A
+thread blocked on its output cannot notice a shutdown request or an expired
+timeout, so one stuck server could hold up the bridge.
 
-One blocking thread per server would keep the reading code simpler, but a blocked
-read never sees a shutdown flag, and each thread would mostly sit idle. Async tasks
-also fit the tower-lsp handlers, which already require tokio.
+Give each connection one async reader task and one async writer task. The reader
+waits for output, shutdown, and timeouts together, and owns the read side of the
+connection. This puts three responsibilities in one place:
 
-Multiplexing is safe only under these constraints:
+- **Partial frames belong to the connection, not to a single read.** An
+  interrupted read can then resume without losing its place and blaming a healthy
+  server for bad framing.
+- **Pending requests end with the reader.** Registration is atomic with its
+  cleanup, so no request can slip in and wait for a reply that nobody will read.
+- **Judging the server happens where messages are decoded.** Only there can a
+  stalled frame be told from progress, or an oversized one be refused before it
+  exhausts memory.
 
-- **An interrupted read loses nothing.** Partial-frame state outlives the read.
-  Otherwise the reader would resume mid-message and blame a healthy server for
-  bad framing. Every parser on this path must stay safe to interrupt.
-- **Every pending request ends when the reader exits.** Registration is atomic
-  with cleanup, so a request is either failed by it or refused. Cleanup is
-  time-limited and must not keep the connection from its terminal state.
-- **Liveness follows decoded messages, not bytes**, so a server that stalls
-  mid-frame is still caught. It runs only on a ready connection with outstanding
-  requests, and ignores pass-through requests, which have no bridge timeout.
-- **Bound incoming frames as they arrive.** A partial header can grow forever,
-  and an oversized body can exhaust memory. Fail the connection rather than
-  trying to drain a frame that may never finish. This also means a legitimate
-  server exceeding the [framing limits](../specs/ls-bridge-message-ordering.md#incoming-frames)
-  will fail repeatedly.
+A blocking thread per server would keep the parsing code simpler, but it would sit
+mostly idle and still need a separate way to be interrupted. The cost of async
+tasks is that every parser on the read path must be safe to cancel. Failing the
+connection on an oversized frame also means that a legitimate server exceeding the
+limit will fail repeatedly.
 
-Bounded cleanup and the pass-through exception are still proposals.
+**Proposed:** bound cleanup itself, so that it cannot keep a dead connection
+from reaching its terminal state.
+
+See [Frame limits](../specs/ls-bridge-message-ordering.md#incoming-frames).
 
 ## Related Decisions
 

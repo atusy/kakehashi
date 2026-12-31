@@ -1,33 +1,28 @@
 # Bridge Routing Protocol
 
-Let project tooling refine where kakehashi opens each host or virtual document.
-A static configuration cannot always tell which subproject owns a file or which
-servers should see it. Asking servers that know the project avoids embedding a
-scripting runtime or repeating project logic in every editor.
+Static configuration cannot always tell which subproject owns a file or which
+servers should see it. Project tooling often can, but the bridge must choose
+before it opens the document downstream. Embedding a scripting runtime in
+kakehashi or repeating project logic in every editor would put that knowledge
+in the wrong place.
 
-## Limits on authority
+Ask downstream servers for project knowledge, but keep configuration,
+connection ownership and document lifetimes in the bridge. A provider should
+only narrow the configured choices. It need not see commands or settings.
+Routing is a hint, not access control: ordinary routing remains the fallback
+if nobody answers, and a faulty provider can suppress useful servers.
 
-Routing can narrow the configured choices or select workspace folders within
-allowed roots. It cannot enable a disabled server, undo a user stop or grant
-access to an unrelated workspace. Keep commands and settings private: sending
-them would disclose sensitive information and tie providers to our schema.
+Decide at open time and keep the choice for the document's lifetime. This
+avoids moving live documents between servers but lets decisions go stale.
+Only downstream opening should wait, and a late answer must not resurrect
+a closed document.
 
-Keep one connection per server name for each document. Decide at open time and
-keep the decision until close. It can go stale, but this avoids moving live
-documents between servers mid-session.
+**Proposed limits:** constrain provider-selected folders to allowed roots and
+resolve conflicts by explicit provider order, independent of feature priority.
+A race would make routing depend on timing. These limits are design goals,
+not guarantees of the current implementation.
 
-## Slow or conflicting providers
-
-Ask concurrently under one deadline so delays do not accumulate. Prefer an
-explicit provider order over a race, independent of normal feature priorities.
-Fall back to ordinary routing when nobody answers: this is a routing mechanism,
-not access control. A faulty provider can still suppress useful servers.
-
-Delay only the downstream open. Recheck the current text, configuration and
-lifetime when the answer arrives so an old decision cannot resurrect a document.
-
-This design is partially implemented. The [routing specification](../specs/bridge-routing-protocol.md)
-separates available behavior from proposals, including provider ordering.
+See [Current routing and proposals](../specs/bridge-routing-protocol.md).
 
 ## Related Decisions
 

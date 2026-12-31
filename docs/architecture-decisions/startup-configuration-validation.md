@@ -1,31 +1,21 @@
 # Startup Configuration Validation
 
-When a configuration file is unusable at startup, stop `format` and `diagnose` before
-they produce output, but let the LSP server show the failure and start with the files
-that did load.
+A clean CLI report can be misleading if a broken configuration silently
+made the tool use defaults ([#731](https://github.com/atusy/kakehashi/issues/731)).
+But refusing to initialize can leave an editor without a server for the
+whole session.
 
-Broken files could be ignored with at most a log entry, so kakehashi silently ran on
-defaults ([#731](https://github.com/atusy/kakehashi/issues/731)). The CLI often runs
-unattended, where a clean result computed on defaults would be believed. In an editor,
-a partly configured server is better than none, and most editors do not retry a
-rejected `initialize`. Strictness therefore depends on the frontend, not on whether a
-file was discovered or named explicitly.
+Separate detecting configuration failures from deciding whether to proceed.
+The loader should report what failed, checking each file from the same read
+that supplies its settings and checking cross-field constraints after merging.
+The frontend can then decide whether a partial configuration is useful.
 
-A default location without a file is not an error, but a missing file that was named
-explicitly is. Startup reads each file only once, so that the content it judged is the
-content that takes effect.
+This keeps unattended runs from presenting unreliable results while allowing
+an editor to report the problem and remain available. The cost is that the
+same error has different consequences depending on how kakehashi starts.
 
-This covers files at startup only. Client settings and updates at runtime keep their
-own rules.
-
-## Trade-offs
-
-The same file can stop a CLI run and only cause a message in the editor. A half-edited
-project file fails CLI runs until it is fixed, and repairing an explicit file that the
-server skipped takes a restart. Tolerating discovered files everywhere would keep
-failures hidden, and rejecting every broken file would leave editors without a server.
-
-The [user guide](../README.md) describes which files count as unusable.
+See [Startup failures](../specs/configuration-merging-strategy.md#startup-failures) and
+the [user guide](../README.md).
 
 ## Related Decisions
 

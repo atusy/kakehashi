@@ -48,6 +48,18 @@ An encoding that is missing or `null` counts as UTF-16.
 
 `window/logMessage` and `window/showMessage` from servers reach the editor with the prefix `[kakehashi:<server>]`. Log messages are filtered by [`features."window/logMessage".logLevel`](../README.md#configuration-options), while shown messages are not. Up to 256 messages can wait to be delivered. Beyond that, new ones are dropped.
 
+## Reopening documents
+
+See [why recovery uses current documents](../architecture-decisions/respawn-reopen-derives-its-targets.md).
+On replacement, host and region targets are considered separately. Recorded
+routing takes precedence over settings and workspace markers. Host attachment
+does not wait for parsing. Checking membership does not start other servers.
+
+A document belonging elsewhere is not a failure. A document whose regions
+cannot be determined can leave the repair incomplete. In particular, if parsing
+has settled without a tree, the sweep can end without scheduling another one.
+A later parse may reopen the regions. Commands waiting for repair can be lost.
+
 ## Proposed behavior
 
 When several servers work on one request, waiting for them would be limited in time. If at least one has answered by then, its result is returned, marked as incomplete where LSP allows it, for example with `isIncomplete: true` for completions. Otherwise the request fails with `RequestFailed` and one of these messages:

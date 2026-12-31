@@ -1,31 +1,36 @@
 # Language Server Bridge
 
-kakehashi is a language server to the editor and a client to other language servers. It
-gives them embedded code as documents and translates positions in both directions.
+Editors attach language servers to files. A Rust block in a Markdown file
+therefore gets no type-aware features, although a capable server may be
+installed. The editor does not know the block exists, and the server cannot read
+Markdown.
 
-Editors attach servers to files, so a Rust block in Markdown gets no type-aware
-features. kakehashi already knows where such regions are and what language they
-contain.
+kakehashi already knows where embedded regions are and what language they
+contain. It therefore sits between the two, as a server to the editor and a
+client to other language servers. It presents regions as documents and
+translates positions in both directions, so neither side needs to understand
+injections.
 
-- Only configured commands run, and without a shell. Opening a document must never
-  decide which programs start, which rules out detecting servers automatically.
-- Servers are configured by name, apart from languages, because one server can cover
-  several languages and one language can use several servers.
-- Connections are shared and started when a region is found. Startup can take seconds,
-  and waiting for the first request would put that delay where the user notices it.
-- A server is ready once the LSP handshake completes. Nothing in the protocol reliably
-  announces the end of indexing, and many servers send neither diagnostics nor progress
-  for valid code.
-- A failing server costs only its own answers. Waits are bounded, crashed servers are
-  started again, and native features keep working.
-- kakehashi knows nothing about particular servers. Project setup goes through their own
-  options, such as `linkedProjects` for `rust-analyzer`.
+kakehashi owns the regions, the translation, and the connections. Language
+knowledge stays in the servers, and project setup stays in their own options.
+Servers are configured independently of languages, because one server can cover
+several languages and one language can use several servers.
 
-The cost is that some servers run without ever being asked, and a request during indexing can come back
-empty. Servers that need a project are of little use until the user configures one.
-Problems are harder to trace through two servers.
+Two constraints follow from this position. Opening a document must never decide
+which programs run, so start only configured commands, without a shell.
+A downstream failure must also stay contained: it may cost that server's
+answers, but not kakehashi's native features.
 
-For usage, see the [configuration guide](../README.md) and
+Keep transport independent of recovery and aggregation. A single connection
+must preserve ordering, cancellation and bounded shutdown on its own. A broken
+configuration should not turn editor requests into unbounded restarts, but
+changing the recovery policy should not change how answers are combined.
+
+The cost is an extra process boundary. Problems are harder to trace through two
+servers, and servers that need a project remain of little use until the user
+configures one.
+
+See the [configuration guide](../README.md) and
 [Language Features](../language-features.md).
 
 ## Related Decisions

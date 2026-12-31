@@ -40,8 +40,9 @@ What a step sends depends on the server's capabilities:
 formatted. A server that fails or times out is skipped, and the next one gets the
 text as it was.
 
-The pipeline of a region has 5 seconds in total, including the wait for a scratch
-slot. Each step may use what is left. Once less than 50 ms remain, the remaining
+Each region has a 5-second budget for pipeline steps. Waiting for a scratch
+slot consumes this budget but has no timeout of its own, so the total wait
+can exceed 5 seconds. Each step may use what is left. Once less than 50 ms remain, the remaining
 steps are skipped. A step that times out is cancelled downstream with
 `$/cancelRequest`.
 

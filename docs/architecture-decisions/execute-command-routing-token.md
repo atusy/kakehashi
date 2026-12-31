@@ -1,36 +1,31 @@
 # Execute Command Routing Token
 
-A command name sent to the editor identifies the downstream connection it came from,
-by server and workspace root, and carries the server's own command. Restoring
-documents after a restart is the job of the respawn, not of the command.
+`workspace/executeCommand` names a command but no document, and its arguments
+are opaque. When several servers, or several instances of one server, offer
+commands, kakehashi cannot tell from the request which process should run it.
+Guessing could apply a command to the wrong project.
 
-`workspace/executeCommand` carries no document, and its arguments are opaque, so only
-the name can tell kakehashi which process to use. An earlier format embedded the host
-document's URI. That made the set of names unlimited, so they could not be registered
-and some clients silently ignored them. It also tied commands to documents that can
-change or close, and repaired servers while the user waited.
+The command name sent to the editor therefore carries its own route: the
+downstream connection, identified by server and workspace root, and the server's
+original command. This is the identity by which connections are pooled, so the
+route outlives any single process and the number of names stays bounded enough to
+register them with the editor.
 
-- Names follow the identity by which connections are pooled, so there is one per
-  connection and command. They describe themselves; a short handle would need a
-  lookup table and could go stale or come to mean another command.
-- A command waits, for a bounded time, until a replaced server has its documents
-  back. If that fails, the command is dropped: the user can repeat it, while running
-  it could produce a confusing server error.
-- An ambiguous command is refused visibly rather than run on the wrong server.
+Embedding the host document's URI was tried earlier. It made the set of names
+unlimited, so some clients silently ignored the unregistered commands, and it
+tied commands to documents that can change or close. A short handle would
+instead need a lookup table whose entries could go stale or come to mean another
+command.
 
-The [specification](../specs/execute-command-routing-token.md) defines the format,
-dispatch, and registration.
+Because the name identifies only a connection, it cannot restore the documents a
+restarted server needs. That belongs to the respawn, and commands must wait for
+it.
 
-## Trade-offs
+Names are also unauthenticated input. This is acceptable only while they come
+from the editor that configures the servers; any other source would require
+authentication.
 
-Any request path that relies on restored documents without opening them must also wait
-for the repair. The name of a shared connection has no root, so it cannot revive one
-that has died. Registration needs dynamic support in the client and covers only
-commands that servers list at startup.
-
-Names are unauthenticated input. That is acceptable because the same editor
-configures the servers, and a name must match a configured one. Names from any other
-source would need authentication.
+See the [specification](../specs/execute-command-routing-token.md).
 
 ## Related Decisions
 

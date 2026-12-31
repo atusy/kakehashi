@@ -13,8 +13,9 @@ The feature is experimental and works only if kakehashi runs with
 The query is read from `queries/<language>/bindings.scm` on the search paths and supports
 the same [modelines](../README.md#query-modelines) as other queries. Queries for Bash, Go,
 JavaScript, Lua, Python, Rust, and TypeScript are in
-[`assets/queries/`](../../assets/queries). They are not included in the binary, so that
-directory has to be on a search path to use them.
+[`assets/queries/`](../../assets/queries). They are not included in the binary. Add the
+absolute path to `assets/` (not `assets/queries/`) to `searchPaths`, keeping
+existing parser paths. The loader appends `queries/<language>/bindings.scm`.
 
 `locals.scm` files are not read, and `kind = "locals"` in a configuration is an error.
 

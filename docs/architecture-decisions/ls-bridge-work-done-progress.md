@@ -1,31 +1,26 @@
 # LS Bridge Work Done Progress
 
-Give every server-initiated progress token a name that is unique for the editor,
-and announce it only when its `Begin` has something to show.
+Two servers can choose the same progress token. Forwarding it unchanged can
+close the wrong indicator or cancel work in another server. Even a unique
+token can leave an indicator stuck when its server crashes.
 
-Servers choose tokens independently. If two chose the same one, the `End` of one
-could close the other's progress, and a cancellation could stop the wrong work.
-Some servers also create a token for every analysis pass without any content:
-basedpyright started 8,134 in one minute of typing, and each `create` sent to the
-editor competes with real responses.
+Let the bridge own the identity and lifetime of server-initiated progress
+in the editor. Keep a mapping per connection between the server's tokens
+and editor-wide names. That same mapping routes cancellation back to the
+right server and tells the bridge what to close when the connection ends.
+Graceful shutdown alone misses crashes, and the editor cannot see them.
 
-- **Renaming** is per connection. Cancellations return to the right server under
-  its original token.
-- **Servers are answered at once.** They are offered this feature only if the
-  editor supports it, so waiting for the editor would add delay for little gain.
-- **`Begin` decides.** It is announced if it has a title, message, percentage, or
-  cancel button, with `create` sent just before it. Reports do not change this:
-  nearly all of basedpyright's carried a message, so counting them would bring the
-  flood back. A later `Begin` with content is announced then.
+Track what the editor has actually seen, not just what a server has created.
+Some servers allocate thousands of tokens while typing. Delaying announcement
+until there is work worth displaying keeps those allocations local.
 
-## Trade-offs
+The bridge must retain state until completion or disconnect. Hidden work
+cannot be cancelled from the editor, and closing an abandoned indicator
+cannot tell the user whether the work succeeded.
 
-Work that begins without content stays invisible and cannot be cancelled from the
-editor, even if its reports have content. If a server never sends `End`, its
-mapping remains until the connection closes.
+See [Server-initiated progress](../specs/ls-bridge-progress-disconnect-cleanup.md).
 
 ## Related Decisions
 
 - [ls-bridge-client-progress](ls-bridge-client-progress.md) — progress for tokens
   that the editor provides
-- [ls-bridge-progress-disconnect-cleanup](ls-bridge-progress-disconnect-cleanup.md)

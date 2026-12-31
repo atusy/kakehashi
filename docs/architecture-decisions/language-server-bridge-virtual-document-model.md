@@ -1,37 +1,33 @@
 # Language Server Bridge Virtual Document Model
 
-Each injection region is given to language servers as a separate in-memory document.
-Regions are joined into one document only on request.
+Code blocks in documentation are mostly independent examples. If all blocks of a
+language were joined into one document, two examples that each define `main`
+would conflict, and a syntax error in one could break analysis of the others.
 
-Documentation mostly contains independent examples, which may each define `main` and
-would conflict if joined. Separate documents also keep errors in their block and make
-positions easy to map. Literate programs need the opposite, so a query can join the
-regions of a pattern with `#set! injection.combined`. Host text between them becomes
-whitespace, which keeps positions valid.
+Each injection region is therefore its own virtual document, held in memory,
+with an identity that survives edits where possible. This confines errors to
+their block, keeps position mapping local, and lets servers retain their state.
+Identity cannot rest on an index or content hash, which would change with
+ordinary edits.
 
-- Joined documents with gaps get no requests that produce edits. An edit across a gap
-  would overwrite host text the server never saw.
-- A document keeps its identity across edits where possible, so that servers keep their
-  state. An index or content hash in the URI would change too often.
-- One server process serves all documents that share its workspace.
+Literate programs need the opposite, because their blocks form one program. That
+is knowledge about the document format, so the injection query declares it with
+`injection.combined`. Replace intervening host text with whitespace to preserve
+positions. Withhold edits from joined documents with gaps
+between their regions, because an edit across a gap could overwrite host text
+that the server never saw.
 
-Writing regions to disk was the first approach. It was replaced because most servers
-accept documents in memory, while files need cleanup and expose content.
+Writing regions to disk was tried first. Most servers accept in-memory
+documents, while files need cleanup and expose content.
 
-## Proposed, not implemented
+The cost is many open documents for a large host. Definitions in other blocks
+are found only by servers that index all open documents, and servers that need
+real files may return nothing.
 
-- An `isolation` setting per host and injection language, such as
-  `languages.org.bridge.python`, could join regions by configuration. The pair matters:
-  Python is an example in Markdown but part of a program in Org mode. How to group
-  regions, report conflicting definitions, and order blocks is still open.
-- Servers that work only with files could get materialized ones. This would be a
-  per-server exception, never the default, and the files must be cleaned up.
-
-## Trade-offs
-
-A host with many regions opens many documents. Definitions in other blocks are found
-only by servers that index every open document, and servers that need real files may
-return nothing.
+**Proposed:** joining could also be configured per pair of host and injection
+language, since Python is an example in Markdown but part of a program in Org
+mode. Grouping, conflicts, and block order remain open. Servers that require
+files could get materialized ones, as an exception for each such server.
 
 ## Related Decisions
 

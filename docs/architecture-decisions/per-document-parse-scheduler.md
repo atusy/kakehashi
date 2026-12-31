@@ -1,42 +1,33 @@
 # Per-Document Parse Scheduler
 
-Give each document a scheduler that parses its latest text apart from message
-handling, while the text itself stays in the shared store. No parse, installation, or
-compiler may hold up a document's messages.
+When parsing is part of handling a message, a burst of edits pays for a parse per
+keystroke, and a compiler that hangs while installing a parser blocks everything
+behind it, even the close. If several places can also store a parse result, a late
+one can bring back a closed document.
 
-Parsing used to be part of handling each message. A burst of edits paid for a parse
-per keystroke, about 50 ms each in Markdown with 500 blocks. A compiler that hung
-while installing a parser blocked everything after it, including the close. Several
-places could also store a parse result, so a late one could bring back a closed
-document.
+Each document therefore has a scheduler that owns its parsing, separate from
+message handling. It runs one parse at a time and combines the edits that arrive
+meanwhile into the next. It accepts a result only for the document lifetime it was
+computed for, and each opening starts a new lifetime, so late work cannot affect a
+closed or reopened document.
 
-- **One parse runs per document at a time.** Edits that arrive meanwhile are combined
-  into one following parse. Incremental parsing is an optimization that correctness
-  does not depend on.
-- **Results are accepted only for the document lifetime they were computed for.** Each
-  opening starts a new lifetime, so late work cannot affect a closed or reopened
-  document.
-- **Reads bypass the scheduler** and use the published snapshot. They must neither
-  queue behind parses nor start their own.
-- **Installation is shared between documents.** Closing one does not cancel it for the
-  others.
-- **The compile step runs in a process group that is killed at its deadline.** A
-  timeout alone would stop the waiting, but leave the compiler running.
+The scheduler does not own the text or serve reads. Text stays in the shared
+store, and readers use the published snapshot, so they neither queue behind a
+parse nor start their own. An actor owning the text would order edits by design,
+but would add a mailbox and a lifecycle that readers bypass anyway. If it also
+answered reads, they would wait behind parses.
 
-## Alternatives
+Parser installation outlives any one document and is shared between them, so
+closing one does not cancel it for the others. Compilation runs in a process group
+that can be killed, because a timeout alone would stop the waiting but leave the
+compiler running. Moving only installation out of message handling would still let
+ordinary parses block it.
 
-Moving only the installation to a task, or only adding a deadline, would leave
-ordinary parses blocking messages. An actor that owns the text would order edits by
-design, but readers bypass it, and it adds an unbounded mailbox and a lifecycle of its
-own. If it also answered reads, they would wait behind parses.
+Scheduling and cancellation become explicit code to maintain, and work that
+depends on a parse must check that its result still applies. Under constant
+typing, the parse can trail the text until the typing stops.
 
-## Trade-offs
-
-Scheduling and cancellation become explicit code to maintain, and work that depends on
-a parse has to check that its result still applies. Under constant typing, the parse
-can trail the text for as long as the typing continues. The
-[snapshot freshness specification](../specs/parse-snapshot-architecture.md) describes
-what requests see meanwhile.
+See the [specification](../specs/parse-snapshot-architecture.md).
 
 ## Related Decisions
 

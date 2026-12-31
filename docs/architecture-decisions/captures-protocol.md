@@ -1,41 +1,30 @@
 # Captures Protocol
 
-Expose query results through `kakehashi/captures/full`, `full/delta`, and
-`range`, modeled on LSP semantic tokens. The server owns the queries; a client
-names only a `kind`, which resolves to a query file on the search paths, so a new
-kind needs no code change.
+Sticky context, folds, and textobjects need query results again on every cursor
+move, scroll, and edit. When the client supplies the query text, as with the
+earlier `kakehashi/query`, it resends the query each time, and the server has no
+stable identity under which to cache a result or compare it with the next one.
 
-Sticky context, folds, and textobjects need whole query matches and ask again on
-every cursor move, scroll, and edit. The earlier `kakehashi/query` took query
-text from the client, which resent it each time and gave the server nothing
-stable to cache or compare. It is replaced rather than kept alongside, because
-its real consumers all use named assets.
+The server therefore owns the queries. A client names a kind, which the server
+resolves to a query file on its search paths. That name gives successive results
+a common identity, so the server can send deltas, and a new kind needs a file
+rather than a code change. Client-supplied queries are replaced, not kept
+alongside, because the real consumers all use named assets.
 
-- **Results are grouped by match.** A flat array would lose which captures, such
-  as `@context` and `@context.end`, belong together. Capture names are the
-  query's own, unaffected by semantic-token mappings.
-- **Nodes are ordinary node handles with inline ranges**, so a bulk result needs
-  no request per node.
-- **Injection is a choice between the host and all layers.** The layer numbers of
-  `kakehashi/node` index layers under a cursor and mean nothing across a whole
-  document, where regions are siblings.
-- **Deltas are positional** and rely on a deterministic match order. With deltas by
-  node identity, clients would have to rebuild that order. A delta keeps the
-  injection mode of the result it continues, or is `null` if the mode cannot be
-  determined; guessing could silently return the wrong layers.
-- **There is no result limit.** Silent truncation would corrupt later deltas;
-  `range` is the way to ask for less.
+Results keep whole query matches instead of a flat list of captures. Only the
+query knows that `@context` and `@context.end` belong together, and a client
+could not reliably recover that from ranges. Nodes in a result are the same
+handles that the node protocol uses, so there is no second notion of node
+identity.
 
-## Trade-offs
+Deltas compare positions in a deterministic match order that the server
+maintains. Deltas by node identity would make every client reconstruct that
+order.
 
-Deltas save bandwidth, not computation. Trying out a query requires a file on a
-search path, and clients must answer a `null` delta by requesting `full`.
+The server still computes the full result for each delta, so deltas save only
+bandwidth. Trying out a query requires a file on a search path.
 
-A failing predicate discards the whole match, as in Neovim's `iter_matches`,
-whereas highlighting filters per capture.
-
-The [captures specification](../specs/captures-protocol.md) defines resolution,
-ordering, deltas, and `null`.
+See the [specification](../specs/captures-protocol.md).
 
 ## Related Decisions
 

@@ -1,30 +1,26 @@
 # Deprecation Removal Deadlines
 
-Give every deprecated configuration path a major version that must remove it, and
-fail any build of that version or a later one while the path is still declared.
+"May be removed in a future release" gives users nothing to plan with and
+maintainers no reason to act. Deprecated configuration paths can then survive
+indefinitely, because no part of the project knows when they are due.
 
-A notice such as "may be removed in a future release" gives users nothing to plan
-with, and nothing stops the old path from staying forever. An enforced deadline
-settles both.
+Record the removal version in the code that declares the deprecation, and let the
+build compare it with the version being built. Once the deadline is reached, the
+build fails while the declaration remains. Raising the major version thus reveals
+what is due, locally as well as in CI.
 
-Paths deprecated in v0 stay accepted throughout v1 and are removed in v2. Later
-deprecations declare their own deadlines. Fallbacks that are not deprecated are out
-of scope.
+User-facing notices must name the version that the build enforces, or the promise
+and the check can drift apart. The declaration and the old behavior must also be
+removed together, since deleting only the declaration would silence the check and
+keep the path.
 
-Notices must name the same version that the build enforces, so that users are
-promised neither more nor less. Meeting a deadline means removing the old behavior
-together with its declaration. Deleting only the declaration would silence the check
-and keep the path.
+A manual audit is easy to forget. Scanning comments in CI has no firm tie to the
+code and lets a local build pass when the release is already blocked.
 
-## Trade-offs
+Every deprecation needs a deadline up front, and a major version can be held up
+until all due paths are gone.
 
-Every deprecation needs a removal version up front, and a major version bump can be
-blocked until several paths are gone. In return, raising the version lists what is
-due, in local builds as well as in CI.
-
-Recording only the deprecating version does not say when support ends. A manual audit
-is easy to forget. Scanning comments in CI relies on text with no firm tie to the
-code, and lets a local build pass although the release is already blocked.
+See [Removal schedule](../specs/configuration-merging-strategy.md#deprecations).
 
 ## Related Decisions
 

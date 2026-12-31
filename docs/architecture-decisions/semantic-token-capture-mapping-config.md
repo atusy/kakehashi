@@ -1,27 +1,20 @@
 # Semantic Token Capture Mapping Config
 
-Configure the mapping from captures to semantic token types under
-`features."textDocument/semanticTokens".captureMappings`, keyed by language and then
-by capture name.
+A capture name belongs to a query. Its interpretation as a semantic token
+belongs to one consumer. Putting that mapping on captures themselves makes
+a highlighting preference look like a change to the data other clients read.
 
-The former top-level `captureMappings` looked like a mapping shared by every consumer
-of captures. Only its `highlights` part had an effect, and only on semantic tokens.
-Naming the setting after the LSP method it governs shows its scope, and dropping the
-level for query kinds removes parts that do nothing.
+Keep raw captures independent of presentation. Resolve the mapping in the
+semantic token feature, with its configuration scoped to that feature. A
+client asking for captures can then use the same query without inheriting
+the editor's highlighting choices.
 
-Protocols that expose raw captures, such as `kakehashi/captures/full`, must stay
-independent of this mapping. Layers and the `_` language work as for other settings.
+Documenting the old global setting would avoid a migration, but would keep
+suggesting that unrelated consumers share a vocabulary. The narrower scope
+costs a compatibility period in which both forms must be understood.
 
-The former spelling is deprecated. Until it is removed, both have to be read, and the
-new one wins within a layer. The unused `folds` part has no replacement.
-
-Documenting the narrow use of the old setting would have spared users the migration,
-but its name would keep promising too much. The shorter `features.semanticTokens`
-would break the convention that feature keys are LSP method names.
-
-The [specification](../specs/configuration-merging-strategy.md#capture-mappings) defines
-lookup, merging, and the former spelling. The [user guide](../README.md) covers the
-setting.
+See [Mapping keys and migration](../specs/configuration-merging-strategy.md#capture-mappings) and
+the [user guide](../README.md).
 
 ## Related Decisions
 

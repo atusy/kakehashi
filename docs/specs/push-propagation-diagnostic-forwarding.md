@@ -24,8 +24,11 @@ between layers like the other fields there.
 pullFallback = false
 ```
 
-With `pullFallback = false`, diagnostics that a pull-driven server pushes by itself are
-still published.
+With `pullFallback = false`, a pull-driven server's own pushes can still be
+published. A pull result for a sibling region can suppress them, though: the
+pull result is stored for the entire host. A crash clears the server's pushed
+results but not its contribution to that pull result, which can remain until
+the next host-event pull.
 
 ## Which pushes are used
 
@@ -81,3 +84,15 @@ items.
 kakehashi does the same with servers. It sends the last `resultId` it got and reuses the
 stored items if the server answers `unchanged`. They are placed at the region's current
 position.
+
+## Refresh requests
+
+See [why the bridge pulls on refresh](../architecture-decisions/downstream-diagnostic-refresh-handling.md).
+The bridge acknowledges downstream `workspace/diagnostic/refresh` and pulls
+for publishing across open documents where `pullFallback` is enabled (the
+default). This does not require the editor to support refresh.
+
+Only editors advertising refresh support receive a forwarded request. It is
+skipped when the pull covered the editor's view and found no change. Requests
+are paced together per editor connection, with a maximum wait. With fallback
+and editor refresh both off, the editor can miss changes.

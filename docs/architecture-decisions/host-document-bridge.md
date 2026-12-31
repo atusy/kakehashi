@@ -1,41 +1,27 @@
 # Host Document Bridge
 
-The reserved key `_self` in a language's `bridge` map makes the host document a bridge
-target of its own. Servers such as `marksman` then receive the real document, with its
-real URI and positions, and one connection can serve both hosts and injections. Every
-bridged method is covered except semantic tokens, which are native only.
+A Markdown server such as `marksman` needs the document itself, while the bridge
+was built around regions embedded in it. Treating every configured server that
+accepts Markdown as a host server would solve this, but would also start sending
+whole documents to servers that users had configured only for injections.
 
-Host bridging is off until `bridge._self.enabled = true`. `languageServers` says what a
-server can handle; `languages.*.bridge` says whether it is used. Configuring a server
-is therefore not consent, and existing setups keep working as before.
+The host document is therefore a bridge target of its own, `_self`, next to the
+injection languages in the `bridge` map. It receives the real URI and positions
+but uses the same connections and aggregation as any other target. A separate
+`host_bridge` structure would duplicate that machinery.
 
-Using the `bridge` map keeps the structure and inheritance of other targets, which a
-separate `host_bridge` field would duplicate. Role flags on servers would mix
-capability with per-language policy.
-
-## `enabled` does not inherit
-
-`_self.enabled` never inherits from `_`, and a missing value means off. `_` enables
+Capability and consent stay separate. `languageServers` describes what a server
+can handle, and the bridge target decides whether it is used. Role flags on
+servers would mix the two. For the same reason, enabling `_self` is always
+explicit and never inherited from the `_` wildcard. That wildcard enables
 injections by default, so inheriting it would turn on host bridging for every
-language, including for servers that accept any language. `_self.aggregation` inherits
-as usual. Any later field under `_self` should inherit too, unless the default for
-injections would be wrong for a host.
+language.
 
-## Consistency
+The cost is that a forgotten opt-in yields neither results nor an error. If the
+editor also runs the same server directly, its work and results are duplicated,
+which kakehashi does not detect.
 
-A result completed later is used only while the document, and where it matters the
-server process, are still the ones it was made for. A save is never announced for
-older text: a virtual document whose saved text cannot be sent in time misses that
-`didSave`, because holding back later edits would answer requests for the wrong text.
-`willSaveWaitUntil` is limited to host servers; for regions it is not implemented.
-Details are in the [specification](../specs/host-document-bridge.md).
-
-## Trade-offs
-
-Forgetting `enabled = true` produces neither results nor an error. If the editor also
-runs the same server directly, it is used twice, which kakehashi does not detect.
-Documents are synchronized as full text; forwarding incremental changes remains an
-option if that proves too slow.
+See the [specification](../specs/host-document-bridge.md).
 
 ## Related Decisions
 

@@ -1,45 +1,30 @@
 # Push-Propagation Diagnostic Forwarding
 
-kakehashi keeps the latest diagnostics of every server for each region and for the host
-document, and delivers them combined. Any change leads to a publish of the complete
-set, and pulls from the editor are answered as well.
+Several regions and servers contribute diagnostics to one host document, but
+`textDocument/publishDiagnostics` replaces everything known for a URI. Passing
+pushes through would make regions and servers erase each other's findings.
+Relying only on pulls after edits would miss what servers discover in their own
+time, such as build results.
 
-Pulling only after edits misses what servers find in their own time, such as build
-results. Pushes cannot be passed on unchanged either: a publish replaces all diagnostics
-of a URI, so regions sharing the host's URI would erase each other's.
+kakehashi therefore keeps diagnostics as state between the servers and the
+editor. Each push replaces only the part belonging to its server and document,
+and the editor always receives a set combined from all parts. A late or repeated
+push cannot remove another server's findings.
 
-- A push replaces only its own server's part for that document. The combined result does
-  not depend on arrival order.
-- Region diagnostics are stored in region coordinates and placed in the host on
-  delivery, so they move with edits above them. While positions are unknown, nothing is
-  published; leaving regions out would make their diagnostics flicker.
-- Diagnostics of closed documents, vanished regions, and crashed servers are removed.
-- Publishes are paced per document, with a maximum wait.
+Region diagnostics are stored in region coordinates and placed in the host only
+on delivery. Edits above a region then move its diagnostics without waiting for
+the server to report again. Owning this state also means ending it: diagnostics
+must disappear with their document, region, or server.
 
-## Sources and fallbacks
+The cost is that stored findings can briefly describe older text. Hiding them
+until the server catches up could hide them for good, because a server is not
+obliged to push again.
 
-Each server has one native source, so that findings are not counted twice: it is pulled
-if it declares pull support and is expected to push otherwise. Publishing would then miss
-pulled servers, and pull answers would miss pushing ones. `pullFallback` and
-`pushFallback` fill these gaps and are on by default. Users whose editor pulls can turn
-off publishing to avoid seeing diagnostics twice. See the
-[specification](../specs/push-propagation-diagnostic-forwarding.md) for the settings.
+**Proposed:** give pulled results the same per-region, per-server ownership.
+A host-wide pull result cannot be retired one server at a time and can hide
+another server's push. Apply aggregation policy at the same granularity.
 
-## Not implemented
-
-All admitted pushes are combined today. The target is to apply `concatenated` and
-`preferred` to pushes per region. `preferred` would show one server's findings: a named
-server takes over as soon as it has some, servers behind `"*"` do not displace each
-other, and an empty result falls through to the next server.
-
-## Trade-offs
-
-After an edit, a finding can briefly describe older text. Hiding it until the server
-catches up could hide it for good if the server does not push again.
-
-Pulled results are stored for the host as a whole. If only some servers are pulled, a push
-from another pull-capable server can be hidden; storing results per region and server
-would fix this.
+See the [specification](../specs/push-propagation-diagnostic-forwarding.md).
 
 ## Related Decisions
 

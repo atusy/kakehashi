@@ -1,34 +1,29 @@
 # Share capture text metadata across query consumers
 
-Evaluate text directives such as `#gsub!` in one place and expose the result as
-ordinary capture metadata. Consumers opt in to reading that text; it never
-replaces source content.
+A dynamic injection language is often written in a form that must be transformed
+before it names a language, as in HTML and Nix. If injection parsing owns that
+`#gsub!` transformation, every client that reads captures has to implement it
+again, and the two results can disagree about the same query.
 
-`#gsub!` was introduced to resolve dynamic injection languages in HTML and Nix.
-Keeping it private to injection would force every captures client to repeat the
-transformation to get the text metadata that Neovim provides. Evaluation
-therefore depends on the query match and capture, not on the query kind or
-capture name, and `@injection.language` is just one reader of the result.
+Text directives are therefore evaluated in one place, below all query consumers.
+Evaluation knows only the query match and the capture, not the query kind or
+what the capture name means. Its result travels as capture metadata, and
+injection language resolution is one reader among others.
 
-Injection parsing, virtual documents, predicates, bindings, and node access keep
-using the source. Replacing it everywhere would need a general source map and
-would change what is parsed.
+The metadata stays separate from the source. Parsing, virtual documents,
+predicates, bindings, and node access continue to read the document, so a
+transformed label can never change what is parsed or where an edit lands.
+Substituting the text everywhere would make every consumer agree automatically,
+but every position would then need a general source map.
 
-When text cannot be resolved, a capture keeps its geometry and static metadata,
-but an injection language stays unresolved. A missing label is harmless; a wrong
-language sends content to the wrong server.
+Each reader decides what an unresolved text means for it. A captures client can
+do without a label, but injection must leave the language unresolved, because a
+wrong guess sends content to the wrong server.
 
-## Trade-offs
+The cost is that every requested capture pays for evaluation and a larger
+payload, whether or not its reader uses the text.
 
-- Every requested capture pays for evaluation and a larger payload, and an edit
-  can produce a delta that changes only metadata.
-- Only a subset of Lua patterns is supported.
-- Rust Tree-sitter hides the relative order of property settings and other
-  directives. Combining `#set! @capture text` with `#gsub!` cannot follow
-  Neovim's order, so it is unsupported.
-
-[Language Features](../language-features.md) describes the metadata clients
-receive.
+See [Language Features](../language-features.md).
 
 ## Related Decisions
 

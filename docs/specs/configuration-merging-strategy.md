@@ -107,10 +107,11 @@ Drop an alias that is `_` or the language itself.
 
 ## `autoInstall`
 
-The deprecated top-level `autoInstall` applies only if neither the language, its
-base chain, nor `_` sets `autoInstall`. This holds regardless of the layers: a
-`languages._.autoInstall` in the project file wins over a top-level `autoInstall`
-from the client.
+The deprecated top-level `autoInstall` applies if the resolved language has
+no value. `languages._.autoInstall` wins over the top-level setting across
+layers, but only when the chain reaches `_` or the language has no entry.
+A self-reference such as `languages.python.base = "python"` ends the chain
+before `_`.
 
 ## Capture mappings
 
@@ -129,3 +130,19 @@ which therefore wins:
 - `captureMappings = {}` clears the mappings of lower layers.
 - `highlights = {}` clears those of one language.
 - A language table without `highlights` changes nothing.
+
+## Startup failures
+
+See [why the frontend decides](../architecture-decisions/startup-configuration-validation.md).
+A missing default file is normal; a missing explicitly named file is an error.
+`format` and `diagnose` stop on unusable startup configuration. The language
+server reports failures and skips unusable files. If the remaining settings
+violate a constraint when merged, it discards the invalid merge and uses
+programmed defaults. Repairing a skipped explicit file requires a restart.
+
+## Deprecations
+
+Configuration paths deprecated in v0 remain accepted through v1 and are due
+for removal in v2. Later deprecations have individual deadlines. This does
+not cover fallbacks that have not been deprecated. See the
+[build-time check](../architecture-decisions/deprecation-removal-deadlines.md).

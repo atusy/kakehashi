@@ -1,41 +1,30 @@
 # Concatenated Formatting Pipeline
 
-With `strategy = "concatenated"`, the formatters of an injection region run one
-after another, each on the previous one's output. Their combined result reaches
-the editor as a single edit that replaces the region.
+Users chain formatters such as `isort` and `black` over the same code. If each
+formats the original text independently, both return edits covering the whole
+region. LSP forbids overlapping edits, and no general merge can recover what the
+two tools would have produced together.
 
-Users chain tools such as `isort` and `black` over the same text. For diagnostics,
-`concatenated` joins result lists, but two whole-document formatters always
-overlap, and LSP forbids overlapping edits. Running them in sequence avoids any
-merge and makes the result depend on configuration rather than timing.
+kakehashi therefore composes formatters as a sequential pipeline and owns the
+text between steps. Each server formats the previous server's output, and only
+the final result is translated back to the host, as one replacement of the
+region. The configured order determines the result, not response timing.
 
-- The pipeline is opt-in; formatting otherwise stays `preferred`. Its steps are the
-  servers named in `priorities`, in that order. `"*"` has no reproducible order, so
-  it cannot stand for a step.
-- Each server runs once. One that fails is skipped, and all steps share one time
-  budget so that the request ends before the editor gives up on it.
-- The first step uses region boundaries from a completed parse, because outdated ones
-  would corrupt the host.
-- Intermediate text lives only in scratch documents. The editor has not applied it,
-  so no document that other requests rely on may hold it. Scratch documents keep the
-  host's directory and the language's file extension, by which servers find their
-  configuration and parser.
-- The final edit must restore the host's line prefixes. If it cannot, the region
-  stays unformatted.
-- Range formatting stays `preferred`, because each step would shift the selection.
+Intermediate text is a state the editor has never applied. It lives in scratch
+documents, separate from the virtual documents that serve other requests.
+Otherwise, a concurrent hover or diagnostic would be answered for text that does
+not exist in the editor. Host knowledge, such as line prefixes, stays out of the
+pipeline and is restored once at its end. If that is impossible, the region is
+left unformatted.
 
-The [specification](../specs/concatenated-formatting-pipeline.md) covers server
-selection, limits, and prefixes.
+Requesting edits in parallel and stacking those that do not overlap would be
+faster for small edits. Whole-document formatters would still always conflict,
+and retrying could oscillate between two of them.
 
-## Trade-offs
+The cost is latency that adds up over all steps. Replacing the whole region also
+makes undo coarser and can disturb the cursor and folds.
 
-Latency is the sum of all steps, and replacing the whole region makes undo coarser
-and can disturb the cursor and folds. A minimal diff could reduce that later
-without a configuration change. Skipped formatters appear only in the log.
-
-Requesting edits in parallel and stacking them would be faster for small edits, but
-whole-document formatters would always conflict, and retrying could oscillate
-between two of them.
+See the [specification](../specs/concatenated-formatting-pipeline.md).
 
 ## Related Decisions
 

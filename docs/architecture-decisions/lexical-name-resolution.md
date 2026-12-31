@@ -1,48 +1,33 @@
 # Lexical Name Resolution
 
-Answer definition, references, and rename within a document from the syntax tree,
-using a query kind of our own, `bindings.scm`, and an engine that knows no
-language. The feature is experimental, and its queries are not bundled in the
-binary.
+**Experimental.** Without a language server, where can definition, references
+and rename get their answers? Syntax trees can fill part of that gap, but scoping rules differ between
+languages, and an answer that ignores them is worse than none, because it
+undermines trust in the correct ones.
 
-Languages without a configured server otherwise get none of these features. The
-query declares scopes, definitions, references, and redirected names, including
-when a name becomes visible and what a scope inherits. Rules such as Python's
-class scopes thus stay in query files, and adding or correcting a language needs
-no release.
+Knowledge of a language's scoping belongs in a query file, `bindings.scm`, and the
+engine that resolves names knows no language. The query declares scopes,
+definitions, references, and when names become visible. Adding or correcting a
+language then needs no release. Rules per language in Rust could be more
+accurate, but would make every language part of the engine.
 
-A wrong answer is worse than none, because it undermines trust in correct ones:
+The vocabulary is our own because nvim-treesitter's `locals.scm` cannot express
+visibility, namespaces, or limits on inheritance. It also has its own file name.
+Otherwise, old `locals.scm` files on search paths could silently disable the
+feature.
 
-- An unresolved name gets no native answer. There is no fallback to matching text
-  across the document, which is also why pairs as in `tags.scm` were rejected.
-- Each injection layer resolves on its own. Resolving across regions is deferred
-  and should reuse the bridge's model for joining regions.
-- Member access, types, overloads, imports, and other files belong to language
-  servers. The vocabulary has no terms for them, so query authors are not tempted
-  to approximate them.
+The engine answers only what lexical scope can establish. An unresolved name gets
+no native answer rather than a text match across the document. Member access,
+types, overloads, imports, and other files belong to language servers, and the
+vocabulary has no terms with which to approximate them. Each injection layer
+resolves on its own; resolution across regions remains undecided, but should reuse
+the bridge's model for joining regions.
 
-## Alternatives
+Every language needs a handwritten query in this stricter vocabulary. A wrong
+scope in it can still produce a wrong answer, and rename misses occurrences the
+query does not capture.
 
-- **nvim-treesitter's `locals.scm`** cannot express visibility, namespaces, or
-  limits on inheritance, and nvim-treesitter itself no longer uses it. Tree-sitter's
-  own version limits inheritance, but lacks the other two. Support for these files
-  is removed. Reusing their name for the new vocabulary would let old files on
-  search paths silently disable the feature.
-- **Rules per language in Rust** could be the most accurate, but would make every
-  language part of the engine.
-
-## Trade-offs
-
-Every language needs a handwritten query in a stricter vocabulary, and a wrong
-scope can still produce a wrong answer. Rename misses occurrences the query does
-not capture.
-
-One intended behavior is missing: references to a redirected name, such as after
-Python's `global x`, should resolve directly at the redirect's target, but can
-still stop at a binding in between.
-
-The [bindings query specification](../specs/lexical-name-resolution.md) defines the
-vocabulary, the algorithm, and how to enable the feature.
+See [Experimental bindings queries](../specs/lexical-name-resolution.md).
 
 ## Related Decisions
 

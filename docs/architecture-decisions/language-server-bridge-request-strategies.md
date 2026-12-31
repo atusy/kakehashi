@@ -1,42 +1,29 @@
 # Language Server Bridge Request Strategies
 
-Each LSP method is bridged according to what a wrong answer costs. Read-only results
-are translated to the host document, edits are applied only if they are proven safe,
-and diagnostics are collected in the background.
+A language server sees an injected region as a complete document. It does not
+know that the host puts `> ` before each line, or that other text surrounds the
+region. An edit that is correct in its view can therefore damage the host
+document. A misplaced hover, by contrast, is only a nuisance.
 
-A server sees an injected region as a document of its own. It does not know about host
-text such as the `> ` of a blockquote, and its answers can point to other regions. A
-misplaced hover is a nuisance; a misplaced edit damages the document.
+Only the bridge knows both sides, so it is responsible for the safety of every
+result that crosses the boundary. How strict it is depends on what a wrong
+answer costs. Read-only results are translated, and locations that can no longer
+be mapped are dropped. For edits to the region, the goal is to reject any change
+that cannot be shown to preserve surrounding host text. The checks have
+[known limits](../specs/language-server-bridge-request-strategies.md#known-limits).
 
-- **Read-only requests** keep locations in real files. Locations in another region are
-  mapped to its host, or dropped if they may describe other text than it has now.
-- **Edits** must stay inside the region and leave host text intact. Unsafe ones are
-  refused as a whole, because applying only the safe part could lose or duplicate
-  text. The exception is a rename, which leaves out its edits to other regions. A
-  completion whose import is unsafe is still offered, without the import. Edits to
-  other real files are allowed, so that project-wide renames work.
-- **Line prefixes** are added to new lines only if every line of text shares the same
-  one, made of quote markers and indentation. Other repeated text may be content, so
-  edits that would need a guess are refused.
-- **Several servers** answer as `preferred` by default. Results are concatenated where
-  servers complement each other, as for diagnostics and code actions.
+Prefer to reject a partly safe edit as a whole, because
+applying the safe part could lose or duplicate text. Exceptions need a part that
+is useful and harmless on its own, such as a completion without its import.
 
-The [specification](../specs/language-server-bridge-request-strategies.md) covers
-position mapping and refused edits; [Language Features](../language-features.md)
-describes each method for users.
+Translating positions and trusting the server would be simpler and would reject
+fewer edits, but errors would silently corrupt documents. Guessing a host prefix
+from repeated text has the same flaw, since the repetition may be content.
 
-## Not implemented
+The cost is that some valid edits are refused, automatic imports can be missing,
+and every method that returns edits must pass through this check.
 
-- Semantic tokens should appear at once from Tree-sitter and later be refined with
-  those of servers, in editors that support refreshing them.
-- Merging the results of several servers for completion, hover, or references is a
-  possible extension.
-
-## Trade-offs
-
-Some valid edits are refused, and automatic imports can be missing. Every method that
-returns edits bears the cost of checking them. Navigation between regions works only
-with servers that index all open documents.
+See [Language Features](../language-features.md).
 
 ## Related Decisions
 

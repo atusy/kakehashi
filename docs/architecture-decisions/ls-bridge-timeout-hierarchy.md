@@ -1,45 +1,21 @@
 # LS Bridge Timeout Hierarchy
 
-Let the state of a connection or request decide which timeouts apply, and let
-global shutdown override the rest. Precedence never depends on one duration being
-longer than another.
+A chatty server can leave one request unanswered forever. Conversely, a slow
+answer is not evidence that the connection has failed. A single timer cannot
+distinguish these cases, and competing timers make failure handling depend on
+which duration happens to be shorter.
 
-Servers may fail to start, fall silent, answer slowly, or refuse to exit, and
-these cases overlap. Without defined precedence, the outcome would depend on which
-timer fires first. A single timeout cannot fit both startup and interactive
-requests.
+Scope each deadline to the resource at stake. Bound a caller's wait without
+tearing down a healthy server. Judge initialization and liveness at the
+connection, where complete messages are visible. Let global shutdown take
+precedence over both, with one budget regardless of how many servers run.
 
-- **Initialization** bounds the handshake. Expiry fails the connection.
-- **Liveness** applies while a ready server owes an answer. It measures silence,
-  not slowness: any complete message resets it, so it cannot bound a single
-  request. Expiry fails the connection.
-- **Aggregation** returns the results so far when several servers work on one
-  request. It does not cancel the others, and their late answers still show that
-  they are alive.
-- **Global shutdown** is one deadline for all servers, with part reserved for
-  forced termination. Separate deadlines could add up with the number of servers.
+Each new wait needs an explicit owner and a decision about what survives
+expiry. In particular, an unbounded pass-through request must not by itself
+make a server look dead. The linked specification separates the target from
+current limits and exceptions.
 
-Some waits need their own bound:
-
-- A response cap fails one slow request without failing its server.
-- A routing decision has one deadline as a whole, exempt from liveness and
-  aggregation. Expiry leads to ordinary routing, not an error.
-- Stopping one server has its own deadline, which global shutdown takes over.
-- Answering a server's request is bounded, so that a full queue cannot stop the
-  reader.
-- A cancelled request between servers that is stuck while being written fails the
-  connection. Nobody waits for it, and other messages would keep resetting
-  liveness.
-
-Requests passed through for the editor have no bridge timeout and must not count
-toward liveness.
-
-The aggregation timeout, the deadlines for a whole routing decision and for
-stopping one server, and the termination reserve are proposals. Two gaps also
-remain: liveness does not yet exclude routing or pass-through requests, and
-shutdown does not stop a running initialization timeout. The
-[timeout specification](../specs/ls-bridge-timeout-hierarchy.md) lists current and
-proposed values.
+See the [specification](../specs/ls-bridge-timeout-hierarchy.md).
 
 ## Related Decisions
 

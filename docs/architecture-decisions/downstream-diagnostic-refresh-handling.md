@@ -1,35 +1,20 @@
 # Downstream Diagnostic Refresh Handling
 
-When a downstream server sends `workspace/diagnostic/refresh`, kakehashi always
-accepts it, pulls and publishes wherever `pullFallback` is on, and forwards the
-refresh only if the editor supports it and may be missing something. Accepting
-promises nothing, since the response carries no data.
+An editor can accept a diagnostic refresh without ever pulling diagnostics.
+A pull-only server then has findings nobody will see. Simply forwarding every
+refresh can also cause a loop: the editor pulls, the server analyzes, and
+analysis triggers another refresh.
 
-A server that only supports pulling never pushes, so its findings are published
-only if kakehashi pulls them. The editor cannot be relied on for this: its
-`refreshSupport` says that it accepts the request, not that it will pull. The pull
-therefore ignores editor capabilities, and it covers all open documents because a
-refresh names none.
+Let the bridge act as a diagnostic client in its own right. Separate collecting
+results downstream from deciding whether the editor should refresh. When the
+bridge pulls on the editor's behalf, use the coverage and result of that pull
+to suppress redundant refreshes, not the editor's advertised capability.
 
-Forwarding waits for that pull. If the pull covered everything the editor would ask
-for and found no change, the refresh stops there. Forwarding it anyway would make the
-editor pull, which makes the server analyze, which can cause another refresh. When
-coverage is in doubt, the refresh is forwarded: a needless one costs a round trip, a
-missing one hides diagnostics. Editors without support never get one, since they
-might leave it pending for good.
+When coverage is uncertain, prefer an extra pull to hiding a change. This can
+duplicate work and cannot rule out loops for views the bridge cannot cover.
 
-Refreshes from all servers are paced together per editor connection, with a maximum
-wait so that a busy server cannot postpone them forever. Timing is
-[configurable](../README.md).
-
-## Trade-offs
-
-- A real change can be pulled twice, by kakehashi and by the editor. Users whose
-  editor pulls can turn `pullFallback` off.
-- With `pullFallback` off and no refresh support in the editor, diagnostics go stale.
-  The default is therefore on.
-- Where the pull cannot cover the editor's view, every refresh is forwarded and the
-  loop remains possible. Backing off in that case is not implemented.
+See [Refresh requests](../specs/push-propagation-diagnostic-forwarding.md#refresh-requests) and
+[Configuration](../README.md).
 
 ## Related Decisions
 

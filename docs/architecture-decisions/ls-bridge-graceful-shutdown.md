@@ -1,27 +1,33 @@
 # LS Bridge Graceful Shutdown
 
-Shut down servers in parallel under one deadline. Give each cooperative server
-an exclusive chance to finish the [LSP shutdown handshake](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#shutdown)
-so it can save state and release locks. Waiting for pending replies, or giving
-each server a separate deadline in turn, lets slow servers delay editor exit.
+Servers need time to save state and release locks, but the editor should not wait
+long to exit. If each server controlled its own shutdown, delays could add up, and
+one unresponsive server could use the time that others need.
 
-Drain accepted writes before the handshake: interleaved frames corrupt the
-stream. Skip the handshake if the writer cannot yield in time or initialization
-has not succeeded. Reserve time to terminate and reap unresponsive children,
-even at the cost of interrupting a server that is still making progress.
+Shut down servers in parallel under a single deadline. The goal is to reserve
+time for terminating and reaping children, so cooperation can
+never use up the time needed for force. The cost is that a server still making
+progress may be interrupted.
+
+Within a connection, the [LSP handshake](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#shutdown)
+should take over the stream from the writer
+once accepted writes have drained. Two writers could interleave frames and corrupt
+the very message that asks the server to exit. If the writer cannot hand over the
+stream in time, skip the handshake and terminate the server.
 
 ## Proposed lifecycle ownership
 
-Give one actor authority over starts, stops, restarts and teardown. Separate
-locks left races in which a respawn could undo a stop. Serialize decisions,
-not the handshakes or waits, and keep user intent across actor failures.
-This adds supervision and a round trip to each spawn.
+Starts, stops, restarts, and teardown guarded by separate locks can overtake each
+other, so a respawn may undo a stop. Give one actor authority over all of these
+decisions. It serializes the decisions but not the handshakes or waits, so a slow
+server does not block the others. What the user asked for must survive a failure of
+the actor.
 
-Track each child from spawn until a completed wait confirms exit. A signal is
-not proof. Only kakehashi's own exit can end this responsibility earlier.
+The same authority owns each child from spawn until a completed wait confirms its
+exit, because sending a signal does not prove that the process is gone. This adds
+supervision and a round trip to every spawn.
 
-See the [shutdown specification](../specs/ls-bridge-graceful-shutdown.md) for
-current behavior and where it falls short of this design.
+See [Shutdown and known deviations](../specs/ls-bridge-graceful-shutdown.md).
 
 ## Related Decisions
 
