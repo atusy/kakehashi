@@ -1,61 +1,23 @@
 # HTTP Archive Primary Source Acquisition
 
-## Context and Problem Statement
+Download parser sources as an HTTP archive where GitHub hosts them, and fall back to
+`git clone` for other hosts and failed downloads.
 
-Parser installation used a 3-step git clone process (`clone --depth 1`, `fetch revision`, `checkout FETCH_HEAD`). This required git to be installed and was slower than necessary — git protocol negotiation, ref advertisement, and packfile creation add overhead for what is essentially "download these source files."
+Installing a parser needs only the files of one revision. Git adds a tool that users
+must have, protocol round-trips, and repository metadata that is never used. GitHub
+hosts the vast majority of parsers and serves each revision as an archive at a
+predictable URL.
 
-GitHub serves repository archives at deterministic URLs (`/archive/{revision}.tar.gz`) containing only the source tree, with no git metadata.
+Later steps must not depend on how the source was acquired. They work on a source
+directory, which may be a subdirectory of a monorepo.
 
-## Decision Drivers
+The cost is two acquisition paths that both have to work, dependencies for unpacking
+archives, and reliance on how GitHub names archive URLs and their root directory.
+Git alone would keep one path, but require git from everyone and slow down the common
+case. Archives alone would exclude parsers hosted elsewhere and leave no alternative
+when a download fails.
 
-* **Minimize external dependencies**: Fewer required tools means easier setup
-* **Speed**: Single HTTP GET is faster than 3 git protocol round-trips
-* **Reliability**: HTTP downloads are simpler than git protocol interactions
-* **Graceful degradation**: Must not break for users who rely on git-based workflows
+## Related Decisions
 
-## Considered Options
-
-1. **Keep git clone only** (status quo)
-2. **HTTP archive primary, git clone fallback**
-3. **Replace git entirely with HTTP archive** (no fallback)
-
-## Decision Outcome
-
-**Chosen option**: "HTTP archive primary, git clone fallback", because:
-
-1. **Fastest for the common case**: All nvim-treesitter parsers are on GitHub, so archive download covers 100% of standard usage
-2. **Git becomes optional**: Users without git can still install parsers from GitHub
-3. **Graceful fallback**: Non-GitHub URLs or download failures transparently fall back to git clone
-4. **No regressions**: The git clone path is preserved and well-tested
-
-### Implementation
-
-The `fetch_source()` function implements the strategy:
-
-1. Construct archive URL: `https://github.com/{owner}/{repo}/archive/{revision}.tar.gz`
-2. Download and extract tarball, stripping the root directory prefix (`{repo}-{revision_no_v}/`)
-3. On any failure, clean up and fall back to `clone_repo()`
-4. For non-GitHub URLs, skip directly to git clone
-
-### Consequences
-
-**Positive:**
-
-* Git is no longer required for GitHub-hosted parsers (the vast majority)
-* Faster downloads: HTTP GET of compressed tarball vs 3 git commands
-* Smaller data transfer: no `.git` metadata, packfiles, or refs
-
-**Negative:**
-
-* Two new dependencies: `flate2` and `tar` crates (well-established, ~10 transitive crates)
-* Archive root directory naming depends on GitHub's convention (`{repo}-{revision_no_v}/`)
-
-**Neutral:**
-
-* Monorepo handling is unchanged: full archive is extracted, `location` subdirectory is used
-* The compile step is unaffected (works on a source directory regardless of acquisition method)
-
-## More Information
-
-* [replace-tree-sitter-cli-with-loader](replace-tree-sitter-cli-with-loader.md) — Related: replaced tree-sitter-cli with tree-sitter-loader
-* GitHub archive URL format: `https://github.com/{owner}/{repo}/archive/{ref}.tar.gz`
+- [replace-tree-sitter-cli-with-loader](replace-tree-sitter-cli-with-loader.md): how
+  the source is compiled
