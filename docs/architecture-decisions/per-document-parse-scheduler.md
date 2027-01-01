@@ -1,11 +1,15 @@
 # Per-Document Parse Scheduler
 
+## Context and Problem Statement
+
 When parsing is part of handling a message, a burst of edits pays for a parse per
 keystroke, and a compiler that hangs while installing a parser blocks everything
 behind it, even the close. If several places can also store a parse result, a late
 one can bring back a closed document.
 
-Each document therefore has a scheduler that owns its parsing, separate from
+## Decision
+
+Give each document a scheduler that owns its parsing, separate from
 message handling. It runs one parse at a time and combines the edits that arrive
 meanwhile into the next. It accepts a result only for the document lifetime it was
 computed for, and each opening starts a new lifetime, so late work cannot affect a
@@ -23,13 +27,17 @@ that can be killed, because a timeout alone would stop the waiting but leave the
 compiler running. Moving only installation out of message handling would still let
 ordinary parses block it.
 
+## Consequences
+
 Scheduling and cancellation become explicit code to maintain, and work that
 depends on a parse must check that its result still applies. Under constant
 typing, the parse can trail the text until the typing stops.
 
+## More Information
+
 See the [specification](../specs/parse-snapshot-architecture.md).
 
-## Related Decisions
+### Related Decisions
 
 - [parse-snapshot-architecture](parse-snapshot-architecture.md)
 - [parse-decoupled-document-lifecycle](parse-decoupled-document-lifecycle.md)

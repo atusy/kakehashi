@@ -1,8 +1,12 @@
 # Deprecation Removal Deadlines
 
+## Context and Problem Statement
+
 "May be removed in a future release" gives users nothing to plan with and
 maintainers no reason to act. Deprecated configuration paths can then survive
 indefinitely, because no part of the project knows when they are due.
+
+## Decision
 
 Record the removal version in the code that declares the deprecation, and let the
 build compare it with the version being built. Once the deadline is reached, the
@@ -14,15 +18,21 @@ and the check can drift apart. The declaration and the old behavior must also be
 removed together, since deleting only the declaration would silence the check and
 keep the path.
 
-A manual audit is easy to forget. Scanning comments in CI has no firm tie to the
-code and lets a local build pass when the release is already blocked.
+## Consequences
 
 Every deprecation needs a deadline up front, and a major version can be held up
 until all due paths are gone.
 
+## Considered Options
+
+A manual audit is easy to forget. Scanning comments in CI has no firm tie to the
+code and lets a local build pass when the release is already blocked.
+
+## More Information
+
 See [Removal schedule](../specs/configuration-merging-strategy.md#deprecations).
 
-## Related Decisions
+### Related Decisions
 
 - [configuration-merging-strategy](configuration-merging-strategy.md): the top-level
   `autoInstall`

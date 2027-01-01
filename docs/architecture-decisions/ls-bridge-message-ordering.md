@@ -1,8 +1,12 @@
 # LS Bridge Message Ordering
 
+## Context and Problem Statement
+
 When a hover overtakes an edit, the server answers for the wrong text. The
 answer can look perfectly plausible. Separate paths for notifications and
 requests allow this race, and a startup delay cannot establish readiness.
+
+## Decision
 
 Serialize outgoing messages through one bounded FIFO and one writer per
 connection. Ordering writes alone is insufficient: the bridge must also
@@ -14,17 +18,21 @@ the connection unusable. A full queue must not stall unrelated work, and
 accepting a server request must leave a way to reply. Otherwise the bridge
 can strand its peer by dropping the answer.
 
-This trades some answers during rapid edits for consistency. The bridge
-cannot tell when an editor has moved on, so it may still do obsolete work.
-
 **Proposed:** make readiness and release of held notifications one transition,
 with competing handshake outcomes unable to overwrite it. Refuse server
 requests up front if a reply cannot be guaranteed; fail the connection if
 even the refusal cannot be sent.
 
+## Consequences
+
+This trades some answers during rapid edits for consistency. The bridge
+cannot tell when an editor has moved on, so it may still do obsolete work.
+
+## More Information
+
 See the [specification](../specs/ls-bridge-message-ordering.md).
 
-## Related Decisions
+### Related Decisions
 
 - [ls-bridge-async-connection](ls-bridge-async-connection.md)
 - [language-server-bridge-virtual-document-model](language-server-bridge-virtual-document-model.md)

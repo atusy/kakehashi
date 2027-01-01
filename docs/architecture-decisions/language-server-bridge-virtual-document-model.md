@@ -1,10 +1,14 @@
 # Language Server Bridge Virtual Document Model
 
+## Context and Problem Statement
+
 Code blocks in documentation are mostly independent examples. If all blocks of a
 language were joined into one document, two examples that each define `main`
 would conflict, and a syntax error in one could break analysis of the others.
 
-Each injection region is therefore its own virtual document, held in memory,
+## Decision
+
+Give each injection region its own in-memory virtual document by default,
 with an identity that survives edits where possible. This confines errors to
 their block, keeps position mapping local, and lets servers retain their state.
 Identity cannot rest on an index or content hash, which would change with
@@ -17,17 +21,21 @@ positions. Withhold edits from joined documents with gaps
 between their regions, because an edit across a gap could overwrite host text
 that the server never saw.
 
-Writing regions to disk was tried first. Most servers accept in-memory
-documents, while files need cleanup and expose content.
+**Proposed:** joining could also be configured per pair of host and injection
+language, since Python is an example in Markdown but part of a program in Org
+mode. Grouping, conflicts, and block order remain open. Servers that require
+files could get materialized ones, as an exception for each such server.
+
+## Consequences
 
 The cost is many open documents for a large host. Definitions in other blocks
 are found only by servers that index all open documents, and servers that need
 real files may return nothing.
 
-**Proposed:** joining could also be configured per pair of host and injection
-language, since Python is an example in Markdown but part of a program in Org
-mode. Grouping, conflicts, and block order remain open. Servers that require
-files could get materialized ones, as an exception for each such server.
+## Considered Options
+
+Writing regions to disk was tried first. Most servers accept in-memory
+documents, while files need cleanup and expose content.
 
 ## Related Decisions
 
