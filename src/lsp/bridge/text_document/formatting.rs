@@ -221,6 +221,25 @@ fn keep_edge_layout(
     replacement_between(virtual_content, &restored).map_or(edits, |edit| vec![edit])
 }
 
+/// Whether keeping the edges made other edits of those `answered`, with a text
+/// left out between the two or at an insertion. On which side of it the `kept`
+/// ones are then comes from comparing the texts, not from the formatter.
+fn is_side_guessed(answered: &[TextEdit], kept: &[TextEdit], offset: &RegionOffset) -> bool {
+    if kept.iter().all(|edit| answered.contains(edit)) {
+        return false;
+    }
+    let replaced = answered.iter().filter(|edit| !kept.contains(edit));
+    let made = kept.iter().filter(|edit| !answered.contains(edit));
+    let ranges: Vec<_> = replaced.chain(made).map(|edit| edit.range).collect();
+    let start = ranges.iter().map(|range| range.start).min();
+    let end = ranges.iter().map(|range| range.end).max();
+    let around_all = start.zip(end).map(|(start, end)| Range::new(start, end));
+    ranges
+        .into_iter()
+        .chain(around_all)
+        .any(|range| offset.is_on_no_side(range))
+}
+
 /// Whether every edit starts after the first character of `text`'s content
 /// and ends before its last, so the whitespace around the content, its edge
 /// layout, stays as it is. False for a whitespace-only `text`.
@@ -647,8 +666,11 @@ fn transform_formatting_style_response(
         return Ok(Vec::new());
     }
 
+    let mut guesses_side = false;
     if keep_edges {
+        let answered = (!offset.left_out_text().is_empty()).then(|| edits.clone());
         edits = keep_edge_layout(edits, virtual_content, offset);
+        guesses_side = answered.is_some_and(|answered| is_side_guessed(&answered, &edits, offset));
     }
 
     for edit in &mut edits {
@@ -690,12 +712,12 @@ fn transform_formatting_style_response(
     // the document is left untouched, like the null "already formatted"
     // answer). All-zero regions (plain fences) skip the prefix rules but are
     // still containment- and fence-boundary-checked.
-    if place_text_edits_in_region(&mut edits, offset, region_end).is_err() {
+    if guesses_side || place_text_edits_in_region(&mut edits, offset, region_end).is_err() {
         warn!(
             target: "kakehashi::bridge",
             "Dropped a formatting response ({} edit(s)): an edit is unsafe for the \
-             injection region (escapes it, breaks per-line `> ` prefixes, or merges \
-             content into the closing fence)",
+             injection region (escapes it, touches host text left out of it, breaks per-line \
+             `> ` prefixes, or merges content into the closing fence)",
             edits.len()
         );
         return Ok(Vec::new());
@@ -708,8 +730,66 @@ fn transform_formatting_style_response(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
+    use crate::lsp::bridge::protocol::region_host_end;
+    use crate::text::edit::apply_text_edits;
     use rstest::rstest;
     use serde_json::json;
+
+    /// The first text is all of the region's; its last line break is an edge.
+    #[rstest]
+    #[case::one_space_less("«echo  ‹$(T)›  y»", "echo   y\n", None)]
+    #[case::nothing_but_the_edge("«echo  ‹$(T)›  y»", "echo    y\n", None)]
+    #[case::all_of_it_behind("«‹$(CC)› -c  x»", " -c x\n", Some("$(CC) -c x"))]
+    #[case::all_of_it_ahead("«echo   a‹$(T)›»", "echo a\n", Some("echo a$(T)"))]
+    fn a_whole_text_answer_is_applied_only_where_its_side_is_known(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let (host, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let edits = transform_formatting_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [{
+                "range": {
+                    "start": { "line": 0, "character": 0 },
+                    "end": { "line": 9, "character": 0 }
+                },
+                "newText": formatted
+            }] }),
+            &offset,
+            &region.virtual_content,
+            region_host_end(&region.virtual_content, &offset),
+        )
+        .unwrap();
+        let after = (!edits.is_empty()).then(|| apply_text_edits(&host, &edits));
+        assert_eq!(after.as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case::inserted_at_it((5, 5), " x\n")]
+    #[case::ahead_of_it((0, 5), "echo  x\n")]
+    fn an_edit_that_keeping_the_edge_moves_over_left_out_text_is_refused(
+        #[case] (start, end): (u32, u32),
+        #[case] new_text: &str,
+    ) {
+        let (_, region) = marked_region("«echo ‹$(T)›  »");
+        let offset = RegionOffset::of(&region);
+        let edits = transform_formatting_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [{
+                "range": {
+                    "start": { "line": 0, "character": start },
+                    "end": { "line": 0, "character": end }
+                },
+                "newText": new_text
+            }] }),
+            &offset,
+            &region.virtual_content,
+            region_host_end(&region.virtual_content, &offset),
+        )
+        .unwrap();
+        assert_eq!(edits, []);
+    }
 
     #[test]
     fn transform_drops_the_whole_response_when_any_edit_breaks_prefixes() {

@@ -516,7 +516,7 @@ fn ensure_editable_region(contiguous: bool) -> Result<(), String> {
     if contiguous {
         Ok(())
     } else {
-        Err("kakehashi: the edit targets a non-contiguous virtual document (whitespace-masked host bytes — gaps between combined captures, stripped prefixes, or excluded child ranges); it cannot be applied without overwriting that host text".to_string())
+        Err("kakehashi: the edit targets a non-contiguous virtual document (whitespace-masked host bytes — gaps between combined captures, stripped prefixes, or excluded child ranges — or host text with a line break left out of the region); it cannot be applied without overwriting that host text".to_string())
     }
 }
 
@@ -552,6 +552,11 @@ fn transform_params_to_host(
             RegionEditRefusal::OutsideRegion => {
                 "kakehashi: the edit extends outside the injected region; it cannot be \
                      applied to the host document without corrupting surrounding text"
+            }
+            RegionEditRefusal::TouchesLeftOutText => {
+                "kakehashi: the edit takes in host text inside the injected region that the \
+                     server does not see, or changes what stands beside it; it cannot be applied \
+                     without risk to that text"
             }
             // An edit that spans or inserts lines in a line-prefixed
             // (blockquote, list item) region is given the prefixes of
@@ -680,6 +685,7 @@ fn collect_virtual_uris(edit: &WorkspaceEdit) -> Vec<String> {
 mod tests {
     use super::super::region_offset::test_support::HostWithBlock;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use serde_json::json;
     use std::str::FromStr;
 
@@ -1756,5 +1762,51 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(collect_virtual_uris(&non_empty), vec![uri]);
+    }
+
+    /// Whatever shape the edit has, and whether it names the block's document or
+    /// the host's.
+    #[rstest::rstest]
+    #[case::changes(false, |uri: String, edit| json!({ "changes": { uri: [edit] } }))]
+    #[case::document_changes(false, |uri: String, edit| json!({ "documentChanges": [
+        { "textDocument": { "uri": uri, "version": null }, "edits": [edit] }
+    ] }))]
+    #[case::beside_a_file_operation(false, |uri: String, edit| json!({ "documentChanges": [
+        { "kind": "create", "uri": "file:///project/new.md" },
+        { "textDocument": { "uri": uri, "version": null }, "edits": [edit] }
+    ] }))]
+    #[case::of_the_host(true, |uri: String, edit| json!({ "changes": { uri: [edit] } }))]
+    fn an_edit_across_text_left_out_is_not_applied(
+        #[case] names_the_host: bool,
+        #[case] workspace_edit: fn(String, serde_json::Value) -> serde_json::Value,
+    ) {
+        let (_, region) = marked_region("«echo  ‹$(T)›  y»");
+        let offset = RegionOffset::of(&region);
+        let region_end = Position::new(0, 13);
+        let translated = |start: u32, end: u32| {
+            let uri = if names_the_host {
+                host_uri().to_string()
+            } else {
+                virtual_uri("region")
+            };
+            let edit = json!({
+                "range": {
+                    "start": { "line": 0, "character": start },
+                    "end": { "line": 0, "character": end }
+                },
+                "newText": "x"
+            });
+            let mut params = params_with_edit(workspace_edit(uri, edit));
+            transform_params_to_host(
+                &mut params,
+                &virtual_uri("region"),
+                &host_uri(),
+                &offset,
+                region_end,
+            )
+        };
+        assert_eq!(translated(0, 4), Ok(()));
+        let reason = translated(5, 8).expect_err("`$(T)` is between the two");
+        assert!(reason.contains("does not see"), "{reason}");
     }
 }

@@ -17,6 +17,14 @@
 //!   insertion of `    pass` at the first blank line of the text, or no edit
 //!   when it has none. Used by `tests/e2e/e2e_prefixed_region_edits.rs` for
 //!   the blank lines of a nested fence, whose host prefix is a shorter one.
+//! - `scripted` — answers every request that can bring edits with those of its
+//!   second argument, a JSON `TextEdit[]`: formatting (full, range, on type),
+//!   rename, code actions, completion (the first as the item's own, all of them
+//!   as its additional ones), inlay hints and colour presentations. Code actions,
+//!   completion and inlay hints also bring a `lazy` item that gets them only when
+//!   resolved. Hover echoes the position it was asked at, and a range of one
+//!   character there; a diagnostic is on the range of the first edit. Used by
+//!   `tests/e2e/e2e_left_out_text.rs`.
 //! - `range-upper` — advertises ONLY `documentRangeFormattingProvider`;
 //!   uppercases the text. Exercises the pipeline's capability-based
 //!   whole-region rangeFormatting fallback (concatenated-formatting-pipeline
@@ -344,6 +352,12 @@ fn main() {
         let id = message.get("id").cloned();
         append_wire_log(method, &message);
         track_version(&message, &mut versions);
+        if mode == "scripted"
+            && let Some(result) = scripted_answer(method, &message)
+        {
+            respond(&mut writer, id, result);
+            continue;
+        }
 
         match method {
             "initialize" => {
@@ -369,6 +383,21 @@ fn main() {
                         "executeCommandProvider": { "commands": [
                             "mock.holds", "mock.edit", "mock.compute", "mock.send-computed"
                         ] },
+                        "textDocumentSync": 1
+                    }),
+                    "scripted" => json!({
+                        "documentFormattingProvider": true,
+                        "documentRangeFormattingProvider": true,
+                        "documentOnTypeFormattingProvider": { "firstTriggerCharacter": ";" },
+                        "renameProvider": true,
+                        "codeActionProvider": { "resolveProvider": true },
+                        "completionProvider": { "resolveProvider": true },
+                        "inlayHintProvider": { "resolveProvider": true },
+                        "diagnosticProvider": {
+                            "interFileDependencies": false, "workspaceDiagnostics": false
+                        },
+                        "colorProvider": true,
+                        "hoverProvider": true,
                         "textDocumentSync": 1
                     }),
                     "range-upper" => json!({
@@ -2942,6 +2971,91 @@ fn main() {
             }
         }
     }
+}
+
+/// `scripted` mode: the answer to `method`, made of the edits in the second
+/// argument. `None` for a method that asks for none.
+fn scripted_answer(method: &str, message: &Value) -> Option<Value> {
+    let edits: Value = std::env::args()
+        .nth(2)
+        .map(|edits| serde_json::from_str(&edits).expect("the edits are JSON"))
+        .expect("`scripted` takes its edits as an argument");
+    let uri = message
+        .pointer("/params/textDocument/uri")
+        .and_then(Value::as_str);
+    let workspace_edit = || json!({ "changes": { uri.expect("names a document"): edits } });
+    Some(match method {
+        "textDocument/formatting"
+        | "textDocument/rangeFormatting"
+        | "textDocument/onTypeFormatting" => edits,
+        "textDocument/rename" => workspace_edit(),
+        "textDocument/codeAction" => json!([
+            { "title": "scripted", "edit": workspace_edit() },
+            { "title": "lazy", "data": uri },
+        ]),
+        "codeAction/resolve" => {
+            let mut action = message["params"].clone();
+            if let Some(uri) = action["data"].as_str() {
+                action["edit"] = json!({ "changes": { uri: edits } });
+            }
+            action
+        }
+        "textDocument/completion" => json!([{
+            "label": "scripted",
+            "textEdit": edits[0],
+        }, {
+            "label": "additional",
+            "textEdit": {
+                "range": { "start": message["params"]["position"], "end": message["params"]["position"] },
+                "newText": "additional",
+            },
+            "additionalTextEdits": edits,
+        }, {
+            "label": "lazy",
+            "textEdit": {
+                "range": { "start": message["params"]["position"], "end": message["params"]["position"] },
+                "newText": "lazy",
+            },
+            "data": "additionalTextEdits",
+        }]),
+        "completionItem/resolve" | "inlayHint/resolve" => {
+            let mut item = message["params"].clone();
+            if let Some(field) = item["data"].as_str().map(str::to_owned) {
+                item[field] = edits;
+                item["detail"] = json!("resolved");
+            }
+            item
+        }
+        "textDocument/inlayHint" => json!([{
+            "position": edits[0]["range"]["start"],
+            "label": "scripted",
+            "textEdits": edits,
+        }, {
+            "position": { "line": 0, "character": 0 },
+            "label": "lazy",
+            "data": "textEdits",
+        }]),
+        "textDocument/diagnostic" => json!({
+            "kind": "full",
+            "items": [{ "range": edits[0]["range"], "message": "scripted" }],
+        }),
+        "textDocument/colorPresentation" => json!([{
+            "label": "scripted",
+            "textEdit": edits[0],
+        }]),
+        "textDocument/hover" => {
+            let position = &message["params"]["position"];
+            let character = position["character"].as_u64().expect("a character");
+            json!({
+                "contents": position.to_string(),
+                "range": {
+                    "start": position,
+                    "end": { "line": position["line"], "character": character + 1 },
+                },
+            })
+        }
+        _ => return None,
+    })
 }
 
 /// `cross-region` mode: answer the goto family and references from every

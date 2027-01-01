@@ -179,13 +179,17 @@ fn transform_color_presentation_response_to_host(
             for edit in additional_edits.iter_mut() {
                 translate_virtual_range_to_host(&mut edit.range, offset);
             }
-            if !additional_edits
-                .iter()
-                .all(|edit| text_edit_safe_in_region(edit, offset, region_end))
+            let primary = presentation.text_edit.as_ref();
+            let primary = primary.map_or(host_request_range, |edit| edit.range);
+            let ranges = additional_edits.iter().map(|edit| edit.range);
+            if offset.is_unsafe_to_overlap(ranges.chain([primary]).collect())
+                || !additional_edits
+                    .iter()
+                    .all(|edit| text_edit_safe_in_region(edit, offset, region_end))
             {
                 log::warn!(
                     target: "kakehashi::bridge",
-                    "colorPresentation: dropped a presentation's additionalTextEdits ({}): a member is unsafe for the injection region",
+                    "colorPresentation: dropped a presentation's additionalTextEdits ({}): a member overlaps another edit or is unsafe for the injection region",
                     additional_edits.len()
                 );
                 presentation.additional_text_edits = None;
@@ -208,6 +212,7 @@ fn transform_color_presentation_response_to_host(
 mod tests {
     use super::super::test_helpers::TEST_REGION_END;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -224,6 +229,43 @@ mod tests {
                 character: 4,
             },
         }
+    }
+
+    /// Beside text left out: applied one after another they could reach it.
+    #[rstest]
+    #[case::each_other(json!([edit(0, 3), edit(1, 4)]), None, false)]
+    #[case::the_primary_one(json!([edit(8, 10)]), Some(edit(9, 13)), false)]
+    #[case::the_request_range(json!([edit(4, 6)]), None, false)]
+    #[case::nothing(json!([edit(0, 3), edit(3, 4)]), None, true)]
+    fn additional_edits_that_overlap_are_dropped(
+        #[case] additional: serde_json::Value,
+        #[case] primary: Option<serde_json::Value>,
+        #[case] kept: bool,
+    ) {
+        let (_, region) = marked_region("«abcd‹$(T)› #fff ok ok»");
+        let offset = RegionOffset::of(&region);
+        let mut presentation = json!({ "label": "x", "additionalTextEdits": additional });
+        if let Some(primary) = primary {
+            presentation["textEdit"] = primary;
+        }
+        let request_range = Range::new(Position::new(0, 9), Position::new(0, 13));
+        let presentations = transform_color_presentation_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [presentation] }),
+            &offset,
+            Position::new(0, 19),
+            request_range,
+        );
+        assert_eq!(presentations[0].additional_text_edits.is_some(), kept);
+    }
+
+    fn edit(start: u32, end: u32) -> serde_json::Value {
+        json!({
+            "range": {
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            },
+            "newText": "x"
+        })
     }
 
     // ==========================================================================

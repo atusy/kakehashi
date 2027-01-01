@@ -41,7 +41,7 @@ use super::virtual_uri::VirtualDocumentUri;
 /// document itself, which they would share an array or a sequence with, and
 /// beside a file operation, which may leave another document under that URI.
 /// Such a host-addressed edit is only ever checked
-/// ([`workspace_edit_within_region`],
+/// ([`workspace_edit_within_region`], [`RegionOffset::spares_left_out_text`],
 /// [`workspace_edit_preserves_line_prefixes`]): it is in host coordinates
 /// already and relayed verbatim — the server wrote its text against the
 /// host, and nothing tells whether that text carries the prefixes. Edits of
@@ -75,13 +75,30 @@ pub(crate) fn transform_workspace_edit_into_region(
     if !workspace_edit_within_region(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::OutsideRegion);
     }
+    if !offset.left_out_text().is_empty() {
+        let mut ranges = Vec::new();
+        let all_spare_it = host_uri_text_edits_all(edit, host_uri, |e| {
+            ranges.push(e.range);
+            offset.spares_left_out_text(e)
+        });
+        if !all_spare_it || offset.is_unsafe_to_overlap(ranges) {
+            return Err(RegionEditRefusal::TouchesLeftOutText);
+        }
+    }
     if !workspace_edit_preserves_line_prefixes(edit, host_uri, offset, region_end) {
         return Err(RegionEditRefusal::BreaksLinePrefixes);
     }
 
     // Asked before the transform re-keys anything: afterwards the two kinds
     // share the host URI.
-    let one_array = is_one_array_for(edit, [request_virtual_uri, host_uri.as_str()]);
+    let arrays = arrays_for(edit, [request_virtual_uri, host_uri.as_str()]);
+    if arrays > 1 && !offset.left_out_text().is_empty() {
+        // A later array counts on what the ones ahead of it did to the line,
+        // and so would the place of the text left out.
+        return Err(RegionEditRefusal::TouchesLeftOutText);
+    }
+    let has_operations = matches!(edit.document_changes, Some(DocumentChanges::Operations(_)));
+    let one_array = arrays == 1 && !has_operations;
     let mut refusal = None;
     let mut place = |edits: &mut dyn Iterator<Item = &mut TextEdit>| {
         let mut edits: Vec<&mut TextEdit> = edits.collect();
@@ -98,6 +115,10 @@ pub(crate) fn transform_workspace_edit_into_region(
             .all(|e| range_within_region(&e.range, offset, region_end))
         {
             Some(RegionEditRefusal::OutsideRegion)
+        } else if !edits.iter().all(|e| offset.spares_left_out_text(e))
+            || offset.is_unsafe_to_overlap(edits.iter().map(|e| e.range).collect())
+        {
+            Some(RegionEditRefusal::TouchesLeftOutText)
         } else if !edits
             .iter()
             .all(|e| stands_as_written(e, offset, region_end))
@@ -121,9 +142,30 @@ pub(crate) fn transform_workspace_edit_into_region(
     refusal.map_or(Ok(()), Err)
 }
 
-/// Whether `edit` holds a single array of text edits for the document the
-/// `uris` name, and no file operation. An empty array holds none.
-fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
+/// Whether the `edit` that a rename brought is about the name at the host's
+/// `caret` ([`RegionOffset::answers_for`]). It is in host coordinates by now.
+/// Asked only of a caret at a text left out: elsewhere the server knows which
+/// name is meant, and may change less of it than the caret is at.
+pub(crate) fn renames_at(
+    edit: &WorkspaceEdit,
+    host_uri: &Uri,
+    caret: Position,
+    offset: &RegionOffset,
+) -> bool {
+    if !offset.has_left_out_text_at(caret) {
+        return true;
+    }
+    let mut ranges = Vec::new();
+    host_uri_text_edits_all(edit, host_uri, |e| {
+        ranges.push(e.range);
+        true
+    });
+    offset.answers_for(caret, &ranges)
+}
+
+/// How many arrays of text edits `edit` holds for the document the `uris`
+/// name. An empty array holds none.
+fn arrays_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> usize {
     let holds_edits =
         |uri: &Uri, is_empty: bool| !is_empty && uris.iter().any(|named| uri.as_str() == *named);
     let in_changes = edit
@@ -138,9 +180,17 @@ fn is_one_array_for(edit: &WorkspaceEdit, uris: [&str; 2]) -> bool {
             .iter()
             .filter(|e| holds_edits(&e.text_document.uri, e.edits.is_empty()))
             .count(),
-        Some(DocumentChanges::Operations(_)) => return false,
+        Some(DocumentChanges::Operations(ops)) => ops
+            .iter()
+            .filter(|op| match op {
+                DocumentChangeOperation::Edit(e) => {
+                    holds_edits(&e.text_document.uri, e.edits.is_empty())
+                }
+                DocumentChangeOperation::Op(_) => false,
+            })
+            .count(),
     };
-    in_changes + in_document_changes == 1
+    in_changes + in_document_changes
 }
 
 /// Whether a `WorkspaceEdit` contains at least one actual change.
@@ -400,31 +450,42 @@ fn range_within_region(range: &Range, offset: &RegionOffset, region_end: Positio
         return false;
     }
     // A host position is in-region iff it's at/after the region's start line, at
-    // /after that line's column floor, and at/before the region end.
+    // /after that line's own text or the text left out that opens it, and at
+    // /before the region end.
     let in_region = |p: Position| {
         p.line >= offset.line() && {
             let virtual_line = p.line - offset.line();
-            p.character >= offset.column_for_line(virtual_line) && !position_after(p, region_end)
+            offset.is_from_text_on(virtual_line, p.character) && !position_after(p, region_end)
         }
     };
     in_region(range.start) && in_region(range.end)
 }
 
 /// Combined per-edit safety check for response transforms: an
-/// already-host-translated edit is safe iff it stays inside the region AND
+/// already-host-translated edit is safe iff it stays inside the region, spares
+/// host text left out of it ([`RegionOffset::spares_left_out_text`]) AND
 /// preserves its structure (per-line prefixes and the newline separating
 /// content from the closing fence). Range translation guarantees the
 /// start bound, but not the end: a stale/oversized downstream range still
 /// translates to a host range that overruns the closing fence (or the rest of
 /// an inline region's host line), so containment must be checked explicitly.
 ///
-/// This only checks. It is for edits the editor does not apply as written —
-/// a completion item's own insertion, whose later lines the editor indents —
-/// where an edit that breaks a prefix cannot be rewritten into one that
-/// keeps it. Edits applied as written go through
-/// [`place_text_edits_in_region`] instead, but for a color presentation's,
-/// which are only checked.
+/// This only checks, and is for a color presentation's edits. Others that the
+/// editor applies as written go through [`place_text_edits_in_region`].
 pub(crate) fn text_edit_safe_in_region(
+    e: &TextEdit,
+    offset: &RegionOffset,
+    region_end: Position,
+) -> bool {
+    offset.spares_left_out_text(e) && insertion_safe_in_region(e, offset, region_end)
+}
+
+/// The same for a completion item's own insertion. The editor indents its later
+/// lines, so one that breaks a prefix cannot be rewritten into one that keeps
+/// it. Text left out of the region is looked after by
+/// [`RegionOffset::settle_at_caret`], for the caret tells on which side of it
+/// the insertion belongs.
+pub(crate) fn insertion_safe_in_region(
     e: &TextEdit,
     offset: &RegionOffset,
     region_end: Position,
@@ -471,12 +532,14 @@ pub(crate) enum RegionEditRefusal {
     /// An edit of the host document reaches outside the injection region
     /// ([`range_within_region`]).
     OutsideRegion,
+    /// An edit takes in host text left out of the region, or changes what
+    /// stands beside it ([`RegionOffset::spares_left_out_text`]).
+    TouchesLeftOutText,
     /// An edit of the host document would break the host's structure around
     /// the region — its lines' prefixes or the line break ahead of the
     /// closing fence — and cannot be given what it lacks
-    /// ([`place_text_edits_in_region`]), or an edit of the whole region would
-    /// overwrite text left out of it as well
-    /// ([`region_replacement`](super::region_replacement)).
+    /// ([`place_text_edits_in_region`],
+    /// [`region_replacement`](super::region_replacement)).
     BreaksLinePrefixes,
 }
 
@@ -519,9 +582,17 @@ pub(crate) fn place_text_edits_in_region<'a>(
     // The edits that make an empty line of a prefix with trailing whitespace,
     // and that prefix without it.
     let mut empty_first_lines = Vec::new();
+    // Only looked at when there is text left out of the region.
+    let mut ranges = Vec::new();
     for e in edits {
         if !range_within_region(&e.range, offset, region_end) {
             return Err(RegionEditRefusal::OutsideRegion);
+        }
+        if !offset.left_out_text().is_empty() {
+            if !offset.spares_left_out_text(e) {
+                return Err(RegionEditRefusal::TouchesLeftOutText);
+            }
+            ranges.push(e.range);
         }
         let (start, end) = (e.range.start, e.range.end);
         let ends_a_line = e.new_text.ends_with(['\n', '\r'])
@@ -543,6 +614,9 @@ pub(crate) fn place_text_edits_in_region<'a>(
             continue;
         }
         touched_lines.push((start.line, end.line, ends_a_line && start == end));
+    }
+    if offset.is_unsafe_to_overlap(ranges) {
+        return Err(RegionEditRefusal::TouchesLeftOutText);
     }
     if needs_its_line.is_empty() && empty_first_lines.is_empty() {
         return Ok(());
@@ -854,7 +928,7 @@ fn workspace_edit_preserves_line_prefixes(
 ) -> bool {
     // In the per-line (blockquote) shape, content ending with a newline puts
     // the region end at column 0 of the NEXT host row — the closing fence,
-    // whose recorded offset is 0 (`compute_line_column_offsets` leaves a
+    // whose recorded offset is 0 (`compute_region_layout` leaves a
     // trailing zero for the row where the included ranges end) even though the
     // host line carries the `> ` prefix. That row is the prefixed BOUNDARY:
     // derived from the region end, not the array shape, because a trailing
@@ -984,15 +1058,15 @@ fn host_line_has_prefix(host_line: u32, offset: &RegionOffset, region_end: Posit
 fn host_uri_text_edits_all(
     edit: &WorkspaceEdit,
     host_uri: &Uri,
-    pred: impl Fn(&TextEdit) -> bool,
+    mut pred: impl FnMut(&TextEdit) -> bool,
 ) -> bool {
     if let Some(changes) = &edit.changes
         && let Some(edits) = changes.get(host_uri)
-        && !edits.iter().all(&pred)
+        && !edits.iter().all(&mut pred)
     {
         return false;
     }
-    let doc_edits_all = |edits: &[OneOf<TextEdit, AnnotatedTextEdit>]| {
+    let mut doc_edits_all = |edits: &[OneOf<TextEdit, AnnotatedTextEdit>]| {
         edits.iter().all(|one_of| {
             let text_edit = match one_of {
                 OneOf::Left(text_edit) => text_edit,
@@ -1339,7 +1413,7 @@ mod tests {
 
     #[rstest::rstest]
     // The PRODUCTION blockquote shape: included ranges end at column 0 of the
-    // closing-fence line, so `compute_line_column_offsets` leaves a trailing
+    // closing-fence line, so `compute_region_layout` leaves a trailing
     // EXPLICIT zero entry for that row — content on host lines 3-4, fence on
     // host line 5 recorded as offset 0 despite its real `> ` prefix.
     #[case::trailing_zero_entry(vec![2, 2, 0], 4, 5)]
@@ -1765,7 +1839,7 @@ mod tests {
         // adds the STORED width verbatim, so this test pins only that
         // addition (offset 2 → +2 columns). The byte-vs-UTF-16 distinction is
         // enforced where offsets are MINTED — see
-        // compute_line_column_offsets_converts_non_ascii_prefix_to_utf16 in
+        // region_layout_converts_non_ascii_prefix_to_utf16 in
         // language/injection/content.rs, whose fullwidth prefix would mint 4
         // if the width were byte-derived.
         let virtual_uri = make_virtual_uri_string();

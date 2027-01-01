@@ -183,10 +183,7 @@ impl Kakehashi {
                 if resolved.virtual_content.is_empty() {
                     return None;
                 }
-                let offset = crate::lsp::bridge::RegionOffset::with_per_line_offsets(
-                    resolved.region.line_range.start,
-                    resolved.line_column_offsets.clone(),
-                );
+                let offset = crate::lsp::bridge::RegionOffset::of(resolved);
                 let text_end = ctx.document.region_end.unwrap_or_else(|| {
                     crate::lsp::bridge::region_host_end(&resolved.virtual_content, &offset)
                 });
@@ -477,8 +474,8 @@ fn inlay_hint_region_is_resolvable(
 }
 
 /// Clip a host `range` already clamped to a region to the region's embedded
-/// text. Each endpoint moves past its line's stripped prefix (`offset`'s
-/// per-line column), and the end stops at `text_end`, the host position of
+/// text. Each endpoint moves past its line's stripped prefix, but not past
+/// other text left out behind that, and the end stops at `text_end`, the host position of
 /// the virtual document's end: the closing-fence line's prefix lies past it
 /// (the virtual document's last line is the empty one after the final line
 /// break), and an end there would translate past the virtual EOF. `None`
@@ -493,10 +490,9 @@ fn clip_to_region_text(
         return None;
     }
     let snap = |position: tower_lsp_server::ls_types::Position| {
-        let text_start = position
-            .line
-            .checked_sub(offset.line())
-            .map_or(0, |virtual_line| offset.column_for_line(virtual_line));
+        let text_start = position.line.checked_sub(offset.line()).map_or(0, |line| {
+            offset.host_character(line, 0, crate::lsp::bridge::Side::Ahead)
+        });
         tower_lsp_server::ls_types::Position {
             character: position.character.max(text_start),
             ..position
@@ -588,6 +584,7 @@ impl HostInlayHints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
 
     fn envelope() -> InlayHintEnvelope {
         serde_json::from_value(serde_json::json!({
@@ -787,6 +784,15 @@ mod tests {
     /// A region at host line 1 whose lines carry a two-column prefix.
     fn prefixed() -> crate::lsp::bridge::RegionOffset {
         crate::lsp::bridge::RegionOffset::with_per_line_offsets(1, vec![2, 2, 2])
+    }
+
+    /// What is shown behind the text left out is not in the range then.
+    #[test]
+    fn clip_to_region_text_does_not_take_in_text_left_out_that_opens_a_line() {
+        let (_, region) = marked_region("«a\n‹$x›b»");
+        let offset = crate::lsp::bridge::RegionOffset::of(&region);
+        let ahead = range((0, 0), (1, 0));
+        assert_eq!(clip_to_region_text(ahead, &offset, FAR), Some(ahead));
     }
 
     #[test]

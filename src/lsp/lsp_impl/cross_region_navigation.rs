@@ -51,7 +51,7 @@ use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::bridge::{
     BridgeCoordinator, NavigationAnswer, RegionOffset, SendReceipt, VirtualDocumentUri,
-    translate_virtual_range_to_host,
+    translate_virtual_range_to_host, translate_virtual_ranges_to_host,
 };
 
 const LOG_TARGET: &str = "kakehashi::bridge";
@@ -177,8 +177,10 @@ impl NavigationTarget for LocationLink {
     }
 
     fn retarget(&mut self, target: &HostTarget) -> bool {
-        let within = target.translate(&mut self.target_range)
-            && target.translate(&mut self.target_selection_range);
+        let (range, selection) = (&mut self.target_range, &mut self.target_selection_range);
+        let within = clamp_to_content(range, &target.line_widths)
+            && clamp_to_content(selection, &target.line_widths);
+        translate_virtual_ranges_to_host(range, selection, &target.offset);
         self.target_uri = target.host.clone();
         within
     }
@@ -327,10 +329,7 @@ impl CrossRegionMapper {
                     continue;
                 }
                 let line_widths = lsp_line_widths(&resolved.virtual_content);
-                let offset = RegionOffset::with_per_line_offsets(
-                    resolved.region.line_range.start,
-                    resolved.line_column_offsets,
-                );
+                let offset = RegionOffset::of(&resolved);
                 targets.insert(
                     (*virtual_uri).to_owned(),
                     HostTarget {
@@ -409,6 +408,20 @@ mod tests {
             offset: RegionOffset::with_per_line_offsets(10, vec![2, 4]),
             line_widths: vec![2, 4],
         }
+    }
+
+    #[test]
+    fn the_selection_of_a_link_stays_in_its_range_beside_text_left_out() {
+        let (_, region) = crate::language::injection::marked_region::marked_region("«ab‹$(T)›cd»");
+        let target = HostTarget {
+            offset: RegionOffset::of(&region),
+            line_widths: vec![4],
+            ..host_target()
+        };
+        let mut item = link(range((0, 0), (0, 2)), range((0, 2), (0, 2)));
+        assert!(item.retarget(&target));
+        assert_eq!(item.target_range, range((0, 0), (0, 2)));
+        assert_eq!(item.target_selection_range, range((0, 2), (0, 2)));
     }
 
     fn link(target_range: Range, target_selection_range: Range) -> LocationLink {

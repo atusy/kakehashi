@@ -24,7 +24,9 @@ left unformatted.
 ## Consequences
 
 The cost is latency that adds up over all steps. Replacing the whole region also
-makes undo coarser and can disturb the cursor and folds.
+makes undo coarser and can disturb the cursor and folds. It would also overwrite
+host text that a query left out in the middle of a line, such as a Make recipe's
+`$(T)`, so regions with such text stay unformatted.
 
 ## Considered Options
 

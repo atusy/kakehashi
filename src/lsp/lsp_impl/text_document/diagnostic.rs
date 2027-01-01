@@ -245,10 +245,7 @@ impl Kakehashi {
                 (
                     r.region.region_id.clone(),
                     r.injection_language.clone(),
-                    RegionOffset::with_per_line_offsets(
-                        r.region.line_range.start,
-                        r.line_column_offsets.clone(),
-                    ),
+                    RegionOffset::of(r),
                 )
             })
             .collect();

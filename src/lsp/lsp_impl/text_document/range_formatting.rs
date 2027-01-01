@@ -26,16 +26,21 @@ use tokio::task::JoinSet;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{DocumentRangeFormattingParams, NumberOrString, Range, TextEdit};
 
+use crate::language::injection::ResolvedInjection;
 use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::{
     dispatch_preferred, dispatch_preferred_with_tokens, mint_region_progress_source,
 };
-use crate::lsp::bridge::{ClientProgressAggregator, ClientProgressDeregisterGuard};
+use crate::lsp::bridge::{
+    ClientProgressAggregator, ClientProgressDeregisterGuard, RegionOffset, region_host_end,
+};
 use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, parse_host_verbatim};
 use crate::text::PositionMapper;
 
 use super::super::{Kakehashi, uri_to_url};
-use super::formatting::{RegionFormatPlan, finalize_formatting_edits, plan_region_format};
+use super::formatting::{
+    RegionFormatPlan, RegionsNotFormatted, finalize_formatting_edits, plan_region_format,
+};
 
 impl Kakehashi {
     pub(crate) async fn range_formatting_impl(
@@ -163,13 +168,8 @@ impl Kakehashi {
             let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
             let mut seen_edit_ranges = std::collections::HashSet::new();
+            let mut not_formatted = RegionsNotFormatted::default();
             for resolved in all_regions.iter() {
-                // Non-contiguous combined injections contain masked host-only
-                // gaps. Even a covering range may fall back to full formatting,
-                // whose single replacement would overwrite those real gaps.
-                if !resolved.contiguous {
-                    continue;
-                }
                 // A covering request (its byte span encloses the whole region)
                 // prefers full formatting; a partial request range-formats the
                 // clipped span. Either way we compute the clipped+content-clamped
@@ -195,7 +195,8 @@ impl Kakehashi {
                     clipped,
                     resolved.region.line_range.start,
                     &resolved.line_column_offsets,
-                ) else {
+                )
+                .filter(|range| selects_text_of(resolved, *range)) else {
                     continue;
                 };
 
@@ -244,6 +245,13 @@ impl Kakehashi {
                         continue;
                     }
                     RegionFormatPlan::Concatenated(_) | RegionFormatPlan::Preferred => {}
+                }
+                // Even a covering range may fall back to full formatting, whose
+                // single replacement would overwrite the host's text between
+                // the region's.
+                if !resolved.contiguous {
+                    not_formatted.note(resolved);
+                    continue;
                 }
                 // Preserve discovery priority among executable same-range
                 // alternatives. Unconfigured/disabled layers deliberately do
@@ -373,6 +381,8 @@ impl Kakehashi {
                 });
             }
 
+            not_formatted.warn(&uri, &seen_edit_ranges);
+
             // One teardown guard for the whole request, held across the edit
             // collection so the synthetic terminal `End` fires once, after every
             // region settles (or on cancel). Dropped at the end of this block.
@@ -457,6 +467,18 @@ fn clip_request_to_region(
     Some(Range { start, end })
 }
 
+/// Whether the host's `range`, clipped to `region`, has any of the text that the
+/// server sees in it: not only host text left out of it, be that inside a line
+/// or behind the region's last text. Where such text moves the region's lines
+/// that cannot be told, and it is taken to have some.
+fn selects_text_of(region: &ResolvedInjection, range: Range) -> bool {
+    if region.skips_lines {
+        return true;
+    }
+    let offset = RegionOffset::of(region);
+    range.start < region_host_end(&region.virtual_content, &offset) && !offset.has_nothing_in(range)
+}
+
 /// Whether the request fully covers the injection region — i.e. the request's
 /// byte span encloses the region's entire `byte_range`.
 ///
@@ -530,6 +552,23 @@ mod tests {
                 character: end_char,
             },
         }
+    }
+
+    #[rstest::rstest]
+    #[case::text("«echo ‹$(T)› y»", pos_range(0, 0, 0, 7), true)]
+    #[case::text_left_out("«echo ‹$(T)› y»", pos_range(0, 5, 0, 9), false)]
+    #[case::text_left_out_at_the_end("«echo ‹$(T)›»", pos_range(0, 5, 0, 9), false)]
+    #[case::text_left_out_on_a_last_line_of_its_own("«echo\n‹$(T)›»", pos_range(1, 0, 1, 4), false)]
+    #[case::text_up_to_there("«echo\n‹$(T)›»", pos_range(0, 4, 1, 4), true)]
+    #[case::text_behind_a_line_break_left_out("«echo ‹$(T\nU)› y»", pos_range(1, 3, 1, 4), true)]
+    #[case::all_of_a_region("''«echo»''", pos_range(0, 2, 0, 6), true)]
+    fn a_selection_of_text_left_out_alone_is_none_of_the_region(
+        #[case] marked: &str,
+        #[case] range: Range,
+        #[case] expected: bool,
+    ) {
+        let (_, region) = crate::language::injection::marked_region::marked_region(marked);
+        assert_eq!(selects_text_of(&region, range), expected);
     }
 
     /// Build a request byte range from positions using the same mapper the

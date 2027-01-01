@@ -10,17 +10,17 @@ use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
 use super::line_prefixes::{RegionLines, is_blank};
 use super::workspace_edit::RegionEditRefusal;
-use crate::language::injection::ResolvedInjection;
+use crate::language::injection::{Beside, ResolvedInjection};
 use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
 
 /// The edit of `host_text` that gives `region` the text `formatted`, with the
 /// region's edge layout kept and every line behind its host prefix. `None`
 /// when that leaves the region as it is.
 ///
-/// Refused when the region is not made of the host's own lines (a child
-/// excluded in the middle of one would be overwritten), when a line needs a
-/// prefix that the region's lines do not show, or when the host's text behind
-/// the region would move up onto a line of it.
+/// Refused when host text left out of the region would be overwritten or get
+/// another neighbour ([`keeps_left_out_text`]), when a line needs a prefix that
+/// the region's lines do not show, or when the host's text behind the region
+/// would move up onto a line of it.
 pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,
@@ -42,10 +42,32 @@ pub(crate) fn region_replacement(
     if text == original {
         return Ok(None);
     }
+    if !keeps_left_out_text(region, &text) {
+        return Err(RegionEditRefusal::TouchesLeftOutText);
+    }
     lines
         .and_then(|lines| replace_lines(&lines, region.region.line_range.start, &text))
         .map(Some)
         .ok_or(RegionEditRefusal::BreaksLinePrefixes)
+}
+
+/// Whether `text`, in the place of all of `region`, spares the host text left
+/// out of it: none of it inside a line or ahead of the first one, which the
+/// range would take in; what is behind the last line still beside the same kind
+/// of character; and a later line that opens with it unchanged and in its
+/// place, for nothing tells whether another one there is what became of it.
+fn keeps_left_out_text(region: &ResolvedInjection, text: &str) -> bool {
+    let old_lines: Vec<_> = lsp_lines(&region.virtual_content).collect();
+    let new_lines: Vec<_> = lsp_lines(text).collect();
+    let same_count = new_lines.len() == old_lines.len();
+    region.left_out.iter().all(|left_out| {
+        if left_out.width == 0 {
+            return Beside::is_kept(left_out.ahead, text.chars().next_back());
+        }
+        let line = left_out.line as usize;
+        let opens_a_later_line = left_out.character == 0 && line > 0;
+        opens_a_later_line && same_count && new_lines.get(line) == old_lines.get(line)
+    })
 }
 
 /// The edit that puts `text` in the place of all of `region`, whose first line
@@ -163,6 +185,7 @@ mod tests {
     use super::super::nested_fence::resolve;
     use super::*;
     use crate::language::injection::CacheableInjectionRegion;
+    use crate::language::injection::marked_region::marked_region as marked_host;
     use crate::text::edit::apply_text_edits;
     use rstest::rstest;
 
@@ -200,7 +223,9 @@ mod tests {
             injection_language: "json".to_string(),
             virtual_content: virtual_content.to_string(),
             line_column_offsets: columns.to_vec(),
+            left_out: Vec::new(),
             contiguous: true,
+            skips_lines: false,
         };
         (host, region)
     }
@@ -702,5 +727,46 @@ c
                 );
             }
         }
+    }
+
+    #[rstest]
+    #[case::inside_a_line("«a  ‹$x›  b»", "a b")]
+    #[case::opening_the_region("«‹$x›  b»", "  c")]
+    #[case::the_space_ahead_of_the_end("«a  ‹$x›»", "a")]
+    #[case::the_space_behind_one_that_opens_a_line("''«\n‹$x› b»''", "\nb")]
+    #[case::a_line_added_to_one_that_opens_a_line("''«\n‹$x›b»''", "\na\nb")]
+    #[case::another_text_behind_one_that_opens_a_line(
+        "''«\na; b\n‹$x›  c \\\n  e»''",
+        "\na\nb\n  c e"
+    )]
+    fn text_left_out_keeps_its_place_and_its_neighbours(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+    ) {
+        let (host, region) = marked_host(marked);
+        assert_eq!(
+            region_replacement(&host, &region, formatted),
+            Err(RegionEditRefusal::TouchesLeftOutText)
+        );
+        // An answer that leaves the region as it is has nothing to refuse.
+        assert_eq!(
+            region_replacement(&host, &region, &region.virtual_content),
+            Ok(None)
+        );
+    }
+
+    #[rstest]
+    #[case::behind_the_last_line("«a  b ‹$x›»;", "a b ", "a b $x;")]
+    #[case::opening_another_line("''«\n‹$x›b\nc  d»''", "\nb\nc d", "''\n$xb\nc d''")]
+    fn text_beside_what_is_left_out_is_replaced(
+        #[case] marked: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        let (host, region) = marked_host(marked);
+        assert_eq!(
+            replaced(&host, &region, formatted).as_deref(),
+            Some(expected)
+        );
     }
 }

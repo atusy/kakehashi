@@ -16,7 +16,7 @@ use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::{
-    DocumentParams, JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
+    DocumentParams, JsonRpcRequest, RegionOffset, RequestId, Side, VirtualDocumentUri,
     build_whole_document_request, response_has_jsonrpc_error,
 };
 
@@ -97,14 +97,18 @@ fn transform_folding_range_response_to_host(
     for folding in &mut ranges {
         let virtual_start_line = folding.start_line;
         let virtual_end_line = folding.end_line;
+        // As with any range, an empty one has both of its ends on one side.
+        let is_empty = virtual_start_line == virtual_end_line
+            && folding.start_character == folding.end_character;
+        let end_side = if is_empty { Side::Behind } else { Side::Ahead };
         folding.start_line = folding.start_line.saturating_add(offset.line());
         folding.end_line = folding.end_line.saturating_add(offset.line());
         folding.start_character = folding
             .start_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_start_line)));
+            .map(|c| offset.host_character(virtual_start_line, c, Side::Behind));
         folding.end_character = folding
             .end_character
-            .map(|c| c.saturating_add(offset.column_for_line(virtual_end_line)));
+            .map(|c| offset.host_character(virtual_end_line, c, end_side));
     }
 
     Some(ranges)
@@ -114,6 +118,7 @@ fn transform_folding_range_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -256,5 +261,40 @@ mod tests {
             u32::MAX,
             "Overflow should saturate at u32::MAX, not panic"
         );
+    }
+
+    #[test]
+    fn a_fold_beside_text_left_out_covers_what_the_server_folds() {
+        let (_, region) = marked_region("«a ‹$x› (b)‹$y›c»");
+        let offset = RegionOffset::of(&region);
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 2, "endLine": 0, "endCharacter": 6 }
+        ] });
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].start_character, Some(4));
+        assert_eq!(ranges[0].end_character, Some(8));
+    }
+
+    #[test]
+    fn an_empty_fold_at_text_left_out_does_not_end_ahead_of_its_start() {
+        let (_, region) = marked_region("«a‹$x›b»");
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 1, "endLine": 0, "endCharacter": 1 }
+        ] });
+        let offset = RegionOffset::of(&region);
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].start_character, Some(3));
+        assert_eq!(ranges[0].end_character, Some(3));
+    }
+
+    #[test]
+    fn a_fold_up_to_text_that_opens_a_line_ends_ahead_of_it() {
+        let (_, region) = marked_region("«a\n‹$(T)›b»");
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [
+            { "startLine": 0, "startCharacter": 0, "endLine": 1, "endCharacter": 0 }
+        ] });
+        let offset = RegionOffset::of(&region);
+        let ranges = transform_folding_range_response_to_host(response, &offset).unwrap();
+        assert_eq!(ranges[0].end_character, Some(0));
     }
 }

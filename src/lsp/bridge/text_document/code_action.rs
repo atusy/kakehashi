@@ -163,6 +163,7 @@ fn envelope_host_action(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         },
         original_title: action.title.clone(),
         inner: None,
@@ -358,6 +359,8 @@ fn workspace_edit_is_empty(edit: &WorkspaceEdit) -> bool {
 ///   structure around the region: it spans/inserts lines in a line-prefixed
 ///   (e.g. blockquote) region and could not be given the prefixes its lines
 ///   need, or it merges content into the closing fence.
+/// - [`REASON_LEFT_OUT_TEXT`] — the translated edit would overwrite, or be put
+///   on an unknown side of, host text that the server does not see.
 ///
 /// Used by BOTH the initial-response policy and the codeAction/resolve path so
 /// these are rejected uniformly, never partially applied.
@@ -376,6 +379,7 @@ fn translate_edit_host_ward_strict(
         RegionEditRefusal::VirtualFileOperation | RegionEditRefusal::OutsideRegion => {
             REASON_CROSS_REGION
         }
+        RegionEditRefusal::TouchesLeftOutText => REASON_LEFT_OUT_TEXT,
         RegionEditRefusal::BreaksLinePrefixes => REASON_PREFIXED_REGION,
     })?;
     // Reached directly by the client-driven resolve path (which bypasses
@@ -1448,6 +1452,8 @@ pub(crate) fn bridge_code_actions(
 
 const REASON_RESOLVE: &str = "this action could not be resolved to an applicable edit";
 const REASON_CROSS_REGION: &str = "the edit cannot be represented in the host document";
+const REASON_LEFT_OUT_TEXT: &str = "the edit would change host text inside the injected \
+     region that the language server does not see";
 const REASON_PREFIXED_REGION: &str = "the edit would break the host document's structure \
      around the injected region (its line prefixes, e.g. a blockquote's, or the \
      closing fence)";
@@ -1738,6 +1744,7 @@ fn disable_action(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use crate::lsp::bridge::ConnectionState;
     use crate::lsp::bridge::test_helpers::create_handle_with_key;
     use serde_json::json;
@@ -3460,5 +3467,31 @@ mod tests {
         assert_eq!(envelope.origin, "ruff");
         assert_eq!(envelope.inner, Some(json!({ "id": 1 })));
         assert!(result.edit.is_none(), "action stays unresolved");
+    }
+
+    #[test]
+    fn an_edit_across_text_left_out_disables_the_action() {
+        let (_, region) = marked_region("«echo  ‹$(T)›  y»");
+        let action = json!({
+            "title": "Tidy",
+            "edit": { "changes": { make_virtual_uri_string(): [{
+                "range": {
+                    "start": { "line": 0, "character": 4 },
+                    "end": { "line": 0, "character": 8 }
+                },
+                "newText": " "
+            }] } }
+        });
+        let offset = RegionOffset::of(&region);
+        let actions =
+            transform_impl_with_offset(json!([action]), caps(true), false, offset).unwrap();
+        let CodeActionOrCommand::CodeAction(action) = &actions[0] else {
+            panic!("Expected CodeAction");
+        };
+        assert_eq!(
+            action.disabled.as_ref().unwrap().reason,
+            REASON_LEFT_OUT_TEXT
+        );
+        assert!(action.edit.is_none(), "the edit must not leak");
     }
 }

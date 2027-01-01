@@ -151,7 +151,8 @@ impl Kakehashi {
     ///
     /// Contiguity is deliberately NOT required here. A non-contiguous
     /// combined region masks its host gaps with whitespace, so its line
-    /// geometry — and therefore range translation — stays valid; only
+    /// geometry — and therefore range translation — stays valid (one with a
+    /// line break in text left out has it only ahead of that text); only
     /// edit-carrying methods are refused on such regions
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was
@@ -283,8 +284,9 @@ pub(super) fn resolve_regions_at(
     resolve().unwrap_or_else(|| region_ids.iter().map(|_| None).collect())
 }
 
-/// Same rebuild under the name the call hierarchy gate was written against
-/// before the language joined the [`resolve_region_offset`] tuple.
+/// The same rebuild for the hierarchies, which only read. So a region of one
+/// capture counts as contiguous for them also where text left out of it moves
+/// its lines.
 pub(super) fn resolve_region_offset_and_language(
     documents: &DocumentStore,
     language: &Arc<LanguageCoordinator>,
@@ -292,7 +294,10 @@ pub(super) fn resolve_region_offset_and_language(
     host_url: &Url,
     region_id: &str,
 ) -> Option<(RegionOffset, Position, bool, String)> {
-    resolve_region_offset(documents, language, bridge, host_url, region_id)
+    let live = resolve_region(documents, language, bridge, host_url, region_id)?;
+    let contiguous = live.resolved.contiguous || live.resolved.skips_lines;
+    let (offset, region_end, _, injection_language) = resolved_region_geometry(live);
+    Some((offset, region_end, contiguous, injection_language))
 }
 
 /// Consume a resolved region into the geometry shared by freshness and edit
@@ -304,10 +309,7 @@ pub(super) fn resolved_region_geometry(
         host_text,
     }: LiveRegion,
 ) -> (RegionOffset, Position, bool, String) {
-    let offset = RegionOffset::with_per_line_offsets(
-        resolved.region.line_range.start,
-        resolved.line_column_offsets,
-    );
+    let offset = RegionOffset::of(&resolved);
     let region_end = region_host_end(&resolved.virtual_content, &offset);
     (
         offset.with_host_text(
@@ -350,13 +352,16 @@ pub(super) mod test_support {
         }
 
         pub(in crate::lsp::lsp_impl) fn with_text(text: &str) -> Self {
-            let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
-            let query = tree_sitter::Query::new(
-                &grammar,
+            Self::with_query(
+                text,
                 "(fenced_code_block (info_string (language) @injection.language) \
                  (code_fence_content) @injection.content)",
             )
-            .expect("valid injection query");
+        }
+
+        pub(in crate::lsp::lsp_impl) fn with_query(text: &str, query: &str) -> Self {
+            let grammar: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+            let query = tree_sitter::Query::new(&grammar, query).expect("valid injection query");
             let language = Arc::new(LanguageCoordinator::new());
             language
                 .language_registry_for_parallel()
@@ -493,6 +498,37 @@ mod tests {
     use crate::language::injection::{CacheableInjectionRegion, ResolvedInjection};
     use crate::lsp::bridge::VirtualDocumentUri;
 
+    /// The link's title is a child, and so left out with the line break in it.
+    #[test]
+    fn text_left_out_that_moves_lines_closes_a_region_to_edits_only() {
+        let host = test_support::HostWithBlock::with_query(
+            "[a]: b \"t\nu\"\n",
+            "((link_reference_definition) @injection.content (#set! injection.language \"lua\"))",
+        );
+        let region_id = host.virtual_uri.region_id();
+        let live = resolve_region(
+            &host.documents,
+            &host.language,
+            &host.bridge,
+            &host.url,
+            region_id,
+        )
+        .expect("the region resolves");
+        assert!(live.resolved.skips_lines);
+        let (documents, language) = (&host.documents, &host.language);
+        let (_, _, editable, _) =
+            resolve_region_offset(documents, language, &host.bridge, &host.url, region_id).unwrap();
+        let (_, _, readable, _) = resolve_region_offset_and_language(
+            documents,
+            language,
+            &host.bridge,
+            &host.url,
+            region_id,
+        )
+        .unwrap();
+        assert_eq!((editable, readable), (false, true));
+    }
+
     #[test]
     fn geometry_uses_virtual_content_end_not_raw_node_end() {
         let resolved = ResolvedInjection {
@@ -507,7 +543,9 @@ mod tests {
             injection_language: "rust".to_string(),
             virtual_content: "x".to_string(),
             line_column_offsets: vec![3],
+            left_out: Vec::new(),
             contiguous: true,
+            skips_lines: false,
         };
 
         let (_, region_end, _, _) = resolved_region_geometry(LiveRegion {

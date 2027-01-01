@@ -70,7 +70,12 @@ impl LanguageServerPool {
                 build_linked_editing_range_request(virtual_uri, host_position, &offset, request_id)
             },
             |response, ctx| {
-                transform_linked_editing_range_response_to_host(response, ctx.offset, region_end)
+                let linked = transform_linked_editing_range_response_to_host(
+                    response, ctx.offset, region_end,
+                )?;
+                ctx.offset
+                    .answers_for(host_position, &linked.ranges)
+                    .then_some(linked)
             },
         )
         .await
@@ -130,12 +135,28 @@ fn transform_linked_editing_range_response_to_host(
         return None;
     }
 
+    // An empty one, as of `<></>`, does not tell its side.
+    if linked
+        .ranges
+        .iter()
+        .any(|range| offset.is_on_no_side(*range))
+    {
+        return None;
+    }
     for range in &mut linked.ranges {
         translate_virtual_range_to_host(range, offset);
         // Linked edits must update every occurrence together, never a subset.
         if !range_safe_in_region(range, offset, region_end) {
             return None;
         }
+    }
+    // Typing in one range replaces the text of the others, all of it.
+    if linked
+        .ranges
+        .iter()
+        .any(|range| offset.takes_in_left_out_text(*range))
+    {
+        return None;
     }
 
     Some(linked)
@@ -145,6 +166,7 @@ fn transform_linked_editing_range_response_to_host(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -373,6 +395,51 @@ mod tests {
                 line: 3,
                 character: 5
             }
+        );
+    }
+
+    #[test]
+    fn ranges_on_both_sides_of_text_left_out_are_not_edited_together() {
+        let (_, region) = marked_region("«fo‹$x›o foo»");
+        let offset = RegionOffset::of(&region);
+        let answer = |ranges: [(u32, u32); 2]| {
+            let ranges = ranges.map(|(start, end)| {
+                json!({
+                    "start": { "line": 0, "character": start },
+                    "end": { "line": 0, "character": end }
+                })
+            });
+            let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "ranges": ranges } });
+            transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
+                .map(|linked| linked.ranges.len())
+        };
+        assert_eq!(answer([(0, 3), (4, 7)]), None);
+        assert_eq!(answer([(0, 2), (4, 6)]), Some(2));
+        // Empty ones, as the two names of `<></>` are.
+        assert_eq!(answer([(2, 2), (4, 4)]), None);
+    }
+
+    #[rstest]
+    #[case::ahead_of_the_text_left_out(1, false)]
+    #[case::behind_it(3, true)]
+    fn ranges_are_linked_only_from_inside_one_of_them(#[case] caret: u32, #[case] expected: bool) {
+        let (_, region) = marked_region("«<‹$x›foo></foo>»");
+        let offset = RegionOffset::of(&region);
+        let range = |start: u32, end: u32| {
+            json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            })
+        };
+        let response = json!({
+            "jsonrpc": "2.0", "id": 1, "result": { "ranges": [range(1, 4), range(7, 10)] }
+        });
+        let linked =
+            transform_linked_editing_range_response_to_host(response, &offset, TEST_REGION_END)
+                .unwrap();
+        assert_eq!(
+            offset.answers_for(Position::new(0, caret), &linked.ranges),
+            expected
         );
     }
 }

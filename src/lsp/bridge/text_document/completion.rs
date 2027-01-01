@@ -14,19 +14,86 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::settings::BridgeServerConfig;
+use crate::language::injection::LeftOutText;
 use crate::lsp::bridge::RequestText;
 use crate::lsp::bridge::envelope::{ENVELOPE_KEY, should_envelope, wrap_envelope};
-use tower_lsp_server::ls_types::{CompletionItem, CompletionList, Position, TextEdit};
+use crate::text::fnv1a_hash;
+use tower_lsp_server::ls_types::{
+    CompletionItem, CompletionList, CompletionTextEdit, Position, Range, TextEdit,
+};
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
 use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, build_position_based_request,
-    place_text_edits_in_region, response_has_jsonrpc_error, rewritten_text_edits,
-    text_edit_safe_in_region, text_edits_as_written,
+    insertion_safe_in_region, place_text_edits_in_region, response_has_jsonrpc_error,
+    rewritten_text_edits, text_edits_as_written,
 };
 use tower_lsp_server::ls_types::TextDocumentPositionParams;
+
+/// Where a completion is asked for, in the host.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "CaretFields", into = "CaretFields")]
+pub(super) struct Caret {
+    position: Position,
+    /// What an item without a range may replace ([`RegionOffset::word_at`]).
+    word: Option<Range>,
+    /// Of the block then. Short, for an editor may round a longer number.
+    text_stamp: u32,
+}
+
+/// Of the block's text and what is left out of it, which can change alone.
+fn text_stamp(offset: &RegionOffset, virtual_content: &str) -> u32 {
+    let left_out = offset.left_out_text();
+    fnv1a_hash(&format!("{left_out:?}{virtual_content}")) as u32
+}
+
+/// The line, the character, those between which the word is, and the stamp of
+/// the text: an envelope repeats them for every item.
+type CaretFields = (u32, u32, Option<(u32, u32)>, u32);
+
+impl From<CaretFields> for Caret {
+    fn from((line, character, word, text_stamp): CaretFields) -> Self {
+        let at = |character| Position { line, character };
+        Self {
+            position: at(character),
+            word: word.map(|(start, end)| Range::new(at(start), at(end))),
+            text_stamp,
+        }
+    }
+}
+
+impl From<Caret> for CaretFields {
+    fn from(caret: Caret) -> Self {
+        let Caret {
+            position,
+            word,
+            text_stamp,
+        } = caret;
+        let word = word.map(|word| (word.start.character, word.end.character));
+        (position.line, position.character, word, text_stamp)
+    }
+}
+
+impl Caret {
+    fn new(position: Position, offset: &RegionOffset, virtual_content: &str) -> Self {
+        // Most blocks: nothing asks for the rest there, and it takes a pass over
+        // the text on every completion.
+        if offset.left_out_text().is_empty() {
+            return Self {
+                position,
+                word: Some(Range::new(position, position)),
+                text_stamp: 0,
+            };
+        }
+        Self {
+            position,
+            word: offset.word_at(position, virtual_content),
+            text_stamp: text_stamp(offset, virtual_content),
+        }
+    }
+}
 
 impl LanguageServerPool {
     /// Send a completion request and wait for the response.
@@ -88,7 +155,11 @@ impl LanguageServerPool {
                     response,
                     ctx.offset,
                     region_end,
-                    Some(host_position.line),
+                    Some(Caret::new(
+                        host_position,
+                        ctx.offset,
+                        &virtual_content.text_arc(),
+                    )),
                     origin.has_capability("completionItem/resolve"),
                     &EnvelopeContext {
                         server_name,
@@ -135,7 +206,7 @@ fn transform_completion_response_to_host(
     mut response: serde_json::Value,
     offset: &RegionOffset,
     region_end: Position,
-    request_host_line: Option<u32>,
+    caret: Option<Caret>,
     server_resolves: bool,
     envelope_ctx: &EnvelopeContext<'_>,
 ) -> Option<CompletionList> {
@@ -165,6 +236,7 @@ fn transform_completion_response_to_host(
         list
     };
 
+    let remembered = caret.filter(|_| !offset.left_out_text().is_empty());
     // Transform all items in the list (dropping any whose primary edit is
     // unsafe for the injection region), then envelope for resolve routing
     // under the same policy as the host layer.
@@ -174,13 +246,13 @@ fn transform_completion_response_to_host(
         let written = enveloped
             .then(|| text_edits_as_written(item.additional_text_edits.as_ref(), offset))
             .flatten();
-        if !transform_completion_item(item, offset, region_end, request_host_line) {
+        if !transform_completion_item(item, offset, region_end, caret) {
             return false;
         }
         if enveloped {
             let written =
                 rewritten_text_edits(written, item.additional_text_edits.as_ref(), offset);
-            envelope_item_data(item, envelope_ctx, written);
+            envelope_item_data(item, envelope_ctx, written, remembered);
         }
         true
     });
@@ -188,7 +260,7 @@ fn transform_completion_response_to_host(
     if dropped > 0 {
         log::warn!(
             target: "kakehashi::bridge",
-            "completion: dropped {dropped} item(s) whose primary insertion/edit is unsafe for the injection region (escapes it, breaks line prefixes, splits the host line, or merges content into the closing fence)"
+            "completion: dropped {dropped} item(s) whose primary insertion/edit is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, splits the host line, or merges content into the closing fence)"
         );
     }
 
@@ -217,11 +289,17 @@ fn transform_completion_response_to_host(
 /// (`insertTextMode`, whose default is the client's), so no text this
 /// transform could put there is right for every client, and an insertion
 /// that breaks a line stays unsafe.
+///
+/// `caret` is the host position of the request, or `None` for an item that is
+/// resolved in a region without text left out, whose envelope does not have it.
+/// It tells on which side of a text left out of the line the
+/// primary insertion belongs; what then stands beside that text is the user's
+/// own doing, as if typed there.
 pub(super) fn transform_completion_item(
     item: &mut CompletionItem,
     offset: &RegionOffset,
     region_end: Position,
-    request_host_line: Option<u32>,
+    caret: Option<Caret>,
 ) -> bool {
     // A multi-line insertion is unsafe only where its INSERTION POINT's
     // neighborhood is prefixed — a mixed region (single-element `[n]` offsets:
@@ -249,29 +327,36 @@ pub(super) fn transform_completion_item(
         snippet && prefixed_at_insertion(host_line) && snippet_contains_variable(text)
     };
 
+    let position = caret.map(|caret| caret.position);
     // Transform text_edit if present
     if let Some(ref mut text_edit) = item.text_edit {
         match text_edit {
-            tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit) => {
+            CompletionTextEdit::Edit(edit) => {
                 translate_virtual_range_to_host(&mut edit.range, offset);
-                if !text_edit_safe_in_region(edit, offset, region_end)
+                if !offset.settle_at_caret(&mut edit.range, position)
+                    || !insertion_safe_in_region(edit, offset, region_end)
                     || snippet_unsafe(&edit.new_text, Some(edit.range.start.line))
                 {
                     return false;
                 }
             }
-            tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(edit) => {
+            CompletionTextEdit::InsertAndReplace(edit) => {
                 translate_virtual_range_to_host(&mut edit.insert, offset);
                 translate_virtual_range_to_host(&mut edit.replace, offset);
+                if !offset.settle_at_caret(&mut edit.insert, position)
+                    || !offset.settle_at_caret(&mut edit.replace, position)
+                {
+                    return false;
+                }
                 // Check both ranges through one probe edit, moving new_text in
                 // and out instead of cloning it per range.
                 let mut probe = tower_lsp_server::ls_types::TextEdit {
                     range: edit.insert,
                     new_text: std::mem::take(&mut edit.new_text),
                 };
-                let insert_ok = text_edit_safe_in_region(&probe, offset, region_end);
+                let insert_ok = insertion_safe_in_region(&probe, offset, region_end);
                 probe.range = edit.replace;
-                let replace_ok = text_edit_safe_in_region(&probe, offset, region_end);
+                let replace_ok = insertion_safe_in_region(&probe, offset, region_end);
                 edit.new_text = probe.new_text;
                 // Check BOTH client-selectable ranges: with unequal starts,
                 // the minimum line could be unprefixed while the other range
@@ -295,13 +380,19 @@ pub(super) fn transform_completion_item(
     // reject signal. All-zero (plain fenced) regions take multi-line
     // insertions safely and stay exempt.
     if item.text_edit.is_none() {
+        // The client replaces the word it sees at the caret, which would
+        // take in text left out or leave a part of the server's word standing.
+        if caret.is_some_and(|caret| caret.word.is_none()) {
+            return false;
+        }
+        let caret_line = position.map(|position| position.line);
         let effective = item.insert_text.as_deref().unwrap_or(&item.label);
         if (effective.contains('\n') || effective.contains('\r'))
-            && prefixed_at_insertion(request_host_line)
+            && prefixed_at_insertion(caret_line)
         {
             return false;
         }
-        if snippet_unsafe(effective, request_host_line) {
+        if snippet_unsafe(effective, caret_line) {
             return false;
         }
     }
@@ -319,10 +410,21 @@ pub(super) fn transform_completion_item(
         for edit in additional_edits.iter_mut() {
             translate_virtual_range_to_host(&mut edit.range, offset);
         }
-        if place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err() {
+        let primary = match &item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => vec![edit.range],
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => vec![edit.insert, edit.replace],
+            None => caret.and_then(|caret| caret.word).into_iter().collect(),
+        };
+        let overlaps_primary = primary.into_iter().any(|primary| {
+            let additional = additional_edits.iter().map(|edit| edit.range);
+            offset.is_unsafe_to_overlap(additional.chain([primary]).collect())
+        });
+        if overlaps_primary
+            || place_text_edits_in_region(additional_edits.iter_mut(), offset, region_end).is_err()
+        {
             log::warn!(
                 target: "kakehashi::bridge",
-                "completion: dropped an item's additionalTextEdits ({}): a member is unsafe for the injection region (escapes it, breaks line prefixes, or merges content into the closing fence)",
+                "completion: dropped an item's additionalTextEdits ({}): a member overlaps the primary insertion or is unsafe for the injection region (escapes it, touches host text left out of it, breaks line prefixes, or merges content into the closing fence)",
                 additional_edits.len()
             );
             item.additional_text_edits = None;
@@ -468,6 +570,10 @@ pub(crate) struct KakehashiEnvelope {
     /// of its own, so it cannot be undone or skipped by looking at the text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) written_additional_text_edits: Option<Vec<TextEdit>>,
+    /// Where the item was asked for, if text is left out of the region. The
+    /// resolved item is held to the same side of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) caret: Option<Caret>,
     /// Host-layer item (`bridge._self`, #958): it is already in host
     /// coordinates, so `completionItem/resolve` routes to the host server
     /// VERBATIM — no virtual URI, region, or offset translation.
@@ -514,15 +620,44 @@ pub(crate) struct EnvelopeOffset {
     /// `None` for non-blockquote injections (backwards-compatible default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_column_offsets: Option<Vec<u32>>,
+    /// Host text left out of the region's lines, which moves what is behind it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOutText>,
 }
 
 impl From<&RegionOffset> for EnvelopeOffset {
     fn from(o: &RegionOffset) -> Self {
+        Self::with_left_out_text(o, o.left_out_text().to_vec())
+    }
+}
+
+impl EnvelopeOffset {
+    /// `o` with `left_out`, a part of its own, for the text left out.
+    fn with_left_out_text(o: &RegionOffset, left_out: Vec<LeftOutText>) -> Self {
         Self {
             line: o.line(),
             column: o.column_for_line(0),
             line_column_offsets: Some(o.columns().to_vec()),
+            left_out,
         }
+    }
+
+    /// Whether an item served at `caret` can still be told where its edits go in
+    /// the `live` block, which has `virtual_content` now. An item has no caret
+    /// if nothing was left out then.
+    pub(super) fn still_holds_at(
+        &self,
+        caret: Option<Caret>,
+        live: &RegionOffset,
+        virtual_content: &str,
+    ) -> bool {
+        let Some(caret) = caret else {
+            return live.left_out_text().is_empty();
+        };
+        let line = caret.position.line.saturating_sub(self.line);
+        self.line == live.line()
+            && caret.text_stamp == text_stamp(live, virtual_content)
+            && RegionOffset::from(self).column_for_line(line) == live.column_for_line(line)
     }
 }
 
@@ -532,6 +667,7 @@ impl From<&EnvelopeOffset> for RegionOffset {
             Some(columns) => Self::with_per_line_offsets(o.line, columns.clone()),
             None => Self::new(o.line, o.column),
         }
+        .with_left_out_text(o.left_out.clone())
     }
 }
 
@@ -561,13 +697,19 @@ pub(crate) struct EnvelopeContext<'a> {
 ///
 /// `written` is the item's `additionalTextEdits` as the server wrote them when
 /// the bridge rewrote them ([`rewritten_text_edits`]), kept for the
-/// item's resolve; `None` for every other item.
-pub(crate) fn envelope_item_data(
+/// item's resolve; `None` for every other item. `caret` is where it was asked
+/// for.
+pub(super) fn envelope_item_data(
     item: &mut CompletionItem,
     ctx: &EnvelopeContext,
     written: Option<Vec<TextEdit>>,
+    caret: Option<Caret>,
 ) {
     let inner = item.data.take();
+    // An answer can have thousands of items, and the offset only leads the
+    // item's own ranges back to the server's.
+    let left_out = left_out_near_item(item, ctx.offset);
+    let offset = EnvelopeOffset::with_left_out_text(ctx.offset, left_out);
     let envelope = KakehashiEnvelope {
         origin: ctx.server_name.to_string(),
         injection_language: ctx.injection_language.to_string(),
@@ -575,12 +717,40 @@ pub(crate) fn envelope_item_data(
         host_uri: ctx.host_uri.to_string(),
         region_id: ctx.region_id.to_string(),
         inner: None,
-        offset: EnvelopeOffset::from(ctx.offset),
+        offset,
         region_end: ctx.region_end.map(|end| (end.line, end.character)),
         written_additional_text_edits: written,
+        caret,
         host_layer: ctx.host_layer,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
+}
+
+/// The texts left out of the lines that the edits of the host-translated `item`
+/// are on.
+fn left_out_near_item(item: &CompletionItem, offset: &RegionOffset) -> Vec<LeftOutText> {
+    let [insert, replace] = match &item.text_edit {
+        None => [None, None],
+        Some(CompletionTextEdit::Edit(edit)) => [Some(edit.range), None],
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => [Some(edit.insert), Some(edit.replace)],
+    };
+    let additional = item.additional_text_edits.iter().flatten();
+    let ranges = insert
+        .into_iter()
+        .chain(replace)
+        .chain(additional.map(|edit| edit.range));
+    let lines: Vec<_> = ranges
+        .map(|range| range.start.line..=range.end.line)
+        .collect();
+    offset
+        .left_out_text()
+        .iter()
+        .filter(|left_out| {
+            let line = offset.line().saturating_add(left_out.line);
+            lines.iter().any(|lines| lines.contains(&line))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Apply the HOST-layer completion policy to a host response (#958): envelope
@@ -643,9 +813,11 @@ pub(super) fn envelope_host_item(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         },
         region_end: None,
         written_additional_text_edits: None,
+        caret: None,
         host_layer: true,
     };
     item.data = Some(wrap_envelope(&envelope, inner));
@@ -672,8 +844,10 @@ pub(crate) fn strip_envelope(item: &mut CompletionItem) -> Option<KakehashiEnvel
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::protocol::region_host_end;
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
 
@@ -701,7 +875,7 @@ mod tests {
             response,
             offset,
             region_end,
-            request_host_line,
+            request_host_line.map(|line| Caret::new(Position::new(line, 0), offset, "")),
             server_resolves,
             &EnvelopeContext {
                 server_name: "lua-ls",
@@ -762,9 +936,7 @@ mod tests {
             "a non-resolving origin's payload must pass through untouched: the resolve \
              would only fail soft back to it, so the envelope is pure wire weight"
         );
-        let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(edit)) =
-            &bare.items[0].text_edit
-        else {
+        let Some(CompletionTextEdit::Edit(edit)) = &bare.items[0].text_edit else {
             panic!("the bare item keeps its edit");
         };
         assert_eq!(
@@ -863,8 +1035,7 @@ mod tests {
         // First item should have transformed range
         let item = &list.items[0];
         assert_eq!(item.label, "print");
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) = item.text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = item.text_edit {
             assert_eq!(edit.range.start.line, 4); // 1 + 3 = 4
             assert_eq!(edit.range.end.line, 4);
         } else {
@@ -922,9 +1093,7 @@ mod tests {
         assert!(!list.is_incomplete);
         assert_eq!(list.items.len(), 1);
 
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 5); // 0 + 5 = 5
             assert_eq!(edit.range.end.line, 5);
         } else {
@@ -969,9 +1138,7 @@ mod tests {
         let list = transformed.unwrap();
 
         let item = &list.items[0];
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(ref edit)) =
-            item.text_edit
-        {
+        if let Some(CompletionTextEdit::InsertAndReplace(ref edit)) = item.text_edit {
             // Insert range transformed: line 2 + 10 = 12
             assert_eq!(edit.insert.start.line, 12);
             assert_eq!(edit.insert.end.line, 12);
@@ -1054,9 +1221,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 10); // 0 + 10
             assert_eq!(edit.range.start.character, 6); // 2 + 4 (first line)
             assert_eq!(edit.range.end.line, 10);
@@ -1095,9 +1260,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, 11); // 1 + 10
             assert_eq!(edit.range.start.character, 2); // unchanged
             assert_eq!(edit.range.end.line, 11);
@@ -1140,9 +1303,7 @@ mod tests {
         );
 
         let list = transformed.unwrap();
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::InsertAndReplace(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::InsertAndReplace(ref edit)) = list.items[0].text_edit {
             // Insert range: line 0→5, char +7
             assert_eq!(edit.insert.start.line, 5);
             assert_eq!(edit.insert.start.character, 10); // 3 + 7
@@ -1265,9 +1426,7 @@ mod tests {
         // Array format is normalized to CompletionList with isIncomplete=false
         assert!(!list.is_incomplete);
 
-        if let Some(tower_lsp_server::ls_types::CompletionTextEdit::Edit(ref edit)) =
-            list.items[0].text_edit
-        {
+        if let Some(CompletionTextEdit::Edit(ref edit)) = list.items[0].text_edit {
             assert_eq!(edit.range.start.line, u32::MAX);
             assert_eq!(edit.range.end.line, u32::MAX);
         } else {
@@ -1297,7 +1456,7 @@ mod tests {
             region_end: Some(TEST_REGION_END),
             host_layer: false,
         };
-        envelope_item_data(&mut item, &ctx, None);
+        envelope_item_data(&mut item, &ctx, None, None);
 
         // data should now be wrapped
         let envelope = extract_envelope(&item).expect("should extract envelope");
@@ -1312,7 +1471,8 @@ mod tests {
             EnvelopeOffset {
                 line: 3,
                 column: 4,
-                line_column_offsets: Some(vec![4])
+                line_column_offsets: Some(vec![4]),
+                left_out: Vec::new(),
             }
         );
 
@@ -1506,6 +1666,7 @@ mod tests {
                 host_layer: true,
             },
             None,
+            None,
         );
 
         let envelope = extract_envelope(&item).expect("should extract envelope");
@@ -1530,6 +1691,7 @@ mod tests {
                 region_end: Some(TEST_REGION_END),
                 host_layer: false,
             },
+            None,
             None,
         );
         let wire = virt.data.expect("enveloped");
@@ -1557,7 +1719,7 @@ mod tests {
             region_end: Some(TEST_REGION_END),
             host_layer: false,
         };
-        envelope_item_data(&mut item, &ctx, None);
+        envelope_item_data(&mut item, &ctx, None, None);
 
         let envelope = extract_envelope(&item).expect("should extract envelope");
         assert_eq!(envelope.inner, None);
@@ -1600,6 +1762,7 @@ mod tests {
                 region_end: Some(TEST_REGION_END),
                 host_layer: false,
             },
+            None,
             None,
         );
 
@@ -1668,6 +1831,7 @@ mod tests {
             line: 5,
             column: 2,
             line_column_offsets: Some(vec![2, 2, 2]),
+            left_out: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         let deserialized: EnvelopeOffset =
@@ -1682,6 +1846,7 @@ mod tests {
             line: 5,
             column: 0,
             line_column_offsets: None,
+            left_out: Vec::new(),
         };
         let json = serde_json::to_value(&offset).expect("should serialize");
         assert!(json.get("line_column_offsets").is_none());
@@ -1860,7 +2025,7 @@ mod tests {
         .unwrap();
 
         let mut bare = CompletionItem::default();
-        envelope_item_data(&mut bare, &ctx, None);
+        envelope_item_data(&mut bare, &ctx, None, None);
         assert!(
             bare.data.as_ref().unwrap()[ENVELOPE_KEY]
                 .get("written_additional_text_edits")
@@ -1875,7 +2040,7 @@ mod tests {
         );
 
         let mut rewritten = CompletionItem::default();
-        envelope_item_data(&mut rewritten, &ctx, Some(written.clone()));
+        envelope_item_data(&mut rewritten, &ctx, Some(written.clone()), None);
         assert_eq!(
             extract_envelope(&rewritten)
                 .unwrap()
@@ -2165,5 +2330,335 @@ mod tests {
         let list =
             transform_for_non_resolving_server(response, &plain, region_end, Some(4)).unwrap();
         assert_eq!(list.items.len(), 1, "all-zero regions keep no boundary");
+    }
+
+    /// The host after accepting the only item of an answer at the `¦` of
+    /// `marked`, or `None` when it is dropped. An editor replaces what is
+    /// between the start of the item's range, or of the word, and the caret.
+    fn accepted_at_caret(marked: &str, item: serde_json::Value) -> Option<String> {
+        let unmarked = marked.replace(['«', '‹', '›', '»'], "");
+        let (ahead, _) = unmarked.split_once('¦').expect("marks the caret");
+        let caret = ahead.encode_utf16().count() as u32;
+        let (host, region) = marked_region(&marked.replace('¦', ""));
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item: CompletionItem = serde_json::from_value(item).unwrap();
+        if !transform_completion_item(
+            &mut item,
+            &offset,
+            region_end,
+            Some(Caret::new(
+                Position::new(0, caret),
+                &offset,
+                &region.virtual_content,
+            )),
+        ) {
+            return None;
+        }
+        let (start, end, text) = match item.text_edit {
+            Some(CompletionTextEdit::Edit(edit)) => (
+                edit.range.start.character,
+                edit.range.end.character,
+                edit.new_text,
+            ),
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => (
+                edit.replace.start.character,
+                edit.replace.end.character,
+                edit.new_text,
+            ),
+            None => (caret, caret, item.label),
+        };
+        assert!(
+            start <= caret && caret <= end,
+            "the range is around the caret"
+        );
+        let (start, end) = (start as usize, end as usize);
+        Some(format!("{}{text}{}", &host[..start], &host[end..]))
+    }
+
+    fn completing(start: u32, end: u32, text: &str) -> serde_json::Value {
+        let mut edit = range_edit(start, end);
+        edit["newText"] = json!(text);
+        json!({ "label": text, "textEdit": edit })
+    }
+
+    fn range_edit(start: u32, end: u32) -> serde_json::Value {
+        json!({
+            "range": {
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            },
+            "newText": "x"
+        })
+    }
+
+    #[rstest]
+    #[case::a_word_ahead("«fo¦‹$x› b»", completing(0, 2, "foobar"), Some("foobar$x b"))]
+    #[case::a_word_behind("«a ‹$x›fo¦»", completing(2, 4, "foobar"), Some("a $xfoobar"))]
+    // Both sides are one position to the server.
+    #[case::nothing_yet_ahead("«a ¦‹$x› b»", completing(2, 2, "foo"), Some("a foo$x b"))]
+    #[case::nothing_yet_behind("«a ‹$x›¦ b»", completing(2, 2, "foo"), Some("a $xfoo b"))]
+    #[case::at_the_end("«a ¦‹$x›»", completing(2, 2, "foo"), Some("a foo$x"))]
+    // The server takes `fo` for the word ahead of the caret.
+    #[case::a_word_on_the_other_side("«fo‹$x›¦ b»", completing(0, 2, "foobar"), None)]
+    #[case::a_word_around_it("«fo‹$x›o¦ b»", completing(0, 3, "foobar"), None)]
+    #[case::a_word_after_the_caret("«a ¦‹$x›foo»", completing(2, 5, "foobar"), None)]
+    #[case::a_combining_mark_ahead_of_the_caret("«a ‹$x›cafe\u{301}¦»", json!({ "label": "x" }), None)]
+    #[case::no_range("«a fo¦ ‹$x› b»", json!({ "label": "o" }), Some("a foo $x b"))]
+    // The editor's word around the caret may be `fo$x` or `foo$x`.
+    #[case::no_range_ahead_of_one("«a fo¦‹$x› b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_ahead_of_its_rest("«a fo¦o‹$x› b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_ahead_of_another_word("«a fo¦,o‹$x› b»", json!({ "label": "o" }), Some("a foo,o$x b"))]
+    #[case::ahead_of_one_that_opens_the_block("«¦‹$x› b»", completing(0, 0, "a"), Some("a$x b"))]
+    #[case::punctuation_ahead_of_the_caret("«a ‹$x›.foo¦»", json!({ "label": "x" }), None)]
+    #[case::no_range_behind_no_word("«a ‹$(x)›¦ b»", json!({ "label": "o" }), Some("a $(x)o b"))]
+    #[case::no_range_nor_a_word("«(‹$(x)›/¦»", json!({ "label": "o" }), Some("($(x)/o"))]
+    // The editor's word ahead of the caret is `$x` or `$xfo`.
+    #[case::no_range_behind_one("«a ‹$x›¦ b»", json!({ "label": "o" }), None)]
+    #[case::no_range_in_a_longer_one("«a ‹$x›fo¦ b»", json!({ "label": "foo" }), None)]
+    // The server's is `fo`.
+    #[case::no_range_in_a_shorter_one("«f‹$(x)›o¦ b»", json!({ "label": "foo" }), None)]
+    #[case::no_range_behind_a_word("«fo‹$(x)›¦ b»", json!({ "label": "foo" }), None)]
+    fn the_caret_tells_the_side_of_text_left_out(
+        #[case] marked: &str,
+        #[case] item: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(accepted_at_caret(marked, item).as_deref(), expected);
+    }
+
+    #[test]
+    fn both_ranges_of_an_insert_replace_edit_are_held_to_the_caret() {
+        let range = |start: u32, end: u32| {
+            json!({
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            })
+        };
+        let item = |insert, replace| {
+            json!({ "label": "foobar", "textEdit": {
+                "insert": insert, "replace": replace, "newText": "foobar"
+            } })
+        };
+        let marked = "«fo¦o‹$x›o b»";
+        assert_eq!(
+            accepted_at_caret(marked, item(range(0, 2), range(0, 3))).as_deref(),
+            Some("foobar$xo b")
+        );
+        assert_eq!(
+            accepted_at_caret(marked, item(range(0, 2), range(0, 4))),
+            None
+        );
+    }
+
+    /// Beside text left out: applied one after another they could reach it.
+    #[rstest]
+    #[case::overlapping(json!({ "label": "x", "textEdit": range_edit(0, 3) }), (1, 4), false)]
+    #[case::side_by_side(json!({ "label": "x", "textEdit": range_edit(0, 3) }), (3, 4), true)]
+    #[case::overlapping_when_replacing(
+        json!({ "label": "x", "textEdit": {
+            "insert": range_edit(0, 2)["range"], "replace": range_edit(0, 3)["range"], "newText": "x"
+        } }),
+        (2, 4),
+        false
+    )]
+    #[case::overlapping_the_word(json!({ "label": "x" }), (1, 4), false)]
+    #[case::the_rest_of_the_word(json!({ "label": "x" }), (2, 4), false)]
+    #[case::behind_the_word(json!({ "label": "x" }), (5, 7), true)]
+    fn additional_edits_that_overlap_the_primary_one_are_dropped(
+        #[case] mut item: serde_json::Value,
+        #[case] (start, end): (u32, u32),
+        #[case] kept: bool,
+    ) {
+        let (_, region) = marked_region("«abcd ef‹$(T)›gh»");
+        let offset = RegionOffset::of(&region);
+        item["additionalTextEdits"] = json!([range_edit(start, end)]);
+        let mut item: CompletionItem = serde_json::from_value(item).unwrap();
+        let caret = Caret::new(Position::new(0, 2), &offset, &region.virtual_content);
+        assert!(transform_completion_item(
+            &mut item,
+            &offset,
+            Position::new(0, 13),
+            Some(caret)
+        ));
+        assert_eq!(item.additional_text_edits.is_some(), kept);
+    }
+
+    /// The envelope of `item` as asked for at `caret` in `marked`, and it as
+    /// served.
+    fn served(marked: &str, caret: u32, item: serde_json::Value) -> CompletionItem {
+        let (_, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let position = Position::new(0, caret);
+        transform_completion_response_to_host(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": [item] }),
+            &offset,
+            region_end,
+            Some(Caret::new(position, &offset, &region.virtual_content)),
+            true,
+            &EnvelopeContext {
+                server_name: "server",
+                injection_language: "test",
+                incarnation: Some(1),
+                host_uri: "file:///test",
+                region_id: "region",
+                offset: &offset,
+                region_end: Some(region_end),
+                host_layer: false,
+            },
+        )
+        .unwrap()
+        .items
+        .remove(0)
+    }
+
+    /// `resolved` as served for the item that `served` was, if it is.
+    fn resolved(
+        marked: &str,
+        served: &CompletionItem,
+        resolved: serde_json::Value,
+    ) -> Option<CompletionItem> {
+        let (_, region) = marked_region(marked);
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item = serde_json::from_value(resolved).unwrap();
+        let caret = extract_envelope(served).unwrap().caret;
+        transform_completion_item(&mut item, &offset, region_end, caret).then_some(item)
+    }
+
+    #[rstest]
+    #[case::ahead(2)]
+    #[case::behind(4)]
+    fn a_resolved_insertion_stays_on_its_side_of_text_left_out(#[case] caret: u32) {
+        let marked = "«a ‹$x› b»";
+        let insertion = completing(2, 2, "foo");
+        let served = served(marked, caret, insertion.clone());
+        let resolved = resolved(marked, &served, insertion).expect("is served");
+        assert_eq!(resolved.text_edit, served.text_edit);
+    }
+
+    #[rstest]
+    #[case::the_same("«a ‹$x› b ‹$y› c»", true)]
+    #[case::another_word("«a ‹$x› bb ‹$y› c»", false)]
+    #[case::text_left_out_elsewhere("«a ‹$x› b  c‹$y›»", false)]
+    #[case::a_wider_text_ahead("«a ‹$xxx› b ‹$y› c»", false)]
+    #[case::a_new_text_ahead("«‹$z›a ‹$x› b ‹$y› c»", false)]
+    #[case::another_line("\n«a ‹$x› b ‹$y› c»", false)]
+    #[case::another_column("  «a ‹$x› b ‹$y› c»", false)]
+    fn a_caret_is_good_only_while_the_text_around_it_is_as_it_was(
+        #[case] live: &str,
+        #[case] expected: bool,
+    ) {
+        for item in [json!({ "label": "x" }), completing(3, 4, "x")] {
+            let served = served("«a ‹$x› b ‹$y› c»", 6, item);
+            let envelope = extract_envelope(&served).unwrap();
+            let (_, live) = marked_region(live);
+            let holds = envelope.offset.still_holds_at(
+                envelope.caret,
+                &RegionOffset::of(&live),
+                &live.virtual_content,
+            );
+            assert_eq!(holds, expected);
+        }
+    }
+
+    #[rstest]
+    #[case::nothing_left_out("«a foo c»", true)]
+    #[case::text_left_out_since("«a ‹$x›foo»", false)]
+    fn an_item_without_a_caret_is_good_only_where_nothing_is_left_out(
+        #[case] live: &str,
+        #[case] expected: bool,
+    ) {
+        let served = served("«a foo»", 2, completing(2, 2, "x"));
+        let envelope = extract_envelope(&served).unwrap();
+        assert_eq!(envelope.caret, None);
+        let (_, live) = marked_region(live);
+        let holds = envelope.offset.still_holds_at(
+            envelope.caret,
+            &RegionOffset::of(&live),
+            &live.virtual_content,
+        );
+        assert_eq!(holds, expected);
+    }
+
+    #[test]
+    fn a_resolved_replacement_on_the_other_side_of_text_left_out_is_refused() {
+        let marked = "«a ‹$x›foo»";
+        let served = served(marked, 2, completing(2, 2, "bar"));
+        assert_eq!(resolved(marked, &served, completing(2, 5, "bar")), None);
+    }
+
+    #[rstest]
+    #[case::overlapping((0, 2), false)]
+    #[case::apart((3, 5), true)]
+    #[case::behind_the_caret((1, 2), false)]
+    fn resolved_edits_that_overlap_the_word_around_the_caret_are_dropped(
+        #[case] (start, end): (u32, u32),
+        #[case] kept: bool,
+    ) {
+        let marked = "«ab cd ‹$(T)›»";
+        let served = served(marked, 1, json!({ "label": "abc" }));
+        let answer = json!({
+            "label": "abc", "additionalTextEdits": [range_edit(start, end)]
+        });
+        let resolved = resolved(marked, &served, answer).expect("is served");
+        assert_eq!(resolved.additional_text_edits.is_some(), kept);
+    }
+
+    /// Without one an insertion could be on either side.
+    #[test]
+    fn an_insertion_at_text_left_out_needs_a_caret() {
+        let (_, region) = marked_region("«a ‹$x› b»");
+        let offset = RegionOffset::of(&region);
+        let resolved = |start, end| {
+            let mut item = serde_json::from_value(completing(start, end, "foo")).unwrap();
+            transform_completion_item(&mut item, &offset, Position::new(0, 6), None)
+        };
+        assert!(!resolved(2, 2));
+        assert!(resolved(0, 1));
+        assert!(resolved(3, 4));
+    }
+
+    #[test]
+    fn an_envelope_has_only_the_text_left_out_of_the_items_lines() {
+        let (_, region) = marked_region("«a ‹$x› b\nc ‹$y› d\ne ‹$z› f»");
+        let offset = RegionOffset::of(&region);
+        let region_end = region_host_end(&region.virtual_content, &offset);
+        let mut item = completing(3, 4, "bar");
+        for end in ["start", "end"] {
+            item["textEdit"]["range"][end]["line"] = json!(1);
+        }
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": [item, { "label": "e" }] });
+        let list = transform_completion_response_to_host(
+            response,
+            &offset,
+            region_end,
+            Some(Caret::new(
+                Position::new(1, 6),
+                &offset,
+                &region.virtual_content,
+            )),
+            true,
+            &EnvelopeContext {
+                server_name: "server",
+                injection_language: "test",
+                incarnation: Some(1),
+                host_uri: "file:///test",
+                region_id: "region",
+                offset: &offset,
+                region_end: Some(region_end),
+                host_layer: false,
+            },
+        )
+        .unwrap();
+        let left_out = |item: &CompletionItem| {
+            let data = item.data.as_ref().unwrap();
+            data["kakehashi"]["offset"]["left_out"].clone()
+        };
+        assert_eq!(left_out(&list.items[0]), json!([[1, 2, 2, "b", "b", true]]));
+        assert_eq!(left_out(&list.items[1]), json!(null));
+        let envelope = extract_envelope(&list.items[0]).unwrap();
+        assert_eq!(envelope.offset.left_out, region.left_out[1..2]);
     }
 }

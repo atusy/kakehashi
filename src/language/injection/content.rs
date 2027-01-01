@@ -4,6 +4,7 @@
 
 use crate::text::clamped_slice;
 use crate::text::terminal::escape_terminal_controls;
+use serde::{Deserialize, Serialize};
 
 /// Extract clean injection content, stripping child node bytes when `included_ranges` present.
 ///
@@ -38,83 +39,267 @@ pub(crate) fn extract_clean_content(
     }
 }
 
-/// Compute per-virtual-line UTF-16 column offsets from included ranges.
+/// Host text that a query leaves out of an injection region, next to text of
+/// the region: an expansion (`$(T)`) in a Make recipe, say. The server of the
+/// region is not shown it, so what stands on its two sides is one text there.
 ///
-/// Each offset is the width of the blockquote prefix (or other excluded content)
-/// before the gap on that line. When `included_ranges` is `None`, returns
-/// `vec![start_column]` — the non-blockquote fallback where only line 0 has an offset.
-pub(super) fn compute_line_column_offsets(
+/// Text left out ahead of a line's own, where the line begins, is a line prefix
+/// and none of these if it is made of container markers and indentation, or
+/// ends with a space (`// `). The line's column offset says how wide it is.
+///
+/// Written out without the names of the fields: the envelopes that carry it to
+/// the client and back repeat it for every item of an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LeftOutFields", into = "LeftOutFields")]
+pub(crate) struct LeftOutText {
+    /// The line of the region it is on. It holds a line break itself only when
+    /// no text of the region is behind it.
+    pub(crate) line: u32,
+    /// The UTF-16 character of the region that comes right behind it. 0 when it
+    /// opens its line: that line's column offset then has it in already.
+    pub(crate) character: u32,
+    /// Its width in UTF-16 code units; 0 when no text of the region is behind
+    /// it, so that it moves nothing.
+    pub(crate) width: u32,
+    /// What the region has right ahead of it, if that keeps it apart from, or
+    /// joins it to, the rest of its line.
+    pub(crate) ahead: Option<Beside>,
+    /// The same for what comes right behind it.
+    pub(crate) behind: Option<Beside>,
+    /// Whether an editor may take its last character for a part of the word
+    /// that the text behind it opens with.
+    pub(crate) ends_in_word: bool,
+}
+
+/// Whether some editor counts `character` as part of a word. What that is
+/// differs by editor and language (`-`, `.`, `/` or a combining mark can be), so
+/// only whitespace, brackets and a few separators are taken to end one.
+pub(crate) fn may_be_in_word(character: char) -> bool {
+    !character.is_whitespace()
+        && !matches!(
+            character,
+            '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | ',' | ';'
+        )
+}
+
+type LeftOutFields = (u32, u32, u32, Option<Beside>, Option<Beside>, bool);
+
+impl From<LeftOutFields> for LeftOutText {
+    fn from((line, character, width, ahead, behind, ends_in_word): LeftOutFields) -> Self {
+        Self {
+            line,
+            character,
+            width,
+            ahead,
+            behind,
+            ends_in_word,
+        }
+    }
+}
+
+impl From<LeftOutText> for LeftOutFields {
+    fn from(text: LeftOutText) -> Self {
+        (
+            text.line,
+            text.character,
+            text.width,
+            text.ahead,
+            text.behind,
+            text.ends_in_word,
+        )
+    }
+}
+
+/// The kinds of character that can stand beside a [`LeftOutText`]. One turning
+/// into another changes what the host reads there (`-c $(T)`, `-c$(T)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Beside {
+    #[serde(rename = "b")]
+    Blank,
+    #[serde(rename = "l")]
+    LineBreak,
+    #[serde(rename = "t")]
+    Text,
+}
+
+impl Beside {
+    pub(crate) fn of(character: char) -> Self {
+        match character {
+            '\n' | '\r' => Self::LineBreak,
+            _ if character.is_whitespace() => Self::Blank,
+            _ => Self::Text,
+        }
+    }
+
+    /// Whether `now`, the character that an edit leaves beside a text left out,
+    /// is of the kind that `was` there. Not when the edit only takes text away:
+    /// nothing tells what comes to stand there then, and it may be a line break.
+    pub(crate) fn is_kept(was: Option<Self>, now: Option<char>) -> bool {
+        now.map(Self::of)
+            .is_some_and(|now| was.map_or(now != Self::LineBreak, |was| was == now))
+    }
+
+    /// The kind of `neighbour`, the region's character next to the `own` edge
+    /// of a text left out. `None` where whitespace of its own keeps the two
+    /// apart whatever the region has there.
+    fn next_to(own: Option<char>, neighbour: Option<char>) -> Option<Self> {
+        let neighbour = Self::of(neighbour?);
+        let is_apart = own.is_some_and(char::is_whitespace);
+        (!is_apart || neighbour == Self::LineBreak).then_some(neighbour)
+    }
+}
+
+/// Where the lines of an injection region are in the host.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RegionLayout {
+    /// The UTF-16 column at which each line's own text starts.
+    pub(super) line_column_offsets: Vec<u32>,
+    /// In the order of the text.
+    pub(super) left_out: Vec<LeftOutText>,
+    /// Whether text left out ahead of the region's last holds a line break. The
+    /// lines behind it are then not the host's, counted from the region's
+    /// first, so `left_out` ends ahead of it: no position there can be told.
+    pub(super) skips_lines: bool,
+}
+
+/// Compute the [`RegionLayout`] of a region from its included ranges.
+///
+/// Each column is the width of the blockquote prefix (or other excluded content)
+/// ahead of the first range on that line. When `included_ranges` is `None`,
+/// the only one is `start_column` — the non-blockquote fallback where only
+/// line 0 has an offset.
+pub(super) fn compute_region_layout(
     host_text: &str,
     byte_range: std::ops::Range<usize>,
     start_column: u32,
     included_ranges: Option<&[tree_sitter::Range]>,
-) -> Vec<u32> {
-    match included_ranges {
-        None => vec![start_column],
-        Some(ranges) => {
-            // Build a map from virtual line → column offset.
-            // Each gap range starts at a known point with a column value.
-            // The column value represents how many columns of prefix exist
-            // before the actual code on that line.
-            //
-            // Lines are LSP lines, as the virtual document is read: a lone CR
-            // ends one too (the markdown grammar ends a blockquote line there),
-            // while tree-sitter rows split only at LF. So the lines and line
-            // starts come from scanning the host bytes, not from the ranges'
-            // Points. Gaps arrive in document order, so one forward scan serves
-            // them all.
-            let bytes = host_text.as_bytes();
-            let mut scanned = byte_range.start;
-            let mut line = 0usize;
-            let mut line_start = byte_range.start;
-            let mut advance_to = |to: usize, line: &mut usize, line_start: &mut usize| {
-                let to = to.min(bytes.len());
-                while scanned < to {
-                    let byte = bytes[scanned];
-                    scanned += 1;
-                    if byte == b'\n' || (byte == b'\r' && bytes.get(scanned) != Some(&b'\n')) {
-                        *line += 1;
-                        *line_start = scanned;
-                    }
-                }
-            };
-            let mut offsets = Vec::new();
-            for range in ranges {
-                let gap_abs_byte = byte_range.start.saturating_add(range.start_byte);
-                advance_to(gap_abs_byte, &mut line, &mut line_start);
-                let gap_start_line = line;
-                // The column offset is the gap's start column within the host line.
-                // For the first line of the content node, use start_column
-                // (which accounts for the full prefix from the line start).
-                // For subsequent lines, the prefix runs from the line start to
-                // the gap — convert its bytes to UTF-16.
-                let column = if gap_start_line == 0 {
-                    start_column
-                } else {
-                    let prefix = clamped_slice(host_text, line_start..gap_abs_byte);
-                    prefix.encode_utf16().count() as u32
-                };
-                advance_to(
-                    byte_range.start.saturating_add(range.end_byte),
-                    &mut line,
-                    &mut line_start,
-                );
-                // Only the gap's start line carries a column offset; the rest of
-                // its spanned lines stay at the default 0.
-                if offsets.len() <= line {
-                    offsets.resize(line + 1, 0);
-                }
-                if let Some(slot) = offsets.get_mut(gap_start_line) {
-                    *slot = column;
-                }
-            }
-            if offsets.is_empty() {
-                vec![start_column]
-            } else {
-                offsets
+) -> RegionLayout {
+    let mut layout = RegionLayout {
+        line_column_offsets: Vec::new(),
+        left_out: Vec::new(),
+        skips_lines: false,
+    };
+    let Some(included_ranges) = included_ranges else {
+        layout.line_column_offsets.push(start_column);
+        return layout;
+    };
+    // Lines are LSP lines, as the virtual document is read: a lone CR
+    // ends one too (the markdown grammar ends a blockquote line there),
+    // while tree-sitter rows split only at LF. So the lines and line
+    // starts come from scanning the host bytes, not from the ranges'
+    // Points. Ranges arrive in document order, so one forward scan serves
+    // them all.
+    let bytes = host_text.as_bytes();
+    let mut scanned = byte_range.start;
+    let mut line = 0usize;
+    let mut line_start = byte_range.start;
+    let mut advance_to = |to: usize, line: &mut usize, line_start: &mut usize| {
+        let to = to.min(bytes.len());
+        while scanned < to {
+            let byte = bytes[scanned];
+            scanned += 1;
+            if byte == b'\n' || (byte == b'\r' && bytes.get(scanned) != Some(&b'\n')) {
+                *line += 1;
+                *line_start = scanned;
             }
         }
+    };
+    let utf16_len = |range| clamped_slice(host_text, range).encode_utf16().count() as u32;
+    let offsets = &mut layout.line_column_offsets;
+    // Where the previous range ended, in the host and on the region's own line.
+    let mut covered_until = byte_range.start;
+    let mut character = 0u32;
+    for range in included_ranges {
+        let start = byte_range.start.saturating_add(range.start_byte);
+        let opens_line = character == 0;
+        let previous_line = line;
+        advance_to(start, &mut line, &mut line_start);
+        layout.skips_lines |= line != previous_line;
+        if offsets.len() <= line {
+            offsets.resize(line + 1, 0);
+        }
+        // The CR of the host's CRLF is no column of its line.
+        let ends_in_cr = start > covered_until
+            && bytes.get(start - 1) == Some(&b'\r')
+            && bytes.get(start) == Some(&b'\n');
+        let line_end = if ends_in_cr { start - 1 } else { start };
+        if opens_line {
+            // For the first line of the content node, use start_column
+            // (which accounts for the full prefix from the line start).
+            // For subsequent lines, the prefix runs from the line start to
+            // the range — convert its bytes to UTF-16.
+            offsets[line] = if line == 0 {
+                start_column.saturating_add(utf16_len(byte_range.start..line_end))
+            } else {
+                utf16_len(line_start..line_end)
+            };
+        }
+        let left_out = clamped_slice(host_text, covered_until..start);
+        // The two would be one line break of the region, but are two of the
+        // host's.
+        layout.skips_lines |= !left_out.is_empty()
+            && covered_until > byte_range.start
+            && bytes.get(covered_until - 1) == Some(&b'\r')
+            && bytes.get(start) == Some(&b'\n');
+        let left_out = clamped_slice(host_text, covered_until..line_end);
+        if !layout.skips_lines && !left_out.is_empty() && !(opens_line && is_line_prefix(left_out))
+        {
+            let neighbour =
+                |range, at: fn(&str) -> Option<char>| at(clamped_slice(host_text, range));
+            let ahead = neighbour(byte_range.start..covered_until, |text| {
+                text.chars().next_back()
+            });
+            let behind = neighbour(start..byte_range.end, |text| text.chars().next());
+            layout.left_out.push(LeftOutText {
+                line: line as u32,
+                character,
+                width: left_out.encode_utf16().count() as u32,
+                ahead: Beside::next_to(left_out.chars().next(), ahead),
+                behind: Beside::next_to(left_out.chars().next_back(), behind),
+                ends_in_word: left_out.ends_with(may_be_in_word),
+            });
+        }
+        covered_until = byte_range.start.saturating_add(range.end_byte);
+        let first_line = line;
+        advance_to(covered_until, &mut line, &mut line_start);
+        character = if line == first_line {
+            character.saturating_add(utf16_len(start..covered_until))
+        } else {
+            utf16_len(line_start..covered_until)
+        };
+        // Only a line's first range carries its column offset; a line that a
+        // range runs on to starts at the default 0.
+        if offsets.len() <= line {
+            offsets.resize(line + 1, 0);
+        }
     }
+    // What is left out behind the region's last text. Behind a line break it
+    // can be what leads up to the line that follows, such as the prefix of a
+    // closing fence.
+    let left_out = clamped_slice(host_text, covered_until..byte_range.end);
+    if !layout.skips_lines && !left_out.is_empty() && !(character == 0 && is_line_prefix(left_out))
+    {
+        let ahead = clamped_slice(host_text, byte_range.start..covered_until);
+        layout.left_out.push(LeftOutText {
+            line: line as u32,
+            character,
+            width: 0,
+            ahead: Beside::next_to(left_out.chars().next(), ahead.chars().next_back()),
+            behind: None,
+            ends_in_word: false,
+        });
+    }
+    if offsets.is_empty() {
+        offsets.push(start_column);
+    }
+    layout
+}
+
+/// Whether `left_out`, which opens a line, only leads up to the line's own
+/// text: container markers and indentation, or a leader that a space keeps
+/// apart from that text.
+fn is_line_prefix(left_out: &str) -> bool {
+    left_out.ends_with([' ', '\t']) || left_out.chars().all(|c| c == '>' || c.is_whitespace())
 }
 
 /// Per-parse wall-clock budget for every native parse that runs on the
@@ -292,7 +477,9 @@ pub(crate) fn byte_to_point_anchored(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use crate::language::injection::{collect_all_injections, compute_included_ranges};
+    use rstest::rstest;
     use tree_sitter::{Parser, Query, StreamingIterator};
 
     #[test]
@@ -434,21 +621,22 @@ mod tests {
     }
 
     #[test]
-    fn compute_line_column_offsets_without_ranges_returns_start_column() {
+    fn region_layout_without_ranges_returns_start_column() {
         // When called with None for included_ranges, returns vec![start_column]
-        let offsets = compute_line_column_offsets("hello", 0..5, 4, None);
+        let offsets = compute_region_layout("hello", 0..5, 4, None).line_column_offsets;
         assert_eq!(offsets, vec![4]);
     }
 
     #[test]
-    fn compute_line_column_offsets_with_ranges_returns_per_line() {
+    fn region_layout_with_ranges_returns_per_line() {
         // Blockquote case: "> " prefix on each line → 2 UTF-16 units per line
         let text = "> ```lua\n> local x = 1\n> local y = 2\n> ```\n";
         let (byte_range, start_column, included_ranges) = blockquote_injection_data(text);
         assert!(included_ranges.is_some());
 
         let offsets =
-            compute_line_column_offsets(text, byte_range, start_column, included_ranges.as_deref());
+            compute_region_layout(text, byte_range, start_column, included_ranges.as_deref())
+                .line_column_offsets;
         // Virtual lines 0 and 1 contain actual code after "> " prefixes.
         // Line 2 may be trailing content (the "> " before "```") — its offset
         // is 0 because there's no gap range starting on that line.
@@ -468,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_line_column_offsets_counts_a_lone_cr_as_a_line_end() {
+    fn region_layout_counts_a_lone_cr_as_a_line_end() {
         // A lone CR ends an LSP line, and the markdown grammar ends a
         // blockquote line there too, but tree-sitter rows split only at LF.
         // Offsets are read per LSP line of the virtual document, so every
@@ -477,13 +665,14 @@ mod tests {
         let (byte_range, start_column, included_ranges) = blockquote_injection_data(text);
 
         let offsets =
-            compute_line_column_offsets(text, byte_range, start_column, included_ranges.as_deref());
+            compute_region_layout(text, byte_range, start_column, included_ranges.as_deref())
+                .line_column_offsets;
 
         assert_eq!(offsets[..3], [2, 2, 2], "{offsets:?}");
     }
 
     #[test]
-    fn compute_line_column_offsets_converts_non_ascii_prefix_to_utf16() {
+    fn region_layout_converts_non_ascii_prefix_to_utf16() {
         // The offsets contract is UTF-16 code units. A fullwidth prefix
         // "\u{ff1e} " is 4 UTF-8 bytes but 2 UTF-16 units — a byte-derived
         // width would mint 4 here and shift every translated column. Ranges
@@ -510,16 +699,16 @@ mod tests {
             },
         ];
 
-        // start_column mirrors production (already UTF-16, content.rs mints it
-        // via encode_utf16 from the line-0 prefix).
-        let offsets = compute_line_column_offsets(text, 0..30, 2, Some(&included_ranges));
+        // start_column is that of the region's first byte, as in production.
+        let offsets =
+            compute_region_layout(text, 0..30, 0, Some(&included_ranges)).line_column_offsets;
 
         // A third, zero slot covers the line the second range's newline
         // ends on.
         assert_eq!(
             offsets[..2],
             [2, 2],
-            "line 1 must mint the UTF-16 width (2), not the 4-byte width"
+            "each line must mint the UTF-16 width (2), not the 4-byte width"
         );
     }
 
@@ -643,13 +832,14 @@ mod tests {
     }
 
     #[test]
-    fn compute_line_column_offsets_oversized_column_does_not_panic() {
+    fn region_layout_oversized_column_does_not_panic() {
         // A stale range whose Point claims a later row and an oversized
         // column must not underflow or slice past the end. Lines and line
-        // starts come from the bytes, so the range sits on line 0.
+        // starts come from the bytes, so the range sits on line 0, behind two
+        // bytes that it leaves out.
         let ranges = [range_at(2, 3, 1, 100)];
-        let offsets = compute_line_column_offsets("hello", 0..5, 0, Some(&ranges));
-        assert_eq!(offsets, vec![0]);
+        let offsets = compute_region_layout("hello", 0..5, 0, Some(&ranges)).line_column_offsets;
+        assert_eq!(offsets, vec![2]);
     }
 
     #[test]
@@ -659,5 +849,155 @@ mod tests {
         let p = byte_to_point_anchored("あ", 3, 1, tree_sitter::Point { row: 0, column: 0 });
         assert_eq!(p.row, 0);
         let _ = byte_to_point_anchored("あ", 99, 50, tree_sitter::Point { row: 0, column: 0 });
+    }
+
+    fn left_out(line: u32, character: u32, width: u32, sides: [Option<Beside>; 2]) -> LeftOutText {
+        let [ahead, behind] = sides;
+        LeftOutText {
+            line,
+            character,
+            width,
+            ahead,
+            behind,
+            ends_in_word: false,
+        }
+    }
+
+    fn ending_in_word(left_out: LeftOutText) -> LeftOutText {
+        LeftOutText {
+            ends_in_word: true,
+            ..left_out
+        }
+    }
+
+    #[rstest]
+    #[case::inside_a_line(
+        "\t«echo  ‹$(T)›  y»\n", &[1],
+        vec![left_out(0, 6, 4, [Some(Beside::Blank), Some(Beside::Blank)])]
+    )]
+    #[case::opening_the_region(
+        "\t«‹$(CC)›  -c»\n", &[6],
+        vec![left_out(0, 0, 5, [None, Some(Beside::Blank)])]
+    )]
+    #[case::closing_the_region(
+        "\t«cd; ‹$(T)›»\n", &[1],
+        vec![left_out(0, 4, 0, [Some(Beside::Blank), None])]
+    )]
+    #[case::two_on_one_line_the_first_of_two_children(
+        "«a‹é𠮷›‹$›b‹$(T)› c»", &[0],
+        vec![
+            ending_in_word(left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])),
+            left_out(0, 2, 4, [Some(Beside::Text), Some(Beside::Blank)]),
+        ]
+    )]
+    // The column is that of the line's first text, not of its last.
+    #[case::inside_a_later_line(
+        "''«\n  a ‹${x}› b\n  c»''", &[2, 0, 0],
+        vec![left_out(1, 4, 4, [Some(Beside::Blank), Some(Beside::Blank)])]
+    )]
+    #[case::opening_a_later_line(
+        "«a\n‹$(T)›b»\n", &[0, 4],
+        vec![left_out(1, 0, 4, [Some(Beside::LineBreak), Some(Beside::Text)])]
+    )]
+    #[case::closing_a_line(
+        "«a ‹$x›\nb»\n", &[0, 0],
+        vec![ending_in_word(left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::LineBreak)]))]
+    )]
+    #[case::behind_a_quote_marker(
+        "> «a ‹$x› b\n‹> ›c ‹$y› d\n»> \n", &[2, 2, 0],
+        vec![
+            ending_in_word(left_out(0, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)])),
+            ending_in_word(left_out(1, 2, 2, [Some(Beside::Blank), Some(Beside::Blank)])),
+        ]
+    )]
+    // Whitespace of its own keeps it apart from the text beside it, but not
+    // from the end of the line.
+    #[case::with_whitespace_at_its_edges(
+        "«a‹ # b ›\nc‹ # ›d»", &[0, 0],
+        vec![
+            left_out(0, 1, 5, [None, Some(Beside::LineBreak)]),
+            left_out(1, 1, 3, [None, None]),
+        ]
+    )]
+    fn region_layout_tells_of_text_left_out_beside_the_regions_own(
+        #[case] marked: &str,
+        #[case] columns: &[u32],
+        #[case] expected: Vec<LeftOutText>,
+    ) {
+        let (_, region) = marked_region(marked);
+        assert_eq!(region.line_column_offsets, columns);
+        assert_eq!(region.left_out, expected);
+        assert!(region.contiguous);
+    }
+
+    #[rstest]
+    #[case::quote_markers("> «a\n‹> ›b\n‹> ›»```\n", &[2, 2, 0])]
+    #[case::comment_leaders("// «a\n‹// ›b»\n", &[3, 3])]
+    fn region_layout_takes_a_line_prefix_for_none(#[case] marked: &str, #[case] columns: &[u32]) {
+        let (_, region) = marked_region(marked);
+        assert_eq!(region.line_column_offsets, columns);
+        assert_eq!(region.left_out, []);
+    }
+
+    #[rstest]
+    #[case::inside("«a ‹$(b \\\n c)› d»")]
+    #[case::opening("«‹$(b \\\n c)› d»")]
+    #[case::between_a_cr_and_an_lf("«a\r‹$x›\nb»")]
+    fn a_line_break_left_out_ahead_of_text_leaves_no_position_to_tell(#[case] marked: &str) {
+        let (_, region) = marked_region(marked);
+        assert!(!region.contiguous);
+        assert_eq!(region.left_out, []);
+    }
+
+    #[test]
+    fn text_left_out_ahead_of_a_line_break_left_out_is_still_told_of() {
+        let (_, region) = marked_region("«a‹$(x)›b\nc‹(\n)›d ‹$(y)› e»");
+        assert!(!region.contiguous);
+        assert_eq!(
+            region.left_out,
+            [left_out(0, 1, 4, [Some(Beside::Text), Some(Beside::Text)])]
+        );
+    }
+
+    #[test]
+    fn a_line_break_begun_in_text_left_out_does_not_widen_it() {
+        let (_, region) = marked_region("«a‹)\r›\nb»");
+        assert_eq!(
+            region.left_out,
+            [left_out(
+                0,
+                1,
+                1,
+                [Some(Beside::Text), Some(Beside::LineBreak)]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_line_break_begun_in_text_that_opens_a_line_does_not_widen_it() {
+        let (_, region) = marked_region("«a\n‹)\r›\nb»");
+        assert_eq!(region.line_column_offsets, [0, 1, 0]);
+        assert_eq!(region.left_out[0].width, 1);
+    }
+
+    #[test]
+    fn text_left_out_on_a_last_line_of_its_own_is_told_of() {
+        let (_, region) = marked_region("«a\n‹$x›»");
+        assert_eq!(
+            region.left_out,
+            [left_out(1, 0, 0, [Some(Beside::LineBreak), None])]
+        );
+        let (_, region) = marked_region("> «a\n‹> ›»");
+        assert_eq!(region.left_out, []);
+    }
+
+    #[test]
+    fn a_line_break_left_out_behind_all_text_moves_nothing() {
+        let (_, region) = marked_region("«a ‹$(b \\\n c)›»");
+        assert!(region.contiguous);
+        assert_eq!(
+            region.left_out,
+            [left_out(0, 2, 0, [Some(Beside::Blank), None])]
+        );
     }
 }

@@ -339,6 +339,10 @@ impl LanguageServerPool {
             return Ok(item);
         };
 
+        let has_place = envelope
+            .offset
+            .still_holds_at(envelope.caret, &offset, &document.text);
+
         // The original host-coordinate `item` is kept untouched for the
         // fail-soft returns below; the outgoing clone carries virtual ranges.
         // Its ranges were produced under the ENVELOPE's offset, so that is
@@ -352,10 +356,27 @@ impl LanguageServerPool {
             .send_completion_resolve_on_handle(&handle, outgoing, upstream_id, &envelope, document)
             .await?
         {
+            // On which side of a text left out the edits belong is not known any
+            // more. What only describes the item needs no place.
+            Some(resolved) if !has_place => {
+                if resolved
+                    .additional_text_edits
+                    .is_some_and(|edits| !edits.is_empty())
+                {
+                    warn!(
+                        target: "kakehashi::bridge",
+                        "completionItem/resolve: dropped the additionalTextEdits from {server_name}: the block has host text left out of it and has changed since the item was served"
+                    );
+                }
+                item.detail = resolved.detail.or(item.detail);
+                item.documentation = resolved.documentation.or(item.documentation);
+                re_envelope_item(&mut item, &envelope);
+                Ok(item)
+            }
             Some(mut resolved) => {
                 let written =
                     text_edits_as_written(resolved.additional_text_edits.as_ref(), &offset);
-                if transform_completion_item(&mut resolved, &offset, region_end, None) {
+                if transform_completion_item(&mut resolved, &offset, region_end, envelope.caret) {
                     // A client may resolve this result again. Its ranges now
                     // use the live geometry, so their next inverse mapping
                     // must use that same geometry rather than the producer's
@@ -655,7 +676,8 @@ fn re_envelope_item(item: &mut CompletionItem, envelope: &KakehashiEnvelope) {
         // must still take the host path on the client's NEXT resolve of it.
         host_layer: envelope.host_layer,
     };
-    envelope_item_data(item, &ctx, envelope.written_additional_text_edits.clone());
+    let written = envelope.written_additional_text_edits.clone();
+    envelope_item_data(item, &ctx, written, envelope.caret);
 }
 
 #[cfg(test)]
@@ -680,9 +702,11 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                left_out: Vec::new(),
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
+            caret: None,
             host_layer: false,
         }
     }
@@ -1009,7 +1033,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                left_out: Vec::new(),
             }
         );
     }
@@ -1077,9 +1102,11 @@ mod tests {
                 line: 5,
                 column: 0,
                 line_column_offsets: None,
+                left_out: Vec::new(),
             },
             region_end: Some((9, 0)),
             written_additional_text_edits: None,
+            caret: None,
             host_layer: false,
         };
         let mut item = CompletionItem {
@@ -1329,7 +1356,8 @@ mod tests {
             EnvelopeOffset {
                 line: 5,
                 column: 0,
-                line_column_offsets: Some(vec![0])
+                line_column_offsets: Some(vec![0]),
+                left_out: Vec::new(),
             }
         );
     }

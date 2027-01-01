@@ -85,8 +85,15 @@ The region is left unformatted when
 
 - it was joined from separate pieces (`injection.combined`) with host text between
   them;
-- a query left out host text in the middle of a line, such as a Make recipe's
-  `$(T)`, because the replacement would overwrite it;
+- a query [left out host text](language-server-bridge-request-strategies.md#text-left-out-of-a-line)
+  other than a line prefix, and that text is
+  - in the middle of a line, such as a Make recipe's `$(T)`, or where the region
+    opens, because the replacement would overwrite it;
+  - at the start of a later line, and the number of lines changes or that line does
+    not come out unchanged and in its place;
+  - behind the last line, and
+    [another kind of character](language-server-bridge-request-strategies.md#edits)
+    ends up beside it, or the number of lines changes to more than one;
 - a line needs the shared prefix, but the lines of text do not share one;
 - removing a line would remove host text ahead of it that is not a prefix;
 - the host text behind the region, such as a closing fence, would move up onto a

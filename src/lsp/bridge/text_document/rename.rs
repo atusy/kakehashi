@@ -22,8 +22,8 @@ use tower_lsp_server::ls_types::RenameParams;
 
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri,
-    build_text_document_position_params, response_has_jsonrpc_error, strip_bridge_local_versions,
-    transform_workspace_edit_into_region, workspace_edit_has_effect,
+    build_text_document_position_params, renames_at, response_has_jsonrpc_error,
+    strip_bridge_local_versions, transform_workspace_edit_into_region, workspace_edit_has_effect,
 };
 
 impl LanguageServerPool {
@@ -82,13 +82,21 @@ impl LanguageServerPool {
                 )
             },
             |response, ctx| {
-                transform_workspace_edit_response_to_host_bounded(
+                let edit = transform_workspace_edit_response_to_host_bounded(
                     response,
                     &ctx.virtual_uri_string,
                     ctx.host_uri_lsp,
                     ctx.offset,
                     region_end,
-                )
+                )?;
+                if !renames_at(&edit, ctx.host_uri_lsp, host_position, ctx.offset) {
+                    log::warn!(
+                        target: "kakehashi::bridge",
+                        "textDocument/rename: dropped an edit of a name that the caret is not at, behind or ahead of host text left out of the injection region"
+                    );
+                    return None;
+                }
+                Some(edit)
             },
         )
         .await
@@ -161,14 +169,19 @@ fn transform_workspace_edit_response_to_host_bounded(
 
     // The region's own edits must stay inside it and keep its lines' host
     // prefixes; one that adds or joins lines is given them.
-    transform_workspace_edit_into_region(
+    if let Err(refusal) = transform_workspace_edit_into_region(
         &mut edit,
         request_virtual_uri,
         host_uri,
         offset,
         region_end,
-    )
-    .ok()?;
+    ) {
+        log::warn!(
+            target: "kakehashi::bridge",
+            "textDocument/rename: dropped an edit that is unsafe for the injection region ({refusal:?})"
+        );
+        return None;
+    }
     // A multi-file rename's OTHER real files can carry versioned entries;
     // those versions are bridge-local (the downstream's own counters) and
     // would read as stale to version-checking editors.
@@ -181,6 +194,7 @@ fn transform_workspace_edit_response_to_host_bounded(
 mod tests {
     use super::super::test_helpers::*;
     use super::*;
+    use crate::language::injection::marked_region::marked_region;
     use rstest::rstest;
     use serde_json::json;
     use tower_lsp_server::ls_types::{DocumentChanges, OneOf};
@@ -1005,5 +1019,33 @@ mod tests {
         .expect("the added line gets its prefix");
 
         assert_eq!(edit.changes.unwrap()[&host_uri][0].new_text, "new\n> name");
+    }
+
+    #[rstest]
+    #[case::the_name_on_the_other_side((2, 5), 2, false)]
+    #[case::the_name_at_the_caret((2, 5), 4, true)]
+    // Only `s` is added, and the caret is inside the name.
+    #[case::a_part_away_from_the_caret((5, 5), 5, true)]
+    fn a_rename_is_for_the_side_of_left_out_text_that_the_caret_is_on(
+        #[case] (start, end): (u32, u32),
+        #[case] caret: u32,
+        #[case] expected: bool,
+    ) {
+        let (_, region) = marked_region("«a ‹$x›foo»");
+        let offset = RegionOffset::of(&region);
+        let virtual_uri = make_virtual_uri_string();
+        let response = json!({ "jsonrpc": "2.0", "id": 1, "result": { "changes": { &virtual_uri: [{
+            "range": {
+                "start": { "line": 0, "character": start },
+                "end": { "line": 0, "character": end }
+            },
+            "newText": "s"
+        }] } } });
+        let host_uri = make_host_uri();
+        let edit =
+            transform_workspace_edit_response_to_host(response, &virtual_uri, &host_uri, &offset)
+                .unwrap();
+        let caret = Position::new(0, caret);
+        assert_eq!(renames_at(&edit, &host_uri, caret, &offset), expected);
     }
 }

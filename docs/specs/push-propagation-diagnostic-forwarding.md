@@ -43,6 +43,10 @@ Duplicates are kept, and the order of the result is stable. In `relatedInformati
 locations in the same host are translated, locations in virtual documents are removed, and
 locations in other files are unchanged.
 
+A region's diagnostics are placed in the host with the bridge's usual
+[position mapping](language-server-bridge-request-strategies.md#position-mapping),
+which accounts for line prefixes and for host text left out of a line.
+
 ## Pacing
 
 ```toml

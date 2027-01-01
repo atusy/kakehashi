@@ -26,6 +26,7 @@
 //! handler in [`super::range_formatting`] reuses them verbatim.
 
 use crate::text::terminal::escape_terminal_controls;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
@@ -321,13 +322,8 @@ impl Kakehashi {
         let mut cp_minted: Vec<NumberOrString> = Vec::new();
 
         let mut seen_edit_ranges = std::collections::HashSet::new();
+        let mut not_formatted = RegionsNotFormatted::default();
         for resolved in all_regions.iter() {
-            // Non-contiguous combined injections contain masked host-only gaps.
-            // A formatter returns a contiguous whole-document replacement, which
-            // would replace those real host gaps as well and corrupt the document.
-            if !resolved.contiguous {
-                continue;
-            }
             let configs = self
                 .bridge_configs_for_injection_language(language_name, &resolved.injection_language);
             if configs.is_empty() {
@@ -364,6 +360,12 @@ impl Kakehashi {
                     continue;
                 }
                 RegionFormatPlan::Concatenated(_) | RegionFormatPlan::Preferred => {}
+            }
+            // A formatter returns a contiguous whole-document replacement, which
+            // would replace the host's text between the region's as well.
+            if !resolved.contiguous {
+                not_formatted.note(resolved);
+                continue;
             }
             // Same-range query alternatives are tried in discovery priority
             // order, but an unconfigured or explicitly disabled language is
@@ -466,6 +468,8 @@ impl Kakehashi {
                 }
             });
         }
+
+        not_formatted.warn(uri, &seen_edit_ranges);
 
         // One teardown guard for the whole request, held across the edit
         // collection so the synthetic terminal `End` fires once, after every
@@ -665,6 +669,39 @@ pub(super) enum RegionFormatPlan {
     /// (aggregation-priorities-wildcard) — the region runs no servers at all,
     /// regardless of strategy.
     Disabled,
+}
+
+/// The regions of a request that no formatter was asked about because text left
+/// out of them moves their lines, by byte range.
+#[derive(Default)]
+pub(super) struct RegionsNotFormatted(BTreeMap<(usize, usize), u32>);
+
+impl RegionsNotFormatted {
+    /// Note `region` if that is why it is not contiguous. One combined of
+    /// several pieces is not, whatever is in it, and nothing to warn of.
+    pub(super) fn note(&mut self, region: &ResolvedInjection) {
+        if region.skips_lines {
+            let range = &region.region.byte_range;
+            self.0
+                .insert((range.start, range.end), region.region.line_range.start);
+        }
+    }
+
+    /// Warn of them, once for all, but for those of the `formatted` ranges:
+    /// another language may match the same text.
+    pub(super) fn warn(mut self, uri: &url::Url, formatted: &HashSet<(usize, usize)>) {
+        self.0.retain(|range, _| !formatted.contains(range));
+        let Some(first_line) = self.0.values().next() else {
+            return;
+        };
+        log::warn!(
+            target: "kakehashi::formatting",
+            "left {} region(s) of {uri} unformatted, the first at line {}: host text with a \
+             line break is left out of the region, and an edit could overwrite it",
+            self.0.len(),
+            first_line + 1,
+        );
+    }
 }
 
 /// Decide the [`RegionFormatPlan`] for a region from its aggregation `strategy`,
@@ -1751,7 +1788,9 @@ mod tests {
             injection_language: language.to_string(),
             virtual_content: String::new(),
             line_column_offsets: vec![0],
+            left_out: Vec::new(),
             contiguous: true,
+            skips_lines: false,
         }
     }
 
@@ -2533,5 +2572,24 @@ mod tests {
             .err()
             .expect("the snapshot's text is not the regions' any more");
         assert_eq!(error, crate::error::content_modified_error());
+    }
+
+    #[test]
+    fn a_region_is_noted_once_and_only_when_its_own_text_left_out_moves_lines() {
+        use crate::language::injection::marked_region::marked_region;
+
+        let (_, region) = marked_region("«a ‹$(b\nc)› d»");
+        let mut combined = region.clone();
+        combined.skips_lines = false;
+        combined.region.byte_range.end += 1;
+        let mut noted = RegionsNotFormatted::default();
+        for region in [&region, &region, &combined] {
+            noted.note(region);
+        }
+        let range = &region.region.byte_range;
+        assert_eq!(
+            noted.0.into_keys().collect::<Vec<_>>(),
+            [(range.start, range.end)]
+        );
     }
 }
