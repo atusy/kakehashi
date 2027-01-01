@@ -31,6 +31,11 @@ replace the host text between injected parts. Such an answer states how the
 prepared text corresponds to the original, so kakehashi never has to guess.
 Refuse an answer of any other shape.
 
+Show the peer all the host text within the span of a joined document, even where
+the virtual document drops it. At the start of a line it can be an interpolation
+or a prefix such as `///`. kakehashi knows only which text is injected, so the
+peer tells them apart by the text. One that the peer leaves alone changes nothing.
+
 Choose the peer with the aggregation settings every method uses, always as
 `preferred`: the first candidate that advertises the request is the peer, and
 its answer stands.
@@ -158,6 +163,11 @@ The peer sees only the segments, not the whole host document. One that needs
 more context can be configured as a host-document server as well. Host text
 that the injection query includes in the content cannot be protected.
 
+A joined document with a prefix on every line, such as doc comments, sends two more
+segments per line. A peer that replaces every gap without reading it puts a
+placeholder before each of those lines. A document injected from a single capture
+still drops its prefixes, and any interpolation at a line start, unseen.
+
 ## Considered Options
 
 ### Query directives (#1082, #1083)
@@ -185,14 +195,20 @@ Keeping each gap's line count and width would let the existing column offsets
 translate positions directly. But it pads placeholders with spaces that the
 server sees, and it cannot express removing a Nix escape or collapsing a fence.
 
-### Presenting stripped host text as gaps
+### A segment type of its own for host text opening a line
 
-An interpolation that opens a host line is stripped like a line prefix, so it
-cannot take a placeholder. Presenting stripped text as a gap of no width would
-allow one. But nothing in the injection tells such an interpolation from a
-prefix such as a blockquote's `> `. Every prefixed document would be split at
-each line, and no blank line would be at its edge any more, for the sake of a
-line that reads to servers as it does without a peer.
+A third type would spare prefixes from a peer that replaces every gap. But it
+would name where the text stands, not what it is. A `///` and a `${…}` at the
+start of a line would carry it alike, so the peer would still decide by the text.
+The segments already tell where a gap stands.
+
+### Telling line prefixes from interpolations by the syntax tree
+
+A prefix is often a child of the captured node, and an interpolation a sibling.
+But doc comments joined line by line leave their `///` between captures, and a
+string captured whole keeps its interpolations inside. A guess would present some
+prefixes and hide some interpolations, by a rule that no peer could read from the
+request.
 
 ### Mapping each difference in a formatter's answer as one edit
 
