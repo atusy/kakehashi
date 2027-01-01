@@ -16,16 +16,17 @@ Reparsing cannot recover a discarded push: the server need not repeat it.
 
 ## Decision
 
-Let the host bridge decide which language and servers own the document for
-this open lifetime. Use that same decision to admit pushes and to filter
-stored contributions when publishing again. Neither reader should run the
-parser fallback chain.
+Use the client's `languageId` to select host language servers. The bridge
+resolves configured aliases and selects the servers enabled for that language.
+Infer the host language only when the client supplies no specific language
+(for example, `plaintext`). A fallback grammar never selects a different
+host server. If no server is configured for the declared language, there
+is no host contribution.
 
-Keep the routing language with the open document, separate from the grammar
-used to parse it. Establish it before a server can respond to `didOpen`.
-For a client label that names an alias, use the bridge's resolution of the
-alias, not the raw label or the grammar it happens to share. No host route
-means no host contribution.
+Keep this route with the open document. Establish it before a server can
+respond to `didOpen`. Use it both to admit pushes and to filter stored
+contributions when publishing again. Neither reader should run the parser
+fallback chain.
 
 Keep the identity stable across parser loads, failures and edits that merely
 invalidate the tree. Do not freeze permissions with it. Reconcile the route
@@ -59,4 +60,4 @@ See the [current diagnostic forwarding rules](../specs/push-propagation-diagnost
 
 - [Host Document Bridge](host-document-bridge.md) makes `_self` an explicit choice.
 - [Parse-Decoupled Document Lifecycle](parse-decoupled-document-lifecycle.md) lets host work start before parsing.
-- [Language Detection Fallback Chain](language-detection-fallback-chain.md) separates bridge identity from grammar availability for embedded regions.
+- [Language Detection Fallback Chain](language-detection-fallback-chain.md) separates bridge identity from grammar selection.
