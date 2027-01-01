@@ -954,7 +954,7 @@ Embedded code is not always valid as it is written. The script in a Nix string i
 indented by Nix, and its `${...}` belong to Nix. A language server can rewrite such
 a block before other servers see it. It is asked with
 `kakehashi/virtualDocument/prepare`
-(see [virtual-document-prepare-protocol](architecture-decisions/virtual-document-prepare-protocol.md)).
+(see [the specification](specs/virtual-document-prepare-protocol.md)).
 
 This needs `KAKEHASHI_EXPERIMENTAL=true`, and the server has to be named:
 
