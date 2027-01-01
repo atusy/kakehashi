@@ -360,17 +360,6 @@ does beyond its budget is linear in the answer, as reading and parsing
 the answer already were, so it runs where the answer arrives, not on a
 blocking thread.
 
-An earlier design mapped each stretch of a diff of P against the edited P
-as one edit, so the indentation a stretch regained depended on how the
-diff had aligned the lines. Making the alignment safe took eight stages
-of line pairing and a refusal wherever two readings gave different host
-text (text where a kept whitespace line was), and its keys for every
-line, kept as text, took 1.5 GB for that 15 MB answer before refusing it
-as out of work. Over the same generated answers (253,804 changing P) the
-two designs leave the same host text but on whitespace-only lines (8% of
-the answers); writing the text first maps another 3% the earlier one
-refused, and refuses none it mapped.
-
 ## Workspace Edits
 
 A rename's or a code action's workspace edit, and a server's

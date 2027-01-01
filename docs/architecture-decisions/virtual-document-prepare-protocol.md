@@ -59,11 +59,13 @@ Every method whose answers are edits is open on this basis, and so is a server's
 own `workspace/applyEdit`, if the document has no gaps. With gaps, all of them
 stay closed.
 
-Read a formatter's answer as what it changes, not edit for edit. It often
-rewrites the whole text, so find out which old line each new one is, and map only
-the differences. Where that reading would have to decide an indentation, refuse
-the answer. Bound the comparison by counted work, not by time, so that an answer
-is accepted or refused alike on any machine.
+Read a formatter's answer as the text it leaves, not edit for edit. Write the
+original text that corresponds to it first. Lines the answer left alone stay as
+the host has them, and every other line regains the indentation the peer removed
+from the content. Then send the differences from that text as edits. A comparison
+thus decides only how small the edits are, never where text goes, apart from the
+whitespace on blank lines. Bound it by counted work, not by time, so that an
+answer maps to the same edits on any machine.
 
 Replay a workspace edit, such as a rename's or a code action's, on the prepared
 text. A change within one line keeps its range. A change that reaches across
@@ -113,12 +115,13 @@ that a server defers to `completionItem/resolve`, such as automatic imports, are
 lost. A code action resolves only while its server still holds the text it was
 listed on. A document with gaps gets no edits at all.
 
-Some regions cannot be formatted through their peer: one it dedented unevenly,
-and a large one whose rewrite exceeds the work allowed. The usual dedent rules are
-even, except for a code fence that is indented more than some of its lines. An
-answer is also refused when it writes text where a whitespace-only line was kept,
-since two readings of it give different host text. `kakehashi format` reports
-such a region as failed unless another server formats it.
+A region that its peer dedented unevenly cannot be formatted through it, since
+the content has no single indentation to regain. The usual dedent rules are even,
+except for a code fence that is indented more than some of its lines.
+`kakehashi format` reports such a region as failed unless another server formats
+it. No answer is refused for its size, but a large rewrite can replace whole
+lines, so an editor loses the marks and folds on them. A whitespace-only line that
+the answer changes takes the answer's whitespace, not the host's.
 
 On an unevenly dedented region, a rename, code action, or `workspace/applyEdit`
 that adds, removes, or rewrites lines is refused too. Edits within a line, such as
@@ -174,6 +177,17 @@ prefix such as a blockquote's `> `. Every prefixed document would be split at
 each line, and no blank line would be at its edge any more, for the sake of a
 line that reads to servers as it does without a peer.
 
+### Mapping each difference in a formatter's answer as one edit
+
+An earlier design compared the answer with the prepared text and mapped each
+difference on its own. The indentation that a line regained then depended on how
+the comparison had aligned the lines. Making this safe took eight stages of
+pairing lines, and refusals wherever two readings gave different host text. A
+15 MB answer took 1.5 GB of memory before it was refused. Over 253,804 generated
+answers, both designs left the same host text except on whitespace-only lines, 8%
+of the answers. Writing the text first maps another 3% and refuses none that the
+earlier design mapped.
+
 ### Keeping the range of every edit in a workspace edit
 
 Mapping each edit on its own, as for completions, is simpler than replaying. But
@@ -184,12 +198,12 @@ evenly dedented documents, replaying gave 1835 exact results and none wrong or
 refused. Keeping ranges gave 318 wrong results there and 8 refusals. On unevenly
 dedented documents, it placed many edits that replaying refuses, but 548 wrongly.
 
-### Comparing a workspace edit as one whole text
+### Rewriting a workspace edit as one whole text
 
-Applying the whole edit and comparing the result with the prepared document once
-would treat it like a formatter's answer. But this loses what the edits state.
-When one of two alike lines is deleted, the comparison can pick the other. The
-same test gave 2 wrong results on evenly dedented documents.
+Applying the whole edit and rewriting the region from the result would treat it
+like a formatter's answer. But this loses what the edits state. When one of two
+alike lines is deleted, the comparison can pick the other. The same test gave 2
+wrong results on evenly dedented documents.
 
 ### Snippets breaking lines for an editor declaring it inserts as is
 
