@@ -142,15 +142,21 @@ where
             uri: ctx.uri.clone(),
             injection_language: ctx.resolved.injection_language.clone(),
             region_id: ctx.resolved.region.region_id.clone(),
-            offset: RegionOffset::with_per_line_offsets(
-                ctx.resolved.region.line_range.start,
-                ctx.resolved.line_column_offsets.clone(),
-            )
-            .with_host_text(
-                &ctx.host_text,
-                ctx.resolved.region.byte_range.clone(),
-                virtual_content.text_arc(),
-            ),
+            offset: {
+                let offset = RegionOffset::with_per_line_offsets(
+                    ctx.resolved.region.line_range.start,
+                    ctx.resolved.line_column_offsets.clone(),
+                )
+                .with_host_text(
+                    &ctx.host_text,
+                    ctx.resolved.region.byte_range.clone(),
+                    virtual_content.text_arc(),
+                );
+                match &ctx.prepared {
+                    Some(map) => offset.with_prepared(std::sync::Arc::clone(map)),
+                    None => offset,
+                }
+            },
             virtual_content: virtual_content.clone(),
             region_end_cell: std::sync::Arc::clone(&region_end_cell),
             upstream_id: ctx.upstream_request_id.clone(),

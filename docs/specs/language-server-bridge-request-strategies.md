@@ -60,7 +60,8 @@ servers give for documents are not passed on.
 
 A region joined from separate pieces (`injection.combined`) with host text between them
 gets no completion, code actions, color presentations, inlay hints, linked editing, rename,
-or formatting. `workspace/applyEdit` is refused for it.
+or formatting. `workspace/applyEdit` is refused for it. For a region whose text a peer
+rewrites, see the [prepare protocol](virtual-document-prepare-protocol.md#coordinates).
 
 ## Line prefixes
 

@@ -29,6 +29,11 @@ A request for a virtual document is queued only behind the text it was made for.
 
 Because of the first row, an edit in another block, or one that was undone, does not cost a request its answer.
 
+A block whose text a peer prepares (see the [prepare protocol](virtual-document-prepare-protocol.md)) differs in two ways:
+
+- The text last forwarded is compared by the virtual text it was made from, because the same block can be forwarded prepared and as it is.
+- A request never sends its prepared text to a server that has the document open. The peer can give two answers for one revision of the host, and "current" does not say which is newer. Such a request waits, for a limited time, until the forwarding has sent its text, and fails otherwise. Nor does a request for a text as it is replace a prepared text.
+
 A failure here counts only for that server. Another server or layer can still answer. Without any other answer, the client sees `null` for a request such as hover. A result collected from several blocks, such as diagnostics or links, lacks that block until the client asks again.
 
 Requests for the host document follow the [host document bridge decision](../architecture-decisions/host-document-bridge.md).

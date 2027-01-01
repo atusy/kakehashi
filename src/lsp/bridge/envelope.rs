@@ -6,6 +6,8 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use super::protocol::RegionOffset;
+
 /// Wrapper key inside an item's `data` that marks kakehashi routing metadata.
 pub(crate) const ENVELOPE_KEY: &str = "kakehashi";
 
@@ -89,6 +91,19 @@ pub(crate) fn should_envelope(data: Option<&Value>, server_resolves: bool) -> bo
 /// wrap reason.
 pub(crate) fn nests_reserved_key(data: Option<&Value>) -> bool {
     data.is_some_and(|data| data.get(ENVELOPE_KEY).is_some())
+}
+
+/// [`block_text_stamp`] for items a server listed from `request_text`.
+///
+/// Always of the block's own text, which is what a resolve rebuilds and
+/// compares. A text a peer prepared differs from it, so its stamp would never
+/// match.
+pub(crate) fn listed_text_stamp(request_text: &str, offset: &RegionOffset) -> String {
+    block_text_stamp(
+        offset
+            .prepared()
+            .map_or(request_text, |map| map.virtual_text()),
+    )
 }
 
 #[cfg(test)]

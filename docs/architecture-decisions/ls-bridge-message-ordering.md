@@ -13,6 +13,13 @@ connection. Ordering writes alone is insufficient: the bridge must also
 queue a virtual document's text before the request that depends on it. If
 that would roll the server back, prefer losing the answer.
 
+A text that a peer prepares
+([virtual-document-prepare-protocol](virtual-document-prepare-protocol.md))
+needs a stricter rule. The peer can give two answers for one revision of the
+host, and nothing in the request says which is newer. A request therefore
+never sends a prepared text to a server that has the document open. It waits,
+for a limited time, for the forwarding to send it.
+
 The connection owns admission as well as ordering. A failed writer makes
 the connection unusable. A full queue must not stall unrelated work, and
 accepting a server request must leave a way to reply. Otherwise the bridge
@@ -40,3 +47,4 @@ See the [specification](../specs/ls-bridge-message-ordering.md).
 - [per-document-parse-scheduler](per-document-parse-scheduler.md)
 - [bridge-client-control-protocol](bridge-client-control-protocol.md) — needs
   notifications held until a server is ready
+- [virtual-document-prepare-protocol](virtual-document-prepare-protocol.md)

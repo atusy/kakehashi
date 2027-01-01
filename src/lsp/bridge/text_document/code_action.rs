@@ -163,6 +163,7 @@ fn envelope_host_action(
             line: 0,
             column: 0,
             line_column_offsets: None,
+            prepared: false,
         },
         original_title: action.title.clone(),
         inner: None,
@@ -1125,7 +1126,21 @@ impl LanguageServerPool {
                 |_, request_id| {
                     JsonRpcRequest::new(request_id.as_i64(), "codeAction/resolve", action)
                 },
-                |response, _| parse_code_action_resolve_response(response),
+                |response, ctx| {
+                    // Queued behind the text it was made for, but a resolve
+                    // has no text check after its reply: one computed after
+                    // another text was recorded for the document (a prepared
+                    // one, once its pair gained a peer, then the text as is
+                    // again) is not in the coordinates of `region`'s offset.
+                    let recorded_since = self.prepares()
+                        && self
+                            .held_text(&ctx.virtual_uri_string, &ctx.receipt.connection)
+                            .is_none_or(|held| held.generation > ctx.receipt.sent_by);
+                    if recorded_since {
+                        return None;
+                    }
+                    parse_code_action_resolve_response(response)
+                },
                 None,
             )
             .await;
@@ -1755,6 +1770,167 @@ mod tests {
 
     fn make_virtual_uri_string() -> String {
         VirtualDocumentUri::new(&make_host_uri(), "lua", "region-0").to_uri_string()
+    }
+
+    /// A resolve has no text check after its reply: one whose reply was
+    /// computed after a prepared text was sent past it (once its pair gained
+    /// a peer) is dropped, its edit being in other coordinates than the
+    /// region's as-is ones. One that opened its own document is kept.
+    #[tokio::test]
+    async fn a_resolve_computed_on_a_text_sent_after_it_was_queued_is_dropped() {
+        use crate::lsp::bridge::pool::SentText;
+        use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
+        let record_prepared = |pool: &LanguageServerPool, virtual_uri: &VirtualDocumentUri| {
+            let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+            ]}]}))
+            .unwrap();
+            let prepared =
+                apply_prepare_result("  a", &VirtualLayout::single("  a"), Some(answer)).unwrap();
+            pool.record_sent_for_test(
+                virtual_uri,
+                &ConnectionKey::for_server("ruff"),
+                SentText {
+                    text: &prepared.text,
+                    map: Some(&prepared.map),
+                },
+            );
+        };
+        let region_id = "01JPMQ8ZYYQA1W3AVPW4JDRZFR";
+        // Whether a prepared text is sent after the resolve is queued.
+        for sent_after in [false, true] {
+            let pool = Arc::new(LanguageServerPool::preparing());
+            let key = ConnectionKey::for_server("ruff");
+            let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+            pool.insert_connection(Arc::clone(&handle)).await;
+            let host = Url::parse("file:///test.md").unwrap();
+            pool.open_host_incarnation(&host, 1).await;
+            let virtual_uri = VirtualDocumentUri::new(
+                &crate::lsp::lsp_impl::url_to_uri(&host).unwrap(),
+                "lua",
+                region_id,
+            );
+            let upstream_id = UpstreamId::Number(78);
+            let request = {
+                let pool = Arc::clone(&pool);
+                let handle = Arc::clone(&handle);
+                let upstream_id = upstream_id.clone();
+                let host = host.clone();
+                tokio::spawn(async move {
+                    pool.send_virtual_code_action_resolve(
+                        &handle,
+                        &ResolveRegion {
+                            host_uri: &host,
+                            injection_language: "lua",
+                            region_id,
+                            offset: &RegionOffset::new(0, 0),
+                            text: &RequestText::detached("  a"),
+                            incarnation: Some(1),
+                        },
+                        CodeAction {
+                            title: "lazy".into(),
+                            ..Default::default()
+                        },
+                        Some(upstream_id),
+                    )
+                    .await
+                })
+            };
+            let downstream_id = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(id) = handle
+                        .router()
+                        .lookup_downstream_ids(&upstream_id)
+                        .into_iter()
+                        .next()
+                    {
+                        break id;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resolve request must be admitted");
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while !handle.router().is_sent(downstream_id) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("resolve request must be sent");
+            if sent_after {
+                record_prepared(&pool, &virtual_uri);
+            }
+            let _ = handle.router().route(json!({
+                "jsonrpc": "2.0",
+                "id": downstream_id.as_i64(),
+                "result": { "title": "resolved" }
+            }));
+            assert_eq!(
+                request.await.unwrap().is_some(),
+                !sent_after,
+                "prepared text sent after the resolve was queued: {sent_after}"
+            );
+        }
+    }
+
+    /// A resolve as is for a document its connection holds prepared (sent
+    /// before the resolve, once its pair gained a peer) is refused, never
+    /// answered in the prepared text's coordinates.
+    #[tokio::test(start_paused = true)]
+    async fn a_resolve_as_is_over_a_text_held_prepared_is_refused() {
+        use crate::lsp::bridge::pool::SentText;
+        use crate::lsp::bridge::protocol::{VirtualLayout, apply_prepare_result};
+        let pool = Arc::new(LanguageServerPool::preparing());
+        let key = ConnectionKey::for_server("ruff");
+        let handle = create_handle_with_key(ConnectionState::Ready, key.clone()).await;
+        pool.insert_connection(Arc::clone(&handle)).await;
+        let host = Url::parse("file:///test.md").unwrap();
+        pool.open_host_incarnation(&host, 1).await;
+        let region_id = "01JPMQ8ZYYQA1W3AVPW4JDRZFR";
+        let virtual_uri = VirtualDocumentUri::new(
+            &crate::lsp::lsp_impl::url_to_uri(&host).unwrap(),
+            "lua",
+            region_id,
+        );
+        pool.register_opened_document(&host, &virtual_uri, &key)
+            .await;
+        pool.record_sent_for_test(&virtual_uri, &key, SentText::from("  a"));
+        let answer = serde_json::from_value(json!({"segments": [{"type": "content", "changes": [
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+        ]}]}))
+        .unwrap();
+        let prepared =
+            apply_prepare_result("  a", &VirtualLayout::single("  a"), Some(answer)).unwrap();
+        pool.record_sent_for_test(
+            &virtual_uri,
+            &key,
+            SentText {
+                text: &prepared.text,
+                map: Some(&prepared.map),
+            },
+        );
+
+        let resolved = pool
+            .send_virtual_code_action_resolve(
+                &handle,
+                &ResolveRegion {
+                    host_uri: &host,
+                    injection_language: "lua",
+                    region_id,
+                    offset: &RegionOffset::new(0, 0),
+                    text: &RequestText::detached("  a"),
+                    incarnation: Some(1),
+                },
+                CodeAction {
+                    title: "lazy".into(),
+                    ..Default::default()
+                },
+                Some(UpstreamId::Number(79)),
+            )
+            .await;
+
+        assert!(resolved.is_none());
     }
 
     #[tokio::test]

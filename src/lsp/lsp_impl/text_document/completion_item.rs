@@ -15,7 +15,9 @@ use crate::lsp::bridge::{
 };
 use crate::lsp::bridge::{KakehashiEnvelope, extract_envelope};
 use crate::lsp::current_upstream_id;
-use crate::lsp::lsp_impl::region_offset::{resolve_regions_at, resolved_region_geometry};
+use crate::lsp::lsp_impl::region_offset::{
+    LiveRegion, resolve_regions_at, resolved_region_geometry,
+};
 
 impl Kakehashi {
     /// Handle a `completionItem/resolve` request.
@@ -218,16 +220,11 @@ impl Kakehashi {
             let (language_id, text, geometry) = if envelope.is_host_layer() {
                 (self.document_language(host_uri)?, host_text, None)
             } else {
-                let region = resolve_regions_at(
-                    &self.documents,
-                    &self.language,
-                    &self.bridge,
+                let region = self.completion_resolve_region(
                     host_uri,
-                    &[&envelope.region_id],
+                    envelope,
                     Some((incarnation, content_version)),
-                )
-                .pop()
-                .flatten()?;
+                )?;
                 let text = std::sync::Arc::from(region.resolved.virtual_content.as_str());
                 let (offset, end, contiguous, language) = resolved_region_geometry(region);
                 if !completion_geometry_matches(envelope, &offset, contiguous, &language) {
@@ -262,6 +259,37 @@ impl Kakehashi {
     }
 }
 
+impl Kakehashi {
+    /// The region a completion item resolves through, rebuilt from the live
+    /// parse; `None` once it may be prepared: its text as is describes
+    /// nothing a prepared region's servers hold (see
+    /// `resolve_region_offset`), and syncing it would replace their text.
+    /// Only at `revision` when given (see [`resolve_regions_at`]).
+    fn completion_resolve_region(
+        &self,
+        host_url: &Url,
+        envelope: &KakehashiEnvelope,
+        revision: Option<(u64, u64)>,
+    ) -> Option<LiveRegion> {
+        let region = resolve_regions_at(
+            &self.documents,
+            &self.language,
+            &self.bridge,
+            host_url,
+            &[&envelope.region_id],
+            revision,
+        )
+        .pop()
+        .flatten()?;
+        (!self.bridge.region_coordinates_may_be_prepared(
+            host_url,
+            &region.resolved.injection_language,
+            &envelope.region_id,
+        ))
+        .then_some(region)
+    }
+}
+
 fn completion_geometry_matches(
     envelope: &KakehashiEnvelope,
     live_offset: &RegionOffset,
@@ -270,6 +298,7 @@ fn completion_geometry_matches(
 ) -> bool {
     let produced_at = RegionOffset::from(&envelope.offset);
     !envelope.region_id.is_empty()
+        && !envelope.offset.prepared
         && contiguous
         // The start identifies the region; the per-line columns below it
         // grow with the region and are read live for translation.
@@ -298,6 +327,105 @@ pub(super) mod tests {
             "region_end": [3, 8]
         }))
         .expect("valid envelope")
+    }
+
+    /// An item minted while its document went as is, resolved once the
+    /// region is prepared: the region is not rebuilt for it, so its text as
+    /// is never reaches the bridge to replace the prepared one.
+    #[tokio::test]
+    async fn an_item_minted_as_is_is_not_resolved_once_its_region_is_prepared() {
+        use std::sync::Arc;
+        let pool = Arc::new(crate::lsp::bridge::LanguageServerPool::preparing());
+        let (service, _socket) = tower_lsp_server::LspService::new(|client| {
+            crate::lsp::lsp_impl::Kakehashi::with_cancel_forwarder(
+                client,
+                Arc::clone(&pool),
+                crate::lsp::CancelForwarder::new(Arc::clone(&pool)),
+            )
+        });
+        let server = service.inner();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        server
+            .language
+            .language_registry_for_parallel()
+            .register("rust".into(), language.clone());
+        server.language.query_store().insert_injection_query(
+            "rust".into(),
+            Arc::new(
+                tree_sitter::Query::new(
+                    &language,
+                    r#"((string_literal) @injection.content (#set! injection.language "rust"))"#,
+                )
+                .unwrap(),
+            ),
+        );
+        server
+            .bridge
+            .prepare_settings_changed(&Arc::new(crate::config::WorkspaceSettings {
+                auto_install: false,
+                language_servers: [(
+                    "peer".to_string(),
+                    crate::lsp::bridge::test_helpers::devnull_config_for_language("rust"),
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }));
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let uri = url::Url::parse("file:///hinted.rs").unwrap();
+        let text = r#"fn main() { let x = "a"; }"#;
+        server.documents.insert(
+            uri.clone(),
+            text.into(),
+            Some("rust".into()),
+            parser.parse(text, None),
+        );
+        let region = server
+            .injection_coordinator()
+            .resolve_injection_data(&uri, "rust")
+            .unwrap()
+            .remove(0);
+        let mut envelope = envelope(&region.region_id);
+        envelope.host_uri = uri.to_string();
+        envelope.injection_language = "rust".to_string();
+
+        // As is: the region is rebuilt for the resolve.
+        assert!(
+            server
+                .completion_resolve_region(&uri, &envelope, None)
+                .is_some()
+        );
+
+        // Prepared since (the pair gained its peer): not rebuilt.
+        let target = server.bridge.prepare_target("rust", "rust").unwrap();
+        let answer =
+            serde_json::from_value(serde_json::json!({"segments": [{"type": "content"}]})).unwrap();
+        server.bridge.answer_prepare_for_test(
+            &target,
+            crate::lsp::bridge::PrepareInput {
+                host_uri: &uri,
+                host_language: "rust",
+                injection_language: "rust",
+                region_id: &region.region_id,
+                virtual_text: &region.content,
+                gaps: &[],
+            },
+            crate::lsp::bridge::PrepareAnswer::Prepared(Arc::new(
+                crate::lsp::bridge::apply_prepare_result(
+                    &region.content,
+                    &crate::lsp::bridge::VirtualLayout::single(&region.content),
+                    Some(answer),
+                )
+                .unwrap(),
+            )),
+            true,
+        );
+        assert!(
+            server
+                .completion_resolve_region(&uri, &envelope, None)
+                .is_none()
+        );
     }
 
     #[test]
