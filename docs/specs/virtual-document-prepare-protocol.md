@@ -409,23 +409,6 @@ keeping its extent; an entry whose edits add, remove or rewrite lines, or
 touch, is refused with the whole edit, as no edit of a replayed diff is
 any one of them.
 
-The choice was made on an exact-text property built without the map:
-documents generated as lines of text over one indentation (some left at
-column 0, blank lines emptied or kept, LF and CRLF), edits as a server
-sends them for a rename, an import with a rename, a block wrapped or
-unwrapped (the header and the first indent one edit or two, blank lines in
-the block left alone), a line deleted, each also as one edit rewriting the
-whole document; the expected host text is the same change made to those
-lines. Its default run (6000 cases) gives, on evenly dedented documents:
-replayed, 1835 exact, none wrong or refused; each edit keeping its extent,
-318 wrong (every whole-document form rewriting a blank or left-alone line
-as created) and 8 refused (touching edits at a line start); diffed as one
-whole text, 2 wrong (a blank line deleted by name, the diff picking another
-P shows alike). On unevenly dedented documents replay maps every in-line
-change and refuses every one reaching across lines; extent maps many of
-those, but is wrong on 548. Which of several blank lines alike a whole
-document rewritten deletes no edit of that shape tells, and is left out.
-
 Beside the region's edits, the edit is refused whole when it cannot be read
 as one set of host edits: an edit made to the host URI directly reaching
 into the region's host text (meeting it at an edge is not reaching in) —
@@ -838,9 +821,7 @@ text opens its own, and an outdated one opens nothing.
 - A rename's, code action's or server's own `workspace/applyEdit` edit
   adding, removing or rewriting lines on a
   region the peer dedented unevenly is refused whole (in-line edits, a
-  rename's, still map): the property above refuses every such change
-  there, where mapping each edit keeping its extent would map many of them
-  rightly but few of the whole-document forms.
+  rename's, still map).
 - A `documentChanges` entry of annotated edits (an editor supporting
   change annotations) whose edits add, remove or rewrite lines is refused:
   its edits cannot be replayed one for each.
