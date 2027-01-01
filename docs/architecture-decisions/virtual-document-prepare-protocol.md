@@ -55,15 +55,20 @@ this has no single right result, as when it adds lines among unevenly dedented
 ones, or when it reaches host text that the prepared document does not show.
 Check edits that the editor applies together as one set.
 
-Completion, inlay hints, color presentations, and formatting, including range and
-on-type formatting, are open on this basis, if the document has no gaps. Other
-methods whose answers are edits stay closed.
+Every method whose answers are edits is open on this basis, and so is a server's
+own `workspace/applyEdit`, if the document has no gaps. With gaps, all of them
+stay closed.
 
 Read a formatter's answer as what it changes, not edit for edit. It often
 rewrites the whole text, so find out which old line each new one is, and map only
 the differences. Where that reading would have to decide an indentation, refuse
 the answer. Bound the comparison by counted work, not by time, so that an answer
 is accepted or refused alike on any machine.
+
+Replay a workspace edit, such as a rename's or a code action's, on the prepared
+text. A change within one line keeps its range. A change that reaches across
+lines is read as a formatter's answer is, but only on the lines it reaches.
+Refuse the whole workspace edit if any change to the region cannot be placed.
 
 Drop an answer's edits once the host was edited after the request, even though
 unprepared documents tolerate stale ones. How an edit maps back depends on the
@@ -73,16 +78,18 @@ server ranked lower could win against the configured order.
 
 What a method does about a host that is still settling follows how often editors
 ask. They ask for completions and inlay hints again as the user types, so those
-give up at once. Formatting and color presentations are asked once per action, so
-they wait for the host to settle before judging. A dropped formatting answer is
-an error, not an empty result, which would read as nothing to format.
+give up at once. The other methods may be asked only once per action, so they
+wait for the host to settle before judging. An edit that a server pushes is
+decided at once. A dropped formatting or rename answer is an error, not an empty
+result, which would read as nothing to do.
 
 ## Consequences
 
 Presentation policies live in user code instead of kakehashi and its query
 vocabulary. Read-only features, such as hover, definitions, diagnostics, and
 folding, work on embedded code that servers could not parse as written. So do
-completion and formatting, whose edits regain the indentation the peer removed.
+completion, formatting, rename, and code actions, whose edits regain the
+indentation the peer removed.
 
 The cost is waiting. Every new version of a document needs a round trip to the
 peer before servers see it. A language's first document also waits for the
@@ -97,8 +104,9 @@ Dropping edits rather than misplacing them costs availability. While the user
 types, completions can be absent and inlay hints can lack their edits until the
 editor asks again. Snippets are offered only as literal text, because the text an
 editor expands is not the text that was checked. Edits that a server defers to
-`completionItem/resolve`, such as automatic imports, are lost. Code actions,
-rename, and `workspace/applyEdit` are not available on prepared documents at all.
+`completionItem/resolve`, such as automatic imports, are lost. A code action
+resolves only while its server still holds the text it was listed on. A document
+with gaps gets no edits at all.
 
 Some regions cannot be formatted through their peer: one it dedented unevenly,
 and a large one whose rewrite exceeds the work allowed. The usual dedent rules are
@@ -106,6 +114,17 @@ even, except for a code fence that is indented more than some of its lines. An
 answer is also refused when it writes text where a whitespace-only line was kept,
 since two readings of it give different host text. `kakehashi format` reports
 such a region as failed unless another server formats it.
+
+On an unevenly dedented region, a rename, code action, or `workspace/applyEdit`
+that adds, removes, or rewrites lines is refused too. Edits within a line, such as
+a rename's, still work. Edits with change annotations must keep their identity,
+so they work only within lines. A workspace edit that changes both the host
+document and a prepared region can be refused, since the two cannot always be read
+as one set.
+
+An unversioned `workspace/applyEdit` can still be misplaced. It maps through the
+text last sent to its server, and nothing tells whether the server had read that
+text when it computed the edit.
 
 A document the peer leaves unchanged keeps its completions as they are, snippets
 included, but it still waits for the peer like any other.
@@ -149,6 +168,23 @@ allow one. But nothing in the injection tells such an interpolation from a
 prefix such as a blockquote's `> `. Every prefixed document would be split at
 each line, and no blank line would be at its edge any more, for the sake of a
 line that reads to servers as it does without a peer.
+
+### Keeping the range of every edit in a workspace edit
+
+Mapping each edit on its own, as for completions, is simpler than replaying. But
+servers send the same change in several forms, and the longer ones rewrite lines
+that did not change. A property test compared the candidates on 6000 generated
+cases, without those where no edit tells which of several blank lines went. On
+evenly dedented documents, replaying gave 1835 exact results and none wrong or
+refused. Keeping ranges gave 318 wrong results there and 8 refusals. On unevenly
+dedented documents, it placed many edits that replaying refuses, but 548 wrongly.
+
+### Comparing a workspace edit as one whole text
+
+Applying the whole edit and comparing the result with the prepared document once
+would treat it like a formatter's answer. But this loses what the edits state.
+When one of two alike lines is deleted, the comparison can pick the other. The
+same test gave 2 wrong results on evenly dedented documents.
 
 ### The downstream server prepares its own documents
 

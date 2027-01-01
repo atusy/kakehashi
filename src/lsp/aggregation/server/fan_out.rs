@@ -303,12 +303,13 @@ mod tests {
     }
 
     /// An edit adding a line at `position` of the document the server holds,
-    /// placed in the host through `offset`: the new texts it ends up with.
+    /// placed in `host_text` through `offset`: the host text it leaves.
     fn place_an_added_line(
+        host_text: &str,
         offset: &RegionOffset,
         virtual_content: &str,
         position: (u32, u32),
-    ) -> Result<Vec<String>, crate::lsp::bridge::RegionEditRefusal> {
+    ) -> Result<String, crate::lsp::bridge::RegionEditRefusal> {
         let host_uri =
             crate::lsp::lsp_impl::url_to_uri(&url::Url::parse("file:///test.md").unwrap()).unwrap();
         let virtual_uri = crate::lsp::bridge::VirtualDocumentUri::new(&host_uri, "lua", "region-0")
@@ -326,15 +327,16 @@ mod tests {
             offset,
             crate::lsp::bridge::region_host_end(virtual_content, offset),
         )?;
-        Ok(edit.changes.unwrap()[&host_uri]
-            .iter()
-            .map(|e| e.new_text.clone())
-            .collect())
+        Ok(crate::text::edit::apply_text_edits(
+            host_text,
+            &edit.changes.unwrap()[&host_uri],
+        ))
     }
 
     /// A dedented block behind `> ` is sent as text no host line holds; its
     /// tasks still know the prefixes the host gives the region's lines, as
-    /// those of a block sent as it is do, so a line added to it gets `> `.
+    /// those of a block sent as it is do, so a line added to it gets `> `
+    /// (and, added to the dedented block, the indentation it had removed).
     #[tokio::test]
     async fn a_prepared_documents_tasks_know_the_hosts_line_prefixes() {
         use crate::lsp::bridge::{VirtualLayout, apply_prepare_result};
@@ -356,18 +358,15 @@ mod tests {
         assert_eq!(prepared.text, "a\nb\n");
 
         let as_is = task_offset(host_text, virtual_content, None).await;
-        let as_is = place_an_added_line(&as_is, virtual_content, (1, 3));
-        assert!(
-            as_is
-                .as_ref()
-                .is_ok_and(|texts| texts[0].starts_with("\n> ")),
-            "{as_is:?}"
+        assert_eq!(
+            place_an_added_line(host_text, &as_is, virtual_content, (1, 3)),
+            Ok("> ```lua\n>   a\n>   b\n> c\n> ```\n".to_string())
         );
         let dedented =
             task_offset(host_text, &prepared.text, Some(Arc::clone(&prepared.map))).await;
         assert_eq!(
-            place_an_added_line(&dedented, virtual_content, (1, 1)),
-            as_is
+            place_an_added_line(host_text, &dedented, virtual_content, (1, 1)),
+            Ok("> ```lua\n>   a\n>   b\n>   c\n> ```\n".to_string())
         );
     }
 }
