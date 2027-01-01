@@ -83,12 +83,14 @@ every editor expands alike: one line, no tab, plain tabstops and placeholders. A
 editor inserts the expansion, not the snippet's source, and editors differ on the
 rest of the syntax. Send a snippet that is only literal text as plain text.
 
-What a method does about a host that is still settling follows how often editors
-ask. They ask for completions and inlay hints again as the user types, so those
-give up at once. The other methods may be asked only once per action, so they
-wait for the host to settle before judging. An edit that a server pushes is
-decided at once. A dropped formatting or rename answer is an error, not an empty
-result, which would read as nothing to do.
+Judge every method's answer by one rule, and at once. Its edits are kept exactly
+while the host is the revision that the request read and the peer has not failed
+since. They were mapped into that revision, so nothing else can misplace them,
+and there is nothing to wait for. Another layer's answer stands in for a dropped
+one only on an unmoved host. Otherwise answer with an error, not with an empty
+result, which would read as nothing to do. Completion and inlay hints are asked
+again as the user types, so they answer without an error: completion offers no
+items, and inlay hints stay without their edits.
 
 ## Consequences
 
@@ -133,6 +135,10 @@ as one set.
 An unversioned `workspace/applyEdit` can still be misplaced. It maps through the
 text last sent to its server, and nothing tells whether the server had read that
 text when it computed the edit.
+
+An edit that the editor sent but kakehashi has not applied yet is not seen, as
+with any answer, so a stale edit can still go out in that window. An editor may
+show an error where an unprepared document would get a stale answer.
 
 A document the peer leaves unchanged keeps its completions as they are, snippets
 included, but it still waits for the peer like any other.
