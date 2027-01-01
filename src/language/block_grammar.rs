@@ -1,5 +1,6 @@
 //! What an injected block's own grammar tells about its text.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +9,8 @@ use tree_sitter::Tree;
 
 use super::LanguageCoordinator;
 use super::injection::parse_with_deadline;
-use crate::text::shared_indentation::IndentationOwner;
+use crate::text::lsp_lines;
+use crate::text::shared_indentation::{IndentationOwner, LinePlace, LineSyntax, indentation_of};
 
 /// How long one parse and the look at its tree may take. It is part of
 /// answering a formatting request, and done without if it takes longer.
@@ -46,13 +48,13 @@ impl BlockGrammar {
     }
 
     /// The token of `text` that owns each of the `indentations`, which are in
-    /// text order, each at a line's start. `None` when the language has no
-    /// grammar here, or `text` cannot be parsed in time.
-    pub(crate) fn indentation_owners(
+    /// text order, each at a line's start, and what each line opens with. `None`
+    /// when the language has no grammar here, or `text` cannot be parsed in time.
+    pub(crate) fn line_syntax(
         &self,
         text: &str,
         indentations: &[Range<usize>],
-    ) -> Option<Vec<Option<IndentationOwner>>> {
+    ) -> Option<LineSyntax> {
         off_the_async_worker(|| {
             let (language, _) = self
                 .coordinator
@@ -63,7 +65,10 @@ impl BlockGrammar {
                 .acquire(&language)?;
             let deadline = Instant::now() + PARSE_BUDGET;
             let tree = parse_with_deadline(&mut parser, text, None, deadline)?;
-            owners_in(&tree, text, indentations, deadline)
+            Some(LineSyntax {
+                owners: owners_in(&tree, text, indentations, deadline)?,
+                places: places_in(&tree, text, deadline)?,
+            })
         })
     }
 }
@@ -165,6 +170,105 @@ fn owners_in(
         }
     }
     Some(owners)
+}
+
+/// A node whose children are being looked at.
+struct OpenNode {
+    id: usize,
+    /// The line it opens on.
+    line: usize,
+    has_a_comment_ahead: bool,
+    /// The line that its last child so far opens, if that is a sign.
+    last_sign: Option<usize>,
+}
+
+/// What each line of `text` opens with in `tree`.
+fn places_in(tree: &Tree, text: &str, deadline: Instant) -> Option<Vec<LinePlace>> {
+    // Where each line starts, and its text.
+    let mut starts = Vec::new();
+    let mut start = 0;
+    for (line, line_break) in lsp_lines(text) {
+        starts.push((start, start + indentation_of(line).len()));
+        start += line.len() + line_break.len();
+    }
+    let mut places = vec![LinePlace::default(); starts.len()];
+    let mut peers = HashMap::new();
+    let mut open: Vec<OpenNode> = Vec::new();
+    let mut behind_comments: Vec<Range<usize>> = Vec::new();
+    let mut is_behind_a_comment = false;
+    let mut line = 0;
+    let mut last_opened = None;
+    let mut visited = 0_usize;
+    let mut cursor = tree.walk();
+    loop {
+        visited += 1;
+        if visited.is_multiple_of(1024) && Instant::now() >= deadline {
+            return None;
+        }
+        // Nodes come in the order they start in, the outer ones first.
+        let node = cursor.node();
+        while starts
+            .get(line + 1)
+            .is_some_and(|(start, _)| *start <= node.start_byte())
+        {
+            line += 1;
+        }
+        let is_a_leaf = node.child_count() == 0;
+        let opens_the_line = node.start_byte() == starts[line].1
+            && node.end_byte() > node.start_byte()
+            && !open.is_empty()
+            && last_opened.replace(line) != Some(line);
+        if let Some(parent) = open.last_mut() {
+            parent.last_sign = (opens_the_line && is_a_leaf && !node.is_named()).then_some(line);
+            if opens_the_line {
+                let is_code = node.is_named() && !node.is_extra();
+                let next = peers.len();
+                places[line] = LinePlace {
+                    peers: is_code
+                        .then(|| *peers.entry((parent.id, node.kind_id())).or_insert(next)),
+                    is_outermost: is_code && parent.id == tree.root_node().id(),
+                    closes: None,
+                    opens_with_a_comment: node.is_extra(),
+                    has_code: false,
+                    behind_a_comment: behind_comments.last().cloned(),
+                };
+            }
+        }
+        let has_a_comment_ahead = is_behind_a_comment && !node.is_extra();
+        if node.is_extra() {
+            // One behind code on its line is about that.
+            is_behind_a_comment = node.start_byte() == starts[line].1;
+        } else if is_a_leaf && node.end_byte() > node.start_byte() {
+            is_behind_a_comment = false;
+            // Some grammars have a node for a line break.
+            let first = text.as_bytes()[node.start_byte()];
+            places[line].has_code |= !first.is_ascii_whitespace();
+        }
+        if !node.is_extra() && cursor.goto_first_child() {
+            if has_a_comment_ahead {
+                behind_comments.push(node.byte_range());
+            }
+            open.push(OpenNode {
+                id: node.id(),
+                line,
+                has_a_comment_ahead,
+                last_sign: None,
+            });
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(places);
+            }
+            let closed = open.pop()?;
+            if let Some(sign) = closed.last_sign.filter(|sign| *sign > closed.line) {
+                places[sign].closes = Some(closed.line);
+            }
+            if closed.has_a_comment_ahead {
+                behind_comments.pop();
+            }
+        }
+    }
 }
 
 /// Whether what a node has between its children is text. Lone signs there are
@@ -284,11 +388,103 @@ mod tests {
         );
     }
 
+    fn places(language: tree_sitter::Language, text: &str) -> Vec<LinePlace> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).expect("compatible");
+        let tree = parser.parse(text, None).expect("no deadline is set");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        places_in(&tree, text, deadline).expect("in time")
+    }
+
+    #[test]
+    fn nodes_of_one_kind_in_one_parent_are_peers() {
+        let places = places(
+            tree_sitter_javascript::LANGUAGE.into(),
+            "a();\nif (b) {\n  c();\n\n  d();\n}\ne();\n",
+        );
+        let peers: Vec<_> = places.iter().map(|place| place.peers).collect();
+        assert_eq!(peers[0], peers[6]);
+        assert_eq!(peers[2], peers[4]);
+        assert_ne!(peers[0], peers[1]);
+        assert_ne!(peers[0], peers[2]);
+        assert_eq!((peers[3], peers[5]), (None, None));
+        let is_outermost: Vec<_> = places.iter().map(|place| place.is_outermost).collect();
+        assert_eq!(
+            is_outermost,
+            [true, true, false, false, false, false, true, false]
+        );
+    }
+
+    /// The first operand opens a line of its own as the whole does.
+    #[test]
+    fn a_line_opens_with_the_outermost_node_there() {
+        let places = places(tree_sitter_bash::LANGUAGE.into(), "a |\n  b |\n  c\n");
+        assert_ne!(places[0].peers, places[1].peers);
+        assert_eq!(places[1].peers, places[2].peers);
+    }
+
+    #[test]
+    fn a_line_that_opens_with_the_last_sign_of_a_node_closes_it() {
+        let places = places(
+            tree_sitter_javascript::LANGUAGE.into(),
+            "a = [\n  {\n    b: 1\n  }\n];\nc(d\n  .e)\n",
+        );
+        let closes: Vec<_> = places.iter().map(|place| place.closes).collect();
+        assert_eq!(
+            closes,
+            [None, None, None, Some(1), Some(0), None, None, None]
+        );
+    }
+
+    /// Bash has a node for the line break behind the comment.
+    #[test]
+    fn code_can_be_behind_a_comment_on_its_line() {
+        let has_code = |language, text| {
+            let places = places(language, text);
+            places
+                .iter()
+                .map(|place| place.has_code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            has_code(tree_sitter_bash::LANGUAGE.into(), "# a\nb # c\n"),
+            [false, true, false]
+        );
+        assert_eq!(
+            has_code(
+                tree_sitter_javascript::LANGUAGE.into(),
+                "/* a\n*/ b\n/* c */ d();\n"
+            ),
+            [false, true, true, false]
+        );
+    }
+
+    #[test]
+    fn a_comment_is_ahead_of_the_code_on_the_next_line() {
+        let text = "// a\nb(\n  c); // d\ne(\n  f);\n";
+        let places = places(tree_sitter_javascript::LANGUAGE.into(), text);
+        let behind: Vec<_> = places
+            .iter()
+            .map(|place| place.behind_a_comment.clone().map(|node| &text[node]))
+            .collect();
+        assert_eq!(behind, [None, None, Some("b(\n  c)"), None, None, None]);
+        let opens_with_a_comment: Vec<_> = places
+            .iter()
+            .map(|place| place.opens_with_a_comment)
+            .collect();
+        assert_eq!(
+            opens_with_a_comment,
+            [true, false, false, false, false, false]
+        );
+    }
+
     #[test]
     fn blanks_where_the_text_does_not_parse_are_not_known() {
         let grammar = BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
         let owner = |text, indentation| {
-            grammar.indentation_owners(text, std::slice::from_ref(&indentation))
+            grammar
+                .line_syntax(text, std::slice::from_ref(&indentation))
+                .map(|syntax| syntax.owners)
         };
         assert_eq!(owner("a(\n  b)\n", 3..5), Some(vec![None]));
         assert_eq!(owner("a ( = \n  ] b\n", 7..9), None);
@@ -298,9 +494,10 @@ mod tests {
     fn a_language_without_a_grammar_is_not_known() {
         let grammar = BlockGrammar::new(&Arc::new(LanguageCoordinator::new()), "nothing");
         let indentation = 2..4;
-        assert_eq!(
-            grammar.indentation_owners("a\n  b\n", std::slice::from_ref(&indentation)),
-            None
+        assert!(
+            grammar
+                .line_syntax("a\n  b\n", std::slice::from_ref(&indentation))
+                .is_none()
         );
     }
 }

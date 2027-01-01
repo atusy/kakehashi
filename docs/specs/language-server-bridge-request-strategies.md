@@ -138,6 +138,16 @@ pipeline has taken it off:
   grammar is asked only if there is such a line. A comment that opens a line on the
   column it had before was moved as a whole, as most formatters do; a formatter that
   leaves comments alone then has its later lines moved once.
+- **Ignored code**: a comment can tell a formatter to leave the next statement alone
+  (`// deno-fmt-ignore`) or whole lines (`-- stylua: ignore start`). Those lines come
+  back as they were, with the indentation, and so may code that was indented to its
+  old column. No list of such comments is kept. The layout tells the two apart: laid
+  out, nodes of one kind next to each other are on one column, and a closing bracket
+  is not between the column of its opening line and that of the lines within. (What
+  opens behind a sign, as in `? {`, is closed on a column of its own and says
+  nothing.) Where that does not hold, the lines stay. Where there is nothing to
+  compare with, a run of such lines with a comment at or right ahead of its start is
+  not known to be laid out, and any other run is.
 
 An answer is refused whole when
 
@@ -152,7 +162,11 @@ An answer is refused whole when
 - a line is on a column that the original has lines on, and nothing tells whether it
   was left alone: there is no grammar for the language, it takes too long or does not
   parse the text; the formatter changed the string the line is in; or that string
-  opens a line on the column it had.
+  opens a line on the column it had;
+- code behind a comment came back as it was, and nothing tells whether it was ignored.
+  Ordinary code is refused by this only where the formatter indents it by exactly as
+  much as the block is, such as a body that was not indented at all, or where the
+  block has the same lines once more, less deep.
 
 ### Limits of restoring indentation
 
@@ -166,8 +180,11 @@ An answer is refused whole when
   that has nothing but blanks or lone signs between two escape sequences.
 - A second heredoc end that is made of brackets, commas or semicolons only, or that
   the original has once more in another layout, is not noticed and stays.
-- Code that a comment tells the formatter to ignore keeps its later lines where they
-  are, and those move with each formatting.
+- Ignored code still moves with each formatting where nothing beside it tells and no
+  comment is right ahead of it: when an attribute says to ignore it, or a comment
+  inside brackets of its own, as in JSX.
+- Ignored code that is by chance on the column its neighbours are laid out on moves
+  with them, once.
 - A formatter that indents the lines of a folded block (`>`) or splits them changes
   what YAML folds them into.
 - Only formatting is covered: a line that a rename, a code action, a completion or an

@@ -13,8 +13,7 @@ use crate::language::injection::ResolvedInjection;
 use crate::text::edge_layout::restore_edge_layout;
 use crate::text::lsp_lines;
 use crate::text::shared_indentation::{
-    FormattedLines, IndentationLost, IndentationOwners, restore_shared_indentation,
-    shared_indentation,
+    FormattedLines, IndentationLost, ReadSyntax, restore_shared_indentation, shared_indentation,
 };
 
 /// Why a region cannot be replaced as a whole.
@@ -44,7 +43,7 @@ impl std::fmt::Display for RegionReplacementRefusal {
 /// The edit of `host_text` that gives `region` the text `formatted`, with the
 /// region's edge layout and the indentation its lines share kept, and every
 /// line behind its host prefix. `None` when that leaves the region as it is.
-/// `owners` asks the grammar of the region's language.
+/// `read_syntax` asks the grammar of the region's language.
 ///
 /// Refused when the region is not made of the host's own lines (a child
 /// excluded in the middle of one would be overwritten), when a line needs a
@@ -55,7 +54,7 @@ pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,
     formatted: &str,
-    owners: IndentationOwners<'_>,
+    read_syntax: ReadSyntax<'_>,
 ) -> Result<Option<TextEdit>, RegionReplacementRefusal> {
     let original = region.virtual_content.as_str();
     let lines = RegionLines::read(
@@ -69,8 +68,9 @@ pub(crate) fn region_replacement(
         .is_none_or(RegionLines::open_after_a_delimiter);
     let ahead = lines.as_ref().map_or("", RegionLines::ahead);
     let text = restore_edge_layout(original, formatted, opens_mid_line);
-    let text = restore_shared_indentation(original, ahead, &text, &FormattedLines::All, owners)
-        .map_err(RegionReplacementRefusal::LosesIndentation)?;
+    let text =
+        restore_shared_indentation(original, ahead, &text, &FormattedLines::All, read_syntax)
+            .map_err(RegionReplacementRefusal::LosesIndentation)?;
     // The formatters may have changed only what the restore just put back:
     // nothing to refuse, whatever the region's lines are.
     if text == original {
@@ -208,15 +208,15 @@ mod tests {
     use super::*;
     use crate::language::injection::CacheableInjectionRegion;
     use crate::text::edit::apply_text_edits;
-    use crate::text::shared_indentation::IndentationOwner;
+    use crate::text::shared_indentation::{LinePlace, LineSyntax};
     use rstest::rstest;
 
     /// A grammar by which no token goes on over a line.
-    fn no_tokens(
-        _: &str,
-        indentations: &[std::ops::Range<usize>],
-    ) -> Option<Vec<Option<IndentationOwner>>> {
-        Some(vec![None; indentations.len()])
+    fn no_tokens(text: &str, indentations: &[std::ops::Range<usize>]) -> Option<LineSyntax> {
+        Some(LineSyntax {
+            owners: vec![None; indentations.len()],
+            places: vec![LinePlace::default(); lsp_lines(text).count()],
+        })
     }
 
     /// `host` with the text of `region` replaced, or `None` when refused.

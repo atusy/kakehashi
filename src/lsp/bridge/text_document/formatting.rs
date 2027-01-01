@@ -291,7 +291,7 @@ fn keep_shared_indentation(
         ahead,
         &applied.formatted,
         &lines,
-        &|text, indentations| offset.grammar()?.indentation_owners(text, indentations),
+        &|text, indentations| offset.grammar()?.line_syntax(text, indentations),
     )?;
     let leaves_the_first_line =
         |edit: &TextEdit| edit.range.start.line == 0 && edit.range.end.line > 0;
@@ -1717,6 +1717,25 @@ mod tests {
         assert_eq!(
             format_marked(host, transform_on_type_formatting_response_to_host, answer),
             expected
+        );
+    }
+
+    /// No layout has it deeper than the statements around it, so the server
+    /// left it alone, though all it answered is one edit.
+    #[test]
+    fn a_line_left_alone_within_an_edit_of_the_whole_text_stays() {
+        let grammar =
+            crate::language::BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
+        assert_eq!(
+            format_marked(
+                "<s>«\n    a( 1);\n    b();\n    c( 1);»\n</s>\n",
+                |response, offset, text, end| {
+                    let offset = offset.clone().with_grammar(grammar.clone());
+                    transform_on_type_formatting_response_to_host(response, &offset, text, end)
+                },
+                json!([edit_of(((0, 0), (3, 10)), "\na(1);\n    b();\nc(1);")])
+            ),
+            "<s>\n    a(1);\n    b();\n    c(1);\n</s>\n"
         );
     }
 

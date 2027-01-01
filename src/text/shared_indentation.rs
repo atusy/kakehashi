@@ -33,11 +33,38 @@ pub(crate) struct IndentationOwner {
     pub(crate) is_extra: bool,
 }
 
-/// Finds the owners of the indentations in the given ranges, in text order and
-/// each at a line's start. An indentation between two tokens has none. `None`
-/// when that is not known, for want of the text's grammar or of time.
-pub(crate) type IndentationOwners<'a> =
-    &'a dyn Fn(&str, &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>>;
+/// What the tree of a text has at the start of one of its lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinePlace {
+    /// Lines with the same number open with nodes of one kind in one parent,
+    /// which code that is laid out has on one column.
+    pub(crate) peers: Option<usize>,
+    /// Whether the node is one of the text's outermost.
+    pub(crate) is_outermost: bool,
+    /// The line that the node opens on whose last sign, such as a bracket, this
+    /// line begins with.
+    pub(crate) closes: Option<usize>,
+    pub(crate) opens_with_a_comment: bool,
+    /// Whether some code starts on the line, be it behind a comment.
+    pub(crate) has_code: bool,
+    /// The innermost node that goes on over this line's start and has a comment
+    /// right ahead of it.
+    pub(crate) behind_a_comment: Option<Range<usize>>,
+}
+
+/// What a grammar tells about the lines of a text.
+pub(crate) struct LineSyntax {
+    /// The owner of each indentation that was asked for. One between two tokens
+    /// has none.
+    pub(crate) owners: Vec<Option<IndentationOwner>>,
+    /// For each line of the text.
+    pub(crate) places: Vec<LinePlace>,
+}
+
+/// Reads the given text, and finds the owners of the indentations in the given
+/// ranges, which are in text order and each at a line's start. `None` when that
+/// is not known, for want of the text's grammar or of time.
+pub(crate) type ReadSyntax<'a> = &'a dyn Fn(&str, &[Range<usize>]) -> Option<LineSyntax>;
 
 /// Why a formatted text cannot be given its indentation back safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +79,9 @@ pub(crate) enum IndentationLost {
     TextFinished,
     /// A line looks as before, and nothing tells whether it was laid out.
     MayBeUntouched,
+    /// Code behind a comment looks as before, and nothing tells whether the
+    /// comment has the formatter ignore it.
+    MayBeIgnored,
 }
 
 impl std::fmt::Display for IndentationLost {
@@ -68,6 +98,9 @@ impl std::fmt::Display for IndentationLost {
             Self::MayBeUntouched => {
                 "a line may be part of a string that the formatter left alone (without a parser \
                  for the language, or when parsing takes too long, that is not known)"
+            }
+            Self::MayBeIgnored => {
+                "code behind a comment may be what the comment tells the formatter to ignore"
             }
         })
     }
@@ -98,7 +131,7 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 /// - **Otherwise** the formatter laid the text out from a column of its own,
 ///   and every line it had a say in is moved from there. A line that belongs
 ///   to a token it left alone, such as the rest of a string, was not laid out
-///   and stays.
+///   and stays. So does code that it was told to ignore.
 /// - **The first line** behind a delimiter is the delimiter's: YAML's `|-`
 ///   leaves the `-` in the region, and a comment there needs its space.
 ///
@@ -109,6 +142,8 @@ pub(crate) fn shared_indentation<'a>(region: &'a str, ahead: &str) -> Option<&'a
 ///   more: it can set the indentation of the block;
 /// - a line on a column of before, when neither the grammar nor the token it
 ///   belongs to tells whether it was left alone;
+/// - code behind a comment that looks as before, when nothing around it tells
+///   whether the comment has the formatter ignore it;
 /// - lines left alone of which one comes again behind them. The formatter then
 ///   took the text for unfinished: the end of a heredoc is no end to it when
 ///   indented, and it writes another one.
@@ -117,7 +152,7 @@ pub(crate) fn restore_shared_indentation(
     ahead: &str,
     formatted: &str,
     lines: &FormattedLines<'_>,
-    owners: IndentationOwners<'_>,
+    read_syntax: ReadSyntax<'_>,
 ) -> Result<String, IndentationLost> {
     let Some(shared) = shared_indentation(original, ahead) else {
         return Ok(formatted.to_string());
@@ -164,7 +199,7 @@ pub(crate) fn restore_shared_indentation(
         if repeats_a_line_left_alone(original, formatted, shared) {
             return Err(IndentationLost::TextFinished);
         }
-        keep_untouched_tokens(original, formatted, shared, &mut later, owners)?;
+        keep_untouched_lines(original, formatted, shared, &mut later, read_syntax)?;
     } else {
         later.iter_mut().for_each(|line| line.moves = false);
     }
@@ -222,19 +257,19 @@ struct Line<'a> {
     moves: bool,
 }
 
-/// Leave the `lines` where they are that a token owns which the formatter left
-/// alone: they have their indentation still.
+/// Leave the `lines` where they are that the formatter left alone, for a token
+/// owns them or it was told to ignore them: they have their indentation still.
 ///
 /// A token that is in `original` as it stands was left alone, but for one that
 /// opens a line on the very column it had there: it may have been moved as a
 /// whole. Comments are, by most formatters. For any other token, and for one
 /// whose text changed, nothing tells about a line on a column of before.
-fn keep_untouched_tokens(
+fn keep_untouched_lines(
     original: &str,
     formatted: &str,
     shared: &str,
     lines: &mut [Line<'_>],
-    owners: IndentationOwners<'_>,
+    read_syntax: ReadSyntax<'_>,
 ) -> Result<(), IndentationLost> {
     let candidates: Vec<usize> = (0..lines.len())
         .filter(|&index| lines[index].moves && lines[index].text.starts_with(shared))
@@ -255,7 +290,7 @@ fn keep_untouched_tokens(
     let is_on_an_old_column =
         |index: usize| columns_before.contains(indentation_of(lines[index].text));
 
-    let Some(owners) = owners(formatted, &indentations) else {
+    let Some(syntax) = read_syntax(formatted, &indentations) else {
         return if candidates.iter().any(|&index| is_on_an_old_column(index)) {
             Err(IndentationLost::MayBeUntouched)
         } else {
@@ -267,7 +302,7 @@ fn keep_untouched_tokens(
     let mut left_alone = Vec::new();
     let mut tokens = TokensBefore::new(original);
     let mut last: Option<(Range<usize>, TokenBefore)> = None;
-    for (index, owner) in candidates.into_iter().zip(owners) {
+    for (index, owner) in candidates.into_iter().zip(syntax.owners) {
         let Some(owner) = owner else { continue };
         let before = match &last {
             Some((bytes, before)) if *bytes == owner.bytes => *before,
@@ -292,7 +327,171 @@ fn keep_untouched_tokens(
             TokenBefore::SameColumn | TokenBefore::Changed | TokenBefore::Blank => {}
         }
     }
-    for index in left_alone {
+    for &index in &left_alone {
+        lines[index].moves = false;
+    }
+    keep_ignored_code(
+        (original, formatted),
+        shared,
+        lines,
+        &left_alone,
+        &syntax.places,
+        &mut tokens,
+    )
+}
+
+/// Leave the runs of `lines` where they are that the formatter was told to
+/// ignore: their text came back as it was, indentation included, while the code
+/// around them lost its own. The line that an ignored node opens on may have
+/// been laid out all the same.
+///
+/// Code that was indented by just as much looks the same. Its layout tells: laid
+/// out, nodes of one kind next to each other are on one column, and a closing
+/// bracket is not between the column of its opening line and that of the lines
+/// within. Where neither says anything, a run without a comment was laid out,
+/// for what to ignore is said in one.
+fn keep_ignored_code(
+    texts: (&str, &str),
+    shared: &str,
+    lines: &mut [Line<'_>],
+    tokens_left_alone: &[usize],
+    places: &[LinePlace],
+    tokens: &mut TokensBefore,
+) -> Result<(), IndentationLost> {
+    let (original, formatted) = texts;
+    let lines_before: Vec<_> = lsp_lines(original)
+        .map(|(line, _)| line.trim_end())
+        .collect();
+    let mut occurrences: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, line) in lines_before.iter().enumerate().skip(1) {
+        occurrences.entry(line).or_default().push(index);
+    }
+    let is_as_before: Vec<bool> = lines
+        .iter()
+        .map(|line| {
+            line.moves
+                && line.text.starts_with(shared)
+                && occurrences.contains_key(line.text.trim_end())
+        })
+        .collect();
+    // `lines` begins with the second line of the text.
+    let place = |index: usize| &places[index + 1];
+    let column = |index: usize| indentation_of(lines[index].text);
+    let is_laid_out = |index: usize| lines[index].moves && !is_as_before[index];
+
+    let mut columns_of_peers: HashMap<usize, HashSet<&str>> = HashMap::new();
+    let mut outermost_columns = HashSet::new();
+    for index in (0..lines.len()).filter(|&index| is_laid_out(index)) {
+        if let Some(peers) = place(index).peers {
+            let columns = columns_of_peers.entry(peers).or_default();
+            columns.insert(column(index));
+        }
+        if place(index).is_outermost {
+            outermost_columns.insert(column(index));
+        }
+    }
+    // The columns of the line behind each one, blank ones left out.
+    let mut next_columns = vec![""; lines.len()];
+    for index in (1..lines.len()).rev() {
+        next_columns[index - 1] = if is_blank(lines[index].text) {
+            next_columns[index]
+        } else {
+            column(index)
+        };
+    }
+    // The column of the line that opens what this one closes, and that of the
+    // first line within. Where a sign opens that line, as in `? {`, what is
+    // behind it can be closed on a column of its own.
+    let opening_and_body = |index: usize| {
+        let opening = place(index).closes?.checked_sub(1)?;
+        (is_laid_out(opening) && place(opening).peers.is_some())
+            .then(|| (column(opening), next_columns[opening]))
+    };
+
+    let mut ignored = Vec::new();
+    let mut row_budget = ROW_BUDGET;
+    let mut spend = |steps| {
+        row_budget = usize::checked_sub(row_budget, steps).ok_or(IndentationLost::MayBeIgnored)?;
+        Ok(())
+    };
+    let mut next = 0;
+    while next < lines.len() {
+        if !is_as_before[next] {
+            next += 1;
+            continue;
+        }
+        // The lines of a run were in a row before as well.
+        let first = next;
+        let first_before = &occurrences[lines[first].text.trim_end()];
+        spend(first_before.len())?;
+        let mut last_before = first_before.clone();
+        next += 1;
+        while next < lines.len()
+            && (is_as_before[next]
+                || is_blank(lines[next].text)
+                || tokens_left_alone.binary_search(&next).is_ok())
+        {
+            spend(last_before.len())?;
+            let line_now = lines[next].text.trim_end();
+            last_before.retain_mut(|line| {
+                *line += 1;
+                lines_before.get(*line) == Some(&line_now)
+            });
+            if last_before.is_empty() {
+                break;
+            }
+            next += 1;
+        }
+        let run = || (first..next).filter(|&index| is_as_before[index]);
+        // Comments alone are nothing to ignore.
+        if !run().any(|index| place(index).has_code) {
+            continue;
+        }
+
+        let mut looks_left_alone = false;
+        let mut looks_laid_out = false;
+        for index in run() {
+            if let Some((opening, body)) = opening_and_body(index) {
+                let closing = column(index);
+                looks_laid_out |= closing == opening;
+                looks_left_alone |=
+                    closing != opening && closing != body && body.starts_with(closing);
+            }
+            let peers = place(index).peers;
+            if let Some(columns) = peers.and_then(|peers| columns_of_peers.get(&peers)) {
+                looks_laid_out |= columns.contains(column(index));
+                looks_left_alone |= columns.iter().any(|other| *other != column(index));
+            }
+        }
+        if looks_laid_out && !looks_left_alone {
+            continue;
+        }
+        if !looks_left_alone || looks_laid_out {
+            let mut is_behind_a_comment = run().any(|index| place(index).opens_with_a_comment);
+            let mut last_node = None;
+            for node in run().filter_map(|index| place(index).behind_a_comment.as_ref()) {
+                if !is_behind_a_comment && last_node.replace(node) != Some(node) {
+                    let before = tokens
+                        .find(formatted, node, shared)
+                        .ok_or(IndentationLost::MayBeIgnored)?;
+                    is_behind_a_comment = !matches!(before, TokenBefore::Changed);
+                }
+            }
+            if !is_behind_a_comment {
+                continue;
+            }
+            // The outermost nodes of any kind are on one column.
+            let is_beside_the_outermost = !outermost_columns.is_empty()
+                && run().any(|index| {
+                    place(index).is_outermost && !outermost_columns.contains(column(index))
+                });
+            if looks_laid_out || !is_beside_the_outermost {
+                return Err(IndentationLost::MayBeIgnored);
+            }
+        }
+        ignored.extend(run());
+    }
+    for index in ignored {
         lines[index].moves = false;
     }
     Ok(())
@@ -314,6 +513,11 @@ enum TokenBefore {
 /// How many bytes to go through for the tokens of one text: about a second's
 /// worth. Thousands of comments that all changed take as many whole searches.
 const SEARCH_BUDGET: usize = 1 << 30;
+
+/// How many lines to compare for the runs of one text that were in a row before:
+/// much less than a second's worth. Thousands of lines that are all the same
+/// can each be any of the others.
+const ROW_BUDGET: usize = 1 << 24;
 
 /// Looks tokens up in an original text. Line breaks and blanks at a line's end
 /// make no difference.
@@ -497,13 +701,13 @@ mod tests {
     use rstest::rstest;
 
     /// Without a grammar.
-    fn unknown(_: &str, _: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+    fn unknown(_: &str, _: &[Range<usize>]) -> Option<LineSyntax> {
         None
     }
 
     /// Strings between `"` go on over lines, as do comments between `#`;
     /// nothing else does.
-    fn strings(text: &str, indentations: &[Range<usize>]) -> Option<Vec<Option<IndentationOwner>>> {
+    fn strings(text: &str, indentations: &[Range<usize>]) -> Option<LineSyntax> {
         let owner = |indentation: &Range<usize>| {
             ['"', '#'].into_iter().find_map(|sign| {
                 let signs: Vec<_> = text.match_indices(sign).map(|(at, _)| at).collect();
@@ -517,7 +721,10 @@ mod tests {
                     })
             })
         };
-        Some(indentations.iter().map(owner).collect())
+        Some(LineSyntax {
+            owners: indentations.iter().map(owner).collect(),
+            places: vec![LinePlace::default(); lsp_lines(text).count()],
+        })
     }
 
     fn restored(original: &str, ahead: &str, formatted: &str) -> Option<String> {
@@ -779,6 +986,164 @@ mod tests {
         assert_eq!(restored(original, "x: |", formatted).is_none(), refused);
     }
 
+    /// By the grammar of JavaScript, whose comments are what says to ignore code.
+    fn restored_script(original: &str, formatted: &str) -> Result<String, IndentationLost> {
+        let grammar =
+            crate::language::BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
+        restore_shared_indentation(
+            original,
+            "<script>",
+            formatted,
+            &FormattedLines::All,
+            &|text, indentations| grammar.line_syntax(text, indentations),
+        )
+    }
+
+    #[rstest]
+    // The formatter lays out the line that the ignored node opens on.
+    #[case::from_where_it_opens(
+        "\n    a( );\n    // ignore\n    b = [\n      1,  0,\n    ];\n",
+        "\na();\n// ignore\nb = [\n      1,  0,\n    ];\n",
+        "\n    a();\n    // ignore\n    b = [\n      1,  0,\n    ];\n"
+    )]
+    #[case::whole_lines(
+        "\n    a( );\n    // ignore\n    b(  1);\n    c(  1);\n    d( );\n",
+        "\na();\n    // ignore\n    b(  1);\n    c(  1);\nd();\n",
+        "\n    a();\n    // ignore\n    b(  1);\n    c(  1);\n    d();\n"
+    )]
+    #[case::with_a_string_in_it(
+        "\n    a( );\n    // ignore\n    b(  `\n    `);\n    c(  1);\n",
+        "\na();\n    // ignore\n    b(  `\n    `);\nc(1);\n",
+        "\n    a();\n    // ignore\n    b(  `\n    `);\n    c(1);\n"
+    )]
+    #[case::the_only_one_of_its_kind(
+        "\n    a( );\n    // ignore\n    let b  = 1;\n",
+        "\na();\n    // ignore\n    let b  = 1;\n",
+        "\n    a();\n    // ignore\n    let b  = 1;\n"
+    )]
+    #[case::in_a_block(
+        "\n    if (a) {\n      // ignore\n      b(  1);\n      c( );\n    }\n",
+        "\nif (a) {\n      // ignore\n      b(  1);\n  c();\n}\n",
+        "\n    if (a) {\n      // ignore\n      b(  1);\n      c();\n    }\n"
+    )]
+    #[case::told_by_something_else_than_a_comment(
+        "\n    a( );\n    b = [\n      1,  0,\n    ];\n",
+        "\na();\nb = [\n      1,  0,\n    ];\n",
+        "\n    a();\n    b = [\n      1,  0,\n    ];\n"
+    )]
+    #[case::behind_a_blank_line(
+        "\n    // ignore\n    b = {\n\n      c:  0,\n    };\n",
+        "\n// ignore\nb = {\n\n      c:  0,\n    };\n",
+        "\n    // ignore\n    b = {\n\n      c:  0,\n    };\n"
+    )]
+    // The line behind it reads like the last one of the block, and is not that.
+    #[case::ahead_of_a_line_that_reads_like_another(
+        "\n  if (a) {\n    if (b) {\n      // ignore\n      c = [\n        1,  2,\n      ];\n    }\n  }\n",
+        "\nif (a) {\n  if (b) {\n    // ignore\n    c = [\n        1,  2,\n      ];\n  }\n}\n",
+        "\n  if (a) {\n    if (b) {\n      // ignore\n      c = [\n        1,  2,\n      ];\n    }\n  }\n"
+    )]
+    fn code_the_formatter_was_told_to_ignore_stays(
+        #[case] original: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            restored_script(original, formatted).as_deref(),
+            Ok(expected)
+        );
+    }
+
+    /// It is on the column of before, by which it was indented.
+    #[rstest]
+    #[case::without_a_comment(
+        "\n    if (a) {\n    b();\n    }\n",
+        "\nif (a) {\n    b();\n}\n",
+        "\n    if (a) {\n        b();\n    }\n"
+    )]
+    #[case::a_comment_alone(
+        "\n    if (a) {\n    // c\n    b( );\n    }\n",
+        "\nif (a) {\n    // c\n    b();\n}\n",
+        "\n    if (a) {\n        // c\n        b();\n    }\n"
+    )]
+    #[case::beside_code_that_changed(
+        "\n    if (a) {\n    // c\n    b();\n    d( );\n    }\n",
+        "\nif (a) {\n    // c\n    b();\n    d();\n}\n",
+        "\n    if (a) {\n        // c\n        b();\n        d();\n    }\n"
+    )]
+    #[case::behind_a_comment_that_ends_a_line(
+        "\n    a(); // c\n    b\n    .d();\n",
+        "\na(); // c\nb\n    .d();\n",
+        "\n    a(); // c\n    b\n        .d();\n"
+    )]
+    #[case::closed_at_its_own_depth(
+        "\n  a([\n    [\n      1, 0,\n    ],\n  ]);\n",
+        "\na([\n    [\n        1, 0,\n    ],\n]);\n",
+        "\n  a([\n      [\n          1, 0,\n      ],\n  ]);\n"
+    )]
+    #[case::reading_like_other_lines(
+        "\n  if (a) {\n    // c\n    b();\n  }\n  // c\n  d( );\n  b();\n",
+        "\nif (a) {\n  // c\n  b();\n}\n// c\nd();\nb();\n",
+        "\n  if (a) {\n    // c\n    b();\n  }\n  // c\n  d();\n  b();\n"
+    )]
+    #[case::closed_on_the_column_of_its_opening(
+        "\n    if (a) {\n    if (b ) {\n        // c\n        d();\n    }\n    }\n",
+        "\nif (a) {\n    if (b) {\n        // c\n        d();\n    }\n}\n",
+        "\n    if (a) {\n        if (b) {\n            // c\n            d();\n        }\n    }\n"
+    )]
+    // The bracket is closed below itself, not below the sign.
+    #[case::opened_behind_a_sign(
+        "\n  x = y\n    ?  {\n          b: 1,\n      }\n    :  c;\n",
+        "\nx = y\n    ? {\n          b: 1,\n      }\n    : c;\n",
+        "\n  x = y\n      ? {\n            b: 1,\n        }\n      : c;\n"
+    )]
+    fn code_that_was_laid_out_moves(
+        #[case] original: &str,
+        #[case] formatted: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            restored_script(original, formatted).as_deref(),
+            Ok(expected)
+        );
+    }
+
+    /// One formatter could have indented it, another one left it alone.
+    #[rstest]
+    #[case::the_whole_block(
+        "\n    if (a) {\n    // c\n    b();\n    }\n",
+        "\nif (a) {\n    // c\n    b();\n}\n"
+    )]
+    #[case::from_where_it_opens(
+        "\n    // c\n    a(1,\n    0);\n    b( );\n",
+        "\n// c\na(1,\n    0);\nb();\n"
+    )]
+    #[case::with_a_comment_ahead_of_it_on_its_line(
+        "\n    // c\n    a(1,\n    /* d */ 0);\n    b( );\n",
+        "\n// c\na(1,\n    /* d */ 0);\nb();\n"
+    )]
+    fn code_that_a_comment_may_have_ignored_is_refused(
+        #[case] original: &str,
+        #[case] formatted: &str,
+    ) {
+        assert_eq!(
+            restored_script(original, formatted),
+            Err(IndentationLost::MayBeIgnored)
+        );
+    }
+
+    /// Each line can be any of the others.
+    #[test]
+    fn thousands_of_ignored_lines_that_are_the_same_are_not_compared_for_long() {
+        let ones = "      1,\n".repeat(50_000);
+        assert_eq!(
+            restored_script(
+                &format!("\n    // ignore\n    a = [\n{ones}    ];\n    b( );\n"),
+                &format!("\n// ignore\na = [\n{ones}    ];\nb();\n"),
+            ),
+            Err(IndentationLost::MayBeIgnored)
+        );
+    }
+
     #[test]
     fn a_blank_line_ahead_of_the_text_is_not_moved() {
         assert_eq!(
@@ -831,11 +1196,68 @@ mod tests {
         lines.iter().map(line).collect()
     }
 
+    /// Statements of a script: one that is laid out, or one that is ignored,
+    /// with the depths of the line within and of the closing one.
+    #[derive(Debug, Clone)]
+    enum Statement {
+        LaidOut,
+        Ignored(usize, usize),
+    }
+
+    /// The script with `shared` ahead of all lines but, when it is `formatted`,
+    /// of those that a formatter lays out. One that keeps `whole_lines` leaves
+    /// the ignored ones alone from their comment on.
+    fn script(statements: &[Statement], shared: &str, formatted: Option<bool>) -> String {
+        let laid_out = if formatted.is_some() { "" } else { shared };
+        let opening = if formatted == Some(false) { "" } else { shared };
+        let blanks = if formatted.is_some() { "" } else { " " };
+        let statement = |statement: &Statement| match statement {
+            Statement::LaidOut => format!("\n{laid_out}a({blanks});"),
+            Statement::Ignored(within, closing) => format!(
+                "\n{opening}// ignore\n{opening}b = [\n{shared}{:within$}1,  0,\n{shared}{:closing$}];",
+                "", ""
+            ),
+        };
+        statements.iter().map(statement).collect::<String>() + "\n"
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             failure_persistence: None,
             ..ProptestConfig::default()
         })]
+
+        /// It stays where it is or the answer is refused, so formatting again
+        /// and again never moves it.
+        #[test]
+        fn ignored_code_never_moves(
+            statements in proptest::collection::vec(
+                prop_oneof![
+                    Just(Statement::LaidOut),
+                    (0_usize..5, 0_usize..5)
+                        .prop_map(|(within, closing)| Statement::Ignored(within, closing)),
+                ],
+                0..6,
+            ),
+            shared in "[ ]{1,8}|\t{1,2}",
+            keeps_whole_lines in any::<bool>(),
+        ) {
+            let mut statements = statements;
+            statements.push(Statement::LaidOut);
+            let original = script(&statements, &shared, None);
+            let formatted = script(&statements, &shared, Some(keeps_whole_lines));
+            let expected = original.replace("a( )", "a()");
+            if let Ok(restored) = restored_script(&original, &formatted) {
+                prop_assert_eq!(restored, expected);
+            } else {
+                // Only brackets that do not tell are left to doubt.
+                prop_assert!(!keeps_whole_lines);
+                prop_assert!(statements.iter().any(|statement| matches!(
+                    statement,
+                    Statement::Ignored(within, closing) if within <= closing || *closing == 0
+                )));
+            }
+        }
 
         /// Whatever a formatter dedents a block by and however it indents the
         /// lines anew, the block has its indentation, the lines have the

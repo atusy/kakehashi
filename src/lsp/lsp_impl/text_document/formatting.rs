@@ -1369,7 +1369,7 @@ async fn dispatch_concatenated_formatting(
         &region_ctx.host_text,
         &region_ctx.resolved,
         &final_text?,
-        &|text, indentations| grammar.indentation_owners(text, indentations),
+        &|text, indentations| grammar.line_syntax(text, indentations),
     ) {
         Ok(edit) => edit.map(|edit| vec![edit]),
         Err(reason) => {

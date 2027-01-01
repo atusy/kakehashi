@@ -10,7 +10,9 @@ document. A misplaced hover, by contrast, is only a nuisance.
 Some regions also have the host's layout in their own text. The lines of a YAML
 block scalar, a `<script>` or a Nix string are indented as a whole, and the
 server sees that as part of the code. A formatter lays the code out from column
-0, and there the YAML block ends.
+0, and there the YAML block ends. Giving the indentation back to all lines is no
+way out: code behind a comment such as `// deno-fmt-ignore` comes back with it
+still, and would move to the right on every format.
 
 ## Decision
 
@@ -29,9 +31,12 @@ Indentation that the lines of a region share stays in the text the server sees.
 The bridge gives it back to a formatting answer that took it off. Some lines
 still have it, such as those of a string that the formatter left alone, and must
 not get it twice. The grammar of the region's own language tells which, without
-rules for the node names of each language. Where nothing tells, the answer is
-refused: a block left as it was is better than a broken one. The specification
-has [the rules](../specs/language-server-bridge-request-strategies.md#indentation-that-belongs-to-the-region).
+rules for the node names of each language. Code that the formatter was told to
+ignore reads like code that it indented, so the layout of the code around it
+tells the two apart. Where nothing tells whether a string was left alone, or
+code behind a comment, the answer is refused: a block left as it was is better
+than a broken one, or one that moves on each run. The specification has
+[the rules](../specs/language-server-bridge-request-strategies.md#indentation-that-belongs-to-the-region).
 
 ## Consequences
 
@@ -44,6 +49,11 @@ part of answering the request. Users see only a block that stays unformatted, so
 a refusal has to name its reason in the log. Giving indentation back covers
 formatting only. Other edits can still add a line at column 0 and end such a
 block.
+
+Ordinary code behind a comment can be refused as well, which its author can
+avoid by indenting it once by hand. Ignored code can still move on each format
+where neither the layout beside it nor a comment right ahead of it tells, as
+when an attribute says to ignore it.
 
 ## Considered Options
 
@@ -60,6 +70,12 @@ and all positions are about the client's.
 Refusing every answer with a line that may have been left alone would need no
 grammar. It would leave most nested code unformatted, because such a line looks
 like code that the formatter indented to its old column.
+
+Ignored code could also be found by a list of the comments that formatters know.
+The layout needs no such list, and also finds code that was left alone for any
+other reason. Refusing code that nothing can be compared with even without a
+comment would be stricter, but would leave most code unformatted that was not
+indented before.
 
 ## More Information
 
