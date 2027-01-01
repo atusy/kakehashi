@@ -76,6 +76,11 @@ whole text, so a stale one could land in indentation that the server never saw.
 Judge this where an answer is chosen, not as each reply arrives. Otherwise a
 server ranked lower could win against the configured order.
 
+Check a completion snippet as its expansion, and offer it only in a form that
+every editor expands alike: one line, no tab, plain tabstops and placeholders. An
+editor inserts the expansion, not the snippet's source, and editors differ on the
+rest of the syntax. Send a snippet that is only literal text as plain text.
+
 What a method does about a host that is still settling follows how often editors
 ask. They ask for completions and inlay hints again as the user types, so those
 give up at once. The other methods may be asked only once per action, so they
@@ -102,11 +107,11 @@ language prepares every injection it can unless `priorities` restrict it.
 
 Dropping edits rather than misplacing them costs availability. While the user
 types, completions can be absent and inlay hints can lack their edits until the
-editor asks again. Snippets are offered only as literal text, because the text an
-editor expands is not the text that was checked. Edits that a server defers to
-`completionItem/resolve`, such as automatic imports, are lost. A code action
-resolves only while its server still holds the text it was listed on. A document
-with gaps gets no edits at all.
+editor asks again. Snippets with tabstops that break a line or hold a tab, and
+those with choices or variables, are lost, whatever the editor declares. Edits
+that a server defers to `completionItem/resolve`, such as automatic imports, are
+lost. A code action resolves only while its server still holds the text it was
+listed on. A document with gaps gets no edits at all.
 
 Some regions cannot be formatted through their peer: one it dedented unevenly,
 and a large one whose rewrite exceeds the work allowed. The usual dedent rules are
@@ -185,6 +190,15 @@ Applying the whole edit and comparing the result with the prepared document once
 would treat it like a formatter's answer. But this loses what the edits state.
 When one of two alike lines is deleted, the comparison can pick the other. The
 same test gave 2 wrong results on evenly dedented documents.
+
+### Snippets breaking lines for an editor declaring it inserts as is
+
+A multi-line snippet could regain the removed indentation on its lines and go to
+an editor that declares `insertTextModeSupport` with `asIs`. But the declaration
+does not reach the snippet engine. mini.completion declares it, yet expands
+through engines that indent the later lines by the cursor line anyway, so the
+indentation would be doubled. No declaration tells which editors keep a snippet
+as is.
 
 ### The downstream server prepares its own documents
 
