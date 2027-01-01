@@ -83,6 +83,11 @@ every editor expands alike: one line, no tab, plain tabstops and placeholders. A
 editor inserts the expansion, not the snippet's source, and editors differ on the
 rest of the syntax. Send a snippet that is only literal text as plain text.
 
+Take the edits that a completion item's resolve adds, such as an automatic import,
+only if the host and the server's text are the ones the item was listed on. Such
+edits are applied beside a main edit that already went out, so the two must fit
+together in one text that the map describes.
+
 Judge every method's answer by one rule, and at once. Its edits are kept exactly
 while the host is the revision that the request read and the peer has not failed
 since. They were mapped into that revision, so nothing else can misplace them,
@@ -112,10 +117,16 @@ language prepares every injection it can unless `priorities` restrict it.
 Dropping edits rather than misplacing them costs availability. While the user
 types, completions can be absent and inlay hints can lack their edits until the
 editor asks again. Snippets with tabstops that break a line or hold a tab, and
-those with choices or variables, are lost, whatever the editor declares. Edits
-that a server defers to `completionItem/resolve`, such as automatic imports, are
-lost. A code action resolves only while its server still holds the text it was
-listed on. A document with gaps gets no edits at all.
+those with choices or variables, are lost, whatever the editor declares. A code
+action resolves only while its server still holds the text it was listed on. A
+document with gaps gets no edits at all.
+
+Automatic imports that a server defers to `completionItem/resolve` arrive only if
+the editor resolves an item before the user types on. Editors that resolve the
+highlighted item get them for a list just shown. Those that resolve after
+inserting the accepted item, such as Neovim's built-in completion, never do.
+Lifting this would take a way to tell which positions of a deferred edit survive
+the typing.
 
 A region that its peer dedented unevenly cannot be formatted through it, since
 the content has no single indentation to regain. The usual dedent rules are even,
