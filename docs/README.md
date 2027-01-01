@@ -951,7 +951,7 @@ Embedded code is not always valid as written: a Nix indented string's
 content is indented by the host, and its `${…}` interpolations leave holes.
 A language server can rewrite each virtual document before the downstream
 servers see it, via `kakehashi/virtualDocument/prepare`
-(see [virtual-document-prepare-protocol](architecture-decisions/virtual-document-prepare-protocol.md)), when it advertises
+(see [the prepare protocol specification](specs/virtual-document-prepare-protocol.md)), when it advertises
 `experimental.kakehashi.virtualDocumentPrepare`. The feature requires
 `KAKEHASHI_EXPERIMENTAL=true`.
 
