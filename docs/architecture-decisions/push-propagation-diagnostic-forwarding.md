@@ -39,3 +39,4 @@ See the [specification](../specs/push-propagation-diagnostic-forwarding.md).
 - [downstream-diagnostic-refresh-handling](downstream-diagnostic-refresh-handling.md)
 - [cross-layer-aggregation](cross-layer-aggregation.md)
 - [ls-bridge-message-ordering](ls-bridge-message-ordering.md)
+- [Host Diagnostic Routing](host-diagnostic-routing.md) proposes how to identify the servers that can contribute host pushes.
