@@ -368,11 +368,12 @@ list item keep the block's line prefix, as in formatting, whether they come
 with the hint or from `inlayHint/resolve`. A hint whose accept-time text edits
 would still corrupt the host document around the embedded block is served
 without them (the edits drop as one atomic set).
-Label-part commands are re-keyed so `workspace/executeCommand` routes them back to the producing server (the re-keyed names are not
-registered, so a client that only dispatches registered command ids shows the
-part without running its command, as for bridged code actions), and a label
-part whose location points into another embedded block keeps its text but
-loses the location.
+Label-part commands are re-keyed so `workspace/executeCommand` routes them back
+to the producing server. A client that only runs registered commands needs
+dynamic registration and a command advertised by that server at startup
+(see [command registration](specs/execute-command-routing-token.md#registration)).
+A label part whose location points into another embedded block keeps its text
+but loses the location.
 Lazy hints can be completed through `inlayHint/resolve`; the
 request returns to the exact downstream process that produced the hint. A hint
 remains unresolved after any host-content revision (including same-size edits),
@@ -556,8 +557,8 @@ connections, not directly on the editor-facing service.
 Every configured server can send any non-lifecycle request to every other
 running server through this API, with the same authority kakehashi itself has
 over those processes. Configure only servers you trust. See
-[bridge-peer-protocol](architecture-decisions/bridge-peer-protocol.md) for the
-complete wire and error contract.
+[the peer protocol specification](specs/bridge-peer-protocol.md) for the wire
+format and errors.
 
 ---
 

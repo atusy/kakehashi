@@ -2,6 +2,9 @@
 
 kakehashi is a Language Server Protocol (LSP) server that uses Tree-sitter for fast, accurate parsing. It provides semantic highlighting and selection ranges for any language with a Tree-sitter grammar, and can bridge embedded regions to language-specific LSP servers for richer editor features.
 
+See [behavior and protocols](specs/README.md) for details beyond this guide,
+and [architecture decisions](architecture-decisions/) for the design rationale.
+
 ## Features
 
 ### Semantic Tokens (Syntax Highlighting)
