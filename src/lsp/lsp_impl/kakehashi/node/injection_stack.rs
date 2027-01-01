@@ -1249,6 +1249,26 @@ mod tests {
             }
         }
 
+        // Not the installed query: it is fetched from nvim-treesitter, which
+        // decides on its own whether `html_block` is combined.
+        let md_language = coordinator
+            .language_registry_for_parallel()
+            .get("markdown")
+            .expect("markdown language must be loaded");
+        let query = tree_sitter::Query::new(
+            &md_language,
+            r#"
+            ((html_block) @injection.content
+              (#set! injection.language "html")
+              (#set! injection.combined)
+              (#set! injection.include-children))
+            "#,
+        )
+        .expect("valid combined html_block injection query");
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), std::sync::Arc::new(query));
+
         // CommonMark splits the opening and closing tags at blank lines into
         // separate html_block captures. `injection.combined` keeps the HTML
         // parser state shared across both blocks.
@@ -1268,6 +1288,12 @@ mod tests {
         assert_eq!(html_ranges.len(), 2);
         assert!(text[html_ranges[0].start_byte..html_ranges[0].end_byte].starts_with("<div>"));
         assert!(text[html_ranges[1].start_byte..html_ranges[1].end_byte].starts_with("</div>"));
+        assert!(
+            html_ranges
+                .iter()
+                .all(|r| !text[r.start_byte..r.end_byte].contains("prose")),
+            "the prose between the blocks stays out of the HTML layer"
+        );
     }
 
     #[test]
