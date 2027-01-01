@@ -36,6 +36,8 @@ pub(crate) struct BridgeInjection {
     pub(crate) region_id: String,
     /// The text content of the bridge virtual document
     pub(crate) content: String,
+    /// What a peer was asked about it, if one prepares its text for the others.
+    pub(crate) question: Option<Arc<super::Question>>,
 }
 
 /// One server's share of an eager-open batch: its spawn config plus the
@@ -398,6 +400,78 @@ impl BridgeCoordinator {
     /// their own reference to the pool (e.g., diagnostic fan-out).
     pub(crate) fn pool_arc(&self) -> Arc<LanguageServerPool> {
         Arc::clone(&self.pool)
+    }
+
+    /// See [`LanguageServerPool::ask_to_prepare`]. `languages` is the generation
+    /// from before the block was read from the snapshot of that version. The peer
+    /// is the first server named for [`VIRTUAL_DOCUMENT_PREPARE_METHOD`] that
+    /// serves the language.
+    ///
+    /// [`VIRTUAL_DOCUMENT_PREPARE_METHOD`]: crate::config::settings::VIRTUAL_DOCUMENT_PREPARE_METHOD
+    pub(crate) fn ask_to_prepare(
+        &self,
+        settings: &crate::lsp::settings_manager::SettingsSnapshot,
+        block: &super::Block<'_>,
+        incarnation: u64,
+        content_version: u64,
+        languages: u64,
+    ) -> Option<Arc<super::Question>> {
+        if !(cfg!(test) || crate::experimental::enabled()) {
+            return None;
+        }
+        let peer = if block.gaps.is_empty() {
+            super::Peer::Nobody
+        } else {
+            self.peer_that_prepares(&settings.settings, block.host_language, block.language)
+        };
+        let stamp = super::Stamp {
+            incarnation,
+            content_version,
+            settings: settings.generation,
+            languages,
+        };
+        self.pool.ask_to_prepare(block, &peer, stamp)
+    }
+
+    fn peer_that_prepares(
+        &self,
+        settings: &Arc<WorkspaceSettings>,
+        host_language: &str,
+        language: &str,
+    ) -> super::Peer {
+        let named = settings
+            .resolve_host_language_settings(host_language)
+            .filter(|host| host.is_language_bridgeable(language))
+            .and_then(|host| host.bridge.as_ref())
+            .and_then(|bridge| {
+                resolve_with_wildcard(
+                    bridge,
+                    language,
+                    crate::config::merge_bridge_language_configs,
+                )
+            })
+            .map(|bridge| bridge.prepare_peers())
+            .unwrap_or_default();
+        if named.is_empty() {
+            return super::Peer::Nobody;
+        }
+        let serving = self.cached_configs_for_injection_language(settings, host_language, language);
+        let mut missing = None;
+        for name in named {
+            if let Some(server) = serving.iter().find(|server| server.server_name == name) {
+                return super::Peer::Server(server.clone());
+            }
+            let servers = &settings.language_servers;
+            let was_meant = !servers.contains_key(&name)
+                || !crate::config::is_server_spawnable(servers, &name)
+                    && resolve_with_wildcard(servers, &name, merge_bridge_server_configs)
+                        .is_some_and(|config| config.handles_language(language));
+            if was_meant {
+                missing.get_or_insert(name);
+            }
+        }
+        // The others serve other languages, so nobody was meant for this one.
+        missing.map_or(super::Peer::Nobody, super::Peer::Missing)
     }
 
     /// `server_name`'s resolved config under `settings`, when that server could
@@ -2822,6 +2896,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: "region-0".to_string(),
                 content: "print(1)\n".to_string(),
+                question: None,
             }]
         };
         // Decide routing up front, so no candidate server is asked (the
@@ -2886,6 +2961,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: "region-0".to_string(),
                 content: "print(1)\n".to_string(),
+                question: None,
             }]
         };
         let key = ConnectionKey::new("test-server", None);
@@ -3444,6 +3520,7 @@ mod tests {
             language: "python".to_string(),
             region_id: "region-0".to_string(),
             content: "import os\n".to_string(),
+            question: None,
         }];
 
         for (name, cmd) in [("ruff", "ruff"), ("pyright", "pyright")] {
@@ -3508,6 +3585,7 @@ mod tests {
             language: "python".to_string(),
             region_id: "region-0".to_string(),
             content: "import os\n".to_string(),
+            question: None,
         }];
 
         // `python` bridges to "ruff", not "other-server" → no match → no-op.
@@ -3546,6 +3624,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: "region-0".to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         };
         let virtual_uri = crate::lsp::bridge::protocol::VirtualDocumentUri::new(
             &host_uri_lsp,
@@ -3929,6 +4008,7 @@ mod tests {
             language: language.to_string(),
             region_id: region_id.to_string(),
             content: String::new(),
+            question: None,
         }
     }
 
@@ -4758,6 +4838,48 @@ mod tests {
         // Should not panic
         coordinator.abort_all_eager_open();
         assert!(coordinator.eager_open_tasks.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::nobody_named(&[], "bash", "nobody")]
+    #[case::the_first_that_serves_the_language(&["python-only", "all", "bash"], "bash", "all")]
+    #[case::only_others_languages(&["python-only"], "bash", "nobody")]
+    #[case::a_misspelt_name(&["al"], "bash", "al is missing")]
+    #[case::a_misspelt_name_before_a_good_one(&["al", "all"], "bash", "all")]
+    #[case::a_disabled_server(&["off"], "bash", "off is missing")]
+    #[case::a_disabled_server_of_another_language(&["off"], "python", "nobody")]
+    #[case::a_language_that_is_not_bridged(&["al"], "lua", "nobody")]
+    fn the_peer_is_the_first_named_server_of_the_language(
+        #[case] priorities: &[&str],
+        #[case] language: &str,
+        #[case] expected: &str,
+    ) {
+        let settings: crate::config::RawWorkspaceSettings =
+            serde_json::from_value(serde_json::json!({
+                "languageServers": {
+                    "python-only": { "cmd": ["x"], "languages": ["python"] },
+                    "all": { "cmd": ["x"], "languages": ["*"] },
+                    "bash": { "cmd": ["x"], "languages": ["bash"] },
+                    "off": { "cmd": ["x"], "languages": ["bash"], "enabled": false }
+                },
+                "languages": { "nix": { "bridge": {
+                    "_": { "aggregation": {
+                        "kakehashi/virtualDocument/prepare": { "priorities": priorities }
+                    } },
+                    "lua": { "enabled": false }
+                } } }
+            }))
+            .unwrap();
+        let settings = Arc::new(
+            WorkspaceSettings::try_from_settings(&settings, None, |_| None)
+                .expect("settings expand"),
+        );
+        let peer = match BridgeCoordinator::new().peer_that_prepares(&settings, "nix", language) {
+            crate::lsp::bridge::Peer::Nobody => "nobody".to_string(),
+            crate::lsp::bridge::Peer::Missing(name) => format!("{name} is missing"),
+            crate::lsp::bridge::Peer::Server(server) => server.server_name,
+        };
+        assert_eq!(peer, expected);
     }
 
     #[test]

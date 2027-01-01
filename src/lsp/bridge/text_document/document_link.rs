@@ -202,7 +202,10 @@ impl LanguageServerPool {
             upstream_request_id,
             build_document_link_request,
             |response, ctx| {
-                let text_stamp = block_text_stamp(virtual_content);
+                // A peer's text can be equal to a later one of the block itself.
+                let answer = virtual_content.answer();
+                let is_the_block = answer.is_none_or(|answer| answer.changes_nothing());
+                let text_stamp = is_the_block.then(|| block_text_stamp(virtual_content));
                 transform_document_link_response_to_host(
                     response,
                     ctx.offset,
@@ -216,7 +219,7 @@ impl LanguageServerPool {
                         connection_generation: Some(connection_generation),
                         connection_key: Some(&connection_key),
                         offset: ctx.offset,
-                        text_stamp: Some(&text_stamp),
+                        text_stamp: text_stamp.as_deref(),
                         host_layer: false,
                     },
                 )

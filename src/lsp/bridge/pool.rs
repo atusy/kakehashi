@@ -22,6 +22,7 @@ mod handshake;
 mod liveness_timeout;
 mod message_sender;
 mod pending_reopen;
+mod sent_answers;
 mod shutdown;
 mod shutdown_timeout;
 #[cfg(test)]
@@ -48,7 +49,9 @@ pub(crate) struct CrashedConnection {
     pub(crate) uptime: Duration,
 }
 pub(crate) use crash_recovery::{RecoveryDecision, Reservation};
-pub(in crate::lsp::bridge) use document_tracker::{DocumentTracker, content_fingerprint};
+pub(in crate::lsp::bridge) use document_tracker::{
+    BlockText, DocumentTracker, content_fingerprint,
+};
 pub(crate) use document_tracker::{OpenedVirtualDoc, SentContent, VirtualUriObserver};
 pub(crate) use dynamic_capability_registry::DynamicCapabilityRegistry;
 pub(crate) use execute::{NavigationAnswer, SendReceipt};
@@ -203,6 +206,7 @@ use super::actor::{
     UpstreamNotification, UpstreamRequest, spawn_reader_task_for_server,
 };
 use super::connection::AsyncBridgeConnection;
+use super::prepare::{Admission, Question, Slots, admit};
 use super::request_text::RequestText;
 
 /// Upstream request ID carrying both numeric and string variants, since LSP
@@ -386,6 +390,22 @@ pub(crate) struct HostVirtualContents {
     /// Explicit aliases keep their existing canonical request behavior.
     promoted_language: Option<HostLanguageAdmission>,
     contents: DashMap<String, DashMap<String, Arc<str>>>,
+    /// The blocks a peer prepares, by region.
+    prepare_slots: std::sync::Mutex<Slots>,
+}
+
+impl HostVirtualContents {
+    pub(in crate::lsp::bridge) fn slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.prepare_slots
+            .lock()
+            .recover_poison("HostVirtualContents::slots")
+    }
+
+    pub(in crate::lsp::bridge) fn forget_content(&self, language: &str, region_id: &str) {
+        if let Some(regions) = self.contents.get(language) {
+            regions.remove(region_id);
+        }
+    }
 }
 
 pub(crate) struct HostLanguageAdmission {
@@ -454,7 +474,7 @@ pub struct LanguageServerPool {
     #[cfg(test)]
     after_resolve: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Weak directory exposed to downstream `kakehashi/bridge/peer*` requests.
-    peer_directory: Arc<super::peer::PeerDirectory>,
+    pub(super) peer_directory: Arc<super::peer::PeerDirectory>,
     /// Gate that rejects **new** connection spawns once shutdown has begun.
     ///
     /// `shutdown_all` snapshots the live connections and tears them down, but a
@@ -474,6 +494,12 @@ pub struct LanguageServerPool {
     shutting_down: AtomicBool,
     /// Document tracking for virtual documents (versions, host mappings, opened state)
     document_tracker: Arc<DocumentTracker>,
+    /// How many blocks wait for their peer before their servers are sent them.
+    pub(super) prepared_blocks_underway: Arc<tokio::sync::watch::Sender<usize>>,
+    /// Whether a peer was ever asked about a block.
+    pub(super) has_prepare_slots: AtomicBool,
+    /// The warnings about blocks that a peer could not prepare.
+    pub(super) reported_prepare_failures: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Serializes didOpen enqueue/promotion, rollback, and didClose per exact
     /// downstream document so wire order matches tracker state transitions.
     open_transition_locks: Arc<OpenTransitionLocks>,
@@ -648,6 +674,9 @@ impl LanguageServerPool {
             )),
             shutting_down: AtomicBool::new(false),
             document_tracker,
+            prepared_blocks_underway: Arc::default(),
+            has_prepare_slots: AtomicBool::new(false),
+            reported_prepare_failures: std::sync::Mutex::default(),
             open_transition_locks: Arc::new(DashMap::new()),
             host_lifecycle_locks: DashMap::new(),
             latest_virtual_contents: DashMap::new(),
@@ -2057,6 +2086,14 @@ impl LanguageServerPool {
             .get_all_connections_for_virtual_uri(virtual_uri)
     }
 
+    /// Whether the document is open, or claimed by an open. One that gives up
+    /// takes its claim back.
+    pub(super) async fn is_opening_or_opened(&self, doc: &OpenedVirtualDoc) -> bool {
+        let tracker = &self.document_tracker;
+        let version = tracker.document_version(&doc.virtual_uri, &doc.connection_key);
+        version.await.is_some()
+    }
+
     pub(super) async fn connections_opening_or_opened(
         &self,
         virtual_uri: &VirtualDocumentUri,
@@ -2785,28 +2822,36 @@ impl LanguageServerPool {
     async fn bring_open_document_to_request_text<S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
+        host_uri: &Url,
         virtual_uri: &VirtualDocumentUri,
         text: &RequestText,
         connection_key: &ConnectionKey,
         connection_generation: u64,
     ) -> io::Result<()> {
-        if self
-            .last_sent(
-                &virtual_uri.to_uri_string(),
-                connection_key,
-                connection_generation,
-            )
-            .is_some_and(|sent| sent.is_request_text(text))
-        {
-            return Ok(());
-        }
-        if text.is_superseded() {
-            return Err(superseded_request_text(virtual_uri, connection_key));
+        let uri = virtual_uri.to_uri_string();
+        let holds = || {
+            self.last_sent(&uri, connection_key, connection_generation)
+                .is_some_and(|sent| sent.is_request_text(text))
+        };
+        let slot = self.prepare_slot(host_uri, virtual_uri);
+        match admit(
+            slot.as_ref(),
+            text.question(),
+            holds(),
+            text.is_superseded(),
+        ) {
+            Admission::Held => return Ok(()),
+            Admission::Refuse => return Err(superseded_request_text(virtual_uri, connection_key)),
+            Admission::Send => {}
         }
         if !self
             .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
             .await?
         {
+            // Only its answer was another one, and the record has that now.
+            if holds() {
+                return Ok(());
+            }
             // A close takes a document off the index before it waits for the
             // transition. The recorded text then no longer counts as held,
             // yet there is nothing new to send.
@@ -2826,13 +2871,14 @@ impl LanguageServerPool {
     /// fingerprint, allowing a failed enqueue to be retried. Returns whether a
     /// `didChange` was sent; it is not when `content` is already recorded as
     /// sent, or when the document is not tracked for this connection.
-    async fn sync_open_document_from_snapshot<S: message_sender::MessageSender>(
+    async fn sync_open_document_from_snapshot<'a, S: message_sender::MessageSender>(
         &self,
         sender: &mut S,
         virtual_uri: &VirtualDocumentUri,
-        content: &str,
+        content: impl Into<BlockText<'a>>,
         connection_key: &ConnectionKey,
     ) -> io::Result<bool> {
+        let content = content.into();
         let uri = virtual_uri
             .to_uri_string()
             .parse()
@@ -2848,15 +2894,32 @@ impl LanguageServerPool {
             content_changes: vec![TextDocumentContentChangeEvent {
                 range: None,
                 range_length: None,
-                text: content.to_owned(),
+                text: content.text().to_owned(),
             }],
         };
-        sender
+        let sent = sender
             .send_notification(JsonRpcNotification::new("textDocument/didChange", params))
-            .await?;
+            .await;
+        if let Err(error) = sent {
+            self.take_back_unsent_version(virtual_uri, connection_key, version);
+            return Err(error);
+        }
         self.record_sent_content_fingerprint(virtual_uri, connection_key, content, version)
             .await;
         Ok(true)
+    }
+
+    /// Whether the text that comes from `question` may be sent, or the block as
+    /// it is if there is none, to a server that does not hold it. Asked with the
+    /// document's transition held.
+    pub(super) fn may_send(
+        &self,
+        host_uri: &Url,
+        virtual_uri: &VirtualDocumentUri,
+        question: Option<&Arc<Question>>,
+    ) -> bool {
+        let slot = self.prepare_slot(host_uri, virtual_uri);
+        admit(slot.as_ref(), question, false, false) == Admission::Send
     }
 
     /// The text of a block that a forward pass last resolved, whether or not
@@ -2915,12 +2978,18 @@ impl LanguageServerPool {
                     VirtualOpenContent::Request(text) => {
                         self.bring_open_document_to_request_text(
                             sender,
+                            host_uri,
                             virtual_uri,
                             text,
                             connection_key,
                             connection_generation,
                         )
                         .await
+                    }
+                    VirtualOpenContent::Snapshot(_)
+                        if !self.may_send(host_uri, virtual_uri, None) =>
+                    {
+                        Err(superseded_request_text(virtual_uri, connection_key))
                     }
                     VirtualOpenContent::Snapshot(text) => self
                         .sync_open_document_from_snapshot(sender, virtual_uri, text, connection_key)
@@ -2984,12 +3053,21 @@ impl LanguageServerPool {
         // text and then looks for connections that have the document open or
         // claimed. Reading first would leave a gap in which the pass finds no
         // claim to follow up on and this opens the document with the old text.
-        let refused = match content {
-            VirtualOpenContent::Request(text) if text.is_superseded() => self
-                .latest_virtual_content(host_uri, virtual_uri)
-                .is_some_and(|latest| *latest != **text),
-            _ => false,
+        // The same goes for the slot of a prepared block, which has no text in
+        // that cache.
+        let request_text = match content {
+            VirtualOpenContent::Request(text) => Some(text),
+            _ => None,
         };
+        let question = request_text.and_then(RequestText::question);
+        let answer = request_text.and_then(RequestText::answer);
+        let mut refused = !self.may_send(host_uri, virtual_uri, question)
+            || request_text.is_some_and(|text| {
+                text.is_superseded()
+                    && self
+                        .latest_virtual_content(host_uri, virtual_uri)
+                        .is_some_and(|latest| *latest != **text)
+            });
         if !refused {
             // Register host_to_virtual BEFORE send so that close_host_document
             // can find this document even if the task is aborted after send.
@@ -3000,6 +3078,9 @@ impl LanguageServerPool {
             self.document_tracker
                 .register_pending_document(host_uri, virtual_uri, connection_key)
                 .await;
+            // A peer's failure closes only what is registered. If it came
+            // before that, nobody would close what is opened now.
+            refused = !self.may_send(host_uri, virtual_uri, question);
         }
         // A deferred open refreshes from that cache as close to enqueue as
         // possible. A revision-guarded repair and a request made for the
@@ -3016,6 +3097,12 @@ impl LanguageServerPool {
         let sent = if refused {
             Err(superseded_request_text(virtual_uri, connection_key))
         } else {
+            self.document_tracker.record_answer_to_open(
+                virtual_uri,
+                connection_key,
+                version,
+                answer,
+            );
             sender
                 .send_notification(build_didopen_notification(
                     virtual_uri,
@@ -3025,6 +3112,9 @@ impl LanguageServerPool {
                 .await
         };
         if let Err(e) = sent {
+            if !refused {
+                self.take_back_unsent_version(virtual_uri, connection_key, version);
+            }
             self.document_tracker
                 .rollback_open_claim_if(host_uri, virtual_uri, connection_key, &claim)
                 .await;
@@ -3047,6 +3137,7 @@ impl LanguageServerPool {
         let promotion_claim = Arc::clone(&claim);
         let transition_locks = Arc::clone(&self.open_transition_locks);
         let opened_content = virtual_content.to_owned();
+        let opened_answer = answer.cloned();
         let promotion = tokio::spawn(async move {
             let promoted = queued
                 && tracker
@@ -3073,7 +3164,7 @@ impl LanguageServerPool {
                 tracker.record_opened_content(
                     &promotion_virtual_uri,
                     &promotion_connection_key,
-                    &opened_content,
+                    BlockText::of(&opened_content, opened_answer.as_ref()),
                     version,
                     connection_generation,
                 );
@@ -3180,6 +3271,13 @@ impl LanguageServerPool {
             })
     }
 
+    pub(in crate::lsp::bridge) fn host_virtual_contents(
+        &self,
+        host_uri: &Url,
+    ) -> Option<dashmap::mapref::one::Ref<'_, Url, HostVirtualContents>> {
+        self.latest_virtual_contents.get(host_uri)
+    }
+
     pub(crate) fn current_host_incarnation(&self, host_uri: &Url) -> Option<u64> {
         self.latest_virtual_contents
             .get(host_uri)
@@ -3216,6 +3314,7 @@ impl LanguageServerPool {
                 incarnation,
                 promoted_language: None,
                 contents: DashMap::new(),
+                prepare_slots: std::sync::Mutex::default(),
             },
         );
     }
@@ -3246,6 +3345,8 @@ impl LanguageServerPool {
                 regions.retain(|region_id, _| !invalidated.contains(region_id));
                 !regions.is_empty()
             });
+            host.slots()
+                .retain(|region_id| !invalidated.contains(region_id));
         }
     }
 
@@ -3262,6 +3363,8 @@ impl LanguageServerPool {
                 regions.retain(|region_id, _| live_regions.contains(region_id.as_str()));
                 !regions.is_empty()
             });
+            host.slots()
+                .retain(|region_id| live_regions.contains(region_id));
         }
     }
 
@@ -3309,11 +3412,11 @@ impl LanguageServerPool {
     /// (content unchanged, or the doc isn't registered for this connection). The
     /// content guard keeps a position-only host edit from re-analyzing every region
     /// (#422). Delegates to [`DocumentTracker::increment_version_if_content_changed`].
-    pub(super) async fn increment_version_if_content_changed(
+    pub(super) async fn increment_version_if_content_changed<'a>(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
+        content: impl Into<BlockText<'a>>,
     ) -> Option<i32> {
         self.document_tracker
             .increment_version_if_content_changed(virtual_uri, connection_key, content)
@@ -3343,14 +3446,25 @@ impl LanguageServerPool {
         )
     }
 
-    /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a
-    /// confirmed-enqueued didChange (#422). Delegates to
-    /// [`DocumentTracker::record_sent_content_fingerprint`].
-    pub(super) async fn record_sent_content_fingerprint(
+    /// See [`DocumentTracker::take_back_unsent_version`].
+    pub(super) fn take_back_unsent_version(
         &self,
         virtual_uri: &VirtualDocumentUri,
         connection_key: &ConnectionKey,
-        content: &str,
+        version: i32,
+    ) {
+        self.document_tracker
+            .take_back_unsent_version(virtual_uri, connection_key, version);
+    }
+
+    /// Record `content`'s fingerprint and `version` as sent to this connection — call only after a
+    /// confirmed-enqueued didChange (#422). Delegates to
+    /// [`DocumentTracker::record_sent_content_fingerprint`].
+    pub(super) async fn record_sent_content_fingerprint<'a>(
+        &self,
+        virtual_uri: &VirtualDocumentUri,
+        connection_key: &ConnectionKey,
+        content: impl Into<BlockText<'a>>,
         version: i32,
     ) {
         self.document_tracker
@@ -8665,6 +8779,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: TEST_ULID_LUA_0.to_string(),
             content: "local x = 42".to_string(),
+            question: None,
         }];
 
         let start = Instant::now();
@@ -8758,6 +8873,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: TEST_ULID_LUA_0.to_string(),
                 content: "print('current')".to_string(),
+                question: None,
             }],
         )
         .await;
@@ -8796,6 +8912,7 @@ mod tests {
                 language: "lua".into(),
                 region_id: TEST_ULID_LUA_0.into(),
                 content: "print('previous')".into(),
+                question: None,
             }],
         )
         .await;
@@ -9107,6 +9224,7 @@ mod tests {
             .pool
             .bring_open_document_to_request_text(
                 &mut rule.sender,
+                &rule.host_uri,
                 &rule.virtual_uri,
                 &RequestText::new("A".to_owned(), CancelToken::default()),
                 &rule.key,
@@ -9157,6 +9275,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('old lifetime')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -9204,6 +9323,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: TEST_ULID_LUA_0.to_string(),
                     content: "print('old lifetime')".to_string(),
+                    question: None,
                 }],
             )
             .await;
@@ -9227,6 +9347,7 @@ mod tests {
                 language: "lua".to_string(),
                 region_id: TEST_ULID_LUA_0.to_string(),
                 content: "print('cached')".to_string(),
+                question: None,
             }],
         )
         .await;
@@ -11992,6 +12113,7 @@ mod tests {
                         language: "lua".to_string(),
                         region_id: TEST_ULID_LUA_0.to_string(),
                         content: "print('new')".to_string(),
+                        question: None,
                     }],
                 )
                 .await;
@@ -12247,6 +12369,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: TEST_ULID_LUA_0.to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         }];
         pool.open_host_incarnation(&host_uri, 1).await;
         pool.forward_didchange_to_opened_docs(&host_uri, 1, &injections)
@@ -12319,6 +12442,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: TEST_ULID_LUA_0.to_string(),
             content: "print('hello')".to_string(),
+            question: None,
         }];
         pool.open_host_incarnation(&host_uri, 1).await;
         pool.forward_didchange_to_opened_docs(&host_uri, 1, &injections)

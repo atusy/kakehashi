@@ -902,3 +902,49 @@ fn e2e_excludes_filters_directory_walk() {
         "--excludes pattern skips matching paths"
     );
 }
+
+#[test]
+fn e2e_format_leaves_a_block_with_a_gap_alone_though_a_peer_prepares_it() {
+    // The other one shows that the server is there and formats. Scripts of phases
+    // would all be one block.
+    let nix = "{\n  buildPhase = ''\n    echo ${a} b\n  '';\n  \
+               x = /* bash */ ''\n    echo c\n  '';\n}\n";
+    let formatted = nix.replace("echo c", "ECHO C");
+    for strategy in ["preferred", "concatenated"] {
+        let ws = workspace_with(&[("default.nix", nix)]);
+        std::fs::write(
+            ws.path().join("kakehashi.toml"),
+            format!(
+                r#"autoInstall = false
+
+[languages.nix.bridge.bash.aggregation."kakehashi/virtualDocument/prepare"]
+priorities = ["peer"]
+
+[languages.nix.bridge.bash.aggregation."textDocument/formatting"]
+priorities = ["mock-upper"]
+strategy = "{strategy}"
+
+[languageServers.peer]
+cmd = ['{bin}', 'prepare-peer']
+languages = ["bash"]
+
+[languageServers.mock-upper]
+cmd = ['{bin}', 'upper']
+languages = ["bash"]
+"#,
+                bin = env!("CARGO_BIN_EXE_mock-lsp-formatter")
+            ),
+        )
+        .expect("write config");
+        let output = Command::new(env!("CARGO_BIN_EXE_kakehashi"))
+            .args(["format", "--config-file", "kakehashi.toml", "default.nix"])
+            .current_dir(ws.path())
+            .env("KAKEHASHI_DATA_DIR", data_dir())
+            .env("KAKEHASHI_EXPERIMENTAL", "true")
+            .output()
+            .expect("spawn kakehashi format");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{strategy}: {stderr}");
+        assert_eq!(read(ws.path(), "default.nix"), formatted, "{strategy}");
+    }
+}

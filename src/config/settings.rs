@@ -38,6 +38,12 @@ pub(crate) const LANGUAGES_WILDCARD: &str = "*";
 /// [`crate::config::merge::resolve_aggregation_for_method`].
 pub(crate) const BRIDGE_ROUTING_METHOD: &str = "kakehashi/bridge/routing";
 
+/// The request that asks a peer how other servers are to see a block
+/// (virtual-document-prepare-protocol). The peer is the first server its
+/// `priorities` name that serves the block's language. It inherits nothing from the `"_"` method wildcard either: servers
+/// are listed there to answer the editor.
+pub(crate) const VIRTUAL_DOCUMENT_PREPARE_METHOD: &str = "kakehashi/virtualDocument/prepare";
+
 /// The resolved default for an absent `priorities`: `["*"]`, i.e. fan out to
 /// every configured server with no ranking (first-win).
 fn default_priorities() -> Vec<String> {
@@ -126,6 +132,8 @@ pub struct BridgeLanguageConfig {
     /// Omit to inherit from wildcard (defaults to true).
     pub enabled: Option<bool>,
     /// Per-method aggregation config. Key = LSP method name or "_" for default.
+    /// The first server under `kakehashi/virtualDocument/prepare` rewrites the
+    /// blocks before others see them (experimental).
     pub aggregation: Option<HashMap<String, AggregationConfig>>,
 }
 
@@ -305,6 +313,17 @@ impl BridgeLanguageConfig {
     /// [`crate::config::merge::resolve_aggregation_for_method`].
     fn resolve_aggregation_entry(&self, method: &str) -> Option<AggregationConfig> {
         crate::config::merge::resolve_aggregation_for_method(self.aggregation.as_ref()?, method)
+    }
+
+    /// The servers that may prepare the blocks of this language, in the order
+    /// written. Empty unless some are named.
+    pub(crate) fn prepare_peers(&self) -> Vec<String> {
+        self.resolve_aggregation_entry(VIRTUAL_DOCUMENT_PREPARE_METHOD)
+            .and_then(|entry| entry.priorities)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| name != PRIORITIES_WILDCARD)
+            .collect()
     }
 
     /// Resolve all aggregation settings for a specific LSP method in a single call.
@@ -3285,6 +3304,33 @@ kind = "locals""#;
                 .priorities,
             &["policy-server".to_string()],
         );
+    }
+
+    /// A server listed to answer the editor has not been asked to rewrite blocks,
+    /// and neither has every server there is.
+    #[rstest]
+    #[case::nothing(serde_json::json!({}), &[])]
+    #[case::method_wildcard(serde_json::json!({ "_": { "priorities": ["pyright"] } }), &[])]
+    #[case::no_priorities(serde_json::json!({ "kakehashi/virtualDocument/prepare": {} }), &[])]
+    #[case::any_server(
+        serde_json::json!({ "kakehashi/virtualDocument/prepare": { "priorities": ["*"] } }),
+        &[]
+    )]
+    #[case::named(
+        serde_json::json!({
+            "_": { "priorities": ["pyright"] },
+            "kakehashi/virtualDocument/prepare": { "priorities": ["tsudoi", "*", "other"] }
+        }),
+        &["tsudoi", "other"]
+    )]
+    fn only_named_servers_prepare_blocks(
+        #[case] aggregation: serde_json::Value,
+        #[case] expected: &[&str],
+    ) {
+        let bridge: BridgeLanguageConfig =
+            serde_json::from_value(serde_json::json!({ "aggregation": aggregation }))
+                .expect("a bridge entry");
+        assert_eq!(bridge.prepare_peers(), expected);
     }
 
     /// The exemption is on the method axis only: a routing entry written at

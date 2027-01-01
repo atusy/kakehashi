@@ -381,6 +381,8 @@ impl Kakehashi {
                 resolved: resolved.clone(),
                 host_text: snapshot.text_arc(),
                 superseded: snapshot.superseded(),
+                // Peers prepare only blocks with gaps, and those were left out.
+                question: None,
                 region_end: None,
                 configs,
                 upstream_request_id: upstream_request_id.clone(),
@@ -1752,6 +1754,7 @@ mod tests {
             virtual_content: String::new(),
             line_column_offsets: vec![0],
             contiguous: true,
+            gaps: Default::default(),
         }
     }
 

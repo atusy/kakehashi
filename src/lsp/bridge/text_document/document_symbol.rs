@@ -18,10 +18,12 @@ use tower_lsp_server::ls_types::{DocumentSymbol, NumberOrString, SymbolInformati
 use url::Url;
 
 use super::super::pool::{LanguageServerPool, UpstreamId};
-use super::super::protocol::translate_virtual_range_to_host;
 use super::super::protocol::{
     JsonRpcRequest, RegionOffset, RequestId, VirtualDocumentUri, WholeDocumentRequestParams,
     build_whole_document_request_with_progress, response_has_jsonrpc_error,
+};
+use super::super::protocol::{
+    translate_virtual_range_and_selection_to_host, translate_virtual_range_to_host,
 };
 
 impl LanguageServerPool {
@@ -225,8 +227,11 @@ fn transform_document_symbol_nested_response(
 ///
 /// Uses saturating_add to prevent overflow for large line numbers.
 fn transform_document_symbol_ranges(symbol: &mut DocumentSymbol, offset: &RegionOffset) {
-    translate_virtual_range_to_host(&mut symbol.range, offset);
-    translate_virtual_range_to_host(&mut symbol.selection_range, offset);
+    translate_virtual_range_and_selection_to_host(
+        &mut symbol.range,
+        &mut symbol.selection_range,
+        offset,
+    );
 
     if let Some(children) = &mut symbol.children {
         for child in children {

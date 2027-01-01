@@ -19,7 +19,7 @@ use tower_lsp_server::ls_types::NumberOrString;
 
 use crate::lsp::bridge::{
     ClientProgressAggregator, ClientProgressDeregisterGuard, ClientProgressRegistry,
-    LanguageServerPool, ResolvedServerConfig,
+    LanguageServerPool, Prepared, ResolvedServerConfig,
 };
 use crate::lsp::lsp_impl::bridge_context::DocumentRequestContext;
 use crate::lsp::request_id::CancelReceiver;
@@ -136,6 +136,46 @@ pub(crate) fn effective_priorities_from(
         .collect()
 }
 
+/// Wait for what the peer of the region makes of it, once for all servers.
+/// `Err` if there is no text to ask them about.
+async fn prepared_region<T>(
+    ctx: &DocumentRequestContext,
+    selected: &[ResolvedServerConfig],
+    cancel_rx: &mut Option<CancelReceiver>,
+) -> Result<Option<Prepared>, FanInResult<T>> {
+    let Some(question) = ctx.question.as_ref().filter(|_| !selected.is_empty()) else {
+        return Ok(None);
+    };
+    let cancelled = async {
+        if let Some(cancel) = cancel_rx.as_mut() {
+            if cancel.await.is_ok() {
+                return;
+            }
+            // A dropped sender cancels nothing, and the receiver must not be
+            // polled again.
+            *cancel_rx = None;
+        }
+        std::future::pending().await
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => Err(FanInResult::Cancelled),
+        prepared = question.prepared_in_time() => prepared.map(Some).map_err(|error| {
+            log::debug!(
+                target: "kakehashi::bridge::prepare",
+                "nothing to ask about region {} of {}: {error}",
+                ctx.resolved.region.region_id,
+                ctx.uri
+            );
+            // A block that its peer has refused has nothing to say, and no server
+            // failed on it. The refusal itself has been reported.
+            FanInResult::NoResult {
+                errors: usize::from(!question.has_failed()),
+            }
+        }),
+    }
+}
+
 /// Server-level aggregation entry point using the preferred strategy.
 ///
 /// Fans out one task per selected server and returns the highest-priority
@@ -146,7 +186,7 @@ pub(crate) async fn dispatch_preferred<T, F, Fut>(
     pool: Arc<LanguageServerPool>,
     f: F,
     is_nonempty: impl Fn(&T) -> bool,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
 ) -> FanInResult<T>
 where
     T: Send + 'static,
@@ -157,12 +197,16 @@ where
     // Compute the selected servers once and share it with both client-progress
     // setup and fan-out (avoids a second `select_servers` on the dispatch path).
     let selected = select_servers(&ctx.configs, &entries);
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
     // `setup_client_progress` bridges client progress for the tracked source only
     // (sole server at N=1, named anchor at N>1) when the request carries a
     // `workDoneToken`; every other candidate is suppressed (handed no token).
     let client_progress = setup_client_progress(ctx, &pool, &selected, &entries);
     let cp_tokens = client_progress.as_ref().map(|(m, _guard)| m);
-    let mut join_set = fan_out(ctx, pool, f, &selected, cp_tokens);
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, cp_tokens);
     let result = preferred::preferred(&mut join_set, is_nonempty, &entries, cancel_rx).await;
     // Hold the client-progress guard across the await above (it owns the routing
     // and the synthetic-terminal-End-on-teardown); tear it down only now, after
@@ -188,7 +232,7 @@ pub(crate) async fn dispatch_preferred_with_tokens<T, F, Fut>(
     pool: Arc<LanguageServerPool>,
     f: F,
     is_nonempty: impl Fn(&T) -> bool,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
     tokens: HashMap<String, NumberOrString>,
 ) -> FanInResult<T>
 where
@@ -198,7 +242,11 @@ where
 {
     let entries = expanded_entries(ctx);
     let selected = select_servers(&ctx.configs, &entries);
-    let mut join_set = fan_out(ctx, pool, f, &selected, Some(&tokens));
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, Some(&tokens));
     preferred::preferred(&mut join_set, is_nonempty, &entries, cancel_rx).await
 }
 
@@ -231,11 +279,11 @@ pub(crate) async fn dispatch_concatenated<T, F, Fut>(
     ctx: &DocumentRequestContext,
     pool: Arc<LanguageServerPool>,
     f: F,
-    cancel_rx: Option<CancelReceiver>,
+    mut cancel_rx: Option<CancelReceiver>,
     log_target: Option<&str>,
     // Counts panicking tasks even on partial-success `Done`, so a panicking
-    // server still drives CLI exit 2 (#506). The caller still counts I/O
-    // failures in-task; only panics feed this.
+    // server still drives CLI exit 2 (#506), and regions whose peer did not answer
+    // in time. The caller still counts I/O failures in-task.
     panic_sink: Option<&std::sync::atomic::AtomicUsize>,
 ) -> FanInResult<Vec<T>>
 where
@@ -246,9 +294,18 @@ where
     let entries = expanded_entries(ctx);
     let ordering = entry_names(&entries);
     let selected = select_servers(&ctx.configs, &entries);
+    let prepared = match prepared_region(ctx, &selected, &mut cancel_rx).await {
+        Ok(prepared) => prepared,
+        Err(result) => {
+            if let (FanInResult::NoResult { errors }, Some(sink)) = (&result, panic_sink) {
+                sink.fetch_add(*errors, std::sync::atomic::Ordering::Relaxed);
+            }
+            return result;
+        }
+    };
     // Client progress under concatenated is a later stage; pass no tokens so
     // downstream `$/progress` is dropped (non-regressing).
-    let mut join_set = fan_out(ctx, pool, f, &selected, None);
+    let mut join_set = fan_out(ctx, prepared, pool, f, &selected, None);
     concatenated::concatenated(&mut join_set, &ordering, cancel_rx, log_target, panic_sink).await
 }
 
@@ -350,8 +407,10 @@ mod tests {
                 virtual_content: String::new(),
                 line_column_offsets: vec![],
                 contiguous: true,
+                gaps: Default::default(),
             },
             host_text: "".into(),
+            question: None,
             region_end: None,
             configs: vec![],
             upstream_request_id: None,
@@ -362,11 +421,53 @@ mod tests {
         }
     }
 
+    /// A request about a block that waits for its peer.
+    fn ctx_with_question(question: Arc<crate::lsp::bridge::Question>) -> DocumentRequestContext {
+        DocumentRequestContext {
+            question: Some(question),
+            ..ctx_with_token(None)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_region_the_peer_refused_is_empty_and_one_it_is_late_for_an_error() {
+        use crate::lsp::bridge::Question;
+        for (question, expected) in [
+            (Question::refused_for_test(), 0),
+            (Question::pending_for_test(), 1),
+        ] {
+            let ctx = ctx_with_question(question);
+            let started = tokio::time::Instant::now();
+            let result = prepared_region::<()>(&ctx, &[config("a")], &mut None).await;
+            assert!(matches!(result, Err(FanInResult::NoResult { errors }) if errors == expected));
+            assert_eq!(started.elapsed().as_secs(), 5 * expected as u64);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_peer_is_waited_for_if_no_server_is_to_be_asked() {
+        let ctx = ctx_with_question(crate::lsp::bridge::Question::pending_for_test());
+        let started = tokio::time::Instant::now();
+        let result = prepared_region::<()>(&ctx, &[], &mut None).await;
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(started.elapsed().as_secs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waits_for_the_peer_can_be_cancelled() {
+        let ctx = ctx_with_question(crate::lsp::bridge::Question::pending_for_test());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        cancel.send(()).unwrap();
+        let result = prepared_region::<()>(&ctx, &[config("a")], &mut Some(cancelled)).await;
+        assert!(matches!(result, Err(FanInResult::Cancelled)));
+    }
+
     #[tokio::test]
     async fn fan_out_hands_each_server_the_requests_own_token() {
         let ctx = ctx_with_token(None);
         let mut join_set = fan_out(
             &ctx,
+            None,
             Arc::new(LanguageServerPool::new()),
             |task: FanOutTask| async move { Ok(task.virtual_content) },
             &[config("ra"), config("typos")],
@@ -415,6 +516,7 @@ mod tests {
         let seen_for_closure = Arc::clone(&seen);
         let mut join_set = fan_out(
             &ctx,
+            None,
             Arc::clone(&pool),
             move |task: FanOutTask| {
                 let seen = Arc::clone(&seen_for_closure);

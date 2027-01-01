@@ -122,6 +122,8 @@ pub(crate) struct DiscoveredBridgeRegion {
     /// prefixes are removed, while an `injection.combined` group preserves host
     /// line numbers with empty lines and uses spaces for later gaps on a line.
     pub content: String,
+    /// See [`ResolvedInjection::gaps`](crate::language::injection::ResolvedInjection).
+    pub gaps: std::sync::Arc<[crate::language::injection::VirtualGap]>,
 }
 
 /// One pre-parsed injection layer of a document, in document-order DFS —

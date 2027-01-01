@@ -782,7 +782,7 @@ Each entry in the `bridge` map configures bridging for one injection language:
 | Field | Description |
 |-------|-------------|
 | `enabled` | Whether bridging is enabled (`true`/`false`). Omit to inherit from the `_` wildcard (defaults to `true`). |
-| `aggregation` | Per-method aggregation config. Key = LSP method name (e.g., `textDocument/completion`) or `_` for default. One key is exempt from `_`: see the note under the aggregation fields below. |
+| `aggregation` | Per-method aggregation config. Key = LSP method name (e.g., `textDocument/completion`) or `_` for default. Two keys are exempt from `_`: see the note under the aggregation fields below. |
 
 **Host bridging (`bridge._self`):**
 
@@ -828,8 +828,11 @@ When multiple language servers can handle the same injection language, `aggregat
 > runs *only* pyright. Append `"*"` (`["pyright", "*"]`) to keep the old
 > fallback behavior.
 
-> **One key does not inherit from `_`**: `kakehashi/bridge/routing`, the
-> method key that will order routing providers. Every `aggregation._` entry
+> **Two keys do not inherit from `_`**: `kakehashi/bridge/routing`, the
+> method key that will order routing providers, and
+> `kakehashi/virtualDocument/prepare` (see
+> [Preparing Virtual Documents](#preparing-virtual-documents-experimental)).
+> Every `aggregation._` entry
 > written so far is an allowlist of *language servers*, and inheriting one
 > would exclude every dedicated routing provider — so that key reads its own
 > entry or nothing. The cost is symmetric and worth knowing: a deliberate
@@ -944,6 +947,39 @@ The `bridge` map in language configuration controls which injection languages ar
 | `{ "r": { "enabled": false } }` | Bridge every configured injection language except R |
 | `{}` | Disable bridging entirely for this host language |
 | `null` or omitted | Bridge all configured languages (default) |
+
+#### Preparing Virtual Documents (experimental)
+
+Embedded code is not always valid as it is written. The script in a Nix string is
+indented by Nix, and its `${...}` belong to Nix. A language server can rewrite such
+a block before other servers see it. It is asked with
+`kakehashi/virtualDocument/prepare`
+(see [the specification](specs/virtual-document-prepare-protocol.md)).
+
+This needs `KAKEHASHI_EXPERIMENTAL=true`, and the server has to be named:
+
+```toml
+[languages.nix.bridge._.aggregation."kakehashi/virtualDocument/prepare"]
+priorities = ["tsudoi"]
+
+[languageServers.tsudoi]
+cmd = ["deno", "run", "-A", "npm:@atusy/tsudoi-language-server@0.1.0-alpha.2/cli", "--config", "/path/to/tsudoi.config.ts"]
+languages = ["bash", "python"]     # the languages it prepares
+```
+
+- The first server named that serves the block's language is asked. `"*"` names
+  nobody, and `strategy` and `maxFanOut` have no effect here.
+- For now only blocks that hold host text, such as a string with `${...}`, are
+  prepared. A string without one is sent as it is, and so is one whose `${...}` all
+  begin a line.
+- Hover, navigation, symbols, folds and diagnostics are placed in the host document.
+  Completion, formatting, rename and other edits are not available in such blocks,
+  with or without this feature. Code lenses and document links of a rewritten block
+  are listed, but not resolved.
+- If the server cannot prepare a block, no other server gets it, and a warning says
+  why. `kakehashi diagnose` counts it as a failure.
+- The server also gets the documents of its languages, and is asked for the other
+  methods. Name the servers you want in their `priorities` to leave it out.
 
 ### Configuration Files
 

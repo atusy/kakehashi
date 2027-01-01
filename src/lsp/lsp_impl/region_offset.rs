@@ -156,6 +156,8 @@ impl Kakehashi {
     /// (`method_requires_contiguous_injection`), and code lenses and document
     /// links are minted for them on purpose. Refusing to resolve what was
     /// deliberately produced would leave those items permanently unresolved.
+    /// Only those of a block that a peer changed stay so: the item does not say
+    /// which text of the block it was made for.
     pub(super) async fn region_is_fresh(
         &self,
         host_uri: &str,
@@ -172,6 +174,10 @@ impl Kakehashi {
         // otherwise park on the reopened lifetime's first parse only to be
         // refused by the region rebuild.
         if !self.host_incarnation_is_current(&host_url, incarnation) {
+            return false;
+        }
+        // Also refuses items made for the present answer, see above.
+        if self.bridge.pool().may_be_changed(&host_url, region_id) {
             return false;
         }
         self.wait_for_resolve_parse(&host_url).await;
@@ -508,6 +514,7 @@ mod tests {
             virtual_content: "x".to_string(),
             line_column_offsets: vec![3],
             contiguous: true,
+            gaps: Default::default(),
         };
 
         let (_, region_end, _, _) = resolved_region_geometry(LiveRegion {

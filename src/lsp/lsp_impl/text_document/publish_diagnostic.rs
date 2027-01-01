@@ -264,8 +264,10 @@ mod tests {
                 virtual_content: String::new(),
                 line_column_offsets: vec![],
                 contiguous: true,
+                gaps: Default::default(),
             },
             host_text: "".into(),
+            question: None,
             region_end: None,
             configs: vec![ResolvedServerConfig {
                 server_name: server.to_string(),

@@ -697,3 +697,57 @@ fn e2e_diagnose_symlink_alias_is_diagnosed_once() {
         "the first-named spelling is reported; got: {stdout:?}"
     );
 }
+
+/// Diagnose a shell script in a Nix string whose `${...}` a peer replaces.
+fn diagnose_prepared(script: &str) -> Output {
+    let config = format!(
+        r#"autoInstall = false
+
+[languages.nix.bridge.bash.aggregation."kakehashi/virtualDocument/prepare"]
+priorities = ["peer"]
+
+[languages.nix.bridge.bash.aggregation._]
+priorities = ["mock-diag"]
+
+[languageServers.peer]
+cmd = ['{bin}', 'prepare-peer']
+languages = ["bash"]
+
+[languageServers.mock-diag]
+cmd = ['{bin}', 'diagnostics']
+languages = ["bash"]
+"#,
+        bin = env!("CARGO_BIN_EXE_mock-lsp-formatter")
+    );
+    let nix = format!("{{\n  buildPhase = ''\n    {script} ${{a}} b\n  '';\n}}\n");
+    let ws = workspace_with(&config, &[("default.nix", &nix)]);
+    Command::new(env!("CARGO_BIN_EXE_kakehashi"))
+        .arg("diagnose")
+        .arg("--config-file")
+        .arg("kakehashi.toml")
+        .arg("default.nix")
+        .current_dir(ws.path())
+        .env("KAKEHASHI_DATA_DIR", data_dir())
+        .env("KAKEHASHI_EXPERIMENTAL", "true")
+        .output()
+        .expect("spawn kakehashi diagnose")
+}
+
+#[test]
+fn e2e_diagnose_reports_a_prepared_block_at_its_place_in_the_host() {
+    let output = diagnose_prepared("echo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("default.nix:3:5: "), "{stdout}");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
+}
+
+#[test]
+fn e2e_diagnose_counts_a_block_the_peer_cannot_prepare_as_a_failure() {
+    let output = diagnose_prepared("FAIL");
+    let stderr = stderr_of(&output);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("default.nix: 1 code block(s) could not be prepared"),
+        "{stderr}"
+    );
+}

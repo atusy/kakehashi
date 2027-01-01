@@ -27,6 +27,7 @@ For the design rationale, follow the link in each note to its decision record.
 - [Client control (proposal)](bridge-client-control-protocol.md)
 - [Peer requests (experimental)](bridge-peer-protocol.md)
 - [Routing providers (partially implemented)](bridge-routing-protocol.md)
+- [Preparing virtual documents (experimental)](virtual-document-prepare-protocol.md)
 - [Host documents and save events](host-document-bridge.md)
 - [Position mapping and edits](language-server-bridge-request-strategies.md)
 - [Formatting with several servers](concatenated-formatting-pipeline.md)

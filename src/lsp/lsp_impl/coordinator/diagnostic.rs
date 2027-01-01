@@ -2,7 +2,7 @@ use crate::config::settings::ResolvedAggregationConfig;
 use crate::document::DocumentStore;
 use crate::language::LanguageCoordinator;
 use crate::lsp::aggregation::server::{expand_priorities, truncate_entries};
-use crate::lsp::bridge::{BridgeCoordinator, ResolvedServerConfig};
+use crate::lsp::bridge::{Block, BridgeCoordinator, ResolvedServerConfig};
 use crate::lsp::debounced_diagnostics::DebouncedDiagnosticsManager;
 use crate::lsp::lsp_impl::bridge_context::resolve_aggregation_config_from_settings;
 use crate::lsp::lsp_impl::bridge_context::{DocumentRequestContext, HostRequestContext};
@@ -28,15 +28,18 @@ fn document_matches_lineage(
         && document.content_version() == expected_content_version
 }
 
-fn snapshot_document_for_lineage(
-    documents: &DocumentStore,
-    uri: &Url,
-    expected_lineage: Option<(u64, u64)>,
-) -> Option<(
+/// A document's snapshot, its language id and its content version.
+type DocumentRead = (
     crate::document::model::DocumentSnapshot,
     Option<String>,
     u64,
-)> {
+);
+
+pub(super) fn snapshot_document_for_lineage(
+    documents: &DocumentStore,
+    uri: &Url,
+    expected_lineage: Option<(u64, u64)>,
+) -> Option<DocumentRead> {
     let document = documents.get(uri)?;
     if expected_lineage.is_some_and(|(incarnation, content_version)| {
         !document_matches_lineage(&document, incarnation, content_version)
@@ -398,8 +401,16 @@ impl DiagnosticSnapshotPreparer {
         // Before any parser or query is read: a snapshot that saw the languages
         // from before an install must not claim to have seen those after it.
         let languages = self.cache.semantic_token_generation();
-        let (snapshot, language_id, content_version) =
-            snapshot_document_for_lineage(&self.documents, uri, expected_lineage)?;
+        let document = snapshot_document_for_lineage(&self.documents, uri, expected_lineage)?;
+        self.prepare_diagnostic_snapshot_of(uri, document, languages)
+    }
+
+    pub(super) fn prepare_diagnostic_snapshot_of(
+        &self,
+        uri: &Url,
+        (snapshot, language_id, content_version): DocumentRead,
+        languages: u64,
+    ) -> Option<DiagnosticSnapshot> {
         let language_name = self.language.detect_language(
             uri.path(),
             snapshot.text(),
@@ -578,11 +589,28 @@ impl DiagnosticSnapshotPreparer {
                             continue;
                         };
 
+                        // After an edit the regions can be newer than this text, which a
+                        // peer is asked about by them. Its parse schedules a new
+                        // pull.
+                        if !resolved.gaps.is_empty()
+                            && (cfg!(test) || crate::experimental::enabled())
+                            && snapshot.superseded().is_cancelled()
+                        {
+                            return None;
+                        }
+
                         contexts.push(DocumentRequestContext {
                             uri: uri.clone(),
                             resolved: resolved.clone(),
                             host_text: snapshot.text_arc(),
                             superseded: snapshot.superseded(),
+                            question: self.bridge.ask_to_prepare(
+                                &settings_pair,
+                                &Block::of_region(uri, &language_name, snapshot.text(), resolved),
+                                snapshot.incarnation(),
+                                content_version,
+                                languages,
+                            ),
                             region_end: None,
                             configs: configs.clone(),
                             upstream_request_id: None,

@@ -19,7 +19,7 @@ use url::Url;
 use crate::document::DiscoveredBridgeRegion;
 
 use super::super::pool::{
-    ConnectionHandle, ConnectionState, LanguageServerPool, NotificationSendResult,
+    BlockText, ConnectionHandle, ConnectionState, LanguageServerPool, NotificationSendResult,
 };
 use super::super::protocol::{JsonRpcNotification, VirtualDocumentUri};
 
@@ -48,7 +48,8 @@ impl LanguageServerPool {
     /// Forward `textDocument/willSave` to every open virtual document of
     /// `host_uri`, on each live server that advertises `willSave` (#357). The
     /// host `reason` is forwarded verbatim; only the URI is rewritten to the
-    /// virtual document the downstream server knows.
+    /// virtual document the downstream server knows. It is not held back while a
+    /// peer prepares a block, unlike `didSave`: it names no text and no place.
     pub(crate) async fn forward_will_save_to_virtual_docs(
         &self,
         host_uri: &Url,
@@ -81,13 +82,25 @@ impl LanguageServerPool {
         };
 
         for injection in injections {
-            self.record_latest_virtual_content(
-                host_uri,
-                incarnation,
-                &injection.language,
-                &injection.region_id,
-                &injection.content,
-            );
+            // The save of a block whose text the peer still prepares is not
+            // told: the text would come behind it.
+            let answer = match &injection.question {
+                Some(question) => match question.now_or_never() {
+                    Some(prepared) => Some(prepared.answer),
+                    None => continue,
+                },
+                None => {
+                    self.record_latest_virtual_content(
+                        host_uri,
+                        incarnation,
+                        &injection.language,
+                        &injection.region_id,
+                        &injection.content,
+                    );
+                    None
+                }
+            };
+            let text = BlockText::of(&injection.content, answer.as_ref());
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &injection.language, &injection.region_id);
             let connection_keys = self.connections_opening_or_opened(&virtual_uri).await;
@@ -111,7 +124,9 @@ impl LanguageServerPool {
                 };
                 let transition = self.open_transition_lock(&virtual_uri, &connection_key);
                 let transition_guard = transition.lock().await;
-                if !self.is_document_opened_on_connection(&virtual_uri, &connection_key) {
+                if !self.is_document_opened_on_connection(&virtual_uri, &connection_key)
+                    || !self.may_send(host_uri, &virtual_uri, injection.question.as_ref())
+                {
                     drop(transition_guard);
                     self.remove_open_transition_lock_if_unshared(
                         &virtual_uri,
@@ -122,27 +137,25 @@ impl LanguageServerPool {
                 }
 
                 let did_change = if let Some(version) = self
-                    .increment_version_if_content_changed(
-                        &virtual_uri,
-                        &connection_key,
-                        &injection.content,
-                    )
+                    .increment_version_if_content_changed(&virtual_uri, &connection_key, text)
                     .await
                 {
                     let outcome = Self::send_didchange_for_virtual_doc(
                         &handle,
                         &virtual_uri.to_uri_string(),
-                        &injection.content,
+                        text,
                         version,
                     );
                     if matches!(outcome, NotificationSendResult::Queued) {
                         self.record_sent_content_fingerprint(
                             &virtual_uri,
                             &connection_key,
-                            &injection.content,
+                            text,
                             version,
                         )
                         .await;
+                    } else {
+                        self.take_back_unsent_version(&virtual_uri, &connection_key, version);
                     }
                     Some(outcome)
                 } else {
@@ -151,7 +164,7 @@ impl LanguageServerPool {
 
                 let notification = virtual_did_save(
                     &virtual_uri.to_uri_string(),
-                    include_text.then_some(injection.content.as_str()),
+                    include_text.then_some(text.text()),
                 );
                 let _ = enqueue_did_save_if_content_synced(did_change, || {
                     handle.send_notification(notification)
@@ -195,6 +208,10 @@ impl LanguageServerPool {
         for region in saved_regions {
             let virtual_uri =
                 VirtualDocumentUri::new(&host_uri_lsp, &region.language, &region.region_id);
+            // What the peer makes of the saved text may not be in yet.
+            if self.prepare_slot(host_uri, &virtual_uri).is_some() {
+                continue;
+            }
             // Held over the check and the send, so that the connection is not
             // replaced in between.
             let Some(connections) = self.try_connections() else {
@@ -329,6 +346,7 @@ mod tests {
             language: "lua".to_string(),
             region_id: ulid::Ulid::generate().to_string(),
             content: "print(1)".to_string(),
+            question: None,
         };
         let host_uri_lsp = crate::lsp::lsp_impl::url_to_uri(&host_uri).unwrap();
         let virtual_uri =
@@ -440,10 +458,35 @@ mod tests {
         assert!(server.save_overtaken("saved").await);
     }
 
+    /// The text can be the saved one although the peer has not answered for that:
+    /// what differs may be in a gap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_overtaken_save_skips_a_block_that_a_peer_prepares() {
+        let server = RecordingServer::holding(&["saved"]).await;
+        server.pool.open_host_incarnation(&server.host_uri, 1).await;
+        let block = crate::lsp::bridge::Block {
+            host_uri: &server.host_uri,
+            host_language: "nix",
+            host_text: "saved",
+            language: server.virtual_uri.language(),
+            region_id: server.virtual_uri.region_id(),
+            virtual_text: "saved",
+            gaps: &[],
+        };
+        let stamp = crate::lsp::bridge::Stamp {
+            incarnation: 1,
+            ..Default::default()
+        };
+        let peer = crate::lsp::bridge::Peer::Missing("peer".to_string());
+        assert!(server.pool.ask_to_prepare(&block, &peer, stamp).is_some());
+        assert!(!server.save_overtaken("saved").await);
+    }
+
     /// A server with one open virtual document that records what it is sent.
     #[cfg(unix)]
     struct RecordingServer {
-        pool: LanguageServerPool,
+        pool: Arc<LanguageServerPool>,
         host_uri: Url,
         virtual_uri: VirtualDocumentUri,
         key: ConnectionKey,
@@ -471,7 +514,7 @@ mod tests {
                 ),
             )
             .await;
-            let pool = LanguageServerPool::new();
+            let pool = Arc::new(LanguageServerPool::new());
             pool.insert_connection(Arc::clone(&handle)).await;
             let host_uri = test_helpers::test_host_uri("overtaken");
             let virtual_uri = VirtualDocumentUri::new(
@@ -518,6 +561,7 @@ mod tests {
                     language: "lua".to_string(),
                     region_id: self.virtual_uri.region_id().to_string(),
                     content: content.to_string(),
+                    gaps: Default::default(),
                 }],
             );
         }

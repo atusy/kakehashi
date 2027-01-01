@@ -38,5 +38,7 @@ See the [specification](../specs/ls-bridge-message-ordering.md).
 - [language-server-bridge-virtual-document-model](language-server-bridge-virtual-document-model.md)
 - [host-document-bridge](host-document-bridge.md)
 - [per-document-parse-scheduler](per-document-parse-scheduler.md)
+- [virtual-document-prepare-protocol](virtual-document-prepare-protocol.md) —
+  decides which text of a block is current
 - [bridge-client-control-protocol](bridge-client-control-protocol.md) — needs
   notifications held until a server is ready

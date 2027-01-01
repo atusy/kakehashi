@@ -1,0 +1,2459 @@
+//! `kakehashi/virtualDocument/prepare`: a peer decides what other servers see
+//! of a block.
+//!
+//! The block as kakehashi builds it (V) goes to the peer as a list of
+//! segments: injected `content`, and `gap`s of host text between it. The
+//! answer may delete leading whitespace of content lines and whole blank lines
+//! at the document's edges, and give a gap any text. What comes out is the text
+//! the servers get (P), and because nothing else may change, every position of
+//! P has one in V. The way from V to the host stays what it is
+//! ([`super::RegionOffset`]).
+
+use std::ops::Range;
+
+use line_index::{LineIndex, TextRange, WideEncoding, WideLineCol};
+
+use serde::{Deserialize, Serialize};
+use tower_lsp_server::ls_types::{Position, TextEdit};
+
+use crate::language::injection::VirtualGap;
+use crate::text::position::normalize_lone_carriage_returns;
+
+/// Kind of a virtual-document segment, as named on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SegmentKind {
+    /// Injected text the downstream language owns.
+    Content,
+    /// Host-owned text between (or inside) injected content.
+    Gap,
+}
+
+/// One segment of a virtual document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Segment {
+    #[serde(rename = "type")]
+    kind: SegmentKind,
+    /// Byte range in the virtual document.
+    #[serde(skip)]
+    virtual_range: Range<usize>,
+    /// The virtual text for content, the host's own for a gap.
+    #[serde(rename = "content")]
+    text: String,
+}
+
+/// A virtual document as the segments the peer is asked about.
+pub(crate) fn segments(virtual_text: &str, host_text: &str, gaps: &[VirtualGap]) -> Vec<Segment> {
+    let mut segments = Vec::with_capacity(gaps.len() * 2 + 1);
+    let content = |segments: &mut Vec<Segment>, range: Range<usize>| {
+        if !range.is_empty() {
+            segments.push(Segment {
+                kind: SegmentKind::Content,
+                text: virtual_text[range.clone()].to_string(),
+                virtual_range: range,
+            });
+        }
+    };
+    let mut cursor = 0;
+    for gap in gaps {
+        content(&mut segments, cursor..gap.virtual_range.start);
+        segments.push(Segment {
+            kind: SegmentKind::Gap,
+            virtual_range: gap.virtual_range.clone(),
+            text: host_text[gap.host_range.clone()].to_string(),
+        });
+        cursor = gap.virtual_range.end;
+    }
+    content(&mut segments, cursor..virtual_text.len());
+    segments
+}
+
+// =============================================================================
+// Wire types
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum WireSegmentResult {
+    Content { changes: Option<Vec<TextEdit>> },
+    Gap { content: Option<String> },
+}
+
+/// The result; `null` on the wire means "unchanged".
+#[derive(Debug, Deserialize)]
+pub(crate) struct PrepareResult {
+    segments: Vec<WireSegmentResult>,
+}
+
+/// Why an answer cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum PrepareError {
+    #[error("expected {expected} segments, got {actual}")]
+    SegmentCount { expected: usize, actual: usize },
+    #[error("segment {index}: expected type {expected:?}")]
+    SegmentKind { index: usize, expected: SegmentKind },
+    #[error("segment {index}: {reason}")]
+    InvalidChange { index: usize, reason: &'static str },
+    #[error("the answer joins a CR and a LF the document keeps apart into one line break")]
+    FusedLineBreak,
+}
+
+// =============================================================================
+// Applying an answer
+// =============================================================================
+
+/// Apply the peer's answer to the virtual document it was asked about.
+pub(crate) fn apply_prepare_result(
+    virtual_text: &str,
+    segments: &[Segment],
+    result: Option<PrepareResult>,
+) -> Result<Answer, PrepareError> {
+    let (mut text, mut runs) = (virtual_text.to_string(), Vec::new());
+    if let Some(result) = result {
+        (text, runs) = rewrite(virtual_text, segments, result)?;
+        if fuses_a_line_break(&text, &runs, virtual_text) {
+            return Err(PrepareError::FusedLineBreak);
+        }
+    }
+    // Also if a gap has got the blanks that stand for it anyway.
+    let is_unchanged = |run: &Run| text[run.prepared.clone()] == virtual_text[run.virtual_.clone()];
+    if runs.iter().all(is_unchanged) {
+        runs = vec![Run {
+            kind: RunKind::Identity,
+            prepared: 0..text.len(),
+            virtual_: 0..text.len(),
+        }];
+    }
+    Ok(Answer {
+        virtual_lines: LineMap::new(virtual_text.to_string()),
+        prepared_lines: LineMap::new(text),
+        runs,
+    })
+}
+
+/// The text the answer makes of V, and the runs both are made of.
+fn rewrite(
+    virtual_text: &str,
+    segments: &[Segment],
+    result: PrepareResult,
+) -> Result<(String, Vec<Run>), PrepareError> {
+    if result.segments.len() != segments.len() {
+        return Err(PrepareError::SegmentCount {
+            expected: segments.len(),
+            actual: result.segments.len(),
+        });
+    }
+
+    let mut text = String::with_capacity(virtual_text.len());
+    let mut runs: Vec<Run> = Vec::new();
+    let mut push = |kind, virtual_range: Range<usize>, replacement: &str| {
+        let prepared_text = match kind {
+            RunKind::Identity if virtual_range.is_empty() => return,
+            RunKind::Identity => &virtual_text[virtual_range.clone()],
+            RunKind::Deleted | RunKind::LeadingLines | RunKind::TrailingLines => "",
+            RunKind::Gap => replacement,
+        };
+        let start = text.len();
+        text.push_str(prepared_text);
+        runs.push(Run {
+            kind,
+            prepared: start..text.len(),
+            virtual_: virtual_range,
+        });
+    };
+    let last_index = segments.len().saturating_sub(1);
+    for (index, (segment, answer)) in segments.iter().zip(result.segments).enumerate() {
+        let virtual_segment = &virtual_text[segment.virtual_range.clone()];
+        match (segment.kind, answer) {
+            (SegmentKind::Content, WireSegmentResult::Content { changes }) => {
+                let deletions = content_deletions(
+                    virtual_text,
+                    segment.virtual_range.start,
+                    virtual_segment,
+                    changes.unwrap_or_default(),
+                    DocumentEdges {
+                        start: index == 0,
+                        end: index == last_index,
+                    },
+                )
+                .map_err(|reason| PrepareError::InvalidChange { index, reason })?;
+                let mut cursor = segment.virtual_range.start;
+                for (deletion, kind) in deletions {
+                    push(RunKind::Identity, cursor..deletion.start, "");
+                    cursor = deletion.end;
+                    push(kind, deletion, "");
+                }
+                push(RunKind::Identity, cursor..segment.virtual_range.end, "");
+            }
+            (SegmentKind::Gap, WireSegmentResult::Gap { content }) => {
+                let replacement = content.as_deref().unwrap_or(virtual_segment);
+                push(RunKind::Gap, segment.virtual_range.clone(), replacement);
+            }
+            (expected, _) => return Err(PrepareError::SegmentKind { index, expected }),
+        }
+    }
+
+    Ok((text, runs))
+}
+
+/// Which of the document's edges a content segment holds.
+#[derive(Clone, Copy)]
+struct DocumentEdges {
+    start: bool,
+    end: bool,
+}
+
+/// Validate a content segment's changes and return the byte ranges (in V)
+/// they delete, sorted, each with the kind of run it becomes.
+fn content_deletions(
+    virtual_text: &str,
+    segment_start: usize,
+    segment_text: &str,
+    changes: Vec<TextEdit>,
+    edges: DocumentEdges,
+) -> Result<Vec<(Range<usize>, RunKind)>, &'static str> {
+    let segment_lines = LineMap::new(segment_text.to_string());
+    let mut ranges = Vec::with_capacity(changes.len());
+    for change in changes {
+        if !change.new_text.is_empty() {
+            return Err("content changes may only delete text");
+        }
+        let start = segment_lines
+            .offset_strict(change.range.start)
+            .ok_or("change starts outside the segment")?;
+        let end = segment_lines
+            .offset_strict(change.range.end)
+            .ok_or("change ends outside the segment")?;
+        if start > end {
+            return Err("change range is reversed");
+        }
+        if start == end {
+            continue;
+        }
+        ranges.push(start..end);
+    }
+    ranges.sort_by_key(|range| range.start);
+    if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err("content changes overlap");
+    }
+    // Deletions that touch inside a line are one: a peer may split a line's
+    // indentation, or a blank line's indentation and its line break, across
+    // edits, each but the first then starting past the line's start. Never
+    // where they touch at a line start, which would join a deleted blank
+    // line to the next line's indentation into no whole line.
+    let touch_inside_a_line = |at: usize| !is_line_start(virtual_text, segment_start + at);
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last) if last.end == range.start && touch_inside_a_line(range.start) => {
+                last.end = range.end;
+            }
+            _ => joined.push(range),
+        }
+    }
+    let mut deletions = Vec::with_capacity(joined.len());
+    for Range { start, end } in joined {
+        let deleted = &segment_text[start..end];
+        let absolute = segment_start + start;
+        let at_line_start = is_line_start(virtual_text, absolute);
+        if !deleted
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            return Err("content changes may only delete whitespace");
+        }
+        let kind = if !deleted.contains(['\n', '\r']) {
+            if !at_line_start {
+                return Err("content changes may only delete leading whitespace");
+            }
+            RunKind::Deleted
+        } else if at_line_start
+            && is_line_start(virtual_text, segment_start + end)
+            && !splits_crlf(virtual_text, absolute)
+            && !splits_crlf(virtual_text, segment_start + end)
+        {
+            // Classified as leading or trailing below.
+            RunKind::LeadingLines
+        } else {
+            // Not whole lines in V: a line break deleted mid-line, such as
+            // the one opening a segment that starts after a gap on the same
+            // line, or a deletion ending mid-line or inside a CRLF.
+            return Err("content changes may only delete whole blank lines");
+        };
+        deletions.push((absolute..segment_start + end, kind));
+    }
+    // Whole lines go only from the document's edges, where the host's
+    // string syntax drops them (the line break after a Nix `''`, the blank
+    // lines a YAML `|` block clips): those running from its start, then
+    // those running to its end — before a last line without a line break,
+    // which only indentation fills (the indentation before a closing `''`).
+    // Beside a gap they are inside the document, where a formatter may add
+    // a blank line back at the join and the host would hold it twice.
+    let mut leading_end = segment_start;
+    for (range, kind) in &deletions {
+        if edges.start && *kind == RunKind::LeadingLines && range.start == leading_end {
+            leading_end = range.end;
+        }
+    }
+    let segment_end = segment_start + segment_text.len();
+    let mut trailing_start = segment_text
+        .rfind(['\n', '\r'])
+        .map(|last| segment_start + last + 1)
+        .filter(|&last_line| {
+            virtual_text[last_line..segment_end]
+                .trim_matches([' ', '\t'])
+                .is_empty()
+        })
+        .unwrap_or(segment_end);
+    let closing_line = trailing_start;
+    for (range, kind) in deletions.iter_mut().rev() {
+        if *kind != RunKind::LeadingLines || range.end <= leading_end {
+            continue;
+        }
+        if !edges.end || range.end != trailing_start {
+            return Err("content changes may only delete blank lines at the document's edges");
+        }
+        *kind = RunKind::TrailingLines;
+        trailing_start = range.start;
+    }
+    // The closing line's indentation is no part of the value either, and
+    // with it gone P ends where the deleted lines were: no kept text starts
+    // there in P that a position at P's end could belong to.
+    let has_trailing = deletions
+        .iter()
+        .any(|(_, kind)| *kind == RunKind::TrailingLines);
+    if has_trailing
+        && closing_line < segment_end
+        && !deletions
+            .iter()
+            .any(|(range, kind)| *kind == RunKind::Deleted && *range == (closing_line..segment_end))
+    {
+        return Err(
+            "content changes may only delete closing blank lines with all of the closing line's indentation",
+        );
+    }
+    // A segment with no content left beside its deleted lines puts them
+    // beside the gap that follows (or precedes) it — when that gap starts
+    // (or ends) a line: within a line, the blank text left is that line's
+    // indent or line break (`''\n  ${x}/bin/foo''`).
+    let is_blank = |text: &str| text.trim_matches([' ', '\t', '\n', '\r']).is_empty();
+    let beside_gap = (!edges.end
+        && leading_end > segment_start
+        && is_blank(&virtual_text[leading_end..segment_end])
+        && is_line_start(virtual_text, segment_end))
+        || (!edges.start
+            && has_trailing
+            && is_blank(&virtual_text[segment_start..trailing_start])
+            && is_line_start(virtual_text, segment_start));
+    if beside_gap {
+        return Err("content changes may only delete blank lines at the document's edges");
+    }
+    Ok(deletions)
+}
+
+// =============================================================================
+// The prepared ↔ virtual map
+// =============================================================================
+
+/// Which side of an opaque run a position strictly inside it resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bias {
+    /// The run's start — for positions and range starts.
+    Start,
+    /// The run's end — for range ends, so a range over a replaced gap covers
+    /// the original gap.
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// Text present unchanged in both documents.
+    Identity,
+    /// Leading whitespace of a content line, absent from P.
+    Deleted,
+    /// Whole blank lines opening the document (its first content segment),
+    /// absent from P.
+    LeadingLines,
+    /// Whole blank lines ending the document (its last content segment),
+    /// absent from P along with any closing indent after them. P's content
+    /// ends before them, so P's end maps before them too.
+    TrailingLines,
+    /// A host-owned gap, with any text in P.
+    Gap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Run {
+    kind: RunKind,
+    prepared: Range<usize>,
+    virtual_: Range<usize>,
+}
+
+/// What the servers get instead of a block's text (P), and where each position
+/// of it lies in the block (V). Two are equal if both texts are, and the way
+/// between them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Answer {
+    virtual_lines: LineMap,
+    prepared_lines: LineMap,
+    runs: Vec<Run>,
+}
+
+impl Answer {
+    /// The text the servers get.
+    pub(crate) fn text(&self) -> &str {
+        &self.prepared_lines.text
+    }
+
+    /// Whether the servers get V as it is.
+    pub(crate) fn changes_nothing(&self) -> bool {
+        self.runs.iter().all(|run| run.kind == RunKind::Identity)
+    }
+
+    /// Translate a position in P to V.
+    pub(crate) fn to_virtual(&self, position: Position, bias: Bias) -> Position {
+        let offset = self.prepared_lines.offset_clamped(position);
+        let mapped = map_offset(&self.runs, offset, bias, Side::Prepared);
+        self.virtual_lines.position(mapped)
+    }
+
+    /// Translate a position in V to P.
+    pub(crate) fn to_prepared(&self, position: Position, bias: Bias) -> Position {
+        let offset = self.virtual_lines.offset_clamped(position);
+        let mapped = map_offset(&self.runs, offset, bias, Side::Virtual);
+        self.prepared_lines.position(mapped)
+    }
+
+    /// Whether a V position has none in P: it is strictly inside a gap, or on
+    /// text the peer deleted. Where deleted text ends, the text behind it
+    /// starts, and that has one.
+    pub(crate) fn is_hidden(&self, position: Position) -> bool {
+        let offset = self.virtual_lines.offset_clamped(position);
+        let holding = self.runs.partition_point(|run| run.virtual_.end <= offset);
+        match self.runs.get(holding) {
+            Some(run) => match run.kind {
+                RunKind::Identity => false,
+                RunKind::Gap => {
+                    run.virtual_.start < offset
+                        || self.virtual_lines.position(offset).character < position.character
+                }
+                RunKind::Deleted | RunKind::LeadingLines | RunKind::TrailingLines => true,
+            },
+            // The end of V, which P's end maps before if its closing lines
+            // were deleted.
+            None => self
+                .runs
+                .iter()
+                .any(|run| run.kind == RunKind::TrailingLines),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Prepared,
+    Virtual,
+}
+
+impl Side {
+    /// The run's (source, target) ranges when mapping from this side.
+    fn ranges(self, run: &Run) -> (&Range<usize>, &Range<usize>) {
+        match self {
+            Side::Prepared => (&run.prepared, &run.virtual_),
+            Side::Virtual => (&run.virtual_, &run.prepared),
+        }
+    }
+}
+
+/// Map a byte offset across the runs, in O(log runs).
+///
+/// Inside an identity run the offset moves by the run's shift. Inside an
+/// opaque run (a deleted indent, deleted edge lines or a gap) it lands on
+/// the run's start, or — strictly inside, with [`Bias::End`] — its end. On a
+/// boundary the run that *starts* there wins, so a P line start maps after
+/// the indent V deleted there: a position there names the line's content.
+/// A range end there ([`Bias::End`]) stops before that indent instead: it
+/// covers nothing of the line, as it does in P. Likewise P's start maps
+/// after the lines deleted from the document's start, and P's end, whatever
+/// the bias, before those deleted from its end.
+fn map_offset(runs: &[Run], offset: usize, bias: Bias, from: Side) -> usize {
+    // P's end, where the document's deleted closing lines were: the
+    // content ends there in V too, before them.
+    if matches!(from, Side::Prepared)
+        && let Some(lines) = empty_run(runs, offset, |kind| kind == RunKind::TrailingLines)
+    {
+        return lines.virtual_.start;
+    }
+    // The end of a P range that reaches a gap the peer replaced with nothing,
+    // or a line start whose indent the peer deleted, stops before it: the
+    // range covers none of that host text.
+    if bias == Bias::End
+        && matches!(from, Side::Prepared)
+        && let Some(run) = empty_run(runs, offset, |kind| {
+            matches!(kind, RunKind::Gap | RunKind::Deleted)
+        })
+    {
+        return run.virtual_.start;
+    }
+    // Runs tile both texts in order, so the run holding `offset` is the
+    // first that ends after it (runs empty on this side never hold one).
+    let index = runs.partition_point(|run| from.ranges(run).0.end <= offset);
+    if let Some(run) = runs.get(index) {
+        let (source, target) = from.ranges(run);
+        return match run.kind {
+            RunKind::Identity => target.start + (offset - source.start),
+            _ if offset > source.start && bias == Bias::End => target.end,
+            _ => target.start,
+        };
+    }
+    // The document's end. Lines and an indent deleted there are passed, as at any
+    // line start. A gap emptied there stays after the position.
+    if matches!(from, Side::Prepared)
+        && let Some(gap) = empty_run(runs, offset, |kind| kind == RunKind::Gap)
+    {
+        return gap.virtual_.start;
+    }
+    runs.last().map_or(0, |run| from.ranges(run).1.end)
+}
+
+/// The first run, in V order, that is empty in P, sits at P `offset` and is
+/// of a kind `kind` accepts.
+fn empty_run(runs: &[Run], offset: usize, kind: impl Fn(RunKind) -> bool) -> Option<&Run> {
+    let first = runs.partition_point(|run| run.prepared.start < offset);
+    runs[first..]
+        .iter()
+        .take_while(|run| run.prepared.start == offset)
+        .find(|run| kind(run.kind) && run.prepared.is_empty())
+}
+
+// =============================================================================
+// Text helpers
+// =============================================================================
+
+/// An owned text with an LSP line index (UTF-16 columns, LF / CRLF / lone CR
+/// line terminators).
+#[derive(Debug)]
+struct LineMap {
+    text: String,
+    index: LineIndex,
+}
+
+impl LineMap {
+    fn new(text: String) -> Self {
+        let index = LineIndex::new(&normalize_lone_carriage_returns(&text));
+        Self { text, index }
+    }
+
+    /// Byte offset of `position`, or `None` unless its line exists and its
+    /// column falls between characters. A column past the line's content
+    /// defaults back to the line's length, as LSP has it.
+    fn offset_strict(&self, position: Position) -> Option<usize> {
+        let line = self.index.line(position.line)?;
+        // Also keeps the column from overflowing once the index adds it to
+        // the line's start.
+        let length = self.position(self.content_end(line)).character;
+        let position = Position::new(position.line, position.character.min(length));
+        let line_col = self.index.to_utf8(
+            WideEncoding::Utf16,
+            WideLineCol {
+                line: position.line,
+                col: position.character,
+            },
+        )?;
+        let offset: usize = self.index.offset(line_col)?.into();
+        (offset <= self.text.len()
+            && self.text.is_char_boundary(offset)
+            && self.position(offset) == position)
+            .then_some(offset)
+    }
+
+    /// Byte offset of `position`, clamped to its line's content (a column
+    /// past the end) or to the document end (a line past the end).
+    fn offset_clamped(&self, position: Position) -> usize {
+        let Some(line_range) = self.index.line(position.line) else {
+            return self.text.len();
+        };
+        let line_start: usize = line_range.start().into();
+        let content_end = self.content_end(line_range);
+        let content = &self.text[line_start..content_end];
+        // Through the index's per-line table of non-ASCII characters rather
+        // than a scan of the line. A line has no more UTF-16 units than
+        // bytes, so capping the column at the byte length keeps every column
+        // on the line while the byte it maps to cannot overflow; a column
+        // past the content clamps to its end, one inside a surrogate pair to
+        // the end of its character.
+        let character = position
+            .character
+            .min(u32::try_from(content.len()).unwrap_or(u32::MAX));
+        let byte = self
+            .index
+            .to_utf8(
+                WideEncoding::Utf16,
+                WideLineCol {
+                    line: position.line,
+                    col: character,
+                },
+            )
+            .and_then(|line_col| self.index.offset(line_col))
+            .map_or(content_end, usize::from)
+            .min(content_end);
+        self.text.ceil_char_boundary(byte)
+    }
+
+    /// Where `line`'s content ends: before its line break.
+    fn content_end(&self, line: TextRange) -> usize {
+        let line_start: usize = line.start().into();
+        let line_end: usize = line.end().into();
+        let line = &self.text[line_start..line_end];
+        let content = line
+            .strip_suffix('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .unwrap_or_else(|| line.strip_suffix('\r').unwrap_or(line));
+        line_start + content.len()
+    }
+
+    fn position(&self, offset: usize) -> Position {
+        let offset = self.text.floor_char_boundary(offset.min(self.text.len()));
+        let Some(line_col) = u32::try_from(offset)
+            .ok()
+            .and_then(|offset| self.index.try_line_col(offset.into()))
+        else {
+            return Position::new(0, 0);
+        };
+        self.index
+            .to_wide(WideEncoding::Utf16, line_col)
+            .map_or(Position::new(line_col.line, line_col.col), |wide| {
+                Position::new(wide.line, wide.col)
+            })
+    }
+}
+
+/// The index follows from the text.
+impl PartialEq for LineMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for LineMap {}
+
+/// Whether the prepared text holds a CRLF whose CR and LF are not one CRLF
+/// of the virtual text: a lone CR meeting a LF once whitespace or a gap
+/// between them is gone, or a placeholder completing one. P would have a
+/// line fewer than V where they meet, and a position between them would map
+/// to another line.
+fn fuses_a_line_break(prepared: &str, runs: &[Run], virtual_text: &str) -> bool {
+    // The run a prepared byte at `offset` comes from (runs tile P in order).
+    let run_of = |offset: usize| runs.partition_point(|run| run.prepared.end <= offset);
+    // Whether each run holds V's text verbatim: unchanged content, or a gap
+    // kept as its original text (a CRLF's LF left out of combined captures
+    // that took its CR, say). Once per run, not per CRLF: a gap's
+    // comparison reads all of it.
+    let verbatim: Vec<bool> = runs
+        .iter()
+        .map(|run| {
+            run.kind == RunKind::Identity
+                || prepared[run.prepared.clone()] == virtual_text[run.virtual_.clone()]
+        })
+        .collect();
+    // The V offset of the prepared byte at `offset` in run `index`, when V
+    // holds it there: anywhere in a verbatim run; in a gap rewritten
+    // otherwise, only at the `edge` it meets a neighbour at, where it is the
+    // byte the gap's text has there (the LF of a CRLF whose CR the content
+    // before took, say). One byte compared, not the gap.
+    let virtual_offset = |index: usize, offset: usize, edge: Edge| {
+        let run = &runs[index];
+        if verbatim[index] {
+            return Some(run.virtual_.start + (offset - run.prepared.start));
+        }
+        let virtual_at = match edge {
+            Edge::Leading => run.virtual_.start,
+            Edge::Trailing => run.virtual_.end - 1,
+        };
+        (virtual_text.as_bytes()[virtual_at] == prepared.as_bytes()[offset]).then_some(virtual_at)
+    };
+    prepared.match_indices("\r\n").any(|(cr, _)| {
+        let (left, right) = (run_of(cr), run_of(cr + 1));
+        if left == right {
+            // Within one run: as V has it there (a verbatim run), or the
+            // placeholder's (or the answer's) own line break.
+            return false;
+        }
+        // Across a seam: the CR ends the left run, the LF opens the right.
+        // Each must be half of a CRLF of V — the same one, or two whose
+        // other halves the seam left out — so no position of V lies between
+        // them that P would have none for.
+        match (
+            virtual_offset(left, cr, Edge::Trailing),
+            virtual_offset(right, cr + 1, Edge::Leading),
+        ) {
+            (Some(virtual_cr), Some(virtual_lf)) => {
+                !splits_crlf(virtual_text, virtual_cr + 1) || !splits_crlf(virtual_text, virtual_lf)
+            }
+            _ => true,
+        }
+    })
+}
+
+/// Which edge of a run a byte meets its neighbour at.
+#[derive(Clone, Copy)]
+enum Edge {
+    Leading,
+    Trailing,
+}
+
+/// Whether `offset` sits between the CR and LF of a CRLF: past its line's
+/// content, where LSP clamps a position, yet a distinct byte offset.
+fn splits_crlf(text: &str, offset: usize) -> bool {
+    offset > 0
+        && text.as_bytes()[offset - 1] == b'\r'
+        && text.as_bytes().get(offset) == Some(&b'\n')
+}
+
+fn is_line_start(text: &str, offset: usize) -> bool {
+    offset == 0 || matches!(text.as_bytes().get(offset - 1), Some(b'\n' | b'\r'))
+}
+
+/// The answer that puts `placeholder` in place of the one gap at `gap` in
+/// `virtual_text`, which holds `host_text` in the host.
+#[cfg(test)]
+pub(crate) fn answer_for_test(
+    virtual_text: &str,
+    gap: std::ops::Range<usize>,
+    host_text: &str,
+    placeholder: &str,
+) -> std::sync::Arc<Answer> {
+    let segments = [
+        (0..gap.start, None),
+        (gap.clone(), Some(host_text)),
+        (gap.end..virtual_text.len(), None),
+    ];
+    let answers: Vec<_> = segments
+        .iter()
+        .filter(|(range, _)| !range.is_empty())
+        .map(|(_, gap)| match gap {
+            Some(_) => serde_json::json!({ "type": "gap", "content": placeholder }),
+            None => serde_json::json!({ "type": "content" }),
+        })
+        .collect();
+    let host = [
+        &virtual_text[..gap.start],
+        host_text,
+        &virtual_text[gap.end..],
+    ]
+    .concat();
+    let gaps = [crate::language::injection::VirtualGap {
+        virtual_range: gap.clone(),
+        host_range: gap.start..gap.start + host_text.len(),
+    }];
+    let answer = apply_prepare_result(
+        virtual_text,
+        &self::segments(virtual_text, &host, &gaps),
+        Some(serde_json::from_value(serde_json::json!({ "segments": answers })).unwrap()),
+    );
+    std::sync::Arc::new(answer.unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct VirtualLayout {
+        segments: Vec<Segment>,
+    }
+
+    impl VirtualLayout {
+        fn single(text: &str) -> Self {
+            Self {
+                segments: segments(text, "", &[]),
+            }
+        }
+
+        fn segments(&self) -> &[Segment] {
+            &self.segments
+        }
+
+        fn from_gaps(text: &str, gaps: &[VirtualGap]) -> Self {
+            let mut host_text = String::new();
+            let gaps: Vec<_> = gaps
+                .iter()
+                .map(|gap| {
+                    let start = host_text.len();
+                    host_text.push_str(&gap.host_text);
+                    crate::language::injection::VirtualGap {
+                        virtual_range: gap.virtual_range.clone(),
+                        host_range: start..host_text.len(),
+                    }
+                })
+                .collect();
+            Self {
+                segments: segments(text, &host_text, &gaps),
+            }
+        }
+
+        fn from_pieces(
+            text: &str,
+            pieces: impl IntoIterator<Item = (SegmentKind, Range<usize>, String)>,
+        ) -> Self {
+            let segments = pieces
+                .into_iter()
+                .map(|(kind, virtual_range, host_text)| Segment {
+                    kind,
+                    text: match kind {
+                        SegmentKind::Content => text[virtual_range.clone()].to_string(),
+                        SegmentKind::Gap => host_text,
+                    },
+                    virtual_range,
+                })
+                .collect();
+            Self { segments }
+        }
+    }
+
+    /// A gap with the host text it stands for.
+    struct VirtualGap {
+        virtual_range: Range<usize>,
+        host_text: String,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PreparedDocument {
+        text: String,
+        map: Answer,
+    }
+
+    /// The answer applied, also where it changes nothing.
+    fn build(
+        virtual_text: &str,
+        layout: &VirtualLayout,
+        result: Option<PrepareResult>,
+        check_line_breaks: bool,
+    ) -> Result<PreparedDocument, PrepareError> {
+        let result = result.unwrap_or_else(|| PrepareResult {
+            segments: layout
+                .segments
+                .iter()
+                .map(|segment| match segment.kind {
+                    SegmentKind::Content => WireSegmentResult::Content { changes: None },
+                    SegmentKind::Gap => WireSegmentResult::Gap { content: None },
+                })
+                .collect(),
+        });
+        let (text, runs) = rewrite(virtual_text, &layout.segments, result)?;
+        if check_line_breaks && fuses_a_line_break(&text, &runs, virtual_text) {
+            return Err(PrepareError::FusedLineBreak);
+        }
+        Ok(PreparedDocument {
+            text: text.clone(),
+            map: Answer {
+                virtual_lines: LineMap::new(virtual_text.to_string()),
+                prepared_lines: LineMap::new(text),
+                runs,
+            },
+        })
+    }
+
+    fn apply_prepare_result(
+        virtual_text: &str,
+        layout: &VirtualLayout,
+        result: Option<PrepareResult>,
+    ) -> Result<PreparedDocument, PrepareError> {
+        build(virtual_text, layout, result, true)
+    }
+
+    /// A whole line that belongs to the host is empty in V, so all its columns are
+    /// clamped to where its gap starts.
+    #[test]
+    fn a_line_of_the_host_alone_is_hidden_behind_its_first_column() {
+        let answer = answer_for_test("ab\n\nf\n", 3..4, "ZZ\n", "");
+        assert!(!answer.is_hidden(Position::new(1, 0)));
+        assert!(answer.is_hidden(Position::new(1, 1)));
+        assert!(!answer.is_hidden(Position::new(2, 1)));
+    }
+
+    #[test]
+    fn an_answer_can_change_nothing() {
+        let (text, layout) = interpolated();
+        let unchanged = |answer: serde_json::Value| {
+            super::apply_prepare_result(
+                &text,
+                &layout.segments,
+                serde_json::from_value(answer).unwrap(),
+            )
+            .unwrap()
+            .changes_nothing()
+        };
+        assert!(unchanged(serde_json::Value::Null));
+        let mut kept = serde_json::json!({ "segments": layout.segments.iter().map(|segment| {
+            serde_json::json!({ "type": segment.kind })
+        }).collect::<Vec<_>>() });
+        assert!(unchanged(kept.clone()));
+        for segment in kept["segments"].as_array_mut().unwrap() {
+            if segment["type"] == "gap" {
+                segment["content"] = "x".into();
+            }
+        }
+        assert!(!unchanged(kept));
+    }
+
+    /// An answer whose prepared text would join a lone CR and a following
+    /// LF into one CRLF — one line fewer than the virtual document keeps,
+    /// with a position between them that maps to the wrong line — is
+    /// refused. A CRLF the virtual document has stays.
+    #[test]
+    fn an_answer_fusing_a_cr_and_a_lf_is_refused() {
+        let dedent_line_1 = |virtual_text: &str, columns: u32| {
+            let answer: PrepareResult = serde_json::from_value(serde_json::json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": columns}}, "newText": ""}
+            ]}]}))
+            .unwrap();
+            apply_prepare_result(
+                virtual_text,
+                &VirtualLayout::single(virtual_text),
+                Some(answer),
+            )
+        };
+        // V: "a" ends at a lone CR; line 1 is two spaces and its LF.
+        assert!(dedent_line_1("a\r  \nb", 2).is_err());
+        // V keeps a CRLF: dedenting the next line joins nothing.
+        let kept = dedent_line_1("a\r\n  b", 2).unwrap();
+        assert_eq!(kept.text, "a\r\nb");
+    }
+
+    /// A CRLF split between content and a gap, as combined Rust line
+    /// comments with their children included capture it (the CR in the
+    /// comment, the LF between comments), is the virtual text's own: kept by
+    /// a `null` answer, it fuses nothing.
+    #[test]
+    fn a_crlf_split_between_content_and_a_kept_gap_is_the_virtual_texts_own() {
+        // `// a\r\n// b\r\n`: each comment holds its CR; the LF between
+        // them is a gap.
+        let virtual_text = "// a\r\n// b\r";
+        let gaps = [VirtualGap {
+            virtual_range: 5..6,
+            host_text: "\n".to_string(),
+        }];
+        let layout = VirtualLayout::from_gaps(virtual_text, &gaps);
+        let prepared = apply_prepare_result(virtual_text, &layout, None).unwrap();
+        assert_eq!(prepared.text, virtual_text);
+        // So is one the gap starts with its CR, the content going on with its LF.
+        let virtual_text = "a\r\nb";
+        let gaps = [VirtualGap {
+            virtual_range: 1..2,
+            host_text: "\r".to_string(),
+        }];
+        let layout = VirtualLayout::from_gaps(virtual_text, &gaps);
+        assert!(apply_prepare_result(virtual_text, &layout, None).is_ok());
+        // A gap whose placeholder brings the CR the content's LF lacked
+        // still fuses one.
+        let virtual_text = "ax\nb";
+        let gaps = [VirtualGap {
+            virtual_range: 1..2,
+            host_text: "x".to_string(),
+        }];
+        let layout = VirtualLayout::from_gaps(virtual_text, &gaps);
+        let answer: PrepareResult = serde_json::from_value(serde_json::json!({"segments": [
+            {"type": "content"},
+            {"type": "gap", "content": "\r"},
+            {"type": "content"}
+        ]}))
+        .unwrap();
+        assert!(apply_prepare_result(virtual_text, &layout, Some(answer)).is_err());
+    }
+
+    /// The same split, as discovery itself makes it: combined Rust line
+    /// comments with their children included take each comment's CR, and
+    /// leave the LF between them a gap. A `null` answer is accepted, and so
+    /// is one keeping that LF at the head of the gap's placeholder: the
+    /// CRLF it ends is the virtual text's own.
+    #[test]
+    fn crlf_combined_comments_keep_their_split_line_break() {
+        use crate::language::injection::InjectionResolver;
+        let text = "// a\r\n// b\r\n";
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        let query = tree_sitter::Query::new(
+            &language,
+            r#"((line_comment) @injection.content
+                (#set! injection.language "markdown")
+                (#set! injection.include-children)
+                (#set! injection.combined))"#,
+        )
+        .unwrap();
+        let resolved = InjectionResolver::resolve_all(
+            &crate::language::LanguageCoordinator::new(),
+            &crate::language::NodeTracker::new(),
+            &url::Url::parse("file:///test/crlf-comments.rs").unwrap(),
+            &tree,
+            text,
+            &query,
+            0,
+        );
+        assert_eq!(resolved.len(), 1);
+        let injection = &resolved[0];
+        let virtual_text = &injection.virtual_content;
+        // Discovery still splits it so: the CR content, the LF a gap.
+        assert!(
+            injection.gaps.iter().any(|gap| {
+                virtual_text[gap.virtual_range.clone()].starts_with('\n')
+                    && virtual_text[..gap.virtual_range.start].ends_with('\r')
+            }),
+            "{virtual_text:?}"
+        );
+        let layout = VirtualLayout {
+            segments: segments(virtual_text, text, &injection.gaps),
+        };
+        let prepared = apply_prepare_result(virtual_text, &layout, None).unwrap();
+        assert_eq!(&prepared.text, virtual_text);
+        let mut placeholders = 0;
+        let segments: Vec<_> = layout
+            .segments()
+            .iter()
+            .map(|segment| match segment.kind {
+                SegmentKind::Content => serde_json::json!({"type": "content"}),
+                SegmentKind::Gap
+                    if virtual_text[segment.virtual_range.clone()].starts_with('\n') =>
+                {
+                    placeholders += 1;
+                    serde_json::json!({"type": "gap", "content": "\nplaceholder"})
+                }
+                SegmentKind::Gap => serde_json::json!({"type": "gap"}),
+            })
+            .collect();
+        assert!(placeholders > 0);
+        let answer = serde_json::from_value(serde_json::json!({ "segments": segments })).unwrap();
+        let prepared = apply_prepare_result(virtual_text, &layout, Some(answer)).unwrap();
+        assert!(
+            prepared.text.contains("\r\nplaceholder"),
+            "{:?}",
+            prepared.text
+        );
+    }
+
+    /// A rewritten gap's CRLFs: one wholly inside its placeholder is the
+    /// placeholder's own line break, whatever the gap's text; across a seam,
+    /// the CR is the left run's last byte and the LF the right run's first,
+    /// so a one-byte placeholder is read at the edge that meets the seam.
+    #[test]
+    fn a_rewritten_gap_keeps_the_crlfs_it_should() {
+        let answer = |placeholder: &str| -> PrepareResult {
+            serde_json::from_value(serde_json::json!({"segments": [
+                {"type": "content"},
+                {"type": "gap", "content": placeholder},
+                {"type": "content"}
+            ]}))
+            .unwrap()
+        };
+        let apply = |virtual_text: &str, gap: Range<usize>, placeholder: &str| {
+            let gaps = [VirtualGap {
+                virtual_range: gap.clone(),
+                host_text: virtual_text[gap].to_string(),
+            }];
+            let layout = VirtualLayout::from_gaps(virtual_text, &gaps);
+            apply_prepare_result(virtual_text, &layout, Some(answer(placeholder)))
+        };
+        // Two CRLFs replaced by one, wholly the placeholder's.
+        assert!(apply("a\r\n\r\nb", 1..5, "\r\n").is_ok());
+        // A CR ending the gap's text kept before content opening with the
+        // LF: the virtual text's own CRLF.
+        assert!(apply("a\r  \r\nb", 1..5, "\r").is_ok());
+        // The same CR read at the gap's head instead would not be one.
+        assert!(apply("a\r  x\nb", 1..5, "\r").is_err());
+        // A LF opening the gap's text kept after content closing with the
+        // CR, more placeholder text after it.
+        assert!(apply("a\r\n  b", 2..5, "\nx").is_ok());
+        // A placeholder bringing the CR or the LF its edge did not have.
+        assert!(apply("a\r \nb", 2..3, "\n").is_err());
+        assert!(apply("ax\nb", 1..2, "\r").is_err());
+    }
+
+    /// Every small layout and placeholder, against an oracle that knows
+    /// nothing of how CRs and LFs are told apart at a gap's edges: an
+    /// answer is refused exactly when, built anyway, the map sends an LSP
+    /// position of one text's content between a CR and a LF of the other
+    /// that are not split there in the first (two line breaks made one, or
+    /// one made two: no position names that place).
+    ///
+    /// Bounded to a few thousand cases; [`line_break_refusals_match_exhaustively`]
+    /// runs the wider bounds.
+    #[test]
+    fn line_break_refusals_match_what_positions_survive() {
+        let cases = check_line_break_refusals(b"a\r\n", 4, 2);
+        assert!(cases > 5_000, "{cases}");
+    }
+
+    /// [`line_break_refusals_match_what_positions_survive`] over a wider
+    /// alphabet and longer texts: millions of cases, tens of seconds.
+    #[test]
+    #[ignore = "exhaustive: run with --ignored"]
+    fn line_break_refusals_match_exhaustively() {
+        check_line_break_refusals(b"a\r\n ", 5, 3);
+    }
+
+    /// Check every virtual text over `alphabet` up to `max_virtual` bytes,
+    /// every split of it into content and gaps, and every answer replacing
+    /// its gaps (up to `max_placeholder` bytes for a single gap, one for
+    /// several): the cases checked.
+    fn check_line_break_refusals(
+        alphabet: &[u8],
+        max_virtual: usize,
+        max_placeholder: usize,
+    ) -> usize {
+        fn strings(alphabet: &[u8], max: usize) -> Vec<Vec<u8>> {
+            let mut all = vec![Vec::new()];
+            let mut level = vec![Vec::new()];
+            for _ in 0..max {
+                level = level
+                    .iter()
+                    .flat_map(|prefix: &Vec<u8>| {
+                        alphabet.iter().map(move |byte| {
+                            let mut next = prefix.clone();
+                            next.push(*byte);
+                            next
+                        })
+                    })
+                    .collect();
+                all.extend(level.iter().cloned());
+            }
+            all
+        }
+
+        let placeholders = |max| -> Vec<Option<String>> {
+            std::iter::once(None)
+                .chain(
+                    strings(alphabet, max)
+                        .into_iter()
+                        .map(|bytes| Some(String::from_utf8(bytes).unwrap())),
+                )
+                .collect()
+        };
+        let long = placeholders(max_placeholder);
+        let short = placeholders(1);
+        let mut cases = 0usize;
+        for virtual_bytes in strings(alphabet, max_virtual) {
+            let virtual_text = String::from_utf8(virtual_bytes).unwrap();
+            let len = virtual_text.len();
+            // Each byte content or gap; runs of one kind form a segment.
+            for labels in 0u32..(1 << len) {
+                let mut gaps = Vec::new();
+                let mut index = 0;
+                while index < len {
+                    if labels & (1 << index) != 0 {
+                        let start = index;
+                        while index < len && labels & (1 << index) != 0 {
+                            index += 1;
+                        }
+                        gaps.push(VirtualGap {
+                            virtual_range: start..index,
+                            host_text: virtual_text[start..index].to_string(),
+                        });
+                    } else {
+                        index += 1;
+                    }
+                }
+                let layout = VirtualLayout::from_gaps(&virtual_text, &gaps);
+                let gap_count = layout
+                    .segments()
+                    .iter()
+                    .filter(|segment| segment.kind == SegmentKind::Gap)
+                    .count();
+                let choices = if gap_count > 1 { &short } else { &long };
+                let mut picks = vec![0usize; gap_count];
+                loop {
+                    let mut gap = 0;
+                    let segments: Vec<_> = layout
+                        .segments()
+                        .iter()
+                        .map(|segment| match segment.kind {
+                            SegmentKind::Content => serde_json::json!({"type": "content"}),
+                            SegmentKind::Gap => {
+                                let content = &choices[picks[gap]];
+                                gap += 1;
+                                serde_json::json!({"type": "gap", "content": content})
+                            }
+                        })
+                        .collect();
+                    let answer = || -> PrepareResult {
+                        serde_json::from_value(serde_json::json!({ "segments": segments })).unwrap()
+                    };
+                    cases += 1;
+                    let verdict = build(&virtual_text, &layout, Some(answer()), true);
+                    let built = build(&virtual_text, &layout, Some(answer()), false)
+                        .expect("an answer without changes always builds");
+                    // Every LSP position of one text maps to one of the
+                    // other: a content offset of V (or a P offset of
+                    // unchanged content) never lands between a CR and a LF
+                    // the other text does not have there.
+                    let runs = &built.map.runs;
+                    let prepared = &built.text;
+                    let virtual_positions = layout
+                        .segments()
+                        .iter()
+                        .filter(|segment| segment.kind == SegmentKind::Content)
+                        .flat_map(|segment| segment.virtual_range.start..=segment.virtual_range.end)
+                        .all(|offset| {
+                            splits_crlf(&virtual_text, offset)
+                                || !splits_crlf(
+                                    prepared,
+                                    map_offset(runs, offset, Bias::Start, Side::Virtual),
+                                )
+                        });
+                    let prepared_positions = runs
+                        .iter()
+                        .filter(|run| run.kind == RunKind::Identity)
+                        .flat_map(|run| run.prepared.start..=run.prepared.end)
+                        .all(|offset| {
+                            !splits_crlf(prepared, offset)
+                                || splits_crlf(
+                                    &virtual_text,
+                                    map_offset(runs, offset, Bias::Start, Side::Prepared),
+                                )
+                        });
+                    let survives = virtual_positions && prepared_positions;
+                    assert_eq!(
+                        verdict.is_ok(),
+                        survives,
+                        "{virtual_text:?} gaps {:?} answer {:?} prepared {:?}",
+                        gaps.iter()
+                            .map(|gap| gap.virtual_range.clone())
+                            .collect::<Vec<_>>(),
+                        picks.iter().map(|pick| &choices[*pick]).collect::<Vec<_>>(),
+                        built.text,
+                    );
+                    // Next combination of placeholders.
+                    let mut digit = 0;
+                    while digit < gap_count {
+                        picks[digit] += 1;
+                        if picks[digit] < choices.len() {
+                            break;
+                        }
+                        picks[digit] = 0;
+                        digit += 1;
+                    }
+                    if digit == gap_count {
+                        break;
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Checking a gap kept as is reads it once, not once per CRLF in it: a
+    /// gap of many CRLFs is checked in linear time.
+    #[test]
+    fn a_kept_gap_of_many_crlfs_is_checked_in_linear_time() {
+        let gap = "\r\n".repeat(200_000);
+        let virtual_text = format!("a\r{gap}\nb");
+        let gaps = [VirtualGap {
+            virtual_range: 2..2 + gap.len(),
+            host_text: gap.clone(),
+        }];
+        let layout = VirtualLayout::from_gaps(&virtual_text, &gaps);
+        let started = std::time::Instant::now();
+        assert!(apply_prepare_result(&virtual_text, &layout, None).is_ok());
+        // Quadratic, this takes seconds (200k CRLFs, each comparing the
+        // whole 400 kB gap); linear, milliseconds even unoptimized.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A gap placeholder that would complete a CRLF with the content beside
+    /// it is refused the same way.
+    #[test]
+    fn a_placeholder_fusing_a_cr_and_a_lf_is_refused() {
+        let gaps = [VirtualGap {
+            virtual_range: 2..3,
+            host_text: "x".to_string(),
+        }];
+        let virtual_text = "a\r \nb";
+        let layout = VirtualLayout::from_gaps(virtual_text, &gaps);
+        let answer = |placeholder: &str| -> PrepareResult {
+            serde_json::from_value(serde_json::json!({"segments": [
+                {"type": "content"},
+                {"type": "gap", "content": placeholder},
+                {"type": "content"}
+            ]}))
+            .unwrap()
+        };
+        assert!(apply_prepare_result(virtual_text, &layout, Some(answer(""))).is_err());
+        assert!(apply_prepare_result(virtual_text, &layout, Some(answer("\n"))).is_err());
+        assert!(apply_prepare_result(virtual_text, &layout, Some(answer("-"))).is_ok());
+    }
+
+    #[test]
+    fn a_column_past_a_line_defaults_back_to_its_length() {
+        let lines = LineMap::new("\n \r\nb".to_string());
+        assert_eq!(lines.offset_strict(Position::new(1, u32::MAX)), Some(2));
+        assert_eq!(lines.offset_strict(Position::new(1, 2)), Some(2));
+        assert_eq!(lines.offset_strict(Position::new(1, 1)), Some(2));
+        assert_eq!(lines.offset_strict(Position::new(0, 5)), Some(0));
+        assert_eq!(lines.offset_strict(Position::new(2, 9)), Some(5));
+        assert_eq!(
+            lines.offset_strict(Position::new(3, 0)),
+            None,
+            "no such line"
+        );
+        assert_eq!(lines.offset_clamped(Position::new(1, u32::MAX)), 2);
+    }
+
+    #[test]
+    fn a_clamped_offset_is_where_a_scan_of_its_line_stops() {
+        // The column-by-column scan the indexed conversion replaces.
+        fn scanned(text: &str, position: Position) -> usize {
+            let mut lines = Vec::new();
+            let mut start = 0;
+            let bytes = text.as_bytes();
+            for (index, byte) in bytes.iter().enumerate() {
+                let ends =
+                    *byte == b'\n' || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+                if ends {
+                    lines.push(start..index + 1);
+                    start = index + 1;
+                }
+            }
+            lines.push(start..text.len());
+            let Some(range) = lines.get(position.line as usize) else {
+                return text.len();
+            };
+            let line = &text[range.clone()];
+            let content = line
+                .strip_suffix('\n')
+                .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                .unwrap_or_else(|| line.strip_suffix('\r').unwrap_or(line));
+            let mut units = 0u32;
+            for (byte, character) in content.char_indices() {
+                if units >= position.character {
+                    return range.start + byte;
+                }
+                units += character.len_utf16() as u32;
+            }
+            range.start + content.len()
+        }
+        let text = "a\u{1F600}b\u{e9}\r\n\u{3042}\rx\n\n\u{1F600}";
+        let lines = LineMap::new(text.to_string());
+        for line in 0..7 {
+            for character in (0..12).chain([u32::MAX]) {
+                let position = Position::new(line, character);
+                assert_eq!(
+                    lines.offset_clamped(position),
+                    scanned(text, position),
+                    "{position:?}"
+                );
+            }
+        }
+    }
+
+    use serde_json::json;
+
+    fn result(value: serde_json::Value) -> Option<PrepareResult> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn pos(line: u32, character: u32) -> Position {
+        Position::new(line, character)
+    }
+
+    /// Two combined fenced blocks: the closing fence, the prose and the
+    /// opening fence between them are a gap starting a line.
+    fn fenced() -> (String, VirtualLayout) {
+        let virtual_text = "foo()\n\n\n\nbar()\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..6, String::new()),
+                (SegmentKind::Gap, 6..9, "```\ntext\n```lua\n".to_string()),
+                (SegmentKind::Content, 9..15, String::new()),
+            ],
+        );
+        (virtual_text, layout)
+    }
+
+    /// `x = ${a}\nprint(x)\n` as a combined document: the interpolation is a
+    /// gap, masked in V by coordinate-preserving whitespace.
+    fn interpolated() -> (String, VirtualLayout) {
+        let virtual_text = "x =     \nprint(x)\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..4, String::new()),
+                (SegmentKind::Gap, 4..8, "${a}".to_string()),
+                (SegmentKind::Content, 8..18, String::new()),
+            ],
+        );
+        (virtual_text, layout)
+    }
+
+    /// Two lines indented by two spaces, dedented by the peer.
+    fn dedented() -> (String, PreparedDocument) {
+        let virtual_text = "  if x:\n    y\n".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""},
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": ""}
+            ]}]})),
+        )
+        .unwrap();
+        (virtual_text, prepared)
+    }
+
+    #[test]
+    fn segments_go_on_the_wire_in_order() {
+        let (_, layout) = interpolated();
+        assert_eq!(
+            serde_json::to_value(&layout.segments).unwrap(),
+            json!([
+                {"type": "content", "content": "x = "},
+                {"type": "gap", "content": "${a}"},
+                {"type": "content", "content": "\nprint(x)\n"}
+            ])
+        );
+    }
+
+    #[test]
+    fn null_answer_without_gaps_still_maps_identically() {
+        let layout = VirtualLayout::single("a\n");
+        let prepared = apply_prepare_result("a\n", &layout, None).unwrap();
+        assert_eq!(prepared.text, "a\n");
+        let map = prepared.map;
+        assert_eq!(map.to_virtual(pos(0, 1), Bias::Start), pos(0, 1));
+    }
+
+    #[test]
+    fn omitted_fields_keep_their_segments() {
+        let (virtual_text, layout) = interpolated();
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(
+                json!({"segments": [{"type": "content"}, {"type": "gap"}, {"type": "content"}]}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, virtual_text);
+    }
+
+    #[test]
+    fn gap_replacement_may_change_length() {
+        let (virtual_text, layout) = interpolated();
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": "None"}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "x = None\nprint(x)\n");
+        let map = prepared.map;
+        // Content after the gap moves with the gap's new length…
+        assert_eq!(map.to_virtual(pos(1, 6), Bias::Start), pos(1, 6));
+        assert_eq!(map.to_prepared(pos(0, 2), Bias::Start), pos(0, 2));
+        // …and a range over the placeholder covers the whole original gap.
+        assert_eq!(map.to_virtual(pos(0, 4), Bias::Start), pos(0, 4));
+        assert_eq!(map.to_virtual(pos(0, 6), Bias::End), pos(0, 8));
+    }
+
+    #[test]
+    fn shrinking_gap_shifts_later_columns_on_its_line() {
+        let virtual_text = "f(    , b)".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..2, String::new()),
+                (SegmentKind::Gap, 2..6, "${a}".to_string()),
+                (SegmentKind::Content, 6..10, String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": "1"}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "f(1, b)");
+        let map = prepared.map;
+        // `b` sits at column 5 in P and column 8 in V.
+        assert_eq!(map.to_virtual(pos(0, 5), Bias::Start), pos(0, 8));
+        assert_eq!(map.to_prepared(pos(0, 8), Bias::Start), pos(0, 5));
+    }
+
+    #[test]
+    fn multiline_gap_may_collapse_lines() {
+        let virtual_text = "a\n\n\nb".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..1, String::new()),
+                (SegmentKind::Gap, 1..4, "\n```\n```lua\n".to_string()),
+                (SegmentKind::Content, 4..5, String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": "\n"}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "a\nb");
+        let map = prepared.map;
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::Start), pos(3, 0));
+        assert_eq!(map.to_prepared(pos(3, 0), Bias::Start), pos(1, 0));
+    }
+
+    #[test]
+    fn dedent_shifts_columns_by_the_deleted_indent() {
+        let (_, prepared) = dedented();
+        assert_eq!(prepared.text, "if x:\n  y\n");
+        let map = prepared.map;
+        assert_eq!(map.to_virtual(pos(1, 2), Bias::Start), pos(1, 4));
+        assert_eq!(map.to_prepared(pos(1, 4), Bias::Start), pos(1, 2));
+        // A V position inside the deleted indent lands on the P line start.
+        assert_eq!(map.to_prepared(pos(1, 1), Bias::Start), pos(1, 0));
+        // A P line start maps after the deleted indent.
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::Start), pos(1, 2));
+    }
+
+    /// A Nix `''` string's content: the line break right after `''`, then
+    /// indented lines. The peer deletes the leading blank line and dedents.
+    fn leading_blank_dedented() -> (String, PreparedDocument) {
+        let virtual_text = "\n  a\n  b\n".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""},
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": ""},
+                {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 2}}, "newText": ""}
+            ]}]})),
+        )
+        .unwrap();
+        (virtual_text, prepared)
+    }
+
+    #[test]
+    fn leading_blank_lines_are_deleted() {
+        let (_, prepared) = leading_blank_dedented();
+        assert_eq!(prepared.text, "a\nb\n");
+        let map = prepared.map;
+        // P's first line is V's second, after its removed indent.
+        assert_eq!(map.to_virtual(pos(0, 0), Bias::Start), pos(1, 2));
+        assert_eq!(map.to_virtual(pos(1, 1), Bias::Start), pos(2, 3));
+        // A V position on the deleted line lands on P's start.
+        assert_eq!(map.to_prepared(pos(0, 0), Bias::Start), pos(0, 0));
+        assert_eq!(map.to_prepared(pos(2, 3), Bias::Start), pos(1, 1));
+    }
+
+    /// A YAML `|` block's content: the blank lines ending it are not part
+    /// of the value (clip). The peer deletes them and dedents.
+    fn trailing_blank_dedented() -> (String, PreparedDocument) {
+        let virtual_text = "  a\n  \n\n".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""},
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 3, "character": 0}}, "newText": ""}
+            ]}]})),
+        )
+        .unwrap();
+        (virtual_text, prepared)
+    }
+
+    #[test]
+    fn trailing_blank_lines_are_deleted() {
+        let (_, prepared) = trailing_blank_dedented();
+        assert_eq!(prepared.text, "a\n");
+        let map = prepared.map;
+        assert_eq!(map.to_virtual(pos(0, 1), Bias::Start), pos(0, 3));
+        // P's end is the content's end, before the deleted lines.
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::Start), pos(1, 0));
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::End), pos(1, 0));
+        assert_eq!(map.to_prepared(pos(2, 0), Bias::Start), pos(1, 0));
+        // V → P keeps to the content: P's end rule is for P offsets only.
+        assert_eq!(map.to_prepared(pos(0, 2), Bias::Start), pos(0, 0));
+        assert_eq!(map.to_prepared(pos(0, 3), Bias::Start), pos(0, 1));
+    }
+
+    #[test]
+    fn a_tab_indented_closing_line_goes_with_the_trailing_lines() {
+        let virtual_text = "  a\n\n\t\t".to_string();
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &VirtualLayout::single(&virtual_text),
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""},
+                {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 2}}, "newText": ""}
+            ]}]})),
+        )
+        .map(|prepared| prepared.text);
+        assert_eq!(prepared, Ok("  a\n".to_string()));
+    }
+
+    /// A line's indentation deleted in pieces, in any order, is deleted as
+    /// one: the text is V with those bytes gone, and the map is the one the
+    /// whole deletion gives, a blank line's indentation and line break
+    /// included. Never joined where pieces touch at a line start, so a
+    /// deleted blank line and the next line's indentation still go apart.
+    #[test]
+    fn indentation_deleted_in_pieces_is_deleted_as_one() {
+        let change = |start: (u32, u32), end: (u32, u32)| {
+            json!({"range": {
+                "start": {"line": start.0, "character": start.1},
+                "end": {"line": end.0, "character": end.1}
+            }, "newText": ""})
+        };
+        let prepare = |virtual_text: &str, changes: Vec<serde_json::Value>| {
+            apply_prepare_result(
+                virtual_text,
+                &VirtualLayout::single(virtual_text),
+                result(json!({"segments": [{"type": "content", "changes": changes}]})),
+            )
+        };
+        // (V, the pieces, the whole deletions, the bytes of V they delete)
+        let cases: [(&str, Vec<_>, Vec<_>, std::ops::Range<usize>); 8] = [
+            (
+                "  a",
+                vec![change((0, 0), (0, 1)), change((0, 1), (0, 2))],
+                vec![change((0, 0), (0, 2))],
+                0..2,
+            ),
+            (
+                "  a",
+                vec![change((0, 1), (0, 2)), change((0, 0), (0, 1))],
+                vec![change((0, 0), (0, 2))],
+                0..2,
+            ),
+            (
+                "  a\n\n\t\t",
+                vec![
+                    change((1, 0), (2, 0)),
+                    change((2, 0), (2, 1)),
+                    change((2, 1), (2, 2)),
+                ],
+                vec![change((1, 0), (2, 0)), change((2, 0), (2, 2))],
+                4..7,
+            ),
+            (
+                "\n  a",
+                vec![change((0, 0), (1, 0)), change((1, 0), (1, 2))],
+                vec![change((0, 0), (1, 0)), change((1, 0), (1, 2))],
+                0..3,
+            ),
+            // A blank line's indentation and its line break, apart.
+            (
+                "  \n  a",
+                vec![change((0, 0), (0, 2)), change((0, 2), (1, 0))],
+                vec![change((0, 0), (1, 0))],
+                0..3,
+            ),
+            (
+                "  \n  a",
+                vec![change((0, 2), (1, 0)), change((0, 0), (0, 2))],
+                vec![change((0, 0), (1, 0))],
+                0..3,
+            ),
+            (
+                "  \r\n  a",
+                vec![change((0, 0), (0, 1)), change((0, 1), (1, 0))],
+                vec![change((0, 0), (1, 0))],
+                0..4,
+            ),
+            (
+                "a\n  \n",
+                vec![change((1, 0), (1, 2)), change((1, 2), (2, 0))],
+                vec![change((1, 0), (2, 0))],
+                2..5,
+            ),
+        ];
+        for (virtual_text, pieces, whole, deleted) in cases {
+            let split = prepare(virtual_text, pieces).expect(virtual_text);
+            let joined = prepare(virtual_text, whole).expect(virtual_text);
+            let mut expected = virtual_text.to_string();
+            expected.replace_range(deleted, "");
+            assert_eq!(split.text, expected, "{virtual_text:?}");
+            assert_eq!(split.text, joined.text, "{virtual_text:?}");
+            for line in 0..4 {
+                for character in 0..4 {
+                    for bias in [Bias::Start, Bias::End] {
+                        let at = pos(line, character);
+                        assert_eq!(
+                            split.map.to_virtual(at, bias),
+                            joined.map.to_virtual(at, bias),
+                            "{virtual_text:?} {at:?}"
+                        );
+                        assert_eq!(
+                            split.map.to_prepared(at, bias),
+                            joined.map.to_prepared(at, bias),
+                            "{virtual_text:?} {at:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Overlapping pieces are still refused.
+        assert_eq!(
+            prepare("  a", vec![change((0, 0), (0, 2)), change((0, 1), (0, 2))]),
+            Err(PrepareError::InvalidChange {
+                index: 0,
+                reason: "content changes overlap"
+            })
+        );
+    }
+
+    #[test]
+    fn trailing_lines_go_only_with_the_whole_closing_indent() {
+        // The indentation before a closing `''` is no part of the string's
+        // value either: a peer deleting the closing blank lines deletes it
+        // too, so P ends where they were.
+        let reason = "content changes may only delete closing blank lines with all of the closing line's indentation";
+        for (virtual_text, changes) in [
+            // The closing indent kept.
+            (
+                "  a\n\n\t\t",
+                json!([
+                    {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}
+                ]),
+            ),
+            // Only part of it deleted.
+            (
+                "    a\n\n    ",
+                json!([
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""},
+                    {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""},
+                    {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 2}}, "newText": ""}
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                apply_prepare_result(
+                    virtual_text,
+                    &VirtualLayout::single(virtual_text),
+                    result(json!({"segments": [{"type": "content", "changes": changes}]})),
+                ),
+                Err(PrepareError::InvalidChange { index: 0, reason }),
+                "{virtual_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_blank_lines_at_the_document_edges_may_be_deleted() {
+        let virtual_text = "\n\na\n\nb\n\n\n".to_string();
+        let prepare = |virtual_text: &str, changes: serde_json::Value| {
+            apply_prepare_result(
+                virtual_text,
+                &VirtualLayout::single(virtual_text),
+                result(json!({"segments": [{"type": "content", "changes": changes}]})),
+            )
+            .map(|prepared| prepared.text)
+        };
+        let prepared_text = |changes| prepare(&virtual_text, changes);
+        // Both leading lines, in one edit or one each, go.
+        let both = json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}]);
+        assert_eq!(prepared_text(both), Ok("a\n\nb\n\n\n".to_string()));
+        let each = json!([
+            {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""},
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}
+        ]);
+        assert_eq!(prepared_text(each), Ok("a\n\nb\n\n\n".to_string()));
+        // So do both trailing lines, in one edit or one each.
+        let trailing = json!([{"range": {"start": {"line": 5, "character": 0}, "end": {"line": 7, "character": 0}}, "newText": ""}]);
+        assert_eq!(prepared_text(trailing), Ok("\n\na\n\nb\n".to_string()));
+        let each = json!([
+            {"range": {"start": {"line": 5, "character": 0}, "end": {"line": 6, "character": 0}}, "newText": ""},
+            {"range": {"start": {"line": 6, "character": 0}, "end": {"line": 7, "character": 0}}, "newText": ""}
+        ]);
+        assert_eq!(prepared_text(each), Ok("\n\na\n\nb\n".to_string()));
+        let reason = "content changes may only delete blank lines at the document's edges";
+        for changes in [
+            // A blank line after one that stays.
+            json!([{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}]),
+            // A blank line between content lines.
+            json!([{"range": {"start": {"line": 3, "character": 0}, "end": {"line": 4, "character": 0}}, "newText": ""}]),
+            // A blank line before one that stays.
+            json!([{"range": {"start": {"line": 5, "character": 0}, "end": {"line": 6, "character": 0}}, "newText": ""}]),
+        ] {
+            assert_eq!(
+                prepared_text(changes),
+                Err(PrepareError::InvalidChange { index: 0, reason })
+            );
+        }
+        // Before a last line with content, a blank line is no closing one.
+        let before_content = json!([{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}]);
+        assert_eq!(
+            prepare("a\n\nb", before_content),
+            Err(PrepareError::InvalidChange { index: 0, reason })
+        );
+        let reason = "content changes may only delete whole blank lines";
+        for (virtual_text, changes) in [
+            // A line break alone, joining a line onto the previous one.
+            (
+                virtual_text.as_str(),
+                json!([{"range": {"start": {"line": 2, "character": 1}, "end": {"line": 3, "character": 0}}, "newText": ""}]),
+            ),
+            // A blank line and part of the next line's indent.
+            (
+                "\n  a\n",
+                json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 1}}, "newText": ""}]),
+            ),
+        ] {
+            assert_eq!(
+                prepare(virtual_text, changes),
+                Err(PrepareError::InvalidChange { index: 0, reason })
+            );
+        }
+    }
+
+    #[test]
+    fn no_deletion_splits_a_crlf() {
+        // LSP treats CRLF as one line break: a column between its CR and LF
+        // is past the line's content, and defaults back to before the CR.
+        // No change leaves a lone CR or LF the map does not count.
+        for (virtual_text, start, end, clamped) in [
+            ("\r\nfoo", (0, 0), (0, 1), ((0, 0), (0, 0))),
+            ("  \r\nfoo", (0, 0), (0, 3), ((0, 0), (0, 2))),
+            ("foo\r\n\r\n", (0, 4), (2, 0), ((0, 3), (2, 0))),
+            ("a\r\n\r\n  ", (1, 1), (2, 0), ((1, 0), (2, 0))),
+        ] {
+            let apply = |start: (u32, u32), end: (u32, u32)| {
+                let change = json!({"range": {
+                    "start": {"line": start.0, "character": start.1},
+                    "end": {"line": end.0, "character": end.1}
+                }, "newText": ""});
+                apply_prepare_result(
+                    virtual_text,
+                    &VirtualLayout::single(virtual_text),
+                    result(json!({"segments": [{"type": "content", "changes": [change]}]})),
+                )
+            };
+            assert_eq!(
+                apply(start, end),
+                apply(clamped.0, clamped.1),
+                "{virtual_text:?} {start:?}-{end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_lines_beside_a_gap_stay() {
+        // Two combined fences: the blank lines around the host text between
+        // them are inside the document, whatever segment they end or open.
+        let virtual_text = "foo\n\n\n\n\nbar\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..5, String::new()),
+                (SegmentKind::Gap, 5..7, "```\n```lua\n".to_string()),
+                (SegmentKind::Content, 7..12, String::new()),
+            ],
+        );
+        let line = json!([{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}]);
+        let opening = json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}]);
+        for (index, segments) in [
+            (
+                0,
+                json!([{"type": "content", "changes": line}, {"type": "gap"}, {"type": "content"}]),
+            ),
+            (
+                2,
+                json!([{"type": "content"}, {"type": "gap"}, {"type": "content", "changes": opening}]),
+            ),
+        ] {
+            assert_eq!(
+                apply_prepare_result(
+                    &virtual_text,
+                    &layout,
+                    result(json!({"segments": segments}))
+                ),
+                Err(PrepareError::InvalidChange {
+                    index,
+                    reason: "content changes may only delete blank lines at the document's edges"
+                })
+            );
+        }
+        // A first or last segment that is all blank lines is beside the gap
+        // too, though it holds the document's edge.
+        let virtual_text = "\n\n\n\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..1, String::new()),
+                (SegmentKind::Gap, 1..3, "```\n```lua\n".to_string()),
+                (SegmentKind::Content, 3..4, String::new()),
+            ],
+        );
+        let whole = json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}]);
+        for (index, segments) in [
+            (
+                0,
+                json!([{"type": "content", "changes": whole}, {"type": "gap"}, {"type": "content"}]),
+            ),
+            (
+                2,
+                json!([{"type": "content"}, {"type": "gap"}, {"type": "content", "changes": whole}]),
+            ),
+        ] {
+            assert_eq!(
+                apply_prepare_result(
+                    &virtual_text,
+                    &layout,
+                    result(json!({"segments": segments}))
+                ),
+                Err(PrepareError::InvalidChange {
+                    index,
+                    reason: "content changes may only delete blank lines at the document's edges"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn edge_lines_beside_a_gap_within_a_line_go() {
+        // `''\n  ${x}/bin/foo\n''` and `''\n  a\n  ${x}\n\n''`: the gap
+        // sits within a line, so the blank text left beside it is that
+        // line's indent or line break, not blank lines beside the gap.
+        let first = "\n      /bin/foo\n";
+        let layout = VirtualLayout::from_pieces(
+            first,
+            [
+                (SegmentKind::Content, 0..3, String::new()),
+                (SegmentKind::Gap, 3..7, "${x}".to_string()),
+                (SegmentKind::Content, 7..16, String::new()),
+            ],
+        );
+        let opening = json!([{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}]);
+        let prepared = apply_prepare_result(
+            first,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": opening}, {"type": "gap"}, {"type": "content"}]})),
+        )
+        .map(|prepared| prepared.text);
+        assert_eq!(prepared, Ok("      /bin/foo\n".to_string()));
+        let last = "\n  a\n      \n\n";
+        let layout = VirtualLayout::from_pieces(
+            last,
+            [
+                (SegmentKind::Content, 0..7, String::new()),
+                (SegmentKind::Gap, 7..11, "${x}".to_string()),
+                (SegmentKind::Content, 11..13, String::new()),
+            ],
+        );
+        let closing = json!([{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""}]);
+        let prepared = apply_prepare_result(
+            last,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap"}, {"type": "content", "changes": closing}]})),
+        )
+        .map(|prepared| prepared.text);
+        assert_eq!(prepared, Ok("\n  a\n      \n".to_string()));
+    }
+
+    #[test]
+    fn a_line_break_opening_a_segment_mid_line_stays() {
+        // `''\n  a\n'' + ''\n  b\n''`: the second string opens after the
+        // joining Nix on the same line, so its line break is no whole line.
+        let virtual_text = "\n  a\n       \n  b\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..5, String::new()),
+                (SegmentKind::Gap, 5..12, "'' + ''".to_string()),
+                (SegmentKind::Content, 12..17, String::new()),
+            ],
+        );
+        assert_eq!(
+            apply_prepare_result(
+                &virtual_text,
+                &layout,
+                result(json!({"segments": [
+                    {"type": "content"},
+                    {"type": "gap"},
+                    {"type": "content", "changes": [
+                        {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}
+                    ]}
+                ]})),
+            ),
+            Err(PrepareError::InvalidChange {
+                index: 2,
+                reason: "content changes may only delete whole blank lines"
+            })
+        );
+    }
+
+    #[test]
+    fn a_dedent_past_its_line_deletes_up_to_the_line_end() {
+        // LSP: a character past the line defaults back to its length.
+        let virtual_text = "a\n   \nb\n".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 99}}, "newText": ""}
+            ]}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "a\n\nb\n");
+    }
+
+    #[test]
+    fn content_change_must_delete_leading_whitespace_or_whole_lines() {
+        let virtual_text = "  a b\n".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        for (change, reason) in [
+            (
+                json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "newText": "x"}),
+                "content changes may only delete text",
+            ),
+            (
+                json!({"range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 4}}, "newText": ""}),
+                "content changes may only delete leading whitespace",
+            ),
+            (
+                json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": ""}),
+                "content changes may only delete whitespace",
+            ),
+            (
+                // Past the line: up to its end, then.
+                json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 99}}, "newText": ""}),
+                "content changes may only delete whitespace",
+            ),
+            (
+                json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 9, "character": 0}}, "newText": ""}),
+                "change ends outside the segment",
+            ),
+        ] {
+            assert_eq!(
+                apply_prepare_result(
+                    &virtual_text,
+                    &layout,
+                    result(json!({"segments": [{"type": "content", "changes": [change]}]})),
+                ),
+                Err(PrepareError::InvalidChange { index: 0, reason }),
+            );
+        }
+    }
+
+    #[test]
+    fn content_change_positions_are_segment_relative() {
+        let virtual_text = "x\n    \n  y\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..2, String::new()),
+                (SegmentKind::Gap, 2..7, "${a}\n".to_string()),
+                (SegmentKind::Content, 7..11, String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [
+                {"type": "content"},
+                {"type": "gap"},
+                {"type": "content", "changes": [
+                    {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+                ]}
+            ]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "x\n    \ny\n");
+    }
+
+    #[test]
+    fn mismatched_answers_are_refused() {
+        let (virtual_text, layout) = interpolated();
+        assert_eq!(
+            apply_prepare_result(
+                &virtual_text,
+                &layout,
+                result(json!({"segments": [{"type": "content"}]}))
+            ),
+            Err(PrepareError::SegmentCount {
+                expected: 3,
+                actual: 1
+            })
+        );
+        assert_eq!(
+            apply_prepare_result(
+                &virtual_text,
+                &layout,
+                result(
+                    json!({"segments": [{"type": "gap"}, {"type": "gap"}, {"type": "content"}]})
+                )
+            ),
+            Err(PrepareError::SegmentKind {
+                index: 0,
+                expected: SegmentKind::Content
+            })
+        );
+    }
+
+    /// `ab${x}cd` with the interpolation (a gap) replaced by nothing.
+    fn emptied_gap() -> (String, Answer) {
+        let virtual_text = "ab    cd".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..2, String::new()),
+                (SegmentKind::Gap, 2..6, "${x}".to_string()),
+                (SegmentKind::Content, 6..8, String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": ""}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "abcd");
+        (virtual_text, prepared.map)
+    }
+
+    fn dedent_by_two(virtual_text: &str) -> Answer {
+        let layout = VirtualLayout::single(virtual_text);
+        let changes: Vec<_> = virtual_text
+            .split('\n')
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("  "))
+            .map(|(line, _)| json!({
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 2}},
+                "newText": ""
+            }))
+            .collect();
+        let prepared = apply_prepare_result(
+            virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": changes}]})),
+        )
+        .unwrap();
+        prepared.map
+    }
+
+    #[test]
+    fn a_position_after_an_emptied_gap_lands_after_its_host_text() {
+        let (virtual_text, layout) = fenced();
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": ""}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "foo()\nbar()\n");
+        let map = prepared.map;
+        // `bar()` starts P line 1 and V line 4, past the gap's lines.
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::Start), pos(4, 0));
+        assert_eq!(map.to_prepared(pos(4, 0), Bias::Start), pos(1, 0));
+        // The gap's lines are inside it; the content around it is not.
+        assert!(map.is_hidden(pos(2, 0)));
+        assert!(!map.is_hidden(pos(0, 2)));
+        assert!(!map.is_hidden(pos(4, 0)));
+    }
+
+    #[test]
+    fn a_range_end_at_an_emptied_gap_stops_before_it() {
+        let (_, map) = emptied_gap();
+        // P `ab|cd`: the end of `b` and the start of `c` share one offset,
+        // on either side of the gap's host text.
+        assert_eq!(map.to_virtual(pos(0, 2), Bias::End), pos(0, 2));
+        assert_eq!(map.to_virtual(pos(0, 2), Bias::Start), pos(0, 6));
+        assert_eq!(map.to_virtual(pos(0, 3), Bias::Start), pos(0, 7));
+        assert!(map.is_hidden(pos(0, 4)));
+        // A V position inside the gap maps to where it was in P.
+        assert_eq!(map.to_prepared(pos(0, 4), Bias::Start), pos(0, 2));
+    }
+
+    #[test]
+    fn a_dedented_line_start_maps_past_its_removed_indent() {
+        let map = dedent_by_two("  a\n  b");
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::Start), pos(1, 2));
+        // P's end too.
+        assert_eq!(map.to_virtual(pos(1, 1), Bias::End), pos(1, 3));
+        // A range ending at that line start covers nothing of the line.
+        assert_eq!(map.to_virtual(pos(1, 0), Bias::End), pos(1, 0));
+        // A V position inside the removed indent maps to its line's start.
+        assert_eq!(map.to_prepared(pos(1, 1), Bias::Start), pos(1, 0));
+        assert!(map.is_hidden(pos(1, 1)));
+    }
+
+    fn deleting(virtual_text: &str, changes: serde_json::Value) -> PreparedDocument {
+        apply_prepare_result(
+            virtual_text,
+            &VirtualLayout::single(virtual_text),
+            result(json!({"segments": [{"type": "content", "changes": changes}]})),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_position_on_the_first_deleted_closing_line_is_removed() {
+        let (_, prepared) = trailing_blank_dedented();
+        let map = prepared.map;
+        assert!(!map.is_hidden(pos(0, 3)));
+        for removed in [pos(1, 0), pos(1, 1), pos(2, 0)] {
+            assert!(map.is_hidden(removed), "{removed:?}");
+        }
+    }
+
+    #[test]
+    fn closing_lines_deleted_one_by_one_are_removed_from_the_first() {
+        let map = deleting(
+            "a\n\n\n",
+            json!([
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""},
+                {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}}, "newText": ""}
+            ]),
+        )
+        .map;
+        assert!(!map.is_hidden(pos(0, 1)));
+        assert!(map.is_hidden(pos(1, 0)));
+        assert!(map.is_hidden(pos(3, 0)));
+    }
+
+    #[test]
+    fn the_end_of_a_deleted_closing_indent_is_removed() {
+        let map = deleting(
+            "  a\n\n  ",
+            json!([
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""},
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 2, "character": 0}}, "newText": ""},
+                {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 2}}, "newText": ""}
+            ]),
+        )
+        .map;
+        for removed in [pos(1, 0), pos(2, 0), pos(2, 2)] {
+            assert!(map.is_hidden(removed), "{removed:?}");
+        }
+    }
+
+    #[test]
+    fn an_all_blank_document_starts_after_its_deleted_lines() {
+        let prepared = deleting(
+            "\n",
+            json!([
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}}, "newText": ""}
+            ]),
+        );
+        assert_eq!(prepared.text, "");
+        assert_eq!(prepared.map.to_virtual(pos(0, 0), Bias::Start), pos(1, 0));
+    }
+
+    #[test]
+    fn an_indent_only_document_starts_after_its_removed_indent() {
+        let prepared = deleting(
+            "  ",
+            json!([
+                {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}}, "newText": ""}
+            ]),
+        );
+        assert_eq!(prepared.text, "");
+        assert_eq!(prepared.map.to_virtual(pos(0, 0), Bias::Start), pos(0, 2));
+    }
+
+    #[test]
+    fn a_range_end_before_a_removed_indent_and_an_emptied_gap_stops_before_both() {
+        // `a` then `  ${x}foo`: the second line's indent removed, the
+        // interpolation emptied.
+        let virtual_text = "a\n      foo\n".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..4, String::new()),
+                (SegmentKind::Gap, 4..8, "${x}".to_string()),
+                (SegmentKind::Content, 8..12, String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [
+                {"type": "content", "changes": [
+                    {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": ""}
+                ]},
+                {"type": "gap", "content": ""},
+                {"type": "content"}
+            ]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "a\nfoo\n");
+        // The first line taken whole ends where the second starts in V.
+        assert_eq!(prepared.map.to_virtual(pos(1, 0), Bias::End), pos(1, 0));
+        assert_eq!(prepared.map.to_virtual(pos(1, 0), Bias::Start), pos(1, 6));
+    }
+
+    #[test]
+    fn the_document_end_before_an_emptied_trailing_gap() {
+        let virtual_text = "ab   ".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..2, String::new()),
+                (SegmentKind::Gap, 2..5, "${x}".to_string()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": ""}]})),
+        )
+        .unwrap();
+        let map = prepared.map;
+        assert_eq!(map.to_virtual(pos(0, 2), Bias::Start), pos(0, 2));
+        assert_eq!(map.to_virtual(pos(0, 1), Bias::Start), pos(0, 1));
+        assert_eq!(map.to_prepared(pos(0, 4), Bias::Start), pos(0, 2));
+    }
+
+    #[test]
+    fn lone_cr_lines_are_lines() {
+        let virtual_text = "  a\r  b".to_string();
+        let layout = VirtualLayout::single(&virtual_text);
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content", "changes": [
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": ""}
+            ]}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "  a\rb");
+        assert_eq!(prepared.map.to_virtual(pos(1, 0), Bias::Start), pos(1, 2));
+    }
+
+    #[test]
+    fn columns_after_a_placeholder_count_utf16_units() {
+        // `f(${a}, 𝄞é)`: the placeholder shrinks the gap, and the columns
+        // after it on that line count the surrogate pair as two units.
+        let virtual_text = "f(    , 𝄞é)".to_string();
+        let layout = VirtualLayout::from_pieces(
+            &virtual_text,
+            [
+                (SegmentKind::Content, 0..2, String::new()),
+                (SegmentKind::Gap, 2..6, "${a}".to_string()),
+                (SegmentKind::Content, 6..virtual_text.len(), String::new()),
+            ],
+        );
+        let prepared = apply_prepare_result(
+            &virtual_text,
+            &layout,
+            result(json!({"segments": [{"type": "content"}, {"type": "gap", "content": "1"}, {"type": "content"}]})),
+        )
+        .unwrap();
+        assert_eq!(prepared.text, "f(1, 𝄞é)");
+        let map = prepared.map;
+        // `é` is P column 7 (f ( 1 , space 𝄞=2) and V column 10.
+        assert_eq!(map.to_virtual(pos(0, 7), Bias::Start), pos(0, 10));
+        assert_eq!(map.to_prepared(pos(0, 10), Bias::Start), pos(0, 7));
+    }
+
+    /// One piece of a line of a block, as the host has it.
+    fn piece() -> impl proptest::strategy::Strategy<Value = (String, bool)> {
+        use proptest::prelude::*;
+        prop_oneof![
+            "[a-c\u{e9}\u{1F600}]{1,3}".prop_map(|text| (text, false)),
+            "[$\u{1F600}\n]{1,4}".prop_map(|text| (text, true)),
+        ]
+    }
+
+    proptest::proptest! {
+        /// What a server says about a character of the block's own text is about
+        /// that character in the host, and the other way round, whatever became of
+        /// the indentation and the gaps around it.
+        #[test]
+        fn every_character_of_the_block_itself_is_found_again(
+            lines in proptest::collection::vec(proptest::collection::vec(piece(), 0..4), 1..5),
+            line_break in proptest::sample::select(vec!["\n", "\r\n"]),
+            placeholders in proptest::collection::vec("[_\n\u{1F600}]{0,3}", 16),
+        ) {
+            use std::fmt::Write;
+            // V, its gaps, and what is left of it: `None` for the indentation.
+            let mut virtual_text = String::new();
+            let mut gaps: Vec<VirtualGap> = Vec::new();
+            let mut own = Vec::new();
+            for line in &lines {
+                write!(virtual_text, "  ").unwrap();
+                for (text, is_gap) in line {
+                    let start = virtual_text.len();
+                    virtual_text.push_str(text);
+                    let range = start..virtual_text.len();
+                    if *is_gap {
+                        match gaps.last_mut().filter(|gap| gap.virtual_range.end == start) {
+                            Some(gap) => {
+                                gap.virtual_range.end = range.end;
+                                gap.host_text.push_str(text);
+                            }
+                            None => gaps.push(VirtualGap {
+                                virtual_range: range,
+                                host_text: text.clone(),
+                            }),
+                        }
+                    } else {
+                        own.extend(text.char_indices().map(|(at, c)| (start + at, c)));
+                    }
+                }
+                virtual_text.push_str(line_break);
+            }
+            let layout = VirtualLayout::from_gaps(&virtual_text, &gaps);
+            let mut placeholders = placeholders.iter();
+            let mut opens_a_line = true;
+            let segments: Vec<_> = layout
+                .segments()
+                .iter()
+                .map(|segment| match segment.kind {
+                    SegmentKind::Gap => {
+                        opens_a_line = false;
+                        json!({ "type": "gap", "content": placeholders.next() })
+                    }
+                    SegmentKind::Content => {
+                        let text = &virtual_text[segment.virtual_range.clone()];
+                        let changes: Vec<_> = text
+                            .split('\n')
+                            .enumerate()
+                            .filter(|(line, text)| (*line > 0 || opens_a_line) && text.starts_with("  "))
+                            .map(|(line, _)| json!({
+                                "range": {
+                                    "start": { "line": line, "character": 0 },
+                                    "end": { "line": line, "character": 2 }
+                                },
+                                "newText": ""
+                            }))
+                            .collect();
+                        json!({ "type": "content", "changes": changes })
+                    }
+                })
+                .collect();
+            let answer = apply_prepare_result(
+                &virtual_text,
+                &layout,
+                result(json!({ "segments": segments })),
+            )
+            .unwrap()
+            .map;
+
+            let mut before = None;
+            for (at, c) in own {
+                let position = answer.virtual_lines.position(at);
+                let prepared = answer.to_prepared(position, Bias::Start);
+                let found = answer.prepared_lines.offset_clamped(prepared);
+                proptest::prop_assert_eq!(answer.text()[found..].chars().next(), Some(c));
+                proptest::prop_assert_eq!(answer.to_virtual(prepared, Bias::Start), position);
+                proptest::prop_assert!(!answer.is_hidden(position));
+                proptest::prop_assert!(before < Some(found), "in order");
+                before = Some(found);
+                // Its end, as the end of a range.
+                let end = answer.virtual_lines.position(at + c.len_utf8());
+                let prepared = answer.prepared_lines.position(found + c.len_utf8());
+                proptest::prop_assert_eq!(answer.to_prepared(end, Bias::End), prepared);
+                proptest::prop_assert_eq!(answer.to_virtual(prepared, Bias::End), end);
+            }
+        }
+    }
+}

@@ -23,6 +23,7 @@ mod lifecycle;
 mod line_prefixes;
 #[cfg(test)]
 mod nested_fence;
+mod prepare;
 mod region_replacement;
 mod request;
 mod request_id;
@@ -38,6 +39,7 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use prepare::*;
 pub(crate) use region_replacement::region_replacement;
 pub(crate) use request::*;
 pub(crate) use request_id::RequestId;

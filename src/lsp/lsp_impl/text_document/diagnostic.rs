@@ -27,7 +27,7 @@ use crate::lsp::aggregation::server::{
     FanInResult, FanOutTask, HostFanOutTask, dispatch_concatenated, dispatch_host_concatenated,
     dispatch_host_preferred, dispatch_preferred, priorities_admit,
 };
-use crate::lsp::bridge::{LanguageServerPool, RegionOffset};
+use crate::lsp::bridge::{Block, LanguageServerPool, RegionOffset};
 use crate::lsp::diagnostic_cache::{
     DiagnosticCoverageStamp, DiagnosticSource, cached_push_diagnostics, push_slot_servers,
     retain_region_push_slots,
@@ -223,6 +223,8 @@ impl Kakehashi {
 
         // Resolve injection regions once: the live virt pull below and the
         // pushFallback fold (#425) after the join share them.
+        let languages = self.cache.semantic_token_generation();
+        let settings = self.settings_manager.load_settings_pair();
         let resolved_regions = snapshot
             .as_ref()
             .and_then(|snapshot| self.whole_document_regions(&uri, snapshot));
@@ -300,6 +302,15 @@ impl Kakehashi {
                     resolved: resolved.clone(),
                     host_text: Arc::clone(&host_text),
                     superseded: superseded.clone(),
+                    question: snapshot.and_then(|snapshot| {
+                        self.bridge.ask_to_prepare(
+                            &settings,
+                            &Block::of_region(&uri, language_name, &host_text, resolved),
+                            snapshot.incarnation,
+                            snapshot.parsed_version,
+                            languages,
+                        )
+                    }),
                     region_end: None,
                     configs,
                     upstream_request_id: upstream_request_id.clone(),
@@ -630,7 +641,8 @@ impl Kakehashi {
                 }
             };
             if push_fallback {
-                region_offsets.insert(region_id, offset);
+                let answer = self.bridge.pool().current_answer(host, &region_id);
+                region_offsets.insert(region_id, offset.with_answer(answer));
             }
         }
 

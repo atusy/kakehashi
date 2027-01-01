@@ -169,7 +169,8 @@ impl ParseScheduler {
     }
 
     /// Wait until the loops that run now have [forwarded](Self::forwarded) the
-    /// edits scheduled so far, or have ended. Returns `false` if that takes
+    /// edits scheduled so far, or have ended, and then for `rest`: what they have
+    /// left others to send. Returns `false` if that takes
     /// longer than `limit`, which it can while the user goes on typing.
     ///
     /// Waiters go on in the order of their calls, also one that has no loop to
@@ -178,7 +179,11 @@ impl ParseScheduler {
     /// before it, too. They reached theirs earlier. The order ends with this wait:
     /// if the caller waits for something else before it sends, such as a server
     /// that restarts, that has its own order.
-    pub(crate) async fn wait_until_forwarded(&self, limit: Duration) -> bool {
+    pub(crate) async fn wait_until_forwarded(
+        &self,
+        limit: Duration,
+        rest: impl Future<Output = ()>,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         let forwarded: Vec<_> = self
             .states
@@ -198,6 +203,7 @@ impl ParseScheduler {
                 // An error, always: nothing is sent, the sender is dropped.
                 let _ = forwarded.await;
             }
+            rest.await;
         };
         tokio::time::timeout_at(deadline, all_forwarded)
             .await
@@ -375,7 +381,7 @@ mod tests {
     ) -> tokio::task::JoinHandle<()> {
         let (s, over) = (Arc::clone(s), Arc::clone(over));
         let waiting = tokio::spawn(async move {
-            assert!(s.wait_until_forwarded(LIMIT).await);
+            assert!(s.wait_until_forwarded(LIMIT, std::future::ready(())).await);
             over.lock().unwrap().push(name);
         });
         tokio::task::yield_now().await;
@@ -388,7 +394,10 @@ mod tests {
         let u = uri();
         let over = Arc::default();
         let start = tokio::time::Instant::now();
-        assert!(s.wait_until_forwarded(LIMIT).await, "nothing runs");
+        assert!(
+            s.wait_until_forwarded(LIMIT, std::future::ready(())).await,
+            "nothing runs"
+        );
 
         s.schedule(&u, Some(1));
         let mut waiting = Vec::new();
@@ -405,7 +414,10 @@ mod tests {
         s.start_pass(&u);
         // The loop goes on with other work, and with edits that come later.
         s.forwarded(&u);
-        assert!(s.wait_until_forwarded(LIMIT).await, "all are forwarded");
+        assert!(
+            s.wait_until_forwarded(LIMIT, std::future::ready(())).await,
+            "all are forwarded"
+        );
         s.schedule(&u, Some(3));
         for waiting in waiting {
             waiting.await.unwrap();
@@ -413,10 +425,16 @@ mod tests {
         assert_eq!(*over.lock().unwrap(), Vec::from_iter(0..20));
         assert_eq!(start.elapsed(), Duration::ZERO);
 
-        assert!(!s.wait_until_forwarded(LIMIT).await, "the last edit is not");
+        assert!(
+            !s.wait_until_forwarded(LIMIT, std::future::ready(())).await,
+            "the last edit is not"
+        );
         assert!(s.finish(&u));
         s.start_pass(&u);
-        assert!(!s.wait_until_forwarded(LIMIT).await, "it is on its way");
+        assert!(
+            !s.wait_until_forwarded(LIMIT, std::future::ready(())).await,
+            "it is on its way"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -424,11 +442,11 @@ mod tests {
         let s = ParseScheduler::default();
         let u = uri();
         s.schedule(&u, Some(1));
-        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT, std::future::ready(())));
         assert!(futures::poll!(&mut first).is_pending());
         s.finish(&u);
 
-        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT, std::future::ready(())));
         assert!(
             futures::poll!(&mut second).is_pending(),
             "the first is released, but has not gone on yet"
@@ -437,9 +455,9 @@ mod tests {
         assert!(second.await);
 
         s.schedule(&u, Some(2));
-        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        let mut first = std::pin::pin!(s.wait_until_forwarded(LIMIT, std::future::ready(())));
         assert!(futures::poll!(&mut first).is_pending());
-        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT));
+        let mut second = std::pin::pin!(s.wait_until_forwarded(LIMIT, std::future::ready(())));
         assert!(futures::poll!(&mut second).is_pending());
         tokio::time::advance(LIMIT * 2).await;
         assert!(
@@ -470,9 +488,9 @@ mod tests {
             "loops that start later are not waited for"
         );
 
-        assert!(!s.wait_until_forwarded(LIMIT).await);
+        assert!(!s.wait_until_forwarded(LIMIT, std::future::ready(())).await);
         assert_eq!(start.elapsed(), LIMIT);
-        assert!(!s.wait_until_forwarded(LIMIT).await);
+        assert!(!s.wait_until_forwarded(LIMIT, std::future::ready(())).await);
         assert_eq!(
             s.states.get(&u).unwrap().waiters.len(),
             1,

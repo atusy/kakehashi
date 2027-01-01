@@ -30,8 +30,9 @@ pub(crate) fn resolve_with_wildcard<V: Clone>(
 
 /// Resolve one method's entry out of an `aggregation` map, applying the map's
 /// `"_"` method wildcard — except for
-/// [`BRIDGE_ROUTING_METHOD`](super::settings::BRIDGE_ROUTING_METHOD), which reads its
-/// own key or nothing.
+/// [`BRIDGE_ROUTING_METHOD`](super::settings::BRIDGE_ROUTING_METHOD) and
+/// [`VIRTUAL_DOCUMENT_PREPARE_METHOD`](super::settings::VIRTUAL_DOCUMENT_PREPARE_METHOD),
+/// which read their own key or nothing.
 ///
 /// The exemption is deliberate (bridge-routing-protocol). Every
 /// `aggregation."_"` entry written before routing existed is an LSP fan-out
@@ -53,7 +54,10 @@ pub(crate) fn resolve_aggregation_for_method(
     map: &HashMap<String, AggregationConfig>,
     method: &str,
 ) -> Option<AggregationConfig> {
-    if method == super::settings::BRIDGE_ROUTING_METHOD {
+    if matches!(
+        method,
+        super::settings::BRIDGE_ROUTING_METHOD | super::settings::VIRTUAL_DOCUMENT_PREPARE_METHOD
+    ) {
         return map.get(method).cloned();
     }
     resolve_with_wildcard(map, method, merge_aggregation_configs)

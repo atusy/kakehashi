@@ -31,6 +31,8 @@ Because of the first row, an edit in another block, or one that was undone, does
 
 A failure here counts only for that server. Another server or layer can still answer. Without any other answer, the client sees `null` for a request such as hover. A result collected from several blocks, such as diagnostics or links, lacks that block until the client asks again.
 
+If a [peer prepares the block](virtual-document-prepare-protocol.md), "the request's text" is the one made from the peer's present answer. A request made from another answer, or from the block as it is, sends no text. It goes out only if the server holds its text already, with the same positions, and the peer has not failed since.
+
 Requests for the host document follow the [host document bridge decision](../architecture-decisions/host-document-bridge.md).
 
 ## Document notifications

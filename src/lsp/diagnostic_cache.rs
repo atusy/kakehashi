@@ -57,7 +57,7 @@ use url::Url;
 
 use crate::error::LockResultExt;
 use crate::lsp::bridge::{
-    ProgressConnectionId, RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host,
+    Answer, ProgressConnectionId, RegionOffset, VirtualDocumentUri, translate_virtual_range_to_host,
 };
 
 /// Which contributor a slot belongs to under a host document.
@@ -103,6 +103,10 @@ pub(crate) struct SlotEntry {
     /// ([`DiagnosticAggregator::evict_connection`]) drop only the dead connection's
     /// slots, never a live restart's (#469).
     pub(crate) connection_id: Option<ProgressConnectionId>,
+    /// What a peer had made of the region for these diagnostics, if it changed
+    /// it: their positions are in that text. See [`RegionOffset::for_text_of`]
+    /// for edits since then.
+    pub(crate) answer: Option<Arc<Answer>>,
 }
 
 /// `server name → slot`. Several servers can attach to one source.
@@ -144,6 +148,7 @@ pub(crate) fn merge_cached_diagnostics(
                     continue;
                 };
                 for slot in servers.into_values() {
+                    let offset = &offset.for_text_of(slot.answer);
                     for mut diagnostic in slot.diagnostics {
                         transform_region_diagnostic(&mut diagnostic, offset, host_str);
                         merged.push(diagnostic);
@@ -252,6 +257,7 @@ pub(crate) fn cached_push_diagnostics(
                     if !include(&source, &server) {
                         continue;
                     }
+                    let offset = &offset.for_text_of(slot.answer);
                     for mut diagnostic in slot.diagnostics {
                         transform_region_diagnostic(&mut diagnostic, offset, host_str);
                         region_items.push(diagnostic);
@@ -1044,6 +1050,19 @@ impl DiagnosticAggregator {
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
+    /// [`Self::record_prepared`] for a region no peer changed.
+    #[cfg(test)]
+    pub(crate) fn record(
+        &self,
+        host: &Url,
+        source: DiagnosticSource,
+        server: String,
+        connection_id: Option<ProgressConnectionId>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> bool {
+        self.record_prepared(host, source, server, connection_id, diagnostics, None)
+    }
+
     /// Record (replacing) one server's diagnostics for a `(host, source)`.
     ///
     /// An empty `diagnostics` keeps an empty slot — the merge skips it, so the
@@ -1054,15 +1073,20 @@ impl DiagnosticAggregator {
     /// that connection's slots (#469). A restart re-pushes with a new id, replacing
     /// and re-tagging the slot.
     ///
+    /// `answer` is what a peer had made of the region for them.
+    ///
     /// Returns whether the slot's diagnostics changed.
-    pub(crate) fn record(
+    pub(crate) fn record_prepared(
         &self,
         host: &Url,
         source: DiagnosticSource,
         server: String,
         connection_id: Option<ProgressConnectionId>,
         diagnostics: Vec<Diagnostic>,
+        answer: Option<Arc<Answer>>,
     ) -> bool {
+        // An empty push is the same one whatever text it is for.
+        let answer = answer.filter(|_| !diagnostics.is_empty());
         let mut revisions = self
             .cache_revisions
             .lock()
@@ -1078,12 +1102,13 @@ impl DiagnosticAggregator {
         let changed = source_slots
             .get(&source)
             .and_then(|servers| servers.get(&server))
-            .is_none_or(|slot| slot.diagnostics != diagnostics);
+            .is_none_or(|slot| slot.diagnostics != diagnostics || slot.answer != answer);
         source_slots.entry(source).or_default().insert(
             server,
             SlotEntry {
                 diagnostics,
                 connection_id,
+                answer,
             },
         );
         if changed {
@@ -1128,6 +1153,31 @@ impl DiagnosticAggregator {
         let snapshot = cache.get(host).cloned().unwrap_or_default();
         let revision = revisions.get(host).copied().unwrap_or(0);
         (snapshot, revision)
+    }
+
+    /// Place the diagnostics of prepared blocks by the present answers from now on,
+    /// where those have the text the diagnostics were made for. The next answer can
+    /// have another text, and they would go back to where they were before. Returns
+    /// whether any may have moved.
+    pub(crate) fn adopt_answers(
+        &self,
+        host: &Url,
+        regions: &HashMap<String, RegionOffset>,
+    ) -> bool {
+        let mut moved = false;
+        let mut cache = self.lock();
+        for (source, servers) in cache.get_mut(host).into_iter().flatten() {
+            for slot in servers.values_mut().filter(|slot| slot.answer.is_some()) {
+                if let DiagnosticSource::Region(region_id) = source
+                    && let Some(offset) = regions.get(region_id)
+                {
+                    let answer = offset.for_text_of(slot.answer.clone()).answer().cloned();
+                    moved |= answer != slot.answer;
+                    slot.answer = answer;
+                }
+            }
+        }
+        moved
     }
 
     /// Whether `host` has a cached `Region` push slot with **non-empty** diagnostics
@@ -1316,6 +1366,7 @@ impl DiagnosticAggregator {
                 SlotEntry {
                     diagnostics,
                     connection_id: None,
+                    answer: None,
                 },
             );
         if changed {
@@ -4770,6 +4821,43 @@ mod tests {
             "a known lifetime must not re-key an unidentified debt into being \
              clearable"
         );
+    }
+
+    #[test]
+    fn an_empty_push_for_another_text_changes_nothing() {
+        let agg = DiagnosticAggregator::new();
+        let push = |placeholder| {
+            let answer = crate::lsp::bridge::answer_for_test("a    b", 1..5, "${x}", placeholder);
+            let source = DiagnosticSource::Region("r".to_string());
+            agg.record_prepared(&host(), source, "s".into(), None, Vec::new(), Some(answer))
+        };
+        push("_");
+        assert!(!push("__"));
+    }
+
+    #[test]
+    fn only_an_answer_that_places_the_same_text_anew_moves_diagnostics() {
+        let answer = |gap: &str, placeholder| {
+            let text = format!("a{gap}b");
+            let gap = 1..1 + gap.len();
+            crate::lsp::bridge::answer_for_test(&text, gap, "${x}", placeholder)
+        };
+        let moves = |diagnostics, next| {
+            let agg = DiagnosticAggregator::new();
+            let source = DiagnosticSource::Region("r".to_string());
+            let first = Some(answer("    ", "_"));
+            agg.record_prepared(&host(), source, "s".into(), None, diagnostics, first);
+            let offset = RegionOffset::new(0, 0).with_answer(Some(next));
+            let regions = HashMap::from([("r".to_string(), offset)]);
+            let moved = agg.adopt_answers(&host(), &regions);
+            assert!(!agg.adopt_answers(&host(), &regions), "adopted once");
+            moved
+        };
+        let shown = || vec![Diagnostic::default()];
+        assert!(moves(shown(), answer("     ", "_")));
+        assert!(!moves(shown(), answer("    ", "_")), "the same places");
+        assert!(!moves(shown(), answer("     ", "__")), "another text");
+        assert!(!moves(Vec::new(), answer("     ", "_")), "nothing to move");
     }
 
     #[test]

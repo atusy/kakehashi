@@ -952,6 +952,21 @@ pub(crate) struct ResolvedInjection {
     /// gaps and excluded prefix/child bytes. A combined pattern that currently
     /// matches one capture uses the ordinary mapping and remains `true`.
     pub contiguous: bool,
+    /// The host text that the virtual document shows as blanks or line breaks,
+    /// in order. Empty for an isolated region, for a combined one that strips
+    /// host text only before a line's first injected character, and with
+    /// experimental features off, where nothing asks for it.
+    pub gaps: std::sync::Arc<[VirtualGap]>,
+}
+
+/// Host text inside a combined virtual document that is not injected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct VirtualGap {
+    /// The bytes of the virtual document that stand for it; never empty.
+    pub virtual_range: Range<usize>,
+    /// Its bytes in the host document, with the text next to it that the
+    /// virtual document strips.
+    pub host_range: Range<usize>,
 }
 
 /// A host's injections collected once for resolving several region IDs.
@@ -1151,6 +1166,7 @@ impl InjectionResolver {
             virtual_content,
             line_column_offsets,
             contiguous: true,
+            gaps: std::sync::Arc::default(),
         })
     }
 
@@ -1206,6 +1222,7 @@ impl InjectionResolver {
                 virtual_content,
                 line_column_offsets,
                 contiguous: true,
+                gaps: std::sync::Arc::default(),
             });
         }
         let included_sets: Vec<_> = regions
@@ -1247,6 +1264,7 @@ impl InjectionResolver {
                 virtual_content,
                 line_column_offsets,
                 contiguous: true,
+                gaps: std::sync::Arc::default(),
             });
         }
         let anchor_index = active_indices.iter().copied().min_by_key(|&index| {
@@ -1284,8 +1302,9 @@ impl InjectionResolver {
             covered_until = covered_until.max(range.end);
             true
         }) && covered_until >= group_end;
+        let mut gaps = GapLog::new(cfg!(test) || crate::experimental::enabled());
         let (virtual_content, line_column_offsets) =
-            build_combined_virtual_content(text, group_start..group_end, &included);
+            build_combined_virtual_content(text, group_start..group_end, &included, &mut gaps);
 
         let mut combined_region = first_cacheable.clone();
         combined_region.byte_range.end = group_end;
@@ -1303,6 +1322,14 @@ impl InjectionResolver {
             virtual_content,
             line_column_offsets,
             contiguous,
+            // What keeps edits away from blocks with gaps asks only for
+            // `contiguous`. A contiguous block can still have a blank for a CR
+            // whose LF is outside.
+            gaps: if contiguous {
+                Default::default()
+            } else {
+                gaps.visible.into()
+            },
         })
     }
 
@@ -1614,6 +1641,7 @@ impl InjectionResolver {
                     virtual_content,
                     line_column_offsets,
                     contiguous: true,
+                    gaps: std::sync::Arc::default(),
                 });
             } else {
                 let (tracker, uri, incarnation, lone_crs) =
@@ -1635,10 +1663,63 @@ impl InjectionResolver {
     }
 }
 
-fn mask_outside_ranges(text: &str, span: Range<usize>, included: &[Range<usize>]) -> String {
-    // The output is the span verbatim with excluded bytes turned to spaces
-    // (multi-byte chars can shrink it, never grow it) — preallocate the span.
-    let mut output = String::with_capacity(span.len());
+/// Collects the [`VirtualGap`]s of a combined virtual document.
+struct GapLog {
+    recording: bool,
+    visible: Vec<VirtualGap>,
+    /// The host text stripped last. It has no place of its own in the virtual
+    /// document, and joins a gap it touches.
+    stripped: Range<usize>,
+}
+
+impl GapLog {
+    fn new(recording: bool) -> Self {
+        Self {
+            recording,
+            visible: Vec::new(),
+            stripped: 0..0,
+        }
+    }
+
+    /// `host_range` is not injected, and stands at `virtual_range`.
+    fn push(&mut self, virtual_range: Range<usize>, host_range: Range<usize>) {
+        if !self.recording || host_range.is_empty() {
+            return;
+        }
+        if let Some(last) = self.visible.last_mut()
+            && last.host_range.end == host_range.start
+        {
+            last.virtual_range.end = virtual_range.end;
+            last.host_range.end = host_range.end;
+        } else if virtual_range.is_empty() {
+            self.stripped = host_range;
+        } else {
+            let start = if self.stripped.end == host_range.start {
+                self.stripped.start.min(host_range.start)
+            } else {
+                host_range.start
+            };
+            self.visible.push(VirtualGap {
+                virtual_range,
+                host_range: start..host_range.end,
+            });
+        }
+    }
+}
+
+/// Append `span` with the bytes outside `included` turned to whitespace.
+fn push_masked(
+    output: &mut String,
+    gaps: &mut GapLog,
+    text: &str,
+    span: Range<usize>,
+    included: &[Range<usize>],
+) {
+    let mut mask = |output: &mut String, range: Range<usize>| {
+        let start = output.len();
+        push_coordinate_whitespace(output, clamped_slice(text, range.clone()));
+        gaps.push(start..output.len(), range);
+    };
     let mut cursor = span.start;
     for range in included {
         if range.end <= cursor {
@@ -1649,12 +1730,11 @@ fn mask_outside_ranges(text: &str, span: Range<usize>, included: &[Range<usize>]
         }
         let start = range.start.clamp(cursor, span.end);
         let end = range.end.clamp(start, span.end);
-        push_coordinate_whitespace(&mut output, clamped_slice(text, cursor..start));
+        mask(output, cursor..start);
         output.push_str(clamped_slice(text, start..end));
         cursor = end;
     }
-    push_coordinate_whitespace(&mut output, clamped_slice(text, cursor..span.end));
-    output
+    mask(output, cursor..span.end);
 }
 
 /// Build a line-preserving combined document while stripping excluded prefixes.
@@ -1669,6 +1749,7 @@ fn build_combined_virtual_content(
     text: &str,
     span: Range<usize>,
     included: &[Range<usize>],
+    gaps: &mut GapLog,
 ) -> (String, Vec<u32>) {
     // Tree-sitter byte ranges are only valid for the exact parsed text. A
     // stale tree must not turn a combined-document rebuild into an invalid
@@ -1732,14 +1813,20 @@ fn build_combined_virtual_content(
                     .encode_utf16()
                     .count() as u32,
             );
-            output.push_str(&mask_outside_ranges(
+            gaps.push(output.len()..output.len(), line_start..first_included);
+            push_masked(
+                &mut output,
+                gaps,
                 text,
                 first_included..line_end,
                 &included[range_index..],
-            ));
+            );
         } else {
             offsets.push(0);
+            let start = output.len();
+            gaps.push(start..start, line_start..content_end);
             output.push_str(clamped_slice(text, content_end..line_end));
+            gaps.push(start..output.len(), content_end..line_end);
         }
 
         if cr_cut_from_lf && output.len() > line_output_start && output.ends_with('\r') {
@@ -1749,6 +1836,16 @@ fn build_combined_virtual_content(
             // a CR already in the output ends an earlier line.
             output.pop();
             output.push(' ');
+            // It is not the text the host has there, so it is a gap, unless it
+            // ends one already.
+            let blank = output.len() - 1..output.len();
+            if gaps
+                .visible
+                .last()
+                .is_none_or(|gap| gap.virtual_range.end != blank.end)
+            {
+                gaps.push(blank, line_end - 1..line_end);
+            }
         }
 
         ended_at_line_break = content_end < line_end;
@@ -1781,6 +1878,67 @@ pub(crate) use tests::assert_discovery_matches_reference;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_combined_virtual_content(
+        text: &str,
+        span: Range<usize>,
+        included: &[Range<usize>],
+    ) -> (String, Vec<u32>) {
+        super::build_combined_virtual_content(text, span, included, &mut GapLog::new(false))
+    }
+
+    /// Each gap as the text it is in the virtual document and in the host.
+    #[rstest]
+    #[case::a_masked_span("ab${c}de\n", &[0..2, 6..9], &[("    ", "${c}")])]
+    #[case::stripped_text_alone_is_none("> a\n> b\n", &[2..4, 6..8], &[])]
+    #[case::a_host_only_line_joins_its_line_break("ab\nZZ\nf\n", &[0..3, 6..8], &[("\n", "ZZ\n")])]
+    #[case::text_stripped_after_a_gap_joins_it(
+        "a${\n  b}c\n", &[0..1, 8..10], &[("  \n", "${\n  b}")]
+    )]
+    #[case::text_stripped_after_content_stays_apart(
+        "a\n  b${c}\n", &[0..2, 4..5, 9..10], &[("    ", "${c}")]
+    )]
+    #[case::trailing_text("abcd", std::slice::from_ref(&(0..2)), &[("  ", "cd")])]
+    #[case::wide_characters("a\u{1F600}b", &[0..1, 5..6], &[("  ", "\u{1F600}")])]
+    fn combined_content_records_its_gaps(
+        #[case] text: &str,
+        #[case] included: &[Range<usize>],
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let mut gaps = GapLog::new(true);
+        let (content, _) =
+            super::build_combined_virtual_content(text, 0..text.len(), included, &mut gaps);
+        let gaps: Vec<_> = gaps
+            .visible
+            .iter()
+            .map(|gap| {
+                (
+                    &content[gap.virtual_range.clone()],
+                    &text[gap.host_range.clone()],
+                )
+            })
+            .collect();
+        assert_eq!(gaps, expected, "{content:?}");
+    }
+
+    #[test]
+    fn a_cr_cut_from_its_lf_is_a_gap() {
+        let mut gaps = GapLog::new(true);
+        let (content, _) = super::build_combined_virtual_content(
+            "> a\r\n",
+            0..4,
+            std::slice::from_ref(&(2..4)),
+            &mut gaps,
+        );
+        assert_eq!(content, "a ");
+        assert_eq!(
+            gaps.visible,
+            [VirtualGap {
+                virtual_range: 1..2,
+                host_range: 3..4
+            }]
+        );
+    }
     use crate::language::LanguageCoordinator;
     use crate::language::node_tracker::NodeTracker;
     use rstest::rstest;
@@ -2984,6 +3142,43 @@ mod tests {
         assert_eq!(resolved.region.byte_range, active.content_node.byte_range());
         assert!(!resolved.virtual_content.is_empty());
         assert!(resolved.contiguous);
+    }
+
+    /// The document has a blank for the CR, whose LF is outside.
+    #[test]
+    fn a_block_that_ends_inside_a_crlf_is_contiguous_and_has_no_gap() {
+        let mut parser = Parser::new();
+        let language: tree_sitter::Language = tree_sitter_md::LANGUAGE.into();
+        parser.set_language(&language).expect("set md language");
+        let text = "```sh\r\nab\r\n```\r\n";
+        let tree = parser.parse(text, None).expect("a tree");
+        let content = Query::new(
+            &language,
+            r#"((code_fence_content) @injection.content
+                 (#set! injection.language "sh")
+                 (#offset! @injection.content 0 0 0 -1)
+                 (#set! injection.combined))"#,
+        )
+        .expect("valid query");
+        let captures = collect_all_injections(&tree.root_node(), text, Some(&content)).unwrap();
+        // Two captures that touch, or overlap, make a combined document.
+        let resolved = InjectionResolver::build_combined_injection(
+            &test_coordinator(),
+            Some((
+                &NodeTracker::new(),
+                &test_uri("cut_crlf"),
+                0,
+                &LoneCarriageReturns::new(text),
+            )),
+            &[&captures[0], &captures[0]],
+            None,
+            text,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.virtual_content, "ab ");
+        assert!(resolved.contiguous);
+        assert!(resolved.gaps.is_empty());
     }
 
     #[test]

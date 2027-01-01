@@ -115,6 +115,7 @@ impl Kakehashi {
                 Some(std::sync::Arc::clone(&request_errors)),
             )
             .await;
+        let unprepared = self.bridge.pool().unprepared_blocks(&url);
 
         self.did_close_impl(DidCloseTextDocumentParams {
             text_document: TextDocumentIdentifier { uri: lsp_uri },
@@ -138,6 +139,12 @@ impl Kakehashi {
             server_failures.push(format!(
                 "{request_errors} downstream diagnostic operation(s) failed \
                  (run with RUST_LOG=kakehashi=warn for details)"
+            ));
+        }
+
+        if unprepared > 0 {
+            server_failures.push(format!(
+                "{unprepared} code block(s) could not be prepared, so no language server got them"
             ));
         }
 

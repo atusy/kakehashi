@@ -4,6 +4,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::pool::content_fingerprint;
+use super::prepare::{Prepared, Question};
+use super::protocol::Answer;
 use crate::cancel::CancelToken;
 
 /// The text of the block a bridged request is about, as the request's
@@ -22,6 +24,8 @@ pub(crate) struct RequestText {
     /// server holds runs under a lock that all documents share.
     fingerprint: u64,
     superseded: CancelToken,
+    /// Where the text comes from if a peer prepares the block.
+    prepared: Option<Prepared>,
 }
 
 impl RequestText {
@@ -37,18 +41,41 @@ impl RequestText {
             fingerprint: content_fingerprint(&text),
             text,
             superseded,
+            prepared: None,
         }
+    }
+
+    /// The text servers get for a block of which `text` is the content, read as
+    /// for [`Self::new`].
+    pub(crate) fn prepared(
+        text: Arc<str>,
+        superseded: CancelToken,
+        prepared: Option<Prepared>,
+    ) -> Self {
+        let text = match &prepared {
+            Some(prepared) => prepared.answer.text().into(),
+            None => text,
+        };
+        Self {
+            prepared,
+            ..Self::new(text, superseded)
+        }
+    }
+
+    /// How the text differs from the block, if a peer prepares that.
+    pub(crate) fn answer(&self) -> Option<&Arc<Answer>> {
+        self.prepared.as_ref().map(|prepared| &prepared.answer)
+    }
+
+    /// What the text is an answer to, if a peer prepares the block.
+    pub(super) fn question(&self) -> Option<&Arc<Question>> {
+        self.prepared.as_ref().map(|prepared| &prepared.question)
     }
 
     /// Text that is not a block of the host document, so that no edit
     /// supersedes it: a scratch document's own.
     pub(crate) fn detached(text: impl Into<Arc<str>>) -> Self {
         Self::new(text, CancelToken::default())
-    }
-
-    /// The text itself, to be shared.
-    pub(crate) fn text_arc(&self) -> Arc<str> {
-        Arc::clone(&self.text)
     }
 
     /// The [`content_fingerprint`] of this text.
