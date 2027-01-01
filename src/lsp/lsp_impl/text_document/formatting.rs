@@ -39,8 +39,8 @@ use tower_lsp_server::ls_types::{
 use crate::config::settings::AggregationStrategy;
 use crate::config::settings::{LayerSource, PRIORITIES_WILDCARD};
 use crate::error::LockResultExt;
-use crate::language::InjectionResolver;
 use crate::language::injection::ResolvedInjection;
+use crate::language::{BlockGrammar, InjectionResolver};
 use crate::lsp::aggregation::region::collect_region_results_with_cancel;
 use crate::lsp::aggregation::server::FanInResult;
 use crate::lsp::aggregation::server::dispatch_preferred;
@@ -441,6 +441,8 @@ impl Kakehashi {
             let options = options.clone();
             let region_cancel_rx = cancel_state.derive_receiver();
             let request_error_sink = cancel_state.request_error_sink.clone();
+            let grammar =
+                BlockGrammar::new(&self.language, &region_ctx.resolved.injection_language);
 
             outer_join_set.spawn(async move {
                 if let Some(servers) = pipeline {
@@ -451,6 +453,7 @@ impl Kakehashi {
                         servers,
                         region_cancel_rx,
                         request_error_sink,
+                        grammar,
                     )
                     .await
                 } else {
@@ -461,6 +464,7 @@ impl Kakehashi {
                         region_cancel_rx,
                         request_error_sink,
                         region_cp_tokens,
+                        grammar,
                     )
                     .await
                 }
@@ -831,9 +835,11 @@ async fn dispatch_preferred_formatting(
     region_cancel_rx: Option<CancelReceiver>,
     request_error_sink: RequestErrorSink,
     client_progress_tokens: Option<std::collections::HashMap<String, NumberOrString>>,
+    grammar: BlockGrammar,
 ) -> Option<Vec<TextEdit>> {
     let send = move |t: crate::lsp::aggregation::server::FanOutTask| {
         let options = options.clone();
+        let grammar = grammar.clone();
         // Non-counting send: under `preferred` a non-winning server's request
         // failure is NOT a CLI exit-2 (the winner is authoritative), and
         // counting losers in-task is racy — the preferred fan-in `abort_all`s
@@ -849,7 +855,7 @@ async fn dispatch_preferred_formatting(
                     &t.uri,
                     &t.injection_language,
                     &t.region_id,
-                    t.offset,
+                    t.offset.with_grammar(grammar),
                     &t.virtual_content,
                     options,
                     t.upstream_id,
@@ -952,6 +958,7 @@ async fn dispatch_concatenated_formatting(
     server_names: Vec<String>,
     cancel_rx: Option<CancelReceiver>,
     request_error_sink: RequestErrorSink,
+    grammar: BlockGrammar,
 ) -> Option<Vec<TextEdit>> {
     let original_virtual = region_ctx.resolved.virtual_content.clone();
     let injection_language = region_ctx.resolved.injection_language.clone();
@@ -1358,14 +1365,17 @@ async fn dispatch_concatenated_formatting(
         return None;
     }
 
-    match region_replacement(&region_ctx.host_text, &region_ctx.resolved, &final_text?) {
+    match region_replacement(
+        &region_ctx.host_text,
+        &region_ctx.resolved,
+        &final_text?,
+        &|text, indentations| grammar.indentation_owners(text, indentations),
+    ) {
         Ok(edit) => edit.map(|edit| vec![edit]),
-        Err(_) => {
+        Err(reason) => {
             log::warn!(
                 target: "kakehashi::formatting",
-                "dropped the concatenated formatting of the {} region at line {} of {}: \
-                 a line needs a host prefix that is not known, or host text beside or \
-                 behind the region would be overwritten or moved",
+                "dropped the concatenated formatting of the {} region at line {} of {}: {reason}",
                 escape_terminal_controls(&region_ctx.resolved.injection_language),
                 region_ctx.resolved.region.line_range.start + 1,
                 region_ctx.uri,

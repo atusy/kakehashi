@@ -2,9 +2,10 @@
 //! `TextEdit` range from virtual coordinates back to the host document, applying
 //! the injection's [`RegionOffset`] (including per-line column for the first line).
 //!
-//! [`transform_formatting_response_to_host`] is `pub(super)` so
-//! [`super::range_formatting`], which shares the same virtual→host hazards,
-//! can reuse it; [`super::on_type_formatting`] uses
+//! [`super::range_formatting`] and [`super::on_type_formatting`] have the same
+//! virtual→host hazards, and variants of
+//! [`transform_formatting_response_to_host`] that say what was asked:
+//! [`transform_range_formatting_response_to_host`] and
 //! [`transform_on_type_formatting_response_to_host`].
 //!
 //! # Multi-line edits in prefixed regions
@@ -32,7 +33,11 @@ use crate::config::settings::BridgeServerConfig;
 use crate::lsp::bridge::RequestText;
 use crate::text::PositionMapper;
 use crate::text::edge_layout::{EdgeRestore, restore_edges};
+use crate::text::lsp_lines;
 use crate::text::position::positions_to_bytes_clamped;
+use crate::text::shared_indentation::{
+    FormattedLines, IndentationLost, indentation_of, restore_shared_indentation, shared_indentation,
+};
 use tower_lsp_server::ls_types::{
     DocumentFormattingParams, FormattingOptions, NumberOrString, Position, Range,
     TextDocumentIdentifier, TextEdit, WorkDoneProgressParams,
@@ -203,7 +208,9 @@ fn keep_edge_layout(
     let Some(applied) = AppliedEdits::new(virtual_content, &edits) else {
         return edits;
     };
-    let edges = restore_edges(virtual_content, &applied.formatted, offset.opens_mid_line());
+    let opens_mid_line =
+        offset.opens_mid_line() || shared_indentation(virtual_content, offset.ahead()).is_some();
+    let edges = restore_edges(virtual_content, &applied.formatted, opens_mid_line);
     let restored = edges.apply(&applied.formatted);
     if restored == applied.formatted {
         return edits;
@@ -219,6 +226,135 @@ fn keep_edge_layout(
     // boundary within `virtual_content`, so a position always exists today.
     // Should one not, the answer passes as received rather than being lost.
     replacement_between(virtual_content, &restored).map_or(edits, |edit| vec![edit])
+}
+
+/// Give the indentation that the region's lines share back to those lines the
+/// answer took it off (see [`restore_shared_indentation`]). Such an answer
+/// becomes one edit, and so does one that reaches from the first line into
+/// others: that line stays, and may have text that was left out of the region
+/// (a comment behind YAML's `|`). Any other passes as sent.
+fn keep_shared_indentation(
+    edits: Vec<TextEdit>,
+    virtual_content: &str,
+    offset: &RegionOffset,
+    answer: Answer,
+) -> Result<Vec<TextEdit>, IndentationLost> {
+    let ahead = offset.ahead();
+    if edits.is_empty() || shared_indentation(virtual_content, ahead).is_none() {
+        return Ok(edits);
+    }
+    let mut applied =
+        AppliedEdits::new(virtual_content, &edits).ok_or(IndentationLost::EditsOverlap)?;
+    let requested = match answer {
+        Answer::Full => None,
+        Answer::Range(range) => {
+            let bytes = positions_to_bytes_clamped(virtual_content, &[range.start, range.end]);
+            Some(bytes[0]..bytes[1])
+        }
+        Answer::OnType => Some(0..0),
+    };
+    let old_lines = LineIndentations::of(virtual_content);
+    let requested = requested.filter(|range| !old_lines.are_all_in(range));
+    if requested.is_some() {
+        applied.leave_out_what_stays(virtual_content);
+    }
+    // The server was asked about the lines in the range, and what it did not
+    // change there is as it wants it. Of the others, it may have sent some back
+    // as they were.
+    let is_the_servers = |indentation: std::ops::Range<usize>| {
+        let Some(old_start) = applied.kept_from(&indentation) else {
+            return true;
+        };
+        let has_text = !matches!(
+            applied.formatted.as_bytes().get(indentation.end),
+            None | Some(b'\r' | b'\n')
+        );
+        match old_lines.line_of(&(old_start..old_start + indentation.len())) {
+            // Text on a line that had none is new. A blank line left as it is
+            // can have any indentation.
+            Some(line) if line.has_text() == has_text => {
+                has_text
+                    && requested
+                        .as_ref()
+                        .is_some_and(|range| old_start < range.end && range.start <= line.end)
+            }
+            _ => true,
+        }
+    };
+    let lines = if requested.is_some() {
+        FormattedLines::Some(&is_the_servers)
+    } else {
+        FormattedLines::All
+    };
+    let restored = restore_shared_indentation(
+        virtual_content,
+        ahead,
+        &applied.formatted,
+        &lines,
+        &|text, indentations| offset.grammar()?.indentation_owners(text, indentations),
+    )?;
+    let leaves_the_first_line =
+        |edit: &TextEdit| edit.range.start.line == 0 && edit.range.end.line > 0;
+    if restored == applied.formatted && !edits.iter().any(leaves_the_first_line) {
+        return Ok(edits);
+    }
+    if restored == virtual_content {
+        return Ok(Vec::new());
+    }
+    // The offsets it maps are character boundaries of the text, so there is
+    // always an edit.
+    Ok(replacement_between(virtual_content, &restored)
+        .into_iter()
+        .collect())
+}
+
+/// Where the lines of a text have their indentation, in text order.
+struct LineIndentations(Vec<LineIndentation>);
+
+struct LineIndentation {
+    indentation: std::ops::Range<usize>,
+    /// Where the line ends, its line break not included.
+    end: usize,
+}
+
+impl LineIndentation {
+    fn has_text(&self) -> bool {
+        self.indentation.end < self.end
+    }
+}
+
+impl LineIndentations {
+    fn of(text: &str) -> Self {
+        let mut start = 0;
+        let mut lines = Vec::new();
+        for (line, line_break) in lsp_lines(text) {
+            lines.push(LineIndentation {
+                indentation: start..start + indentation_of(line).len(),
+                end: start + line.len(),
+            });
+            start += line.len() + line_break.len();
+        }
+        Self(lines)
+    }
+
+    /// The line whose indentation is all of `indentation`.
+    fn line_of(&self, indentation: &std::ops::Range<usize>) -> Option<&LineIndentation> {
+        let index = self
+            .0
+            .binary_search_by_key(&indentation.start, |line| line.indentation.start)
+            .ok()?;
+        Some(&self.0[index]).filter(|line| line.indentation == *indentation)
+    }
+
+    /// Whether `range` has all the text in it.
+    fn are_all_in(&self, range: &std::ops::Range<usize>) -> bool {
+        let mut lines = self.0.iter().filter(|line| line.has_text());
+        let Some(first) = lines.next() else {
+            return false;
+        };
+        let last = lines.next_back().unwrap_or(first);
+        range.start <= first.indentation.end && last.end <= range.end
+    }
 }
 
 /// Whether every edit starts after the first character of `text`'s content
@@ -298,6 +434,45 @@ impl AppliedEdits {
         }
         formatted.push_str(&text[cursor..]);
         Some(Self { formatted, spans })
+    }
+
+    /// Where `indentation` in the formatted text starts in the original one.
+    /// `None` when an edit reaches into it.
+    fn kept_from(&self, indentation: &std::ops::Range<usize>) -> Option<usize> {
+        let next = self
+            .spans
+            .partition_point(|span| span.formatted_end <= indentation.start);
+        let old_start = match next.checked_sub(1).map(|previous| &self.spans[previous]) {
+            Some(span) => indentation.start - span.formatted_end + span.end,
+            None => indentation.start,
+        };
+        self.spans
+            .get(next)
+            .is_none_or(|span| span.formatted_start >= indentation.end)
+            .then_some(old_start)
+    }
+
+    /// Have the spans begin and end where the edits change something: a server
+    /// can answer with one edit for all of the text.
+    fn leave_out_what_stays(&mut self, text: &str) {
+        for span in &mut self.spans {
+            let old = &text.as_bytes()[span.start..span.end];
+            let new = &self.formatted.as_bytes()[span.formatted_start..span.formatted_end];
+            let same = |(a, b): &(&u8, &u8)| a == b;
+            let ahead = old.iter().zip(new).take_while(same).count();
+            let behind = old[ahead..]
+                .iter()
+                .rev()
+                .zip(new[ahead..].iter().rev())
+                .take_while(same)
+                .count();
+            span.start += ahead;
+            span.formatted_start += ahead;
+            span.end -= behind;
+            span.formatted_end -= behind;
+        }
+        self.spans
+            .retain(|span| span.start < span.end || span.formatted_start < span.formatted_end);
     }
 
     /// The answer with `edges` restored into `restored`: the edits away from
@@ -544,14 +719,34 @@ fn build_formatting_request(
 /// is then dropped before translation.
 /// `virtual_content` is the text the server formatted: the edits apply to it.
 ///
-/// The region's edge layout is kept (see `keep_edge_layout`).
+/// The region's edge layout is kept (see `keep_edge_layout`), and so is the
+/// indentation its lines share (see `keep_shared_indentation`).
 pub(super) fn transform_formatting_response_to_host(
     response: serde_json::Value,
     offset: &RegionOffset,
     virtual_content: &str,
     region_end: Position,
 ) -> io::Result<Vec<TextEdit>> {
-    transform_formatting_style_response(response, offset, virtual_content, region_end, true)
+    transform_formatting_style_response(response, offset, virtual_content, region_end, Answer::Full)
+}
+
+/// [`transform_formatting_response_to_host`] for range formatting. The lines
+/// outside `requested`, a range of the virtual text, are not the server's to
+/// lay out.
+pub(super) fn transform_range_formatting_response_to_host(
+    response: serde_json::Value,
+    offset: &RegionOffset,
+    virtual_content: &str,
+    region_end: Position,
+    requested: Range,
+) -> io::Result<Vec<TextEdit>> {
+    transform_formatting_style_response(
+        response,
+        offset,
+        virtual_content,
+        region_end,
+        Answer::Range(requested),
+    )
 }
 
 /// [`transform_formatting_response_to_host`] for on-type formatting, whose
@@ -564,7 +759,22 @@ pub(super) fn transform_on_type_formatting_response_to_host(
     virtual_content: &str,
     region_end: Position,
 ) -> io::Result<Vec<TextEdit>> {
-    transform_formatting_style_response(response, offset, virtual_content, region_end, false)
+    transform_formatting_style_response(
+        response,
+        offset,
+        virtual_content,
+        region_end,
+        Answer::OnType,
+    )
+}
+
+/// What a formatting answer is an answer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Full,
+    /// Of the virtual text.
+    Range(Range),
+    OnType,
 }
 
 fn transform_formatting_style_response(
@@ -572,7 +782,7 @@ fn transform_formatting_style_response(
     offset: &RegionOffset,
     virtual_content: &str,
     region_end: Position,
-    keep_edges: bool,
+    answer: Answer,
 ) -> io::Result<Vec<TextEdit>> {
     let virtual_line_count = count_lines(virtual_content);
     if response_has_jsonrpc_error(&response, "formatting-style request") {
@@ -647,9 +857,21 @@ fn transform_formatting_style_response(
         return Ok(Vec::new());
     }
 
-    if keep_edges {
+    if answer != Answer::OnType {
         edits = keep_edge_layout(edits, virtual_content, offset);
     }
+    edits = match keep_shared_indentation(edits, virtual_content, offset, answer) {
+        Ok(edits) => edits,
+        Err(reason) => {
+            warn!(
+                target: "kakehashi::bridge",
+                "Dropped a formatting response: the indentation that the lines of the injection \
+                 region at line {} share cannot be kept safely: {reason}",
+                offset.line() + 1
+            );
+            return Ok(Vec::new());
+        }
+    };
 
     for edit in &mut edits {
         translate_virtual_range_to_host(&mut edit.range, offset);
@@ -1315,6 +1537,279 @@ mod tests {
         assert_eq!(
             formatted,
             "{\n  a = /* json */ ''\n{\n    \"a\": 1\n}\n  '';\n}\n"
+        );
+    }
+
+    /// Format the region between the `«»` of `marked`, whose text is what is
+    /// there but for the part in `⟨⟩`, and return the host as it is then.
+    fn format_marked(
+        marked: &str,
+        transform: impl Fn(
+            serde_json::Value,
+            &RegionOffset,
+            &str,
+            Position,
+        ) -> io::Result<Vec<TextEdit>>,
+        result: serde_json::Value,
+    ) -> String {
+        let host = marked.replace(['«', '»', '⟨', '⟩'], "");
+        let (ahead, rest) = marked.split_once('«').expect("marks the start");
+        let (region, _) = rest.split_once('»').expect("marks the end");
+        let (virtual_content, left_out) = match region.split_once('⟨') {
+            Some((head, rest)) => {
+                let (left_out, tail) = rest.split_once('⟩').expect("closed");
+                (format!("{head}{tail}"), left_out)
+            }
+            None => (region.to_string(), ""),
+        };
+        let line = ahead.matches('\n').count() as u32;
+        let column = ahead.lines().last().unwrap_or_default().len() as u32;
+        let mut columns = vec![column];
+        if !left_out.is_empty() {
+            columns.resize(lsp_lines(&virtual_content).count(), 0);
+        }
+        let end = ahead.len() + virtual_content.len() + left_out.len();
+        let offset = RegionOffset::with_per_line_offsets(line, columns).with_host_text(
+            &host.as_str().into(),
+            ahead.len()..end,
+            virtual_content.as_str(),
+        );
+        let edits = transform(
+            json!({ "jsonrpc": "2.0", "id": 42, "result": result }),
+            &offset,
+            &virtual_content,
+            region_host_end(&virtual_content, &offset),
+        )
+        .unwrap();
+        crate::text::edit::apply_text_edits(&host, &edits)
+    }
+
+    fn edit_of((from, to): Span, new_text: &str) -> serde_json::Value {
+        json!({ "newText": new_text, "range": {
+            "start": { "line": from.0, "character": from.1 },
+            "end": { "line": to.0, "character": to.1 }
+        }})
+    }
+
+    #[test]
+    fn a_block_scalar_keeps_its_indentation() {
+        let host = "- run: |«\n    a  b\n    c»\n- d\n";
+        let expected = "- run: |\n    a b\n      c\n- d\n";
+        let whole = json!([edit_of(((0, 0), (9, 0)), "a b\n  c\n")]);
+        let by_line = json!([
+            edit_of(((1, 0), (1, 4)), ""),
+            edit_of(((1, 5), (1, 7)), " "),
+            edit_of(((2, 0), (2, 4)), "  ")
+        ]);
+        for answer in [whole, by_line] {
+            assert_eq!(
+                format_marked(host, transform_formatting_response_to_host, answer),
+                expected
+            );
+        }
+    }
+
+    /// The comment is not in the text the server has.
+    #[test]
+    fn a_comment_behind_the_delimiter_stays() {
+        for formatted in ["a b\n", "\n    a b\n"] {
+            assert_eq!(
+                format_marked(
+                    "- run: |« ⟨# c⟩\n    a  b»\n- d\n",
+                    transform_formatting_response_to_host,
+                    json!([edit_of(((0, 0), (9, 0)), formatted)])
+                ),
+                "- run: | # c\n    a b\n- d\n"
+            );
+        }
+    }
+
+    /// The transform for a range answer, when lines `first` to `last` of the
+    /// virtual text were asked for.
+    fn range_transform(
+        first: u32,
+        last: u32,
+    ) -> impl Fn(serde_json::Value, &RegionOffset, &str, Position) -> io::Result<Vec<TextEdit>>
+    {
+        let requested = Range::new(Position::new(first, 0), Position::new(last, u32::MAX));
+        move |response, offset, text, end| {
+            transform_range_formatting_response_to_host(response, offset, text, end, requested)
+        }
+    }
+
+    /// The other lines have their indentation, and none is added to them.
+    #[rstest]
+    #[case::a_line_laid_out(Some(2), &[(((2, 0), (2, 4)), "  ")], "    a\n      b\n    c")]
+    #[case::a_line_put_in(None, &[(((2, 0), (2, 0)), "x\n")], "    a\n    x\n    b\n    c")]
+    #[case::lines_joined(Some(2), &[(((1, 5), (2, 5)), " b")], "    a b\n    c")]
+    #[case::a_change_in_a_line(Some(2), &[(((2, 4), (2, 5)), "x")], "    a\n    x\n    c")]
+    #[case::from_the_line_end(None, &[(((1, 5), (1, 5)), "\nx")], "    a\n    x\n    b\n    c")]
+    fn a_part_of_a_block_is_formatted_where_it_stands(
+        #[case] requested_line: Option<u32>,
+        #[case] edits: &[(Span, &str)],
+        #[case] expected: &str,
+    ) {
+        let host = "- run: |«\n    a\n    b\n    c»\n- d\n";
+        let expected = format!("- run: |\n{expected}\n- d\n");
+        let answer: serde_json::Value = edits
+            .iter()
+            .map(|(range, text)| edit_of(*range, text))
+            .collect();
+        if let Some(line) = requested_line {
+            assert_eq!(
+                format_marked(host, range_transform(line, line), answer.clone()),
+                expected
+            );
+        }
+        assert_eq!(
+            format_marked(host, transform_on_type_formatting_response_to_host, answer),
+            expected
+        );
+    }
+
+    /// What the server left out of its answer is laid out as it wants it, but
+    /// only where it was asked.
+    #[rstest]
+    #[case::all_lines(1, 3, "  if x:\n      y(1)\n      w()\n  z")]
+    #[case::two_lines(1, 2, "  if x:\n      y(1)\n    w()\n  z")]
+    fn a_line_in_the_range_moves_with_the_others(
+        #[case] first: u32,
+        #[case] last: u32,
+        #[case] expected: &str,
+    ) {
+        let transform = range_transform(first, last);
+        // The grammar tells that no line is one of a string.
+        let grammar =
+            crate::language::BlockGrammar::for_test("x", tree_sitter_python::LANGUAGE.into());
+        assert_eq!(
+            format_marked(
+                "- |«\n  if x:\n    y( 1)\n    w()\n  z»\n- d\n",
+                move |response, offset, text, end| {
+                    transform(
+                        response,
+                        &offset.clone().with_grammar(grammar.clone()),
+                        text,
+                        end,
+                    )
+                },
+                json!([edit_of(((1, 0), (3, 0)), "if x:\n    y(1)\n")])
+            ),
+            format!("- |\n{expected}\n- d\n")
+        );
+    }
+
+    /// A server can answer for a part with all of the text.
+    #[rstest]
+    #[case::first(1, "\na 1\n    b\n    c", "    a 1\n    b\n    c")]
+    #[case::second(2, "\n    a  1\n  b\n    c", "    a  1\n      b\n    c")]
+    fn lines_outside_the_range_that_came_back_as_they_were_stay(
+        #[case] line: u32,
+        #[case] answer: &str,
+        #[case] expected: &str,
+    ) {
+        let host = "- run: |«\n    a  1\n    b\n    c»\n- d\n";
+        let answer = json!([edit_of(((0, 0), (3, 5)), answer)]);
+        let expected = format!("- run: |\n{expected}\n- d\n");
+        assert_eq!(
+            format_marked(host, range_transform(line, line), answer.clone()),
+            expected
+        );
+        assert_eq!(
+            format_marked(host, transform_on_type_formatting_response_to_host, answer),
+            expected
+        );
+    }
+
+    /// What is typed on a blank line, or put there, is in the block.
+    #[rstest]
+    #[case::text("", "x", "    x")]
+    #[case::line("", "x\n", "    x\n")]
+    #[case::only_blanks("        ", "  ", "      ")]
+    fn a_blank_line_written_on_gets_the_indentation(
+        #[case] blanks: &str,
+        #[case] new_text: &str,
+        #[case] expected: &str,
+    ) {
+        let width = blanks.len() as u32;
+        assert_eq!(
+            format_marked(
+                &format!("- run: |«\n    a\n{blanks}\n    b»\n- d\n"),
+                transform_on_type_formatting_response_to_host,
+                json!([edit_of(((2, 0), (2, width)), new_text)])
+            ),
+            format!("- run: |\n    a\n{expected}\n    b\n- d\n")
+        );
+    }
+
+    #[test]
+    fn an_edit_that_changes_nothing_says_nothing() {
+        let grammar =
+            crate::language::BlockGrammar::for_test("x", tree_sitter_javascript::LANGUAGE.into());
+        assert_eq!(
+            format_marked(
+                "<s>«\n    a();\n    b();\n    c();»\n</s>\n",
+                |response, offset, text, end| {
+                    let offset = offset.clone().with_grammar(grammar.clone());
+                    transform_on_type_formatting_response_to_host(response, &offset, text, end)
+                },
+                json!([
+                    edit_of(((1, 0), (1, 4)), ""),
+                    edit_of(((2, 0), (2, 2)), "  ")
+                ])
+            ),
+            "<s>\n    a();\n    b();\n    c();\n</s>\n"
+        );
+    }
+
+    /// It has less than the block's indentation, but no answer took it off.
+    #[test]
+    fn a_blank_line_in_the_range_says_nothing() {
+        assert_eq!(
+            format_marked(
+                "- run: |«\n    a\n  \n    b( )\n    c»\n- d\n",
+                range_transform(2, 3),
+                json!([edit_of(((3, 6), (3, 7)), "")])
+            ),
+            "- run: |\n    a\n  \n    b()\n    c\n- d\n"
+        );
+    }
+
+    /// Nothing was taken off here, whatever the text ends with.
+    #[test]
+    fn a_closer_added_behind_the_last_line_stays() {
+        assert_eq!(
+            format_marked(
+                "- run: |«\n    if x; then»\n- d\n",
+                transform_on_type_formatting_response_to_host,
+                json!([edit_of(((1, 14), (1, 14)), "\n    fi")])
+            ),
+            "- run: |\n    if x; then\n    fi\n- d\n"
+        );
+    }
+
+    /// The edit has the comment's place in it, and nothing to give back.
+    #[test]
+    fn a_comment_behind_the_delimiter_stays_through_an_edit_of_a_part() {
+        assert_eq!(
+            format_marked(
+                "- run: |« ⟨# c⟩\n    a  b»\n- d\n",
+                transform_on_type_formatting_response_to_host,
+                json!([edit_of(((0, 1), (1, 8)), "\n    a b")])
+            ),
+            "- run: | # c\n    a b\n- d\n"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_cannot_keep_the_indentation_is_dropped() {
+        let host = "- run: |«\n    cat <<E\n    z\n    E»\n- d\n";
+        assert_eq!(
+            format_marked(
+                host,
+                transform_formatting_response_to_host,
+                json!([edit_of(((0, 0), (9, 0)), "cat <<E\n    z\n    E\nE\n")])
+            ),
+            host.replace(['«', '»'], "")
         );
     }
 

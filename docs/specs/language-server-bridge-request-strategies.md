@@ -107,6 +107,72 @@ Edits that would break a prefix are refused instead of rewritten for
 - A fence that is never closed and holds a single line looks like a region without
   prefixes, so lines added there get none.
 
+## Indentation that belongs to the region
+
+A region that opens behind a delimiter in the middle of a host line (YAML's `|`, a
+`<script>` tag, Nix's `''`) has the indentation of its lines in its text. This is not
+a line prefix: no column is recorded for it, and the server sees it as part of the
+code. A formatter lays the code out from column 0, where a YAML block ends.
+
+The indentation is not taken off before the server sees the text. It is given back
+when a formatting answer (full, range or on-type) or the result of the `concatenated`
+pipeline has taken it off:
+
+- **Which indentation**: the spaces and tabs that all lines of text after the first
+  begin with, character for character. The first line is the delimiter's, and stays as
+  it is, unless only indentation is ahead of it.
+- **Which regions**: those that open behind other host text. A Markdown fence opens at
+  the start of a line. If its code is indented as a whole, that is the code's own
+  indentation, and a formatter may remove it. A region behind indentation alone (an
+  HTML block in a list item) counts with that indentation.
+- **Which lines**: when every line still has it, none. Otherwise all lines the
+  formatter had a say in. In full formatting these are all lines, in range formatting
+  those in the range, and in range and on-type formatting those whose indentation an
+  edit changes. A line in the range that the answer leaves out is where the formatter
+  wants it.
+- **Lines left alone**: a formatter does not touch the later lines of a string, so
+  they still have the indentation and must not get it twice. In the text such a line
+  looks the same as code that the formatter indented to its old column. The grammar of
+  the region's language tells them apart: a line stays when its indentation is inside
+  a token that the original has in the same form. No node names are needed. The
+  grammar is asked only if there is such a line. A comment that opens a line on the
+  column it had before was moved as a whole, as most formatters do; a formatter that
+  leaves comments alone then has its later lines moved once.
+
+An answer is refused whole when
+
+- it changes text on the delimiter's line. That may not be code: `|-` leaves the `-`
+  in the region;
+- the first line of text was among the least indented and no longer is, for a YAML
+  block takes its indentation from that line;
+- a line it left alone comes once more behind it. An indented `EOF` does not end a
+  heredoc for the formatter, and shfmt writes a second one. A closing word such as
+  `fi`, put on lines of its own at two depths, can look the same and is then refused
+  as well;
+- a line is on a column that the original has lines on, and nothing tells whether it
+  was left alone: there is no grammar for the language, it takes too long or does not
+  parse the text; the formatter changed the string the line is in; or that string
+  opens a line on the column it had.
+
+### Limits of restoring indentation
+
+- A block that opens at the start of a line of its own, which a custom query can
+  produce, cannot be told from a fence and gets nothing back.
+- Range formatting does not notice a loss when all lines it wrote are still at least
+  as deep as the shared indentation: they are then too far left, but in the block.
+- Range formatting that keeps a part of the indentation gets all of it on top.
+- The HTML grammar leaves blanks out of its text nodes, so a line of a `<pre>` that
+  begins with a tag is not known to be text, and moves. So does a line of a string
+  that has nothing but blanks or lone signs between two escape sequences.
+- A second heredoc end that is made of brackets, commas or semicolons only, or that
+  the original has once more in another layout, is not noticed and stays.
+- Code that a comment tells the formatter to ignore keeps its later lines where they
+  are, and those move with each formatting.
+- A formatter that indents the lines of a folded block (`>`) or splits them changes
+  what YAML folds them into.
+- Only formatting is covered: a line that a rename, a code action, a completion or an
+  inlay hint adds at column 0 still ends such a block.
+
 ## Possible extensions, not implemented
 
 Editors with refresh support could show Tree-sitter tokens first and later

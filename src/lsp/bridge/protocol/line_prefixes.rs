@@ -180,10 +180,8 @@ impl<'a> RegionLines<'a> {
         virtual_content: &'a str,
         columns: &[u32],
     ) -> Option<Self> {
-        let host_line_start = host_text
-            .get(..byte_range.start)?
-            .rfind(['\n', '\r'])
-            .map_or(0, |line_break| line_break + 1);
+        let host_line_start =
+            byte_range.start - host_line_ahead(host_text, byte_range.start)?.len();
         let mut has_lone_cr = host_text[..host_line_start].ends_with('\r');
         let mut host_lines = lsp_lines(&host_text[host_line_start..]);
         let mut at = host_line_start;
@@ -233,6 +231,16 @@ impl<'a> RegionLines<'a> {
         let first = &self.lines[0];
         is_container_prefix(first.prefix)
             && (self.has_line_prefixes || first.prefix.is_empty() || !first.is_blank())
+    }
+
+    /// What stands ahead of the region on the host line it opens on, for a
+    /// region that has a column for that line only. Empty otherwise.
+    pub(super) fn ahead(&self) -> &'a str {
+        if self.has_line_prefixes {
+            ""
+        } else {
+            self.lines[0].prefix
+        }
     }
 
     /// The prefix a line added to the region takes.
@@ -364,6 +372,16 @@ impl LinePrefixSource {
             prefixes: OnceLock::from(Some(prefixes)),
         }
     }
+}
+
+/// What the line of `host_text` that `at` is on has ahead of it. `None` when
+/// the text does not reach that far.
+pub(super) fn host_line_ahead(host_text: &str, at: usize) -> Option<&str> {
+    let ahead = host_text.get(..at)?;
+    let line_start = ahead
+        .rfind(['\n', '\r'])
+        .map_or(0, |line_break| line_break + 1);
+    Some(&ahead[line_start..])
 }
 
 /// The prefix of `virtual_line` in `lines`, which are in ascending order.

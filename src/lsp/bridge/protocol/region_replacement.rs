@@ -9,23 +9,54 @@
 use tower_lsp_server::ls_types::{Position, Range, TextEdit};
 
 use super::line_prefixes::{RegionLines, is_blank};
-use super::workspace_edit::RegionEditRefusal;
 use crate::language::injection::ResolvedInjection;
-use crate::text::{edge_layout::restore_edge_layout, lsp_lines};
+use crate::text::edge_layout::restore_edge_layout;
+use crate::text::lsp_lines;
+use crate::text::shared_indentation::{
+    FormattedLines, IndentationLost, IndentationOwners, restore_shared_indentation,
+    shared_indentation,
+};
+
+/// Why a region cannot be replaced as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionReplacementRefusal {
+    /// A line needs a prefix that is not known, or host text beside or behind
+    /// the region would be overwritten or moved.
+    OverwritesHostText,
+    LosesIndentation(IndentationLost),
+}
+
+impl std::fmt::Display for RegionReplacementRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OverwritesHostText => f.write_str(
+                "a line needs a host prefix that is not known, or host text beside or behind \
+                 the region would be overwritten or moved",
+            ),
+            Self::LosesIndentation(reason) => write!(
+                f,
+                "the indentation that the region's lines share cannot be kept safely: {reason}"
+            ),
+        }
+    }
+}
 
 /// The edit of `host_text` that gives `region` the text `formatted`, with the
-/// region's edge layout kept and every line behind its host prefix. `None`
-/// when that leaves the region as it is.
+/// region's edge layout and the indentation its lines share kept, and every
+/// line behind its host prefix. `None` when that leaves the region as it is.
+/// `owners` asks the grammar of the region's language.
 ///
 /// Refused when the region is not made of the host's own lines (a child
 /// excluded in the middle of one would be overwritten), when a line needs a
-/// prefix that the region's lines do not show, or when the host's text behind
-/// the region would move up onto a line of it.
+/// prefix that the region's lines do not show, when the host's text behind
+/// the region would move up onto a line of it, or when the shared indentation
+/// cannot be given back ([`restore_shared_indentation`]).
 pub(crate) fn region_replacement(
     host_text: &str,
     region: &ResolvedInjection,
     formatted: &str,
-) -> Result<Option<TextEdit>, RegionEditRefusal> {
+    owners: IndentationOwners<'_>,
+) -> Result<Option<TextEdit>, RegionReplacementRefusal> {
     let original = region.virtual_content.as_str();
     let lines = RegionLines::read(
         host_text,
@@ -36,16 +67,25 @@ pub(crate) fn region_replacement(
     let opens_mid_line = lines
         .as_ref()
         .is_none_or(RegionLines::open_after_a_delimiter);
+    let ahead = lines.as_ref().map_or("", RegionLines::ahead);
     let text = restore_edge_layout(original, formatted, opens_mid_line);
+    let text = restore_shared_indentation(original, ahead, &text, &FormattedLines::All, owners)
+        .map_err(RegionReplacementRefusal::LosesIndentation)?;
     // The formatters may have changed only what the restore just put back:
     // nothing to refuse, whatever the region's lines are.
     if text == original {
         return Ok(None);
     }
     lines
-        .and_then(|lines| replace_lines(&lines, region.region.line_range.start, &text))
+        .and_then(|lines| {
+            let added = lines.added_line_prefix().map(|prefix| {
+                // An indentation that the lines share is in their text.
+                shared_indentation(original, ahead).map_or(prefix, |_| "")
+            });
+            replace_lines(&lines, region.region.line_range.start, &text, added)
+        })
         .map(Some)
-        .ok_or(RegionEditRefusal::BreaksLinePrefixes)
+        .ok_or(RegionReplacementRefusal::OverwritesHostText)
 }
 
 /// The edit that puts `text` in the place of all of `region`, whose first line
@@ -58,7 +98,7 @@ pub(crate) fn region_replacement(
 ///   that of an added line. Where that is not known, the blank line's own will
 ///   do if only whitespace landed there.
 /// - **Otherwise** nothing tells which lines are the old ones, and every line
-///   takes the prefix of an added line ([`RegionLines::added_line_prefix`]).
+///   takes the prefix of an added line, `added`.
 /// - **An empty line** takes its prefix without trailing whitespace, but for
 ///   the last one: the host's text goes on behind it.
 /// - **The first line** has its prefix in the host already, ahead of the
@@ -69,7 +109,12 @@ pub(crate) fn region_replacement(
 /// lines are removed that have the host's own text ahead of them, or when the
 /// host's line behind the region, such as a closing fence, would move
 /// up onto a line of text.
-fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Option<TextEdit> {
+fn replace_lines(
+    region: &RegionLines<'_>,
+    first_line: u32,
+    text: &str,
+    added: Option<&str>,
+) -> Option<TextEdit> {
     let (first, last) = (region.lines.first()?, region.lines.last()?);
     let new_lines: Vec<_> = lsp_lines(text).collect();
     // An emptied region takes its first prefix along, so the host's line moves
@@ -94,7 +139,6 @@ fn replace_lines(region: &RegionLines<'_>, first_line: u32, text: &str) -> Optio
     if !same_count && region.has_line_prefixes && !region.has_container_prefixes() {
         return None;
     }
-    let added = region.added_line_prefix();
     let shared = region.shared_prefix();
     let prefix_of = |index: usize, line: &str| {
         if index + 1 == new_lines.len() && is_blank(line) && line == last.text {
@@ -164,11 +208,20 @@ mod tests {
     use super::*;
     use crate::language::injection::CacheableInjectionRegion;
     use crate::text::edit::apply_text_edits;
+    use crate::text::shared_indentation::IndentationOwner;
     use rstest::rstest;
+
+    /// A grammar by which no token goes on over a line.
+    fn no_tokens(
+        _: &str,
+        indentations: &[std::ops::Range<usize>],
+    ) -> Option<Vec<Option<IndentationOwner>>> {
+        Some(vec![None; indentations.len()])
+    }
 
     /// `host` with the text of `region` replaced, or `None` when refused.
     fn replaced(host: &str, region: &ResolvedInjection, formatted: &str) -> Option<String> {
-        let edit = region_replacement(host, region, formatted).ok()?;
+        let edit = region_replacement(host, region, formatted, &no_tokens).ok()?;
         Some(apply_text_edits(host, edit.as_slice()))
     }
 
@@ -488,8 +541,12 @@ c
     )]
     // Characters of one, two and three bytes, and of two UTF-16 code units.
     #[case::wide_characters("éあ𠮷 = ''«a é𠮷»''; e", "a  é𠮷", "éあ𠮷 = ''a  é𠮷''; e")]
-    #[case::several_lines("x = ''«\n  a\n  »'';\n", "\na\n  b\n  ", "x = ''\na\n  b\n  '';\n")]
-    #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\na\n  '';\n")]
+    #[case::several_lines(
+        "x = ''«\n  a\n  »'';\n",
+        "\na\n  b\n  ",
+        "x = ''\n  a\n    b\n  '';\n"
+    )]
+    #[case::leading_line_break_stripped("x = ''«\n  a\n  »'';\n", "a\n", "x = ''\n  a\n  '';\n")]
     #[case::text_behind_the_delimiter("x([[«a\nb\n»]])\n", "a\nx\nb\n", "x([[a\nx\nb\n]])\n")]
     fn a_region_opening_after_a_delimiter_has_no_prefix(
         #[case] marked: &str,
@@ -511,7 +568,10 @@ c
         #[case] formatted: &str,
     ) {
         let (host, region) = marked_region(marked, virtual_content, columns);
-        assert_eq!(region_replacement(&host, &region, formatted), Ok(None));
+        assert_eq!(
+            region_replacement(&host, &region, formatted, &no_tokens),
+            Ok(None)
+        );
     }
 
     /// The indentation of the host's next line can be in the region, and is no
@@ -533,6 +593,29 @@ c
             Some("<script\n  defer\n>\na;\nb;\n</script>\n")
         );
         assert_eq!(plain_after(host, ""), None);
+    }
+
+    /// The lines have the item's indentation in their text already.
+    #[test]
+    fn a_line_added_behind_indentation_has_it_once() {
+        let (host, region) = marked_region(
+            "- a\n\n  «<b>\n    <i>\n  </b>»\n",
+            "<b>\n    <i>\n  </b>",
+            &[2],
+        );
+        assert_eq!(
+            replaced(&host, &region, "<b>\n  <i>\n  <u>\n</b>").as_deref(),
+            Some("- a\n\n  <b>\n    <i>\n    <u>\n  </b>\n")
+        );
+    }
+
+    /// Behind the item's own, the indentation of a fence's text is the code's.
+    #[test]
+    fn a_nested_fence_can_lose_the_indentation_of_its_code() {
+        assert_eq!(
+            fence_after("- ```lua\n      a\n      b\n  ```\n", "a\nb\n").as_deref(),
+            Some("- ```lua\n  a\n  b\n  ```\n")
+        );
     }
 
     /// What is ahead of the first line alone may be no prefix at all, so a line
@@ -615,13 +698,114 @@ c
     fn the_edit_leaves_a_first_prefix_that_stays_alone() {
         let host = "> ```lua\n> a\n> ```\n";
         let region = resolve(host).expect("the fence resolves");
-        let edit = region_replacement(host, &region, "x\n")
+        let edit = region_replacement(host, &region, "x\n", &no_tokens)
             .expect("not refused")
             .expect("a change");
         assert_eq!(
             (edit.range.start, edit.range.end, edit.new_text.as_str()),
             (Position::new(1, 2), Position::new(2, 0), "x\n")
         );
+    }
+
+    mod block_scalar {
+        //! A YAML block scalar whose lines are laid out anew is the same block
+        //! when the host is read again, and holds what the formatter wrote.
+
+        use super::*;
+        use crate::language::{InjectionResolver, LanguageCoordinator, NodeTracker};
+        use proptest::prelude::*;
+
+        const QUERY: &str = r#"
+((block_scalar) @injection.content
+  (#set! injection.language "x")
+  (#offset! @injection.content 0 1 0 0))"#;
+
+        fn blocks(host: &str) -> Vec<ResolvedInjection> {
+            let language = tree_sitter_yaml::LANGUAGE.into();
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&language).expect("compatible");
+            let tree = parser.parse(host, None).expect("no deadline is set");
+            assert!(!tree.root_node().has_error(), "no YAML: {host:?}");
+            InjectionResolver::resolve_all(
+                &LanguageCoordinator::new(),
+                &NodeTracker::new(),
+                &url::Url::parse("file:///test.yaml").expect("a URL"),
+                &tree,
+                host,
+                &tree_sitter::Query::new(&language, QUERY).expect("a query"),
+                0,
+            )
+        }
+
+        /// Lines by their depth behind the first one's; `None` is a blank one.
+        type Lines = Vec<Option<(usize, &'static str)>>;
+
+        fn lines() -> impl Strategy<Value = Lines> {
+            let line = prop_oneof![
+                1 => Just(None),
+                4 => (0_usize..5, prop_oneof![Just("a b"), Just("c"), Just("- d: e"), Just("# f")])
+                    .prop_map(Some),
+            ];
+            proptest::collection::vec(line, 0..7).prop_map(|mut lines| {
+                lines.insert(0, Some((0, "x")));
+                lines
+            })
+        }
+
+        fn written(lines: &Lines, indentation: usize) -> String {
+            let line = |line: &Option<(usize, &str)>| match line {
+                Some((depth, text)) => format!("\n{:1$}{text}", "", indentation + depth),
+                None => "\n".to_string(),
+            };
+            lines.iter().map(line).collect()
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn a_block_laid_out_anew_reads_back_as_one(
+                before in lines(),
+                after in lines(),
+                header in prop_oneof![Just("|"), Just("|-"), Just("|+"), Just(">"), Just(">-")],
+                (indentation, left) in (4_usize..12).prop_flat_map(|width| (Just(width), 0..width)),
+            ) {
+                let host_of = |lines: &Lines| {
+                    format!("- a: {header}{}\n- b: c\n", written(lines, indentation))
+                };
+                let host = host_of(&before);
+                let found = blocks(&host);
+                prop_assert_eq!(found.len(), 1);
+                let formatted = format!("{}{}\n", &header[1..], written(&after, left));
+                let Some(result) = replaced(&host, &found[0], &formatted) else {
+                    // Refused where the formatter seems to have left a line
+                    // alone and written it once more.
+                    let count = |lines: &Lines, text| {
+                        lines.iter().flatten().filter(|(_, other)| *other == text).count()
+                    };
+                    prop_assert!(
+                        after.iter().flatten().any(|&(_, text)| {
+                            count(&after, text) > count(&before, text).max(1)
+                        }),
+                        "{:?}",
+                        formatted
+                    );
+                    return Ok(());
+                };
+                let read_back = blocks(&result);
+                prop_assert_eq!(read_back.len(), 1, "in {:?}", result);
+                let without_blanks = |text: &str| text.trim_end().to_string();
+                prop_assert_eq!(
+                    without_blanks(&read_back[0].virtual_content),
+                    without_blanks(&format!("{}{}", &header[1..], written(&after, indentation))),
+                    "in {:?}", result
+                );
+                prop_assert!(result.ends_with("\n- b: c\n"), "{:?}", result);
+            }
+        }
     }
 
     mod round_trip {
