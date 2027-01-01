@@ -55,8 +55,15 @@ this has no single right result, as when it adds lines among unevenly dedented
 ones, or when it reaches host text that the prepared document does not show.
 Check edits that the editor applies together as one set.
 
-Completion, inlay hints, and color presentations are open on this basis, if the
-document has no gaps. Other methods whose answers are edits stay closed.
+Completion, inlay hints, color presentations, and formatting, including range and
+on-type formatting, are open on this basis, if the document has no gaps. Other
+methods whose answers are edits stay closed.
+
+Read a formatter's answer as what it changes, not edit for edit. It often
+rewrites the whole text, so find out which old line each new one is, and map only
+the differences. Where that reading would have to decide an indentation, refuse
+the answer. Bound the comparison by counted work, not by time, so that an answer
+is accepted or refused alike on any machine.
 
 Drop an answer's edits once the host was edited after the request, even though
 unprepared documents tolerate stale ones. How an edit maps back depends on the
@@ -64,11 +71,18 @@ whole text, so a stale one could land in indentation that the server never saw.
 Judge this where an answer is chosen, not as each reply arrives. Otherwise a
 server ranked lower could win against the configured order.
 
+What a method does about a host that is still settling follows how often editors
+ask. They ask for completions and inlay hints again as the user types, so those
+give up at once. Formatting and color presentations are asked once per action, so
+they wait for the host to settle before judging. A dropped formatting answer is
+an error, not an empty result, which would read as nothing to format.
+
 ## Consequences
 
 Presentation policies live in user code instead of kakehashi and its query
 vocabulary. Read-only features, such as hover, definitions, diagnostics, and
-folding, work on embedded code that servers could not parse as written.
+folding, work on embedded code that servers could not parse as written. So do
+completion and formatting, whose edits regain the indentation the peer removed.
 
 The cost is waiting. Every new version of a document needs a round trip to the
 peer before servers see it. A language's first document also waits for the
@@ -84,8 +98,14 @@ types, completions can be absent and inlay hints can lack their edits until the
 editor asks again. Snippets are offered only as literal text, because the text an
 editor expands is not the text that was checked. Edits that a server defers to
 `completionItem/resolve`, such as automatic imports, are lost. Code actions,
-rename, formatting, and `workspace/applyEdit` are not available on prepared
-documents at all.
+rename, and `workspace/applyEdit` are not available on prepared documents at all.
+
+Some regions cannot be formatted through their peer: one it dedented unevenly,
+and a large one whose rewrite exceeds the work allowed. The usual dedent rules are
+even, except for a code fence that is indented more than some of its lines. An
+answer is also refused when it writes text where a whitespace-only line was kept,
+since two readings of it give different host text. `kakehashi format` reports
+such a region as failed unless another server formats it.
 
 A document the peer leaves unchanged keeps its completions as they are, snippets
 included, but it still waits for the peer like any other.

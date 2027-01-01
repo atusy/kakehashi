@@ -40,12 +40,13 @@ pub(crate) use jsonrpc::{
     JsonRpcNotification, JsonRpcRequest, jsonrpc_error_summary, response_has_jsonrpc_error,
 };
 pub(crate) use lifecycle::*;
+pub(crate) use line_prefixes::region_line_prefixes;
 #[cfg(test)]
 pub(crate) use prepare::AnswerOrigin;
 pub(crate) use prepare::{
-    Bias, EditMode, PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument, PrepareParams,
-    PrepareResult, PrepareTextDocument, PreparedDocument, PreparedMap, Revocation, VirtualLayout,
-    apply_prepare_result_at, next_presentation, parse_prepare_response,
+    Bias, EditMode, FormattingRefusal, PREPARE_METHOD, PREPARE_TIMEOUT, PrepareHostTextDocument,
+    PrepareParams, PrepareResult, PrepareTextDocument, PreparedDocument, PreparedMap, Revocation,
+    VirtualLayout, apply_prepare_result_at, next_presentation, parse_prepare_response,
 };
 #[cfg(test)]
 pub(crate) use prepare::{SegmentKind, apply_prepare_result};

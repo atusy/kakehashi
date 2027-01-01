@@ -366,6 +366,28 @@ impl LinePrefixSource {
     }
 }
 
+/// The host text ahead of each line of the region `virtual_content` was
+/// taken from, as [`RegionLines::read`] reads it; `None` when the region is
+/// not made of the host's own lines, as where a child is left out in the
+/// middle of one: an edit placed by the region's columns would overwrite it.
+///
+/// Reads the region's lines only, not the host's ahead of them.
+pub(crate) fn region_line_prefixes(
+    host_text: &str,
+    byte_range: Range<usize>,
+    virtual_content: &str,
+    columns: &[u32],
+) -> Option<Vec<String>> {
+    let region = RegionLines::read(host_text, byte_range, virtual_content, columns)?;
+    Some(
+        region
+            .lines
+            .iter()
+            .map(|line| line.prefix.to_string())
+            .collect(),
+    )
+}
+
 /// The prefix of `virtual_line` in `lines`, which are in ascending order.
 fn prefix_of(lines: &[(u32, Box<str>)], virtual_line: u32) -> Option<&str> {
     lines
@@ -538,6 +560,25 @@ mod tests {
         // A line break of the region that is half of one in the host.
         assert_eq!(
             read("> a\r> \n> b\n", 2..11, "a\r\nb\n", &[2, 2, 2, 0]),
+            None
+        );
+    }
+
+    #[test]
+    fn region_line_prefixes_are_the_host_text_ahead_of_each_line() {
+        assert_eq!(
+            region_line_prefixes("> a\n>b\n> ```\n", 2..9, "a\nb\n", &[2, 1, 0]),
+            Some(vec!["> ".to_string(), ">".to_string(), String::new()])
+        );
+        // Lines without a column of their own have none.
+        assert_eq!(
+            region_line_prefixes("x = ''\n  a\n'';\n", 6..11, "\n  a\n", &[6]),
+            Some(vec!["x = ''".to_string(), String::new(), String::new()])
+        );
+        // A child left out in the middle of a line: the region's text is not
+        // the host's line.
+        assert_eq!(
+            region_line_prefixes("  x  $(T) y", 0..11, "  x   y", &[0]),
             None
         );
     }
