@@ -2,14 +2,18 @@
 
 ## Context and Problem Statement
 
+Installing a parser should not change an embedded block's virtual URI or
+which server handles it. For a host document, a missing parser should not
+override the language the client declared.
+
 A block can have a language server even when its parser is missing. If the
-bridge used the first language we could parse, installing a grammar could
+bridge used the first language it could parse, installing a grammar could
 silently change both the block's virtual URI and its server mid-session.
 
-A host document presents a related problem. When the client declares Rust
-for `example.lua`, a missing Rust parser says nothing about whether
-the file is Lua. Choosing the first installed parser can give the same text
-a different syntax tree on each machine.
+For example, a client opens `example.lua` as Rust. If the Rust parser is
+not installed, the current fallback chain can pick Lua from the extension.
+The same document can then be parsed as Rust on one machine and as Lua on
+another, even though both clients declared Rust.
 
 ## Decision
 

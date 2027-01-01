@@ -4,12 +4,16 @@
 
 ## Context and Problem Statement
 
-A client opens `example.lua` as Rust. The bridge can send the document to a
-Rust server before the Rust parser loads. If that server immediately sends
-`publishDiagnostics`, the receiver tries to detect the language again. With
-only the Lua parser available, the extension wins. The receiver can discard
-Rust diagnostics and accept Lua diagnostics instead. With neither parser, it
-can mistake an open document for a closed one.
+The bridge should accept diagnostics only from the servers selected for
+an open document. A parser reload should neither silence those servers
+nor let a different server report diagnostics for the document.
+
+Today the receiver tries to detect the language again when a server sends
+`publishDiagnostics`. Suppose a client opens `example.lua` as Rust. The
+Rust server can report diagnostics before the Rust parser loads. If only
+the Lua parser is available, the receiver can follow the file extension,
+discard Rust diagnostics and accept Lua diagnostics instead. With neither
+parser available, it can mistake the open document for a closed one.
 
 The same gap occurs when a settings reload temporarily removes a parser.
 Reparsing cannot recover a discarded push: the server need not repeat it.
