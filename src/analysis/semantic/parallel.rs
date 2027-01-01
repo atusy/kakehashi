@@ -2638,8 +2638,8 @@ local b = 2
 
     /// Shared setup for the injection.combined tests: a coordinator with
     /// markdown + lua loaded and markdown's injection query replaced by one
-    /// that marks lua fences `injection.combined` (the vendored query reserves
-    /// combined for html blocks, whose parser isn't in the test language set).
+    /// that marks lua fences `injection.combined`, which the installed query
+    /// does not.
     /// Returns `None` (→ skip) when parsers are unavailable.
     fn combined_lua_coordinator() -> Option<LanguageCoordinator> {
         use crate::config::WorkspaceSettings;
@@ -2914,14 +2914,12 @@ local b = 2
         assert_eq!(contexts[0].included_ranges.as_ref().unwrap().len(), 1);
     }
 
-    /// The **vendored** markdown injection query marks `html_block` combined —
-    /// the real-world case #187 was filed for (PHP/ERB-style cross-block
-    /// elements). Unlike the synthetic lua setup above, this exercises the
-    /// shipped query end to end: an element opened in one `html_block` and
-    /// closed in another must merge into a single html context so the html
-    /// parser sees one document.
+    /// Combined `html_block`s are the real-world case #187 was filed for
+    /// (PHP/ERB-style cross-block elements): an element opened in one
+    /// `html_block` and closed in another must merge into a single html
+    /// context so the html parser sees one document.
     #[test]
-    fn test_vendored_html_block_injection_combines_across_blocks() {
+    fn test_combined_html_block_injection_merges_across_blocks() {
         use crate::config::WorkspaceSettings;
 
         let coordinator = LanguageCoordinator::new();
@@ -2936,6 +2934,26 @@ local b = 2
             eprintln!("Skipping: markdown or html parser not available");
             return;
         }
+
+        // Not the installed query: it is fetched from nvim-treesitter, which
+        // decides on its own whether `html_block` is combined.
+        let md_language = coordinator
+            .language_registry_for_parallel()
+            .get("markdown")
+            .expect("markdown language must be loaded");
+        let query = Query::new(
+            &md_language,
+            r#"
+            ((html_block) @injection.content
+              (#set! injection.language "html")
+              (#set! injection.combined)
+              (#set! injection.include-children))
+            "#,
+        )
+        .expect("valid combined html_block injection query");
+        coordinator
+            .query_store()
+            .insert_injection_query("markdown".to_string(), Arc::new(query));
 
         // `<div>` opens in the first html block and closes in the second;
         // markdown prose separates them.
@@ -2959,22 +2977,17 @@ local b = 2
             None,
         );
 
-        // The vendored query injects more than html (markdown_inline for the
-        // prose); only the html contexts matter here.
-        let html_contexts: Vec<&InjectionContext> = contexts
-            .iter()
-            .filter(|c| c.resolved_lang == "html")
-            .collect();
         assert_eq!(
-            html_contexts.len(),
+            contexts.len(),
             1,
-            "vendored html_block combined pattern must merge into one context, got {:?}",
+            "combined html_block pattern must merge into one context, got {:?}",
             contexts
                 .iter()
                 .map(|c| (&c.resolved_lang, c.host_start_byte))
                 .collect::<Vec<_>>()
         );
-        let ctx = html_contexts[0];
+        let ctx = &contexts[0];
+        assert_eq!(ctx.resolved_lang, "html");
         assert!(
             ctx.content_text.contains("<div>") && ctx.content_text.contains("</div>"),
             "combined html content must span both blocks, got {:?}",
@@ -2988,6 +3001,13 @@ local b = 2
             ranges.len(),
             2,
             "one included range per html block, got {:?}",
+            ranges
+        );
+        assert!(
+            ranges
+                .iter()
+                .all(|r| !ctx.content_text[r.start_byte..r.end_byte].contains("prose")),
+            "the prose between the blocks must stay out of the html parse, got {:?}",
             ranges
         );
     }

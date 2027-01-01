@@ -439,8 +439,8 @@ mod tests {
 
     #[test]
     fn test_has_combined_for_pattern() {
-        // Pattern 0 has no combined property; pattern 1 mirrors the vendored
-        // markdown html_block pattern shape.
+        // Pattern 0 has no combined property; pattern 1 has the shape
+        // of a combined markdown html_block pattern.
         let query_str = r#"
             ((raw_string_literal) @injection.content
               (#set! injection.language "regex"))
