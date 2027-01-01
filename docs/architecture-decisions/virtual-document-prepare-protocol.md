@@ -49,8 +49,20 @@ Coordinates must stay describable at every moment:
   also revokes the maps already in use for the same input.
 - Waiting for the peer must not stall the processing of host edits.
 
-Edits are not mapped back through a prepared document, so methods whose
-answers are edits are not available on one.
+Map edits back through the same map. The server never saw the indentation that
+the peer removed, so every line an edit adds must regain it. Refuse an edit when
+this has no single right result, as when it adds lines among unevenly dedented
+ones, or when it reaches host text that the prepared document does not show.
+Check edits that the editor applies together as one set.
+
+Completion, inlay hints, and color presentations are open on this basis, if the
+document has no gaps. Other methods whose answers are edits stay closed.
+
+Drop an answer's edits once the host was edited after the request, even though
+unprepared documents tolerate stale ones. How an edit maps back depends on the
+whole text, so a stale one could land in indentation that the server never saw.
+Judge this where an answer is chosen, not as each reply arrives. Otherwise a
+server ranked lower could win against the configured order.
 
 ## Consequences
 
@@ -67,8 +79,16 @@ be bridged for the languages it prepares, so it receives their documents too, an
 keeping it out of other methods takes `priorities`. One bridged for every
 language prepares every injection it can unless `priorities` restrict it.
 
-Completion, code actions, rename, formatting, and other edits are lost on
-prepared documents. Inlay hints remain, but without their edits.
+Dropping edits rather than misplacing them costs availability. While the user
+types, completions can be absent and inlay hints can lack their edits until the
+editor asks again. Snippets are offered only as literal text, because the text an
+editor expands is not the text that was checked. Edits that a server defers to
+`completionItem/resolve`, such as automatic imports, are lost. Code actions,
+rename, formatting, and `workspace/applyEdit` are not available on prepared
+documents at all.
+
+A document the peer leaves unchanged keeps its completions as they are, snippets
+included, but it still waits for the peer like any other.
 
 The peer sees only the segments, not the whole host document. One that needs
 more context can be configured as a host-document server as well. Host text
