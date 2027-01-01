@@ -18,8 +18,10 @@ Intermediate text is a state the editor has never applied. It lives in scratch
 documents, separate from the virtual documents that serve other requests.
 Otherwise, a concurrent hover or diagnostic would be answered for text that does
 not exist in the editor. Host knowledge, such as line prefixes, stays out of the
-pipeline and is restored once at its end. If that is impossible, the region is
-left unformatted.
+pipeline and is restored once at its end. So is the indentation that a region's
+lines share and a formatter takes off, as in every formatting answer (see
+[language-server-bridge-request-strategies](language-server-bridge-request-strategies.md)).
+If restoring is impossible, the region is left unformatted.
 
 ## Consequences
 
